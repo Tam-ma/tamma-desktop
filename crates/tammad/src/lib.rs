@@ -7,9 +7,10 @@
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
 //! * [`parent_watch`] — a Desktop-launched daemon stops when its app is gone.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
+mod act_sink;
 mod brain_devruns;
 mod brain_exec;
 mod brain_requirements;
@@ -23,12 +24,16 @@ pub mod logging;
 #[cfg(unix)]
 pub mod parent_pipe;
 pub mod parent_watch;
+pub mod run_timing;
+mod storage;
 pub mod telemetry;
 pub mod tool_path;
 #[cfg(windows)]
 pub mod win_env;
 #[cfg(windows)]
 pub mod win_short_path;
+#[cfg(windows)]
+pub mod win_std_handles;
 mod workflow_forge;
 mod workflow_issues;
 
@@ -48,9 +53,29 @@ pub const BUILD_ID: Option<&str> = option_env!("TAMMA_BUILD_ID");
 /// Reads the local time zone for zone-less reset times; call before starting any thread.
 pub use tamma_providers::limits::capture_local_offset;
 
+/// If `argv[1]` selects one of Tamma's internal OS sandbox helpers (`tamma-sandbox-probe` or
+/// `tamma-sandbox-exec`), runs it immediately and returns its exit code. Call as the very first
+/// line of `main()` in both `tammad` and `tamma` before any runtime, state root, or logging starts.
+pub fn maybe_run_sandbox_subcommand() -> Option<i32> {
+    let first = std::env::args_os().nth(1)?;
+    if first == tamma_sandbox::probe::MARKER {
+        return Some(tamma_sandbox::probe::main());
+    }
+    if first == tamma_providers::sandbox::EXEC_MARKER {
+        return Some(tamma_providers::sandbox::exec_main());
+    }
+    None
+}
+
 mod decisions;
+mod juice_keychain;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 #[cfg(target_os = "macos")]
 mod keychain_acl;
+mod net_digests;
 mod os_store;
 mod provider_keychain;
+mod sign_in_keychain;
+
+#[cfg(test)]
+mod test_support;

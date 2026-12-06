@@ -6,6 +6,7 @@
 //!   change rather than its first task.
 //! * #87 — at autonomy dial 75 a read-only shell pipeline runs without an approval card, while a
 //!   pipeline that redirects to a file or removes one still raises the card.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -99,6 +100,18 @@ async fn accept(c: &mut Client, task: &Value, command_id: &str) {
                "command_id": command_id, "response": "accept"}),
     )
     .await;
+}
+
+/// The first card in a run's inbox that a test answers by accepting. The completion check's
+/// "not done" card is the person's to settle (Check again or Stop run), and accepting it is
+/// refused: a loop that saw the run running can find that card on its next inbox read, if the
+/// run was held in between.
+fn acceptable(inbox: &Value) -> Option<&Value> {
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] != "not_done")
 }
 
 async fn settled(c: &mut Client, workflow_id: &str) -> Value {
@@ -409,7 +422,9 @@ async fn pipeline(command: &'static str, card: bool) {
 async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "PRIVATE-BRIEF-CODE-OUTPUT";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     // Successful path through the reference issue-to-pr directives, including the v1.0
     // diff and PR requests which follow the reviewer in the same step.
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
@@ -433,8 +448,8 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
         id,
         json!({"rules":[
             {"match":"## clarify","reply":{"summary":MARKER}},
-            {"match":"## plan","reply":{"summary":MARKER}},
-            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["First",{"title":"Second","summary":"unused"},{"summary":"Third"},{"description":"Fourth"},{"other":"skip"}]}},
+            {"match":"## implement","approval":"Bash","command":"git diff --check","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
             {"match":"## review","reply":{"verdict":"approve"}}
         ]}),
@@ -446,7 +461,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -460,7 +475,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+            if let Some(task) = acceptable(&inbox) {
                 assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
                 approved_merge |= task["action_key"] == "effect:forge.pr.merge";
                 accept(
@@ -485,6 +500,15 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
         mock.receipts()
     );
     common::assert_ended(&run);
+    assert_eq!(
+        run["outputs"]["cloud_plan"]["tasks"],
+        json!(["First", "Second", "Third", "Fourth"])
+    );
+    // Its playbook reached a planning step, so its tasks are verified against that plan.
+    assert_eq!(
+        run["outputs"]["cloud_plan_expected"],
+        json!({"stage": "plan"})
+    );
     let receipts = mock.receipts();
     assert_eq!(receipts.len(), 5);
     assert!(
@@ -501,11 +525,288 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     daemon.shutdown().await;
 }
 
+/// A playbook without a planning step (`bugfix-fast`: reproduce, fix, check) has no plan to
+/// verify: its run lands and reaches its completion check, and the tasks check passes instead
+/// of holding it for a missing plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_playbook_without_a_planning_step_is_not_held_for_a_missing_plan() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "NO-PLAN-PLAYBOOK-MARKER";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    use tamma_brain_client::protocol::{ExactCall, Role};
+    let stages: Vec<(String, Role, Vec<ExactCall>)> =
+        serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    let stages = stages
+        .iter()
+        .filter(|(_, role, _)| *role != Role::Planner)
+        .map(|(id, role, calls)| (id.as_str(), *role, calls.clone()))
+        .collect();
+    mock.set_playbook("bugfix-fast", stages, MARKER);
+    let home = Home::new();
+    let verify = "require('node:assert/strict').equal(require('fs').readFileSync('change.txt','utf8'),'NO-PLAN-PLAYBOOK-MARKER');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","approval":"Bash","command":"git diff --check","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.bugfix-fast", "project_id":id, "brief":"Fix the project",
+        "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let run = loop {
+        let run = status(&mut c, workflow).await;
+        if run["status"] != "running" || Instant::now() > deadline {
+            break run;
+        }
+        let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+        if let Some(task) = acceptable(&inbox) {
+            accept(
+                &mut c,
+                task,
+                &format!("accept-{}", task["task_id"].as_str().unwrap()),
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let receipts = mock.receipts();
+    daemon.shutdown().await;
+    // No plan is on record, so the completion check judges the ask alone, and the run
+    // completes: it is held neither on its tasks nor on the ask.
+    assert_eq!(run["status"], "completed", "{run} {receipts:?}");
+    let check = |id: &str| {
+        run["completion_check"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(check("tasks")["ok"], true, "{run}");
+    assert_eq!(check("ask_completed")["ok"], true, "{run}");
+    assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
+    assert!(run["outputs"].get("cloud_plan_expected").is_none(), "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER);
+}
+
+/// A plan this computer could not save fails the planning step instead of passing it: the
+/// run never reaches its completion check without a plan, and nothing lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_plan_that_could_not_be_saved_fails_the_planning_step() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "UNSAVED-PLAN-MARKER";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let repo = project(
+        &home,
+        &[
+            ("change.txt", "before"),
+            ("verify.js", "console.log('ok');"),
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.workflows.faults.arm("cloud_plan.record", 1000);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["First"]}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+            "wait":false, "base_ref":"main", "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    // Until the run stops running or a step has failed; the daemon stops before any assert.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let run = loop {
+        let run = status(&mut c, workflow).await;
+        let failed = mock.receipts().iter().any(|r| r["status"] == "failed");
+        if run["status"] != "running" || failed || Instant::now() > deadline {
+            break run;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let receipts = mock.receipts();
+    daemon.shutdown().await;
+    let plan = receipts
+        .iter()
+        .find(|r| r["documents"][0]["kind"] == "plan")
+        .unwrap_or_else(|| panic!("no planning step: {receipts:?} {run}"));
+    assert_eq!(plan["status"], "failed", "{plan}");
+    // The server hears only the protocol's own reason; the cause stays in this computer's log.
+    assert_eq!(plan["notes"], "step.failed", "{plan}");
+    assert_ne!(run["status"], "completed", "{run}");
+    assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+}
+
+/// A planning step this computer could not record fails before its turn: no plan is asked
+/// for, the run never reaches its completion check believing it has no planning step, and
+/// nothing lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planning_step_that_could_not_be_recorded_fails_before_its_turn() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "UNRECORDED-PLANNER-MARKER";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let repo = project(
+        &home,
+        &[
+            ("change.txt", "before"),
+            ("verify.js", "console.log('ok');"),
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.workflows.faults.arm("cloud_plan.expect", 1000);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["First"]}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+            "wait":false, "base_ref":"main", "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    // Until the run stops running or a step has failed; the daemon stops before any assert.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let run = loop {
+        let run = status(&mut c, workflow).await;
+        let failed = mock.receipts().iter().any(|r| r["status"] == "failed");
+        if run["status"] != "running" || failed || Instant::now() > deadline {
+            break run;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let receipts = mock.receipts();
+    daemon.shutdown().await;
+    let failed: Vec<_> = receipts
+        .iter()
+        .filter(|r| r["status"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{receipts:?} {run}");
+    // The server hears only the protocol's own reason; the cause stays in this computer's log.
+    assert_eq!(failed[0]["notes"], "step.failed", "{receipts:?}");
+    // The planning step failed before its turn: the provider was never asked for a plan.
+    let calls = fake_provider::calls(home.dir.path());
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c["prompt"].as_str().unwrap_or_default().contains("## plan")),
+        "{calls:?}"
+    );
+    assert!(failed[0].get("documents").is_none(), "{receipts:?}");
+    assert_ne!(run["status"], "completed", "{run}");
+    assert!(run["outputs"].get("cloud_plan_expected").is_none(), "{run}");
+    assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_they_fail() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-PREMERGE-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
     mock.set_playbook("issue-to-pr", stages, MARKER);
     let home = Home::new();
@@ -548,7 +849,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -562,12 +863,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            if let Some(task) = inbox["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["subject"]["kind"] != "not_done")
-            {
+            if let Some(task) = acceptable(&inbox) {
                 merge_card |= task["action_key"] == "effect:forge.pr.merge";
                 accept(
                     &mut c,
@@ -602,12 +898,13 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     daemon.shutdown().await;
 }
 
-/// One `tamma-ai.issue-to-pr` run whose cloud reviewer approves with `issue`, every card
-/// accepted. Returns the finished run and the provider calls it made.
-async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
+/// Accept each available card and return the outcome and evidence delivered to both providers.
+async fn cloud_run_with_review(review: Value) -> (Value, Vec<Value>, Vec<Value>) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-REVIEW-ISSUES-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
     mock.set_playbook("issue-to-pr", stages, MARKER);
     let home = Home::new();
@@ -629,10 +926,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
             {"match":"## plan","reply":{"summary":MARKER}},
             {"match":"## implement","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
-            {"match":"## review","reply":{
-                "verdict":"approve",
-                "issues":[issue]
-            }}
+            {"match":"## review","reply":review}
         ]}),
         "claude",
     )
@@ -642,7 +936,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -655,13 +949,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            // The not-done question waits for the person; it cannot be accepted.
-            if let Some(task) = inbox["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["subject"]["kind"] != "not_done")
-            {
+            if let Some(task) = acceptable(&inbox) {
                 accept(
                     &mut c,
                     task,
@@ -680,13 +968,13 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     .unwrap();
     let calls = fake_provider::calls(home.dir.path());
     daemon.shutdown().await;
-    (run, calls)
+    (run, calls, mock.receipts())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
-    let (run, calls) = cloud_run_approved_with(
-        json!({"id":"minor-1","severity":"minor","description":"Clarify error message."}),
+    let (run, calls, _) = cloud_run_with_review(
+        json!({"verdict":"approve","issues":[{"id":"minor-1","severity":"minor","description":"Clarify error message."}]}),
     )
     .await;
     common::assert_ended(&run);
@@ -716,14 +1004,26 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
 /// `all_done`, as a local run does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_review_approved_with_a_nit_reaches_all_done() {
-    let (run, _) = cloud_run_approved_with(
-        json!({"id":"ISSUE-1","severity":"nit","description":"Optional polish."}),
+    let (run, _, _) = cloud_run_with_review(
+        json!({"verdict":"approve","issues":[{"id":"ISSUE-1","severity":"nit","description":"Optional polish."}]}),
     )
     .await;
     common::assert_ended(&run);
     assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_review_without_a_verdict_sends_a_blocked_receipt() {
+    let (run, _, receipts) = cloud_run_with_review(json!({"summary":"Read the change."})).await;
+    let review = receipts
+        .iter()
+        .find(|r| r["notes"] == "review.missing_verdict")
+        .expect("the cloud driver receives the missing-verdict reason");
+    assert_eq!(review["status"], "blocked");
+    assert_eq!(review["review_approved"], false);
+    assert_ne!(run["completion_check"]["verdict"], "all_done");
 }
 
 fn sync_playbook(
@@ -832,7 +1132,9 @@ fn attach_origin_and_push_base_commit(
 async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-MOVED-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -863,7 +1165,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -935,7 +1237,9 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
 async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-UPTODATE-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -965,7 +1269,7 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1017,7 +1321,9 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
 async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_blocked() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-CONFLICT-BRANCH";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -1048,7 +1354,7 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1135,7 +1441,9 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-REPAIR-MARKER";
     const UPSTREAM_MARKER: &str = "UPSTREAM-ONLY-DIFF-LINE";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     // Passes before sync (when upstream-only.txt is absent), fails after sync until repair updates
@@ -1170,7 +1478,7 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1241,4 +1549,142 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
         "review diff must exclude upstream changes merged during sync: {review_prompt}"
     );
     daemon.shutdown().await;
+}
+
+/// Runs a Tamma AI issue-to-pr with the sync playbook until it stops; returns the run and the
+/// Brain step requests.
+async fn cloud_run_guarded(
+    home: &Home,
+    repo: &std::path::Path,
+    mock: &tamma_brain_client::mock::MockBrain,
+    implement_files: Value,
+) -> (Value, Vec<Value>) {
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":implement_files},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, repo, &["node", "verify.js"]).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Guarded run",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, &workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    daemon.shutdown().await;
+    let steps = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    (run, steps)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_commit_never_commits_a_secret_and_brain_reads_blocked_secret() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "GUARDED-COMMIT-MARKER";
+    const CANARY: &str = "canary-name-secret.env";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
+    let home = Home::new();
+    let verify = "require('node:assert/strict').ok(true);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    let main = git(&repo, &["rev-parse", "main"]);
+    let (run, steps) = cloud_run_guarded(
+        &home,
+        &repo,
+        &mock,
+        json!({"change.txt": MARKER, CANARY: "TOKEN=canary-value"}),
+    )
+    .await;
+    assert_ne!(run["status"], "completed", "{run}");
+    let implement = steps
+        .iter()
+        .find(|b| b["stage_id"] == "implement")
+        .expect("an implement receipt");
+    assert_eq!(implement["receipt"]["status"], "blocked", "{implement}");
+    assert_eq!(
+        implement["receipt"]["notes"], "blocked-secret",
+        "{implement}"
+    );
+    // Nothing was committed, so there is nothing to deliver.
+    assert_eq!(git(&repo, &["rev-parse", "main"]), main);
+    let run_branches = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/tamma/",
+        ],
+    );
+    assert!(
+        run_branches.lines().all(|oid| oid == main),
+        "{run_branches}"
+    );
+    let sent = json!(mock.request_bodies()).to_string();
+    assert!(!sent.contains(CANARY), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_secret() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "GUARDED-SYNC-MARKER";
+    const CANARY: &str = ".env.production";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
+    let home = Home::new();
+    let verify = "require('node:assert/strict').ok(true);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    attach_origin_and_push_base_commit(&home, &repo, Some((CANARY, "TOKEN=canary-value")));
+    let (run, steps) = cloud_run_guarded(&home, &repo, &mock, json!({"change.txt": MARKER})).await;
+    assert_ne!(run["status"], "completed", "{run}");
+    let sync = steps
+        .iter()
+        .find(|b| b["stage_id"] == "sync")
+        .expect("a sync receipt");
+    assert_eq!(sync["receipt"]["status"], "blocked", "{sync}");
+    assert_eq!(sync["receipt"]["notes"], "blocked-secret", "{sync}");
+    let sent = json!(mock.request_bodies()).to_string();
+    assert!(!sent.contains(CANARY), "{sent}");
 }

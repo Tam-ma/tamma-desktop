@@ -74,10 +74,20 @@ impl BrainDev {
 
 /// A stage's receipt on the wire. The runtime's receipt already has the cells' shape (closed
 /// values, hashes, Desktop's own counts); the Brain client refuses anything outside it.
-pub(crate) fn wire_receipt(r: &StepReceipt) -> Result<WireReceipt> {
-    serde_json::to_value(r)
+///
+/// Both types are in this build: every field and enum variant of `tamma_workflows`'
+/// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
+/// `turn_stopped`, which is cleared first (it is never serialized when false), so the conversion
+/// cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
+    // Whether the turn was stopped is the local policy's business, not the cell's.
+    let r = StepReceipt {
+        turn_stopped: false,
+        ..r.clone()
+    };
+    serde_json::to_value(&r)
         .and_then(serde_json::from_value)
-        .map_err(|_| WorkflowError::internal("the step's receipt does not fit the cell"))
+        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
 
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
@@ -125,6 +135,10 @@ fn advance(r: NextStepResponse) -> DevAdvance {
 /// the run halts and the person sees why.
 fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
     let (code, message) = match e.code() {
+        Some(ErrorCode::UnknownInstance) => (
+            "unknown_instance",
+            "The remote run expired past retention; restarting from local state.",
+        ),
         Some(ErrorCode::StaleStep | ErrorCode::ReplayDetected) => (
             "step_lost",
             "Tamma AI moved past this step and its answer was lost. Start the run again.",
@@ -151,7 +165,9 @@ fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
 /// there, as before, and the cancel counts as done (no retry, nothing shown to the person).
 fn cancel_refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
     let message = match e.code() {
-        Some(ErrorCode::InstanceFinished) => "The run had already finished on Tamma AI.",
+        Some(ErrorCode::InstanceFinished | ErrorCode::UnknownInstance) => {
+            "The run had already finished on Tamma AI."
+        }
         Some(ErrorCode::NotARoot) => {
             tracing::info!("Tamma AI cannot cancel a child run yet; it expires there");
             "Tamma AI ends this run when it expires."
@@ -223,7 +239,7 @@ impl DevBackend for BrainDev {
             run_token: token.to_owned(),
             step_seq,
             stage_id: stage_id.to_owned(),
-            receipt: wire_receipt(receipt)?,
+            receipt: wire_receipt(receipt),
         };
         match self.block(self.service.devrun_next_step(&req)) {
             Ok(r) => Ok(advance(r)),
@@ -361,13 +377,110 @@ mod tests {
             }]),
             ..CodingReceipt::default()
         });
-        let wire = wire_receipt(&r).unwrap();
+        let wire = wire_receipt(&r);
         assert!(wire.debug.as_ref().unwrap().is_closed());
         assert!(wire.coding.as_ref().unwrap().is_closed());
         let v = serde_json::to_value(&wire).unwrap();
         assert_eq!(v["documents"][0]["kind"], "test_report");
         assert!(v["documents"][0].get("summary").is_none());
         assert_eq!(v["coding"]["tests_failed"], 2);
+    }
+
+    /// `wire_receipt`'s invariant: every field and every enum variant converts. The struct
+    /// literals name every field (no `..Default`), so a field added to the runtime's receipt
+    /// stops this test compiling until it is filled here too.
+    #[test]
+    fn every_receipt_field_fits_the_cell() {
+        use tamma_workflows::devruns::receipt::{
+            ActionOutcome, DebugCheck, ExperimentResult, WireQuestion,
+        };
+        let debug = DebugReceipt {
+            verdict: Some("ready".into()),
+            environment: Some("local".into()),
+            questions: Some(vec![WireQuestion {
+                id: Some("q1".into()),
+                text: "q-ab12".into(),
+                options: vec!["option 1".into()],
+            }]),
+            reproduced: Some(true),
+            hypotheses: Some(vec![HypothesisRef {
+                id: "h1".into(),
+                rank: 1,
+            }]),
+            results: Some(vec![ExperimentResult {
+                id: "h1".into(),
+                result: "confirmed".into(),
+                predicted: true,
+                variables: 1,
+            }]),
+            repro_passed: Some(true),
+            masking: Some(vec!["catch_all".into()]),
+            matches_root_cause: Some(true),
+            checks: Some(vec![DebugCheck {
+                check: "logs".into(),
+                status: "done".into(),
+                commands: 2,
+            }]),
+            evidence: Some("enough".into()),
+            instrumentation_added: Some(true),
+            instrumentation: Some("removed".into()),
+            sections: Some(vec!["cause".into()]),
+        };
+        let coding = CodingReceipt {
+            checks: Some(vec![CodingCheck {
+                id: "acceptance".into(),
+                status: "done".into(),
+                evidence: format!("sha256:{}", "a".repeat(64)),
+            }]),
+            tests_written: Some(2),
+            tests_failed: Some(0),
+            fail_reason: Some("none".into()),
+            red_tests_sha256: Some("b".repeat(64)),
+            red_change_reason: Some("spec_changed".into()),
+        };
+        let kinds = [
+            DocKind::Plan,
+            DocKind::Patch,
+            DocKind::Review,
+            DocKind::TestReport,
+            DocKind::Summary,
+            DocKind::Other,
+        ];
+        let statuses = [
+            Status::Succeeded,
+            Status::Failed,
+            Status::NeedsRevision,
+            Status::Blocked,
+        ];
+        let actions = [
+            ActionOutcome::Done,
+            ActionOutcome::NeedsApproval,
+            ActionOutcome::Denied,
+        ];
+        for (i, status) in statuses.into_iter().enumerate() {
+            let r = StepReceipt {
+                status,
+                documents: kinds.iter().map(|k| DocSummary::of(*k, "text")).collect(),
+                tests_passed: Some(true),
+                lint_passed: Some(false),
+                review_approved: Some(true),
+                action_outcome: Some(actions[i % actions.len()]),
+                debug: Some(debug.clone()),
+                coding: Some(coding.clone()),
+                turn_stopped: i % 2 == 0,
+            };
+            let wire = wire_receipt(&r);
+            assert_eq!(wire.documents.len(), kinds.len());
+            assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
+            assert_eq!(
+                wire.coding.as_ref().unwrap().red_change_reason,
+                coding.red_change_reason
+            );
+            assert_eq!(
+                serde_json::to_value(&r).unwrap()["status"],
+                serde_json::to_value(&wire).unwrap()["status"]
+            );
+        }
     }
 
     #[test]
@@ -482,6 +595,10 @@ mod tests {
                 service: service.clone(),
                 runtime: tokio::runtime::Handle::current(),
             };
+            assert!(
+                backend.active(None).unwrap().unwrap().is_empty(),
+                "children are absent from the active roots"
+            );
             let mut seen = self.seen.lock().unwrap();
             let mut token = child.child_run_token.clone();
             if self.end == End::Finished {
@@ -529,7 +646,7 @@ mod tests {
         }
     }
 
-    async fn cycle(end: End) -> (Vec<String>, Arc<tamma_brain_client::mock::MockBrain>) {
+    async fn connected(end: End) -> (tempfile::TempDir, Arc<Exec>, Arc<BrainService>) {
         use tamma_brain_client::{BrainConfig, ConfigureParams, RegisterParams, RetryPolicy};
         const SEAT: &str = "h.e30.s";
         let mock = Arc::new(
@@ -566,6 +683,52 @@ mod tests {
             .await
             .unwrap();
         let _ = exec.service.set(svc.clone());
+        (dir, exec, svc)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_lists_only_this_workflow_and_thread() {
+        let (_dir, _exec, service) = connected(End::Cancel).await;
+        let coding = BrainDev {
+            kind: Kind::Coding,
+            service: service.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let debug = BrainDev {
+            kind: Kind::Debug,
+            service,
+            runtime: coding.runtime.clone(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-a".into(),
+            project_id: Some("project-a".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = coding
+            .start("coding-project", &ctx, &StartSpec { labels: vec![] }, 0)
+            .unwrap();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            coding.block(async { std::panic::panic_any(37_u32) })
+        }))
+        .unwrap_err();
+        assert_eq!(interrupted.downcast_ref::<u32>(), Some(&37));
+        let active = coding.active(Some("thread-a")).unwrap().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(Some(&active[0].remote_run_id), run.remote_run_id.as_ref());
+        assert_eq!(active[0].waiting_for, "step");
+        assert_eq!(active[0].stage_id, "design");
+        assert!(debug.active(None).unwrap().unwrap().is_empty());
+        assert!(coding
+            .active(Some("another-thread"))
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    async fn cycle(end: End) -> (Vec<String>, Arc<tamma_brain_client::mock::MockBrain>) {
+        let (_dir, exec, svc) = connected(end).await;
         let params = serde_json::from_value(json!({
             "workflow_id": "coding-child.v1",
             "issue": {"title": "Greet the admin", "labels": ["tamma:revision"]},
@@ -574,10 +737,10 @@ mod tests {
         .unwrap();
         let _ = svc.run_start(params).await;
         let seen = exec.seen.lock().unwrap().clone();
-        (seen, mock)
+        (seen, exec.mock.clone())
     }
 
-    /// A one-step `desktop-coding` policy for the mock: `design`, then `complete`.
+    /// A design receipt finishes the mock run unless the stage requested an approval.
     #[derive(Debug)]
     struct ChildPolicy;
 
@@ -594,9 +757,18 @@ mod tests {
             _: &str,
             _: u32,
             _: &str,
-            _: &serde_json::Value,
-            _: u64,
+            receipt: &serde_json::Value,
+            now_ms: u64,
         ) -> Option<(String, serde_json::Value)> {
+            if receipt["action_outcome"] == "needs_approval" {
+                return Some((
+                    "approval".into(),
+                    json!({"kind":"await_human","body":{
+                    "wait_id":"design-review","step_seq":1,"stage_id":"design","kind":"action_approval",
+                    "question":"Continue with the design?","options":[{"id":"approve","label":"Continue"},{"id":"deny","label":"Stop"}],
+                    "expires_at_ms":now_ms+60000}}),
+                ));
+            }
             Some((
                 "done".into(),
                 json!({"kind": "complete", "body": {"stage_id": "complete", "assumed": false,
@@ -607,15 +779,82 @@ mod tests {
             &self,
             _: &str,
             state: &str,
-            _: &str,
-            _: &str,
+            wait: &str,
+            choice: &str,
             _: Option<&str>,
             _: u64,
         ) -> (String, serde_json::Value) {
-            (state.into(), json!({}))
+            assert_eq!((state, wait), ("approval", "design-review"));
+            match choice {
+                "approve" => (
+                    "implement".into(),
+                    json!({"kind":"execute","stage_id":"implement","step_seq":2,"brief":"Implement the reviewed design."}),
+                ),
+                "deny" => (
+                    "stopped".into(),
+                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person declined the design."}}),
+                ),
+                _ => panic!("unoffered approval choice"),
+            }
         }
         fn active(&self, _: &str, state: &str) -> serde_json::Value {
             json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_coding_cell_reads_the_persons_choice_at_the_same_open_wait() {
+        use tamma_workflows::devruns::receipt::ActionOutcome;
+        let (_dir, _exec, service) = connected(End::Cancel).await;
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        for choice in ["approve", "deny"] {
+            let ctx = RunContext {
+                device_id: String::new(),
+                thread_id: format!("thread-{choice}"),
+                project_id: Some("billing".into()),
+                request_id: None,
+                origin: "chat".into(),
+            };
+            let run = backend
+                .start(
+                    &format!("run-{choice}"),
+                    &ctx,
+                    &StartSpec { labels: vec![] },
+                    0,
+                )
+                .unwrap();
+            let mut receipt = StepReceipt::succeeded();
+            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
+            let next = backend
+                .next_step(&run.token, 1, "design", &receipt, 0)
+                .unwrap();
+            let DevDecision::Await(wait) = next.decision else {
+                panic!("expected design approval")
+            };
+            let offered = wait
+                .options
+                .iter()
+                .find(|option| option.id == choice)
+                .unwrap();
+            let result = backend
+                .respond(&next.token, &wait.wait_id, &offered.id, None, 0)
+                .unwrap();
+            let active = backend.active(Some(&ctx.thread_id)).unwrap().unwrap();
+            if choice == "approve" {
+                assert!(
+                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="implement")
+                );
+                assert_eq!(active[0].stage_id, "implement");
+            } else {
+                assert!(
+                    matches!(result.decision, DevDecision::Halt {ref code,..} if code=="cancelled")
+                );
+                assert!(active.is_empty());
+            }
         }
     }
 

@@ -178,16 +178,22 @@ fn row(r: &Row<'_>) -> rusqlite::Result<DevRunRow> {
     })
 }
 
+pub(crate) fn find(conn: &Connection, run_id: &str) -> Result<Option<DevRunRow>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
+        .optional()?)
+}
+
 pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
-    conn.query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
-        .optional()?
+    find(conn, run_id)?
         .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
 }
 
 /// The open runs of a work run (a cancelled work run ends them).
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active' ORDER BY started_at_ms"
+        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY (parent_run_id IS NOT NULL), started_at_ms, rowid"
     ))?;
     let rows = stmt
         .query_map([work_id], row)?
@@ -229,17 +235,24 @@ pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>
 pub(crate) fn list(
     conn: &Connection,
     project_id: Option<&str>,
+    thread_id: Option<&str>,
+    work_workflow_id: Option<&str>,
     open_only: bool,
     limit: usize,
 ) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND (?2 = 0 OR status = 'active')
-         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR thread_id = ?2)
+           AND (?3 IS NULL OR work_workflow_id = ?3)
+           AND (?4 = 0 OR status = 'active')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?5"
     ))?;
     let rows = stmt
         .query_map(
             params![
                 project_id,
+                thread_id,
+                work_workflow_id,
                 i64::from(open_only),
                 i64::try_from(limit).unwrap_or(200)
             ],
@@ -426,6 +439,10 @@ pub struct Facts {
     /// The failing tests the run before red names (local: test names from the project).
     #[serde(default)]
     pub baseline_failing: Option<Vec<String>>,
+    /// Every test the run before red names, passing or failing (see
+    /// [`super::trusted::ran_tests`]).
+    #[serde(default)]
+    pub baseline_ran: Option<Vec<String>>,
     #[serde(default)]
     pub baseline_step: u32,
     #[serde(default)]
@@ -438,6 +455,9 @@ pub struct Facts {
     pub tests_written: Option<u32>,
     #[serde(default)]
     pub tests_failed: Option<u32>,
+    /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
+    #[serde(default)]
+    pub red_refused: Option<super::trusted::RedRefusal>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]
@@ -455,6 +475,17 @@ pub struct Facts {
     /// The tail of Desktop's last lint run (local; the next prompt reads it).
     #[serde(default)]
     pub last_lint_output: Option<String>,
+    /// Whether Desktop ran the project's tests (and saw their result) at the stage that last
+    /// needed them: `Some(false)` when that stage had no test command to run, so the run never
+    /// claims the tests passed or failed (see `driver::measure_coding`).
+    #[serde(default)]
+    pub tests_ran: Option<bool>,
+    /// The same for the lint command.
+    #[serde(default)]
+    pub lint_ran: Option<bool>,
+    /// The agent's shell failures in a row, across turns (see [`super::shell`]).
+    #[serde(default)]
+    pub shell_failures: Vec<super::shell::ShellFailure>,
     // --- both ---
     /// Who wrote the run's turns: (provider instance, model).
     #[serde(default)]
@@ -462,12 +493,29 @@ pub struct Facts {
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Monotonic continuation counter incremented whenever a retention-pruned remote run
+    /// (`unknown_instance`) is restarted from local state so `start` uses a fresh idempotency key.
+    #[serde(default)]
+    pub restart_seq: u32,
+    /// Consecutive `unknown_instance` restarts without reaching an active remote step or wait.
+    #[serde(default)]
+    pub consecutive_unknown_instance: u32,
+    /// Earliest timestamp (ms) before retrying another remote restart after repeated 404s.
+    #[serde(default)]
+    pub retry_after_ms: Option<i64>,
     /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
     /// step again without a receipt (capped by the driver).
     #[serde(default)]
     pub interrupted_step: u32,
     #[serde(default)]
     pub interrupted_turns: u32,
+    /// Closed error code of the current stall (e.g. `IMPLEMENT.DEPS.PENDING`), cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    /// Structured closed-code/count details of the current stall (e.g. pending dep approval metadata),
+    /// cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_data: Option<serde_json::Value>,
 }
 
 /// The local data of a run.

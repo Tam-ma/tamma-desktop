@@ -222,7 +222,8 @@
   }
 
   function setRule(role: WorkRoleId, kind: "allow" | "deny", rules: string[]): void {
-    const current = rulesDraft[role] ?? { allow: [], deny: [] };
+    // reset() gives every role its rules before the editor that calls this renders.
+    const current = rulesDraft[role]!;
     rulesDraft = { ...rulesDraft, [role]: { ...current, [kind]: rules } };
     status = null;
   }

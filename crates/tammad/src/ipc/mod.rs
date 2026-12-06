@@ -2,6 +2,7 @@
 
 mod activity;
 mod brain;
+mod cli_install;
 pub mod codec;
 mod connectors;
 mod environments;
@@ -11,9 +12,13 @@ mod health;
 mod lawh;
 mod native;
 pub(crate) mod providers;
+mod remote_reads;
 pub mod router;
 pub mod rpc;
+mod run_timing;
 mod saqr;
+mod secret_hooks;
+mod storage;
 mod terminal;
 mod threads;
 pub mod transport;
@@ -35,6 +40,16 @@ pub use native::{ConsentProof, ATTESTATION_FILE, ATTESTATION_PARAM};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub use saqr::SaqrHost;
 pub(crate) use saqr::SaqrPeerTransport;
+pub(crate) use secret_hooks::sync_projects as secret_hooks_open_projects;
+pub use secret_hooks::SecretHooks;
 pub(crate) use terminal::event_sink as terminal_event_sink;
 pub(crate) use threads::{kicker as thread_kicker, ThreadGovernance};
 pub(crate) use workspace::record as record_event;
+
+#[cfg(test)]
+#[path = "tests/store_delivery.rs"]
+mod store_delivery;
+
+#[cfg(test)]
+#[path = "tests/service_shutdown.rs"]
+mod service_shutdown;

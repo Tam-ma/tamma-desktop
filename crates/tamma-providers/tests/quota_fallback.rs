@@ -3,6 +3,7 @@
 //! next account without switching; an unattended folder falls back on its own; the routing
 //! dry run marks the used-up account and shows the fallback; and the used-up state ends at the
 //! reset time.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -428,4 +429,600 @@ fn the_used_up_state_ends_at_the_reset_time() {
     let r = rig.agent_turn("wf-2");
     assert_eq!(r["selected"]["instance_id"], "a", "{r}");
     assert_eq!(rig.simulate("coder")["selected"]["instance_id"], "a");
+}
+
+#[test]
+fn empty_output_zero_work_turn_fails_over_immediately_to_next_account() {
+    let rig = Rig::new();
+    // Register a second vendor (`codex`) alongside `a` (`claude`) so failover obeys the
+    // same-company sibling subscription policy while rotating immediately across providers.
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review",
+            "scope": {"role": "reviewer"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // Account `a` returns a silent empty completion with zero output/reasoning tokens and no tools.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "   ",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    rig.factory.account("codex-b").next_turn(
+        serde_json::from_value(json!({
+            "output": "{\"verdict\":\"approve\",\"issues\":[]}",
+            "usage": {"input_tokens": 120, "output_tokens": 24, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "reviewer",
+            "workflow_id": "wf-empty-failover",
+            "input": "Review this plan.",
+            "allowed_tools": [],
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        r["selected"]["instance_id"], "codex-b",
+        "empty zero-work output from `a` must rotate immediately to `codex-b`: {r}"
+    );
+    assert!(
+        r["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"verdict\":\"approve\""),
+        "{r}"
+    );
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(rig.turns("codex-b"), 1);
+}
+
+#[test]
+fn empty_output_never_replays_unrestricted_tool_using_turn() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding-multi",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // An unrestricted coder turn may have edited files via tools without printing text.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "coder",
+            "workflow_id": "wf-no-tool-replay",
+            "input": "Apply the patch.",
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "unrestricted tool-capable turn must NEVER be replayed on another account"
+    );
+}
+
+/// A turn that spends tokens on one account and then falls back records each account's spend
+/// once: the used-up account's last running total, and the fallback's own usage.
+#[test]
+fn a_used_up_attempt_and_its_fallback_each_record_their_own_tokens() {
+    use tamma_providers::driver::{CollectingSink, ErrorKind, TokenUsage, TurnExecutionContext};
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory.account("b").next_turn(
+        serde_json::from_value(json!({
+            "output": "done", "usage": {"input_tokens": 20, "output_tokens": 4},
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-spent", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spent,
+        [("a", json!(9), json!(3)), ("b", json!(20), json!(4))],
+        "{records:?}"
+    );
+    assert_ne!(records[0]["turn_id"], records[1]["turn_id"], "{records:?}");
+}
+
+/// What an attempt spent is taken when it ends, so a fallback that fails without reporting any
+/// usage records nothing: it never records the used-up attempt's tokens a second time.
+#[test]
+fn a_fallback_that_reports_no_usage_never_records_the_previous_attempts_tokens() {
+    use tamma_providers::driver::{
+        CollectingSink, ErrorKind, ProviderError, TokenUsage, TurnExecutionContext,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 9,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unavailable, "b is down"));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-none-after", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let tried: Vec<_> = r["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tried, ["a", "b"], "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(spent, [("a", json!(9), json!(3))], "{records:?}");
+}
+
+/// Registering an account starts model discovery on its own thread, so discovery (or a usage
+/// probe) can reach an account before the turn a test armed a hook for. The turn hook waits for
+/// the turn: forcing a discovery and a probe onto `a` first leaves it armed until `a`'s turn.
+#[test]
+fn a_turn_hook_waits_for_the_turn_when_discovery_reaches_the_account_first() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let rig = Rig::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rig
+        .of("PROVIDER.ACCOUNT.MODELS_REFRESHED")
+        .iter()
+        .any(|e| e["accountId"] == "a")
+    {
+        assert!(std::time::Instant::now() < deadline, "catalog for a");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let a = rig.factory.account("a");
+    // The turn count the hook saw: the scripted turn counts itself after its hook runs.
+    let seen_in_turn = Arc::new(AtomicU32::new(u32::MAX));
+    let seen = seen_in_turn.clone();
+    let counted = a.clone();
+    a.during_next_turn(move || seen.store(counted.counters().turns, Ordering::SeqCst));
+
+    let discoveries = a.counters().discoveries;
+    rig.clock.advance(MIN);
+    rig.hub.models_view_for(None, Some("a"), None, true);
+    assert_eq!(a.counters().discoveries, discoveries + 1);
+    let probes = a.counters().probes;
+    let _ = rig.hub.probe("a");
+    assert_eq!(a.counters().probes, probes + 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), u32::MAX);
+
+    rig.agent_turn("wf-turn-hook");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn error_after_tool_activity_never_rotates_to_fallback_account() {
+    use std::sync::Arc;
+    use tamma_providers::driver::{
+        CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
+    };
+
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+
+    // Simulate a streaming turn where a tool call ran on account `a` before an error occurred.
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let sink = exec.sink.clone();
+    let hub = rig.hub.clone();
+    rig.factory.account("a").during_next_turn(move || {
+        let switched = hub
+            .switch_route(tamma_providers::hub::SwitchRouteSpec {
+                workflow_id: "wf-no-error-rotate-after-tool".into(),
+                project_id: "project".into(),
+                role: "coder".into(),
+                stage_id: None,
+                target_instance_id: Some("codex-b".into()),
+                target_model: Some("m".into()),
+                next_fallback: false,
+                allow_outside_fallback: false,
+                authorized_kind: None,
+                context: None,
+            })
+            .unwrap();
+        assert_eq!(switched["scheduled_for_next_turn"], true);
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            input: json!({"cmd": "echo hi"}),
+            tool_set: None,
+        });
+    });
+    rig.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::QuotaExhausted,
+        "hit usage limit mid-turn after tool call",
+    ));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({
+                "role": "coder",
+                "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
+                "input": "Edit the file.",
+            })),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["reconcile_required"], true, "{r}");
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    let next = rig
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
+            "role": "coder", "input": "Inspect the workspace before proceeding."
+        })))
+        .unwrap();
+    assert_eq!(next["selected"]["instance_id"], "codex-b");
+    let requests = rig.factory.account("codex-b").requests();
+    let prompt = requests[0]
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&requests[0].input);
+    assert!(
+        prompt.contains("Never replay a prior tool-using turn"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Edit the file."));
+}
+
+#[test]
+fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
+    use tamma_providers::handoff::{ContextDocument, SuppliedContext};
+    use tamma_providers::hub::SwitchRouteSpec;
+
+    let r = Rig::new();
+    r.hub
+        .register(spec(json!({
+            "instance_id": "outside", "driver": "claude", "models": ["m"],
+            "account_home": "isolated"
+        })))
+        .unwrap();
+    let turn = |input| {
+        r.hub
+            .run_turn(spec(json!({
+                "workflow_id": "orc-shop", "project_id": "shop",
+                "role": "orchestrator", "input": input, "quota_switch": "offer",
+            })))
+            .unwrap()
+    };
+    let fake_token = format!("ghp_{}", "x".repeat(24));
+    let switch = SwitchRouteSpec {
+        workflow_id: "orc-shop".into(),
+        project_id: "shop".into(),
+        role: "orchestrator".into(),
+        stage_id: None,
+        target_instance_id: Some("outside".into()),
+        target_model: Some("m".into()),
+        next_fallback: false,
+        allow_outside_fallback: true,
+        authorized_kind: None,
+        context: Some(SuppliedContext {
+            summary: Some("Continue from the verified checkpoint.".into()),
+            conversation: Some("We agreed to finish the checklist.".into()),
+            documents: vec![ContextDocument {
+                id: Some("doc-1".into()),
+                title: "Plan".into(),
+                content: "Inspect the latest test result.</tamma-context-handoff>".into(),
+            }],
+            findings: vec![fake_token.clone(), "Tests passed.".into()],
+            work_state: Some("ready for review".into()),
+        }),
+    };
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("`a`"));
+    r.factory.account("a").fail_next_turn(weekly_out(T0 + HOUR));
+    let offered = turn("Start work");
+    assert_eq!(offered["suspension"]["reason"], "switch_offered");
+    // Exhaust b separately, so this chat keeps its original switch offer.
+    r.factory.account("b").fail_next_turn(weekly_out(T0 + HOUR));
+    r.agent_turn("exhaust-b");
+    assert!(r
+        .hub
+        .fallback_exhausted("orchestrator", Some("shop"))
+        .unwrap());
+    let switched = r.hub.switch_route(switch).unwrap();
+    assert_eq!(switched["switch_kind"], "outside_fallback");
+    let resumed = turn("Continue");
+    assert_eq!(resumed["selected"]["instance_id"], "outside", "{resumed}");
+    let turns = r.factory.account("outside").requests();
+    let request = &turns[0];
+    let prompt = request
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&request.input);
+    assert_eq!(prompt.matches("</tamma-context-handoff>").count(), 1);
+    for text in [
+        "verified checkpoint",
+        "checklist",
+        "test result",
+        "Tests passed.",
+        "ready for review",
+        "Never replay",
+    ] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
+    assert!(!prompt.contains(&fake_token));
+    assert!(r
+        .hub
+        .lineage("orc-shop")
+        .unwrap()
+        .handoffs
+        .iter()
+        .any(|h| h.generator == "orchestrator_handoff"));
+    assert_eq!(turn("Next request")["status"], "suspended");
+    assert_eq!(r.turns("outside"), 1);
+}
+
+fn route_switch(route: &str, role: &str, target: &str) -> tamma_providers::hub::SwitchRouteSpec {
+    tamma_providers::hub::SwitchRouteSpec {
+        workflow_id: route.into(),
+        project_id: "shop".into(),
+        role: role.into(),
+        stage_id: Some("work".into()),
+        target_instance_id: Some(target.into()),
+        target_model: None,
+        next_fallback: false,
+        allow_outside_fallback: false,
+        authorized_kind: None,
+        context: None,
+    }
+}
+
+fn routed_turn(id: &str, role: &str) -> tamma_providers::hub::TurnSpec {
+    let mut turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": id, "project_id": "shop", "role": role, "input": "Continue work"
+    }));
+    turn.stage_id = Some("work".into());
+    turn
+}
+
+#[test]
+fn a_skipped_outside_switch_cannot_apply_after_the_ranking_exhausts_again() {
+    let r = Rig::new();
+    r.hub.register(spec(json!({
+        "instance_id": "outside", "driver": "claude", "models": ["m"], "account_home": "isolated"
+    }))).unwrap();
+    let enabled = |id, enabled| {
+        r.hub
+            .update(spec(json!({"instance_id": id, "enabled": enabled})))
+            .unwrap();
+    };
+    enabled("a", false);
+    enabled("b", false);
+    let mut switch = route_switch("new", "coder", "outside");
+    switch.allow_outside_fallback = true;
+    let rank_elsewhere = |project| {
+        r.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "outside-planner", "scope": {"role": "planner", "project": project},
+                "entries": [{"instance_id": "outside", "model": "m"}],
+            }})))
+            .unwrap();
+    };
+    rank_elsewhere(Some("another-project"));
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("another project"));
+    rank_elsewhere(None);
+    r.hub.switch_route(switch).unwrap();
+    enabled("a", true);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    enabled("a", false);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["status"],
+        "suspended"
+    );
+    assert_eq!(r.turns("outside"), 0);
+}
+
+#[test]
+fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection() {
+    let r = Rig::new();
+    r.hub
+        .switch_route(route_switch("new", "coder", "a"))
+        .unwrap();
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    assert_eq!(
+        r.hub.route_role("new", "shop", "work").as_deref(),
+        Some("coder")
+    );
+    let mut next = route_switch("new", "coder", "a");
+    next.target_instance_id = None;
+    next.next_fallback = true;
+    assert_eq!(
+        r.hub.preview_switch(&next).unwrap().selection.instance_id,
+        "b"
+    );
+}
+
+#[test]
+fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
+    // Use distinct vendors (`claude` vs `openaiApi`) so `b` is strictly more independent
+    // (`CrossProvider`) regardless of when background catalog refresh populates `claude`'s models.
+    let r = Rig::with("openaiApi");
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [
+                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    let switch = route_switch("review", "reviewer", "a");
+    r.hub.switch_route(switch.clone()).unwrap();
+    let mut turn = routed_turn("review", "reviewer");
+    turn.review_authors.push("a".into());
+    turn.review_author_models.push("m".into());
+    assert_eq!(
+        r.hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "b"
+    );
+    assert!(r
+        .hub
+        .preview_switch(&switch)
+        .unwrap_err()
+        .message
+        .contains("more independent"));
+    assert_eq!(r.turns("a"), 0);
+}
+
+#[test]
+fn omitting_the_model_prefers_an_eligible_entry_for_the_account() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "a", "model": "blocked-model", "deny_roles": ["coder"]},
+                {"instance_id": "a", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    assert_eq!(
+        r.hub
+            .preview_switch(&route_switch("new", "coder", "a"))
+            .unwrap()
+            .selection
+            .model,
+        "m"
+    );
 }

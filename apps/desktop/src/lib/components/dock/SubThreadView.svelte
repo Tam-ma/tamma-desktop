@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { obj } from "../../ipc/daemon-ops";
   import { normalizeTurnPage } from "../../usage/provider-setup";
   import { readableOutput } from "../../lawh/document-view";
@@ -41,29 +42,63 @@
     return text.split(/```|[\{\[]/, 1)[0]?.trim() ?? "";
   }
   let liveText = $state("");
+  // The child's newest turn is no longer held by the daemon (it keeps only recent finished
+  // turns, in memory) or it said nothing: say so rather than leave the panel blank.
+  let outputGone = $state(false);
   $effect(() => {
     const id = sub.id;
     const project = sub.projectId;
-    if (reviewKind || !daemon.isLive || sub.status === "done" || sub.status === "error") { liveText = ""; return; }
+    // A done or failed child starts no new turn: read what the daemon still holds, then stop.
+    const finished = sub.status === "done" || sub.status === "error";
+    liveText = "";
+    outputGone = false;
+    if (reviewKind || !daemon.isLive) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let turn = "";
     let cursor = 0;
-    async function poll() {
-      try {
-        const turns = obj(await daemon.call({op:"provider_turn_list"}))["turns"];
-        const active = Array.isArray(turns) && turns.map(obj).find(t => t["status"] === "running" && t["sub_thread_id"] === id && t["project_id"] === project);
-        if (stopped || !active || typeof active["turn_id"] !== "string") return;
-        if (turn !== active["turn_id"]) { turn = active["turn_id"]; cursor=0; liveText=""; }
-        const page = normalizeTurnPage(await daemon.call({op:"provider_turn_events",turn_id:turn,after_seq:cursor,limit:200}));
-        if (stopped) return;
-        liveText = (liveText + page.events.map(e => e.text ?? "").join("")).slice(-65536);
+    let drained = false;
+    // Returns whether to poll again.
+    async function poll(): Promise<boolean> {
+      // The daemon lists live and recently finished turns, oldest first. Show this child's
+      // newest turn even once it has finished: a view mounted after that (the maximised
+      // panel) has no earlier text of its own, and the child's output is often only here.
+      const turns = obj(await daemon.call({ op: "provider_turn_list" }))["turns"];
+      if (stopped) return false;
+      const latest = Array.isArray(turns) ? turns.map(obj).filter((t) => t["sub_thread_id"] === id && t["project_id"] === project).at(-1) : undefined;
+      if (!latest || typeof latest["turn_id"] !== "string") {
+        outputGone = !liveText;
+        return !finished;
+      }
+      if (turn !== latest["turn_id"]) {
+        turn = latest["turn_id"];
+        cursor = 0;
+        drained = false;
+        liveText = "";
+      }
+      // A finished turn never changes once read to its end: only re-list, to notice a new turn.
+      if (!drained) {
+        const page = normalizeTurnPage(await daemon.call({ op: "provider_turn_events", turn_id: turn, after_seq: cursor, limit: 200 }));
+        if (stopped) return false;
+        liveText = (liveText + page.events.map((e) => e.text ?? "").join("")).slice(-65536);
         cursor = page.nextAfterSeq;
-      } catch { /* Retry while this child is visible. */ }
-      finally { if (!stopped) timer=setTimeout(() => void poll(),500); }
+        drained = page.status !== "running" && !page.hasMore;
+      }
+      outputGone = drained && !liveText;
+      return !(finished && drained);
     }
-    void poll();
-    return () => {stopped=true; clearTimeout(timer);};
+    function schedule(): void {
+      void poll()
+        .catch(() => true /* Retry while this child is visible. */)
+        .then((again) => {
+          if (again && !stopped) timer = setTimeout(schedule, 500);
+        });
+    }
+    schedule();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   });
 
   const review = $derived(daemon.state.threads[sub.projectId]?.find(item => item.kind === "review" && item.workflowId === sub.workflowId && item.reviewKind === reviewKind));
@@ -104,6 +139,7 @@
     {/snippet}
   </VirtualStream>
   {#if liveText && !reviewKind}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
+  {#if outputGone && sub.lines.length === 0 && sub.status !== "running"}<p class="shrink-0 px-4 py-2 text-xs text-muted" role="status" data-testid="subthread-output-gone">{i18n.t("dock.outputGone")}</p>{/if}
   {#if delivered || status}<p class="shrink-0 px-4 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
   <form
     class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"
@@ -112,7 +148,7 @@
       void steer();
     }}
   >
-    <input
+    <input {...plainText}
       class="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface px-3.5 text-xs transition-colors placeholder:text-faint hover:border-border-strong focus:border-steer focus:outline-none"
       placeholder={i18n.t("chat.direct", { agent: sub.agent })}
       aria-label={i18n.t("chat.direct", { agent: sub.agent })}

@@ -144,6 +144,80 @@ impl ValidationReport {
     }
 }
 
+/// The largest plan or test spec Tamma accepts, in bytes of compact JSON. Every later stage gets
+/// these two documents whole (`ports::AgentRequest::render_prompt`,
+/// `ImplementRequest::render_prompt`), so their size is bounded here, where they are accepted,
+/// rather than cut in a prompt.
+///
+/// The implementer's prompt is the largest. At every cap its main parts are: the requirements
+/// (60 KiB, `requirements::stages::MAX_DOCUMENT_BYTES`), the plan and the test spec (48 KiB each),
+/// the diagnosis and the open review (32 KiB each, `ImplementRequest::render_prompt`) and the
+/// design brief (32 KiB, `ux_design::MAX_BRIEF_BYTES`): 252 KiB, about 65k–85k tokens at 3–4
+/// bytes a token. The request, the person's answers and check output come on top, each fenced.
+/// That keeps the worst case within about two thirds of a 128k-token context, the smallest
+/// Tamma plans for, with room for the code the implementer reads. The largest benchmark plan so
+/// far was 21 KB.
+///
+/// A coding run's step (`devruns::stages::prompt`) gets the same requirements, plan and test
+/// spec, the design brief and the review it answers (32 KiB each, `Workflows::work_inputs`):
+/// 220 KiB, within the implementer's figure. The two steps that review the change add its diff
+/// (48 KiB, `devruns::driver::MAX_DIFF`): 268 KiB, about 70k–90k tokens. The run's notes and
+/// documents (20,000 characters each) and Tamma's own test and lint output come on top. Every
+/// step starts a fresh session (`ports::step_turn_spec`), so its prompt is all it starts with:
+/// it is never piled onto earlier steps' prompts and compacted away.
+///
+/// This is Tamma's prompt budget, not a wire-contract rule, so [`validate_body`] does not apply
+/// it; [`with_prompt_budget`] does.
+pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
+
+/// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
+/// big; `None` for every other document and for one within the bound.
+fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
+    let (code, what) = match key {
+        DocumentTypeKey::Plan => ("PLAN.TOO_LARGE", "plan"),
+        DocumentTypeKey::TestSpec => ("TEST_SPEC.TOO_LARGE", "test spec"),
+        _ => return None,
+    };
+    let size = body.to_string().len();
+    (size > MAX_PROMPT_DOCUMENT_BYTES).then(|| {
+        Violation::new(
+            code,
+            String::new(),
+            format!(
+                "The {what} is {} KiB; a {what} may be at most {} KiB, because every later step reads it whole. Shorten it: tighter summaries and descriptions, and fewer, larger items.",
+                size.div_ceil(1024),
+                MAX_PROMPT_DOCUMENT_BYTES / 1024
+            ),
+            true,
+        )
+    })
+}
+
+/// `report` with the prompt budget applied: a valid plan or test spec over
+/// [`MAX_PROMPT_DOCUMENT_BYTES`] becomes invalid. Everything that accepts or validates one goes
+/// through this, so validating and registering agree.
+pub fn with_prompt_budget(
+    report: ValidationReport,
+    key: DocumentTypeKey,
+    body: &Value,
+) -> ValidationReport {
+    match prompt_budget_violation(key, body).filter(|_| report.ok) {
+        Some(too_large) => ValidationReport::from_violations(vec![too_large]),
+        None => report,
+    }
+}
+
+/// [`with_prompt_budget`] for a contract envelope (its `documentType` and `body`).
+pub fn envelope_with_prompt_budget(report: ValidationReport, envelope: &Value) -> ValidationReport {
+    match envelope["documentType"]
+        .as_str()
+        .map(DocumentTypeKey::parse)
+    {
+        Some(Ok(key)) => with_prompt_budget(report, key, &envelope["body"]),
+        _ => report,
+    }
+}
+
 /// Shape → semantic → caller reference sets, each layer only on a clean previous layer.
 pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -> ValidationReport {
     let mut out = Vec::new();
@@ -404,6 +478,7 @@ impl DocumentState {
                     S::Reviewed | S::Accepted | S::Rejected | S::Escalated
                 )
                 | (S::Reviewed, S::Accepted | S::Rejected | S::Escalated)
+                | (S::Escalated, S::Accepted)
         )
     }
 
@@ -564,7 +639,12 @@ mod tests {
         assert!(err.message.contains("accepted -> draft"));
         for s in S::ALL {
             if s.is_terminal() {
-                assert!(S::ALL.iter().all(|t| !s.can_transition(*t)), "{s:?}");
+                for &to in S::ALL {
+                    assert_eq!(
+                        s.can_transition(to),
+                        *s == S::Escalated && to == S::Accepted
+                    );
+                }
             }
         }
         assert_eq!(LifecycleOutcome::ALL.len(), 5);

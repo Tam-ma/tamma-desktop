@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, types::Type, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -63,7 +63,7 @@ pub fn store_request(
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL).expect("static STORE_PRINCIPAL is valid"),
         command_id: CommandId::from_uuid(e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -173,7 +173,9 @@ pub fn pending(conn: &Connection, limit: usize) -> Result<Vec<(i64, ConnectorEve
         out.push((
             id,
             ConnectorEvent {
-                key: Uuid::parse_str(&key).unwrap_or_else(|_| Uuid::now_v7()),
+                key: Uuid::parse_str(&key).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e))
+                })?,
                 event_type: ty,
                 payload: serde_json::from_str(&payload)?,
                 tags: serde_json::from_str(&tags)?,
@@ -188,4 +190,35 @@ pub fn mark_delivered(conn: &Connection, id: i64) -> Result<()> {
     conn.prepare_cached("UPDATE event_outbox SET delivered_at = ?2 WHERE id = ?1")?
         .execute(params![id, tamma_core::now_rfc3339()])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_static_store_principal_is_a_valid_principal_id() {
+        // `store_request` relies on this to `expect` the parse.
+        assert!(tamma_core::PrincipalId::new(STORE_PRINCIPAL).is_ok());
+    }
+
+    #[test]
+    fn corrupt_event_key_is_rejected_without_rewriting_the_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("db.sqlite")).unwrap();
+        ev("CONNECTOR.SYNC.STARTED", serde_json::json!({}))
+            .emit(&db)
+            .unwrap();
+        db.execute("UPDATE event_outbox SET event_key = 'corrupt'", [])
+            .unwrap();
+
+        for _ in 0..2 {
+            assert!(pending(&db, 1).is_err());
+        }
+        let key: String = db
+            .query_row("SELECT event_key FROM event_outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(key, "corrupt");
+    }
 }

@@ -2,6 +2,7 @@
 //! confirmation (loopback redirect and typed code), bindings that follow projects, the event
 //! long-poll with acknowledgement and a persisted cursor, gap → reconcile, routing by
 //! repository id, disconnect, and that only ids ever reach the gateway.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -421,7 +422,8 @@ async fn projects_added_later_are_bound_by_the_background_loop() {
     })
     .await;
     fx.host.add("p-b", PROJECT_B, REPO_B, 2002);
-    app.projects_changed();
+    let status = app.sync_now().unwrap();
+    assert!(!status["last_sync_at_ms"].is_null());
     eventually("bound after add", || {
         fx.mock.github_bindings() == vec![(77, 2002)]
     })
@@ -1116,3 +1118,6 @@ async fn a_disconnect_racing_a_seat_switch_keeps_the_new_seats_state() {
     assert_eq!(st.installation_id, Some(88), "seat B's connection survives");
     assert_eq!(st.cursor, "4");
 }
+
+#[path = "unit/github_recovery.rs"]
+mod recovery;

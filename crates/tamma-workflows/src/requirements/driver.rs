@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::policy::{self, APPROVE, ASK, ASSESS, INCORPORATE, WRITE};
-use super::routing::{classify_chat, ChatRoute};
+use super::routing::{route_chat, ChatRoute, ChatTarget};
 use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
@@ -32,6 +32,12 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 pub(crate) const RUN_PREFIX: &str = "req-";
 /// The question shown for a chat message that may be a new request.
 pub const ROUTE_QUESTION: &str = "Answer to the open questions, or a new request?";
+/// Where a held chat message can go (`requirements.route`). Desktop's shell checks the same
+/// list (`tests/shell_contract.rs` keeps the two equal).
+pub const ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
+/// The question for a held message that could reply to Tamma's own chat question.
+pub const ROUTE_QUESTION_TAMMA: &str =
+    "Is this your reply to Tamma, or an answer to the requirements questions?";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -121,7 +127,8 @@ pub(crate) fn salt(conn: &Connection) -> Result<String> {
         "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
         params![KEY, fresh],
     )?;
-    read(conn)?.ok_or_else(|| WorkflowError::internal("requirements salt missing"))
+    // The insert stored `fresh` or kept another writer's row; nothing deletes this key.
+    Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))?)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -158,6 +165,7 @@ struct AnswerInput<'a> {
     on_device: Option<String>,
     command_id: Option<&'a str>,
     held: Option<&'a str>,
+    receipt: Option<(&'static str, &'a Value)>,
 }
 
 /// `requirements.respond`.
@@ -203,7 +211,7 @@ struct ListParams {
 struct RouteParams {
     run_id: String,
     message_id: String,
-    /// `answer` or `new_request`.
+    /// `answer`, `new_request` or `dismiss`.
     route: String,
 }
 
@@ -276,6 +284,83 @@ fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str)
     .emit(tx)
 }
 
+/// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
+/// unavailable notice) names it as its cause. A held message, one taken as an answer by a
+/// requirements run, and a message not from the person (marked so when recorded) did not.
+const PERSON_REACHED_TAMMA: &str = "json_extract(u.body, '$.person') = 1
+     AND EXISTS(SELECT 1 FROM orc_messages r
+     WHERE r.causation_id = u.message_id AND r.kind IN ('orc', 'orc.unavailable'))";
+
+/// Whether a question Tamma asked with `chat.ask` in the project chat is still open: no later
+/// person message reached a Tamma turn. `message_id` (the one being routed) does not count.
+fn tamma_question_open(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages q
+             WHERE q.project_id = ?1 AND q.channel = 'chat' AND q.kind = 'orc'
+               AND json_extract(q.body, '$.asks') = 1
+               AND NOT EXISTS(SELECT 1 FROM orc_messages u
+                   WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
+                     AND u.seq > q.seq AND u.message_id <> ?2 AND {PERSON_REACHED_TAMMA}))"
+        ),
+        params![project, message_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether a person message written after `message_id` reached a Tamma turn (then Tamma's
+/// question that `message_id` might have answered is answered).
+fn tamma_replied_after(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages u
+             WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
+               AND u.seq > (SELECT seq FROM orc_messages WHERE message_id = ?2)
+               AND {PERSON_REACHED_TAMMA})"
+        ),
+        params![project, message_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Holds chat message `message_id` on run `run_id` until the person says where it goes.
+fn hold_message(
+    tx: &Connection,
+    run_id: &str,
+    message_id: &str,
+    text: &str,
+    person: bool,
+    tamma_asked: bool,
+) -> Result<()> {
+    let mut data = store::data(tx, run_id)?;
+    let mut held = match data.held_message.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    held.push(
+        json!({"message_id": message_id, "text": text, "person": person,
+        "tamma_asked": tamma_asked}),
+    );
+    data.held_message = Some(Value::Array(held));
+    store::save_data(tx, run_id, &data)
+}
+
+/// What happens to a chat message that stays with the requirements run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// The run takes it (an answer, approval or change), or it is held as "answer or request?".
+    Run(ChatRoute),
+    /// Held: the person says whether it replies to Tamma or answers the run's questions.
+    Which,
+}
+
+/// "No held message with that id": already routed, dismissed, or never held. The code lets
+/// Desktop say "already handled" in the person's language.
+fn held_gone() -> WorkflowError {
+    WorkflowError::not_found("No held message with that id.")
+        .with_data(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     let mut v = serde_json::to_value(row)?;
@@ -329,6 +414,7 @@ pub(crate) struct ApprovedRequirements {
     /// The questions asked while the requirements were gathered and the person's answers
     /// (empty when none were asked).
     pub answers: String,
+    pub unanswered_points: Vec<String>,
 }
 
 impl ApprovedRequirements {
@@ -373,8 +459,12 @@ impl ApprovedRequirements {
 
     /// The rule for the document's open points (empty when it leaves none open).
     pub(crate) fn open_points_rule(&self) -> &'static str {
-        if super::stages::open_points(&self.document).is_empty() {
-            ""
+        if self.unanswered_points.is_empty() {
+            if super::stages::open_points(&self.document).is_empty() {
+                ""
+            } else {
+                " The person already answered the points listed as open in this document. Follow those answers."
+            }
         } else {
             " The document leaves points open. Only the person settles an open point: never decide one. Follow the person's answers to them exactly; if a point has no answer from the person, stop and ask instead of choosing. A reviewer treats a plan or change that settles an open point any other way as a blocking issue."
         }
@@ -407,14 +497,11 @@ fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<sta
     let Ok(d) = store::data(conn, &id) else {
         return Ok(None);
     };
-    let mut open_points = d.seeds.clone();
-    if let Some(doc) = &d.document {
-        for p in stages::open_points(doc) {
-            if !open_points.contains(&p) {
-                open_points.push(p);
-            }
-        }
-    }
+    let open_points = d
+        .document
+        .as_deref()
+        .map(stages::open_points)
+        .unwrap_or(d.seeds);
     Ok(Some(stages::Earlier {
         run_id: id,
         request: match d
@@ -446,19 +533,40 @@ pub(crate) fn approved_requirements(
         )
     };
     let run_id = gate["run_id"].as_str().ok_or_else(missing)?;
-    let document = store::data(conn, run_id)
-        .ok()
-        .and_then(|d| d.document)
-        .ok_or_else(missing)?;
+    let data = store::data(conn, run_id).map_err(|_| missing())?;
+    let document = data.document.ok_or_else(missing)?;
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
-    let answers = store::data(conn, run_id)
-        .map(|d| super::stages::qa_text(&d.questions, &d.answers))
-        .unwrap_or_default();
+    let answers = super::stages::qa_text(&data.questions, &data.answers);
+    let mut settled = crate::open_points::settled(conn, &wf.workflow_id)?;
+    for round in &data.answers {
+        for question in data.questions.iter().filter(|q| {
+            q.id.starts_with(&format!("r{}q", round.round))
+                || round.answers.iter().any(|a| a.question_id == q.id)
+        }) {
+            let answer = round
+                .answers
+                .iter()
+                .find(|a| a.question_id == question.id)
+                .map(|a| a.answer.as_str())
+                .filter(|text| !text.trim().is_empty())
+                .or(round.note.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            if let Some(answer) = answer {
+                settled.push(crate::open_points::Settled {
+                    point: question.text.clone(),
+                    answer: answer.to_owned(),
+                });
+            }
+        }
+    }
+    let unanswered_points = crate::open_points::unanswered(&document, &settled);
     Ok(Some(ApprovedRequirements {
         run_id: run_id.to_owned(),
         document,
         approved_by,
         answers,
+        unanswered_points,
     }))
 }
 
@@ -661,7 +769,8 @@ impl Workflows {
     }
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
-        for _ in 0..(policy::MAX_STEPS * 3) {
+        let mut consecutive_stage_failures = 0u32;
+        loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
                 return Ok(row.status);
@@ -675,6 +784,7 @@ impl Workflows {
             };
             let now_ms = self.now_ms();
             let token = row.bookmark_token.clone().unwrap_or_default();
+            let mut stage_failed = false;
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
@@ -683,11 +793,30 @@ impl Workflows {
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
-                        None => match self.requirements_run_stage(&row)? {
-                            Some(r) => r,
-                            None => continue,
+                        None => match self.requirements_run_stage(&row) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => continue,
+                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
+                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                                self.requirements_error(&row, &e)?;
+                                if let Some(work_id) = &row.work_workflow_id {
+                                    if let Ok(wf) =
+                                        self.read(|c| crate::engine::load_workflow(c, work_id))
+                                    {
+                                        let _ = self.wait_for_limits(&wf, &e);
+                                    }
+                                }
+                                return Ok(row.status);
+                            }
+                            Err(e) => return Err(e),
                         },
                     };
+                    stage_failed = matches!(
+                        receipt.status,
+                        super::ReceiptStatus::Failed | super::ReceiptStatus::NeedsRevision
+                    );
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -698,41 +827,39 @@ impl Workflows {
                     backend.respond(&token, wait_id.unwrap_or_default(), choice, at)
                 }
                 phase::HUMAN => {
-                    let expired = row
-                        .wait
-                        .as_ref()
-                        .and_then(|w| w.expires_at_ms)
-                        .is_some_and(|at| at <= now_ms);
-                    if row.engine == "local" && expired {
-                        self.tx(|tx| {
-                            let mut r = store::load(tx, run_id)?;
-                            if r.phase == phase::HUMAN {
-                                r.phase = phase::RESPOND.into();
-                                r.pending_choice = Some("expired".into());
-                                r.choice_at_ms = Some(now_ms);
-                                r.choice_command_id = None;
-                                r.updated_at_ms = now_ms;
-                                store::save(tx, &r)?;
-                            }
-                            Ok(())
-                        })?;
-                        continue;
-                    }
                     return Ok(row.status);
                 }
                 _ => return Ok(row.status),
             };
             match call {
-                Ok(advance) => self.requirements_apply(run_id, advance)?,
+                Ok(advance) => {
+                    self.requirements_apply(run_id, advance)?;
+                    if stage_failed {
+                        consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
+                        if consecutive_stage_failures >= 3 {
+                            self.requirements_error(
+                                &row,
+                                &WorkflowError::internal(
+                                    "Requirements stage failed repeatedly; pausing before retrying.",
+                                ),
+                            )?;
+                            return Ok(status::ACTIVE.into());
+                        }
+                        if consecutive_stage_failures >= 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                100 * u64::from(consecutive_stage_failures),
+                            ));
+                        }
+                    } else {
+                        consecutive_stage_failures = 0;
+                    }
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
                 }
             }
         }
-        Err(WorkflowError::internal(format!(
-            "requirements run {run_id} did not converge"
-        )))
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -854,6 +981,22 @@ impl Workflows {
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
+                if let Err(err) = &reply {
+                    if matches!(
+                        err.reason.as_deref(),
+                        Some(crate::ports::WAITING_FOR_LIMITS | crate::ports::DAEMON_STOPPING)
+                    ) {
+                        let code = err
+                            .reason
+                            .as_deref()
+                            .unwrap_or(crate::ports::WAITING_FOR_LIMITS);
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            code,
+                            err.message.clone(),
+                        ));
+                    }
+                }
                 stages::read_reply(&row.stage, &inp, reply)
             }
         };
@@ -1090,31 +1233,58 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Escalate { reason_code, .. } => {
-                    row.status = status::ESCALATED.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(reason_code.clone());
-                    if let Some(work) = row.work_workflow_id.clone() {
-                        after = WorkAfter::Cancel(work, "The request needs a person to settle its requirements.");
+                    // Never cancel parent work on requirements escalation. If a remote engine
+                    // returned Escalate, continue locally so the person is asked concretely or
+                    // given a requirements draft to approve/revise.
+                    if row.engine != "local" {
+                        row.engine = "local".into();
+                        row.remote_run_id = None;
+                        row.phase = phase::START.into();
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = status::ESCALATED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(reason_code.clone());
+                        event(tx, "REQUIREMENTS.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
                     }
-                    event(tx, "REQUIREMENTS.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
-                    thread_note(tx, &row, "Tamma could not settle the requirements and handed the request to a person. Nothing was started.", &now)?;
                 }
                 ReqDecision::Halt { code, .. } => {
                     let cancelled = code == "cancelled";
-                    row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(code.clone());
-                    if let Some(work) = row.work_workflow_id.clone() {
-                        after = WorkAfter::Cancel(work, "The requirements run ended before the work was planned.");
-                    }
-                    let ty = if cancelled { "REQUIREMENTS.RUN.CANCELLED" } else { "REQUIREMENTS.RUN.HALTED" };
-                    event(tx, ty, &row, json!({"code": code}))?;
-                    if !cancelled {
-                        thread_note(tx, &row, "The requirements run stopped before the work was planned. Nothing was started.", &now)?;
+                    if cancelled {
+                        row.status = status::CANCELLED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        if let Some(work) = row.work_workflow_id.clone() {
+                            after = WorkAfter::Cancel(work, "The requirements run was cancelled.");
+                        }
+                        event(tx, "REQUIREMENTS.RUN.CANCELLED", &row, json!({"code": code}))?;
+                    } else if row.engine != "local" {
+                        // A remote step/wait halt never cancels parent work: continue locally.
+                        row.engine = "local".into();
+                        row.remote_run_id = None;
+                        row.phase = phase::START.into();
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = status::HALTED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": code}))?;
                     }
                 }
             }
@@ -1195,15 +1365,25 @@ impl Workflows {
         let limit = p.limit.unwrap_or(50).clamp(1, 200);
         self.read(|c| {
             let open_only = p.open_only.unwrap_or(true);
-            let mut rows = store::list(c, p.project_id.as_deref(), open_only, limit)?;
+            let mut rows = store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                open_only,
+                limit,
+            )?;
             // A run that ended while a chat message was held stays listed until the person
             // says where the message goes: it is never dropped.
             if open_only {
-                rows.extend(store::ended_with_held(c, p.project_id.as_deref(), limit)?);
+                rows.extend(store::ended_with_held(
+                    c,
+                    p.project_id.as_deref(),
+                    p.thread_id.as_deref(),
+                    limit,
+                )?);
             }
             let runs = rows
                 .iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
                 .map(|r| view(c, r))
                 .collect::<Result<Vec<_>>>()?;
             Ok(json!({"runs": runs}))
@@ -1222,7 +1402,15 @@ impl Workflows {
             v["answers"] = json!(data.answers);
             v["document"] = json!(data.document);
             v["assumption_reason"] = json!(data.assumption_reason);
-            v["held_messages"] = data.held_message.clone().unwrap_or_else(|| json!([]));
+            let mut held = data.held_message.clone().unwrap_or_else(|| json!([]));
+            for m in held.as_array_mut().into_iter().flatten() {
+                // Tamma's question is open until a later message of the person reaches Tamma.
+                if m["tamma_asked"] == true {
+                    let id = m["message_id"].as_str().unwrap_or_default();
+                    m["tamma_asked"] = json!(!tamma_replied_after(c, &row.project_id, id)?);
+                }
+            }
+            v["held_messages"] = held;
             Ok(v)
         })
     }
@@ -1236,13 +1424,6 @@ impl Workflows {
             return Err(WorkflowError::invalid(
                 "Only the person can answer Tamma's requirements questions.",
             ));
-        }
-        if let Some(cid) = &p.command_id {
-            if let (_, Some(previous)) =
-                self.read(|c| receipt_lookup(c, "requirements.respond", cid, &normalized))?
-            {
-                return Ok(previous);
-            }
         }
         let answers: Vec<Answer> = p
             .answers
@@ -1263,7 +1444,7 @@ impl Workflows {
             .as_deref()
             .map(|n| clip(n, MAX_ANSWER_CHARS))
             .filter(|n| !n.is_empty());
-        let response = self.requirements_answer(
+        let (response, replayed) = self.requirements_answer(
             &p.run_id,
             &p.wait_id,
             AnswerInput {
@@ -1275,16 +1456,27 @@ impl Workflows {
                 on_device: self.device_of(principal),
                 command_id: p.command_id.as_deref(),
                 held: None,
+                receipt: Some(("requirements.respond", &normalized)),
             },
         )?;
-        if let Some(cid) = &p.command_id {
-            self.tx(|tx| {
-                let (digest, _) = receipt_lookup(tx, "requirements.respond", cid, &normalized)?;
-                receipt_store(tx, "requirements.respond", cid, &digest, &response)
-            })?;
+        if replayed {
+            return Ok(response);
         }
         self.kick_requirements(&p.run_id);
-        self.read(|c| view(c, &store::load(c, &p.run_id)?))
+        if self.has_kicker() {
+            return Ok(response);
+        }
+        let latest = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+        if let Some(cid) = &p.command_id {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE receipts SET response = ?3 WHERE scope = ?1 AND command_id = ?2",
+                    params!["requirements.respond", cid, serde_json::to_string(&latest)?],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(latest)
     }
 
     /// Records an answer and moves the run to `respond` (the caller then drives it).
@@ -1295,8 +1487,8 @@ impl Workflows {
         &self,
         run_id: &str,
         wait_id: &str,
-        answer: AnswerInput,
-    ) -> Result<Value> {
+        answer: AnswerInput<'_>,
+    ) -> Result<(Value, bool)> {
         let AnswerInput {
             choice,
             answers,
@@ -1306,10 +1498,26 @@ impl Workflows {
             on_device,
             command_id,
             held,
+            receipt,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
         self.tx(|tx| {
+            let receipt_entry = match (receipt, command_id) {
+                (Some((scope, normalized)), Some(cid)) => {
+                    let (digest, previous) = receipt_lookup(tx, scope, cid, normalized)?;
+                    if let Some(mut prev) = previous {
+                        if prev.get("status").is_none() || prev.get("phase").is_none() {
+                            let stored_run_id = prev["run_id"].as_str().unwrap_or(run_id);
+                            prev = view(tx, &store::load(tx, stored_run_id)?)?;
+                        }
+                        prev["replayed"] = json!(true);
+                        return Ok((prev, true));
+                    }
+                    Some((scope, cid, digest))
+                }
+                _ => None,
+            };
             let mut row = store::load(tx, run_id)?;
             let wait = row
                 .wait
@@ -1322,7 +1530,9 @@ impl Workflows {
             };
             if row.phase == phase::RESPOND {
                 if command_id.is_some() && row.choice_command_id.as_deref() == command_id {
-                    return Ok(json!({"run_id": run_id, "replayed": true}));
+                    let mut v = view(tx, &row)?;
+                    v["replayed"] = json!(true);
+                    return Ok((v, true));
                 }
                 return Err(WorkflowError::conflict(
                     "This question was already answered.",
@@ -1331,11 +1541,6 @@ impl Workflows {
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict(
                     "Tamma is no longer waiting for this answer.",
-                ));
-            }
-            if row.engine == "local" && wait.expires_at_ms.is_some_and(|at| at <= now_ms) {
-                return Err(WorkflowError::conflict(
-                    "The time to answer these questions has passed.",
                 ));
             }
             if !wait.options.iter().any(|o| o.id == choice) {
@@ -1357,7 +1562,9 @@ impl Workflows {
             }
             let mut data = store::data(tx, run_id)?;
             let count = answers.len() + usize::from(note.is_some());
-            if choice == policy::CHOICE_ANSWER {
+            if choice == policy::CHOICE_ANSWER
+                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
+            {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
@@ -1368,12 +1575,7 @@ impl Workflows {
                 data.change_request = change;
             }
             if let Some(message_id) = held {
-                let mut list = match data.held_message.take() {
-                    Some(Value::Array(a)) => a,
-                    _ => Vec::new(),
-                };
-                list.retain(|m| m["message_id"] != message_id);
-                data.held_message = (!list.is_empty()).then_some(Value::Array(list));
+                take_held(&mut data, message_id);
             }
             row.phase = phase::RESPOND.into();
             row.pending_choice = Some(choice.clone());
@@ -1391,7 +1593,11 @@ impl Workflows {
                 json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
                        "answeredOnDeviceId": on_device, "answers": count}),
             )?;
-            Ok(json!({"run_id": run_id, "replayed": false}))
+            let response = view(tx, &row)?;
+            if let Some((scope, cid, digest)) = receipt_entry {
+                receipt_store(tx, scope, cid, &digest, &response)?;
+            }
+            Ok((response, false))
         })
     }
 
@@ -1469,10 +1675,13 @@ impl Workflows {
         let p: ListParams = parse(raw)?;
         self.requirements_settle_pairs(p.project_id.as_deref());
         let open: Vec<RequirementsRunRow> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .collect())
+            store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                true,
+                200,
+            )
         })?;
         let on_brain: Vec<&RequirementsRunRow> =
             open.iter().filter(|r| r.engine != "local").collect();
@@ -1610,44 +1819,35 @@ impl Workflows {
         })
     }
 
-    /// The server no longer has a run this computer waits on (it ended or expired there).
-    /// Only a run still waiting at the same wait, with no answer on its way, ends: an answer
-    /// given meanwhile is replayed instead (its reply says how the run ended). `true`: ended.
+    /// The server no longer has a run this computer waits on (e.g. pruned past cell retention).
+    /// Instead of halting the requirements run and cancelling the parent workflow, transition it
+    /// cleanly onto local recovery (preserving all local request/answer state) so work continues.
     fn requirements_end_missing(&self, run_id: &str, wait_id: Option<&str>) -> Result<bool> {
         let now_ms = self.now_ms();
-        let after = self.tx(|tx| {
+        self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             let same_wait = row.wait.as_ref().map(|w| w.wait_id.as_str()) == wait_id;
             if row.status != status::ACTIVE
                 || row.phase != phase::HUMAN
                 || !same_wait
                 || row.pending_choice.is_some()
+                || row.engine == "local"
             {
-                return Ok(None);
+                return Ok(false);
             }
-            row.status = status::HALTED.into();
-            row.phase = phase::DONE.into();
+            row.engine = "local".into();
+            row.remote_run_id = None;
+            row.phase = phase::START.into();
+            row.bookmark_token = None;
             row.waiting_for = "none".into();
             row.wait = None;
-            row.outcome_code = Some("ended_on_server".into());
+            row.pending_receipt = None;
+            row.pending_choice = None;
+            row.outcome_code = None;
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(
-                tx,
-                "REQUIREMENTS.RUN.HALTED",
-                &row,
-                json!({"code": "ended_on_server"}),
-            )?;
-            Ok(Some(match row.work_workflow_id.clone() {
-                Some(w) => WorkAfter::Cancel(w, "The requirements run ended on Tamma AI."),
-                None => WorkAfter::Nothing,
-            }))
-        })?;
-        let ended = after.is_some();
-        if let Some(after) = after {
-            self.requirements_after(after);
-        }
-        Ok(ended)
+            Ok(false)
+        })
     }
 
     /// Settles a requirements run and its work run that a crash left half-ended: a run that
@@ -1660,7 +1860,7 @@ impl Workflows {
                  WHERE (?1 IS NULL OR r.project_id = ?1)
                    AND ((r.status = 'active'
                          AND w.status IN ('cancelled', 'completed', 'dry_run_completed'))
-                     OR (r.status IN ('cancelled', 'halted', 'escalated')
+                     OR (r.status = 'cancelled'
                          AND w.status IN ('waiting', 'running', 'escalated')
                          AND json_extract(w.params, '$.requirements.state') = 'gathering'))",
             )?;
@@ -1698,12 +1898,13 @@ impl Workflows {
         }
     }
 
-    /// A chat message to a thread with an open requirements run. `Ok(None)`: no run is open
-    /// here and the message goes to Tamma as usual. While the run waits on the person, a
-    /// reply is the answer (or the approval or change); anything that reads as a new request,
-    /// any message while the run is still working, and any answer that can no longer be
-    /// applied is held and the person is asked where it goes: never a second flow, never a
-    /// dropped answer.
+    /// A chat message to a thread with an open requirements run. `Ok(None)`: the message goes
+    /// to Tamma as usual, because no run is open here or because the person replies to what Tamma
+    /// asked in chat last (see [`route_chat`]). While the run waits on the person, a reply is
+    /// the answer (or the approval or change); anything that reads as a new request, any
+    /// message while the run is still working, a message that could answer both Tamma and the
+    /// run, and any answer that can no longer be applied is held and the person is asked
+    /// where it goes: never a second flow, never a dropped answer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn requirements_chat(
         &self,
@@ -1716,8 +1917,31 @@ impl Workflows {
         normalized: &Value,
     ) -> Result<Option<Value>> {
         let thread = project_thread(project);
-        let open = self.read(|c| open_thread_run(c, project, &thread))?;
-        let Some(row) = open else {
+        // The run, Tamma's open question and the decision are read, and a held message is
+        // written, in one transaction: a question Tamma posts meanwhile cannot fall between.
+        let decided = self.tx(|tx| {
+            let Some(row) = open_thread_run(tx, project, &thread)? else {
+                return Ok(None);
+            };
+            let waiting = row.phase == phase::HUMAN;
+            // Only the person replies to Tamma's question: anyone else's message is routed as
+            // if Tamma asked nothing, and so held and refused below.
+            let asked = author.person && tamma_question_open(tx, project, message_id)?;
+            let plan = match route_chat(text, waiting.then_some(row.stage.as_str()), asked) {
+                // A reply to Tamma's open question is a chat turn like any other, as with no run.
+                ChatTarget::Tamma => return Ok(None),
+                ChatTarget::Run(route) => Plan::Run(route),
+                ChatTarget::AskWhich => Plan::Which,
+            };
+            let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
+            if held {
+                // Only an asked question can be ambiguous, and only the person's message is asked about.
+                let for_tamma = plan == Plan::Which;
+                hold_message(tx, &row.run_id, message_id, text, author.person, for_tamma)?;
+            }
+            Ok(Some((row, plan, held)))
+        })?;
+        let Some((row, plan, held)) = decided else {
             return Ok(None);
         };
         let waiting = row.phase == phase::HUMAN;
@@ -1727,11 +1951,6 @@ impl Workflows {
             .filter(|_| waiting)
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
-        let route = if waiting {
-            classify_chat(text, &row.stage)
-        } else {
-            ChatRoute::Ask
-        };
         let mut answered = false;
         let (reply, route_name) = if !author.person {
             (
@@ -1749,9 +1968,10 @@ impl Workflows {
                 on_device: author.device.clone(),
                 command_id: Some(message_id),
                 held: None,
+                receipt: None,
             };
-            let outcome = match route {
-                ChatRoute::Answer => self
+            let outcome = match plan {
+                Plan::Run(ChatRoute::Answer) => self
                     .requirements_answer(
                         &row.run_id,
                         &wait_id,
@@ -1766,7 +1986,7 @@ impl Workflows {
                             "answer",
                         )
                     }),
-                ChatRoute::Approve => self
+                Plan::Run(ChatRoute::Approve) => self
                     .requirements_answer(&row.run_id, &wait_id, input(policy::CHOICE_APPROVE))
                     .map(|_| {
                         (
@@ -1774,7 +1994,7 @@ impl Workflows {
                             "approve",
                         )
                     }),
-                ChatRoute::Change => self
+                Plan::Run(ChatRoute::Change) => self
                     .requirements_answer(
                         &row.run_id,
                         &wait_id,
@@ -1784,7 +2004,8 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
-                ChatRoute::Ask => Ok((ROUTE_QUESTION, "ask")),
+                Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
+                Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
             let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
@@ -1797,15 +2018,9 @@ impl Workflows {
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
                 [message_id],
             )?;
-            if route_name == "ask" || route_name == "refused" {
-                let mut data = store::data(tx, &row.run_id)?;
-                let mut held = match data.held_message.take() {
-                    Some(Value::Array(a)) => a,
-                    _ => Vec::new(),
-                };
-                held.push(json!({"message_id": message_id, "text": text, "person": author.person}));
-                data.held_message = Some(Value::Array(held));
-                store::save_data(tx, &row.run_id, &data)?;
+            // An answer the run could no longer take is held now (as a plain message).
+            if !held && route_name == "ask" {
+                hold_message(tx, &row.run_id, message_id, text, true, false)?;
             }
             if route_name == "ask" {
                 event(
@@ -1863,8 +2078,10 @@ impl Workflows {
     }
 
     /// `requirements.route`: the person's answer to "Answer to the open questions, or a new
-    /// request?" for a held chat message. `answer` gives it to the run; `new_request` returns
-    /// it for a normal Tamma turn (the caller runs it).
+    /// request?" for a held chat message. `answer` gives it to the run (to the open wait, or,
+    /// while the run works, to its answers for the next steps to read); `new_request` returns
+    /// it for a normal Tamma turn (the caller runs it); `dismiss` drops it. Each resolves the
+    /// held message, so no card is left for a choice the person already made.
     pub(crate) fn requirements_route_held(
         &self,
         raw: Value,
@@ -1876,9 +2093,9 @@ impl Workflows {
                 "Only the person can say where their message goes.",
             ));
         }
-        if !matches!(p.route.as_str(), "answer" | "new_request") {
+        if !ROUTES.contains(&p.route.as_str()) {
             return Err(WorkflowError::invalid(
-                "`route` must be answer or new_request",
+                "`route` must be answer, new_request or dismiss",
             ));
         }
         // The held message stays held until it is applied (an answer consumes it in the same
@@ -1892,20 +2109,35 @@ impl Workflows {
                 }
                 _ => None,
             }
-            .ok_or_else(|| WorkflowError::not_found("No held message with that id."))?;
+            .ok_or_else(held_gone)?;
             Ok((row, message["text"].as_str().unwrap_or_default().to_owned()))
         })?;
-        if p.route == "answer" {
-            let wait_id = row
-                .wait
-                .as_ref()
-                .map(|w| w.wait_id.clone())
-                .unwrap_or_default();
-            let clipped = Some(clip(&text, MAX_ANSWER_CHARS));
+        match p.route.as_str() {
+            "answer" => self.route_held_answer(&row, &p.message_id, &text, principal)?,
+            "dismiss" => self.requirements_drop_held(&row.run_id, &p.message_id, "dismiss")?,
+            _ => {}
+        }
+        Ok((row, p.message_id, text))
+    }
+
+    /// A held message the person says is an answer. While the run waits for the person it
+    /// answers that wait (a change, at the document); while the run works on its own it joins
+    /// the answers its next steps read. Either way it stops being held. An ended run takes
+    /// no answer.
+    fn route_held_answer(
+        &self,
+        row: &RequirementsRunRow,
+        message_id: &str,
+        text: &str,
+        principal: &str,
+    ) -> Result<()> {
+        let clipped = clip(text, MAX_ANSWER_CHARS);
+        let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
+        if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
             let approve = row.stage == APPROVE;
-            self.requirements_answer(
+            let answered = self.requirements_answer(
                 &row.run_id,
-                &wait_id,
+                &wait.wait_id,
                 AnswerInput {
                     choice: if approve {
                         policy::CHOICE_CHANGE
@@ -1913,32 +2145,90 @@ impl Workflows {
                         policy::CHOICE_ANSWER
                     },
                     answers: Vec::new(),
-                    note: if approve { None } else { clipped.clone() },
-                    change: if approve { clipped } else { None },
+                    note: (!approve).then(|| clipped.clone()),
+                    change: approve.then(|| clipped.clone()),
                     by: "person",
                     on_device: self.device_of(principal),
-                    command_id: Some(&p.message_id),
-                    held: Some(&p.message_id),
+                    command_id: Some(message_id),
+                    held: Some(message_id),
+                    receipt: None,
                 },
-            )?;
-            self.kick_requirements(&row.run_id);
+            );
+            match answered {
+                Ok(_) => {
+                    self.kick_requirements(&row.run_id);
+                    return Ok(());
+                }
+                // The run moved on meanwhile: it is no longer waiting, record it below.
+                Err(e) if e.code == tamma_core::ErrorCode::Conflict => {}
+                Err(e) => return Err(e),
+            }
         }
-        Ok((row, p.message_id, text))
-    }
-
-    /// Drops a held chat message once it was handled as a new request.
-    pub(crate) fn requirements_drop_held(&self, run_id: &str, message_id: &str) -> Result<()> {
+        let now_ms = self.now_ms();
         self.tx(|tx| {
-            let mut data = store::data(tx, run_id)?;
-            let mut list = match data.held_message.take() {
-                Some(Value::Array(a)) => a,
-                _ => Vec::new(),
-            };
-            list.retain(|m| m["message_id"] != message_id);
-            data.held_message = (!list.is_empty()).then_some(Value::Array(list));
-            store::save_data(tx, run_id, &data)
+            let mut row = store::load(tx, &row.run_id)?;
+            if row.status != status::ACTIVE {
+                return Err(WorkflowError::conflict(
+                    "Tamma is no longer waiting for this answer.",
+                ));
+            }
+            let mut data = store::data(tx, &row.run_id)?;
+            if !take_held(&mut data, message_id) {
+                return Err(held_gone());
+            }
+            data.answers.push(AnswerRound {
+                round: row.round,
+                answers: Vec::new(),
+                note: Some(clipped.clone()),
+            });
+            row.updated_at_ms = now_ms;
+            store::save(tx, &row)?;
+            store::save_data(tx, &row.run_id, &data)?;
+            event(
+                tx,
+                "REQUIREMENTS.ROUTE.RESOLVED",
+                &row,
+                json!({"messageId": message_id, "route": "answer"}),
+            )
         })
     }
+
+    /// Drops a held chat message once it was handled as a new request, or dismissed, and says
+    /// so (ids only: the message's text stays in the store).
+    pub(crate) fn requirements_drop_held(
+        &self,
+        run_id: &str,
+        message_id: &str,
+        route: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let row = store::load(tx, run_id)?;
+            let mut data = store::data(tx, run_id)?;
+            if !take_held(&mut data, message_id) {
+                return Err(held_gone());
+            }
+            store::save_data(tx, run_id, &data)?;
+            event(
+                tx,
+                "REQUIREMENTS.ROUTE.RESOLVED",
+                &row,
+                json!({"messageId": message_id, "route": route}),
+            )
+        })
+    }
+}
+
+/// Removes held message `message_id` from the run's data; false when it is not held.
+fn take_held(data: &mut store::LocalData, message_id: &str) -> bool {
+    let mut list = match data.held_message.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let before = list.len();
+    list.retain(|m| m["message_id"] != message_id);
+    let taken = list.len() != before;
+    data.held_message = (!list.is_empty()).then_some(Value::Array(list));
+    taken
 }
 
 /// The open requirements run of a project's thread, if any.
@@ -1947,9 +2237,9 @@ pub(crate) fn open_thread_run(
     project: &str,
     thread: &str,
 ) -> Result<Option<RequirementsRunRow>> {
-    Ok(store::list(conn, Some(project), true, 50)?
+    Ok(store::list(conn, Some(project), Some(thread), true, 1)?
         .into_iter()
-        .find(|r| r.thread_id == thread))
+        .next())
 }
 
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).

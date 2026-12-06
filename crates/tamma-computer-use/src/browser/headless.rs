@@ -5,12 +5,13 @@
 //! browser processes are placed in their own process group and terminated as a whole group
 //! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ use crate::error::{CuError, Result};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_REQUEST_METHODS: usize = 1024;
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
@@ -160,6 +162,33 @@ pub fn is_sandbox_launch_failure(stderr: &str) -> bool {
     mentions_sandbox && mentions_perm
 }
 
+static ACTIVE_CDP_PORTS: OnceLock<Mutex<BTreeMap<u16, usize>>> = OnceLock::new();
+
+fn active_cdp_map() -> &'static Mutex<BTreeMap<u16, usize>> {
+    ACTIVE_CDP_PORTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_cdp_port(port: u16) {
+    let mut map = lock(active_cdp_map());
+    *map.entry(port).or_insert(0) += 1;
+}
+
+fn unregister_cdp_port(port: u16) {
+    let mut map = lock(active_cdp_map());
+    if let Some(count) = map.get_mut(&port) {
+        if *count <= 1 {
+            map.remove(&port);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+/// Returns the loopback TCP ports of all currently running Tamma headless browser CDP instances.
+pub fn active_cdp_ports() -> Vec<u16> {
+    lock(active_cdp_map()).keys().copied().collect()
+}
+
 /// RAII guard for a Chromium process spawned in its own process group.
 ///
 /// Guarantees that the browser AND every helper/renderer/GPU subprocess it spawned are
@@ -169,18 +198,21 @@ struct ChromeProcessGuard {
     child: Child,
     pid: u32,
     stderr_buf: Arc<Mutex<String>>,
+    cdp_port: Option<u16>,
+    // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
+    // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
+    request_methods: RequestMethodTracker,
 }
 
 impl ChromeProcessGuard {
     fn spawn(bin: &Path, args: &[String]) -> Result<Self> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Cmd::new(bin);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| {
@@ -213,7 +245,16 @@ impl ChromeProcessGuard {
             child,
             pid,
             stderr_buf,
+            cdp_port: None,
+            request_methods: RequestMethodTracker::default(),
         })
+    }
+
+    fn set_cdp_port(&mut self, port: u16) {
+        if let Some(prev) = self.cdp_port.replace(port) {
+            unregister_cdp_port(prev);
+        }
+        register_cdp_port(port);
     }
 
     fn stderr_text(&self) -> String {
@@ -253,7 +294,7 @@ impl ChromeProcessGuard {
         #[cfg(windows)]
         {
             let pid_s = self.pid.to_string();
-            let _ = Command::new("taskkill")
+            let _ = Cmd::new("taskkill")
                 .args(["/PID", pid_s.as_str(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -267,28 +308,109 @@ impl ChromeProcessGuard {
 
 impl Drop for ChromeProcessGuard {
     fn drop(&mut self) {
+        if let Some(port) = self.cdp_port.take() {
+            unregister_cdp_port(port);
+        }
         self.terminate_group();
     }
 }
 
-#[derive(Debug)]
-struct HeadlessTab {
-    process: ChromeProcessGuard,
-    cdp: CdpClient,
-    session_id: String,
-    target_id: String,
-    url: String,
-    document_seq: u64,
-    viewport: Viewport,
-    console: Vec<ConsoleEntry>,
-    network: Vec<NetworkEntry>,
-    in_flight: HashSet<String>,
+#[derive(Debug, Default)]
+struct RequestMethodTracker {
+    next_seq: u64,
+    methods: HashMap<String, (u64, String)>,
+    order: VecDeque<(u64, String)>,
 }
 
-impl HeadlessTab {
+impl RequestMethodTracker {
+    fn record(&mut self, request_id: &str, method: &str) {
+        let method = method.trim();
+        if method.is_empty() {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.methods
+            .insert(request_id.to_owned(), (seq, method.to_owned()));
+        self.order.push_back((seq, request_id.to_owned()));
+        while self.methods.len() > MAX_PENDING_REQUEST_METHODS {
+            let Some((oldest_seq, oldest_id)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .methods
+                .get(&oldest_id)
+                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+            {
+                self.methods.remove(&oldest_id);
+            }
+        }
+        self.compact_order_if_needed();
+    }
+
+    fn get(&self, request_id: &str) -> Option<&str> {
+        self.methods
+            .get(request_id)
+            .map(|(_, method)| method.as_str())
+    }
+
+    fn remove(&mut self, request_id: &str) -> Option<String> {
+        let removed = self.methods.remove(request_id).map(|(_, method)| method);
+        if self.methods.is_empty() {
+            self.order.clear();
+        } else {
+            self.compact_order_if_needed();
+        }
+        removed
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > MAX_PENDING_REQUEST_METHODS * 2 {
+            self.order.retain(|(seq, id)| {
+                self.methods
+                    .get(id)
+                    .is_some_and(|(current_seq, _)| current_seq == seq)
+            });
+        }
+    }
+}
+
+struct TabSessionRef<'a> {
+    session_id: &'a str,
+    url: &'a mut String,
+    document_seq: &'a mut u64,
+    console: &'a mut Vec<ConsoleEntry>,
+    network: &'a mut Vec<NetworkEntry>,
+    in_flight: &'a mut HashSet<String>,
+    request_methods: &'a mut RequestMethodTracker,
+}
+
+impl TabSessionRef<'_> {
+    fn push_response(&mut self, req_id: Option<&str>, rtype: Option<&str>, resp: &Value) {
+        let url = resp["url"].as_str().unwrap_or_default().to_owned();
+        let status = resp["status"].as_u64().unwrap_or(0) as u16;
+        let resource_type = rtype
+            .filter(|s| !s.is_empty())
+            .unwrap_or("other")
+            .to_ascii_lowercase();
+        let method = req_id
+            .and_then(|id| self.request_methods.get(id))
+            .unwrap_or("GET")
+            .to_owned();
+        if !url.is_empty() {
+            self.network.push(NetworkEntry {
+                method,
+                url,
+                status,
+                resource_type,
+                request_headers: Vec::new(),
+            });
+        }
+    }
+
     fn ingest(&mut self, events: Vec<CdpEvent>) {
         for ev in events {
-            if ev.session_id.as_deref() != Some(self.session_id.as_str()) {
+            if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
             }
             match ev.method.as_str() {
@@ -362,47 +484,50 @@ impl HeadlessTab {
                     }
                 }
                 "Network.requestWillBeSent" => {
-                    let rtype = ev.params["type"].as_str().unwrap_or_default();
-                    if !matches!(rtype, "WebSocket" | "EventSource") {
-                        if let Some(req_id) = ev.params["requestId"].as_str() {
+                    let rtype = ev.params["type"].as_str();
+                    let req_id = ev.params["requestId"].as_str();
+                    if let Some(redirect) =
+                        ev.params.get("redirectResponse").filter(|v| v.is_object())
+                    {
+                        self.push_response(req_id, rtype, redirect);
+                    }
+                    if let Some(req_id) = req_id {
+                        if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
+                        }
+                        if let Some(method) = ev.params["request"]["method"].as_str() {
+                            self.request_methods.record(req_id, method);
                         }
                     }
                 }
                 "Network.loadingFinished" => {
                     if let Some(req_id) = ev.params["requestId"].as_str() {
                         self.in_flight.remove(req_id);
+                        self.request_methods.remove(req_id);
                     }
                 }
                 "Network.responseReceived" => {
-                    let resp = &ev.params["response"];
-                    let url = resp["url"].as_str().unwrap_or_default().to_owned();
-                    let status = resp["status"].as_u64().unwrap_or(0) as u16;
-                    let resource_type = ev.params["type"]
-                        .as_str()
-                        .unwrap_or("other")
-                        .to_ascii_lowercase();
-                    if !url.is_empty() {
-                        self.network.push(NetworkEntry {
-                            method: "GET".to_owned(),
-                            url,
-                            status,
-                            resource_type,
-                            request_headers: Vec::new(),
-                        });
-                    }
+                    self.push_response(
+                        ev.params["requestId"].as_str(),
+                        ev.params["type"].as_str(),
+                        &ev.params["response"],
+                    );
                 }
                 "Network.loadingFailed" => {
-                    if let Some(req_id) = ev.params["requestId"].as_str() {
-                        self.in_flight.remove(req_id);
-                    }
+                    let method = ev.params["requestId"]
+                        .as_str()
+                        .and_then(|req_id| {
+                            self.in_flight.remove(req_id);
+                            self.request_methods.remove(req_id)
+                        })
+                        .unwrap_or_else(|| "GET".to_owned());
                     let err = ev.params["errorText"].as_str().unwrap_or("load failed");
                     let rtype = ev.params["type"]
                         .as_str()
                         .unwrap_or("other")
                         .to_ascii_lowercase();
                     self.network.push(NetworkEntry {
-                        method: "GET".to_owned(),
+                        method,
                         url: format!("failed:{err}"),
                         status: 0,
                         resource_type: rtype,
@@ -411,15 +536,44 @@ impl HeadlessTab {
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
-                        if u != self.url {
-                            self.url = u.to_owned();
-                            self.document_seq += 1;
+                        if u != *self.url {
+                            *self.url = u.to_owned();
+                            *self.document_seq += 1;
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct HeadlessTab {
+    process: ChromeProcessGuard,
+    cdp: CdpClient,
+    session_id: String,
+    target_id: String,
+    url: String,
+    document_seq: u64,
+    viewport: Viewport,
+    console: Vec<ConsoleEntry>,
+    network: Vec<NetworkEntry>,
+    in_flight: HashSet<String>,
+}
+
+impl HeadlessTab {
+    fn ingest(&mut self, events: Vec<CdpEvent>) {
+        TabSessionRef {
+            session_id: &self.session_id,
+            url: &mut self.url,
+            document_seq: &mut self.document_seq,
+            console: &mut self.console,
+            network: &mut self.network,
+            in_flight: &mut self.in_flight,
+            request_methods: &mut self.process.request_methods,
+        }
+        .ingest(events);
     }
 
     fn drain_cdp(&mut self) {
@@ -644,6 +798,7 @@ fn wait_and_connect_cdp(
                             .min(Duration::from_secs(5))
                             .max(Duration::from_millis(250));
                         if let Ok(cdp) = CdpClient::connect(&ws_url, remaining) {
+                            process.set_cdp_port(port);
                             return Ok(cdp);
                         }
                     }
@@ -761,6 +916,24 @@ const SNAPSHOT_JS: &str = r##"(() => {
   return nodes;
 })()"##;
 
+fn attach_new_target(cdp: &mut CdpClient) -> Result<(String, String)> {
+    let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
+    let target_id = created["targetId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
+        .to_owned();
+    let attached = cdp.send(
+        None,
+        "Target.attachToTarget",
+        json!({"targetId": target_id, "flatten": true}),
+    )?;
+    let session_id = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
+        .to_owned();
+    Ok((target_id, session_id))
+}
+
 impl BrowserBackend for HeadlessChromiumBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::HeadlessChromium
@@ -824,20 +997,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
         // `process` is a Drop guard: any `?` below terminates the whole Chromium process group.
         let (process, mut cdp) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
 
-        let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
-        let target_id = created["targetId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
-            .to_owned();
-        let attached = cdp.send(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-        )?;
-        let session_id = attached["sessionId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
-            .to_owned();
+        let (target_id, session_id) = attach_new_target(&mut cdp)?;
         cdp.send(Some(&session_id), "Page.enable", json!({}))?;
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
@@ -896,6 +1056,11 @@ impl BrowserBackend for HeadlessChromiumBackend {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
+            // Do not clear `t.process.request_methods`: an in-flight request (e.g. a POST
+            // spanning a same-document `#fragment` navigation) still needs its original method
+            // when `Network.responseReceived` / `Network.loadingFailed` arrives afterwards.
+            // Entries are retired on `Network.loadingFinished`, `Network.loadingFailed`, and
+            // bounded FIFO eviction.
             let nav = t
                 .cdp
                 .send(Some(&t.session_id), "Page.navigate", json!({"url": url}))?;
@@ -962,8 +1127,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn click(&self, tab: &str, node: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
+        let node_json = Value::from(node).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -996,10 +1160,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn type_text(&self, tab: &str, node: &str, text: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let text_json =
-            serde_json::to_string(text).map_err(|_| CuError::invalid("invalid input text"))?;
+        let node_json = Value::from(node).to_string();
+        let text_json = Value::from(text).to_string();
         // Step 1: focus & select existing text so CDP Input.insertText replaces it natively
         // (working transparently with React/Vue/Svelte controlled inputs and native inputs).
         let prep_script = format!(
@@ -1118,10 +1280,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let value_json =
-            serde_json::to_string(value).map_err(|_| CuError::invalid("invalid select value"))?;
+        let node_json = Value::from(node).to_string();
+        let value_json = Value::from(value).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -1259,6 +1419,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1302,6 +1463,316 @@ mod tests {
     }
 
     #[test]
+    fn network_log_preserves_request_method_across_responses_redirects_and_failures() {
+        let mut url = "about:blank".to_owned();
+        let mut document_seq = 0;
+        let mut console = Vec::new();
+        let mut network = Vec::new();
+        let mut in_flight = HashSet::new();
+        let mut request_methods = RequestMethodTracker::default();
+
+        let event = |method: &str, params: Value| CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: method.to_owned(),
+            params,
+        };
+
+        TabSessionRef {
+            session_id: "session",
+            url: &mut url,
+            document_seq: &mut document_seq,
+            console: &mut console,
+            network: &mut network,
+            in_flight: &mut in_flight,
+            request_methods: &mut request_methods,
+        }
+        .ingest(vec![
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "form", "type": "Fetch", "request": {"method": "POST", "url": "https://fixture.invalid/form"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "form", "type": "Fetch", "response": {"url": "https://fixture.invalid/form", "status": 201}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "form"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "patch", "type": "XHR", "request": {"method": "PATCH", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "patch", "type": "XHR", "response": {"url": "https://fixture.invalid/item", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "patch"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "redir", "type": "Document", "request": {"method": "POST", "url": "https://fixture.invalid/submit"}}),
+            ),
+            event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "redir",
+                    "type": "Document",
+                    "request": {"method": "GET", "url": "https://fixture.invalid/done"},
+                    "redirectResponse": {"url": "https://fixture.invalid/submit", "status": 303}
+                }),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "redir", "type": "Document", "response": {"url": "https://fixture.invalid/done", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "redir"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "del", "type": "Fetch", "request": {"method": "DELETE", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.loadingFailed",
+                json!({"requestId": "del", "type": "Fetch", "errorText": "net::ERR_FAILED"}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"type": "Document", "response": {"url": "https://fixture.invalid/unknown", "status": 200}}),
+            ),
+        ]);
+
+        let summary: Vec<(&str, &str, u16)> = network
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("POST", "https://fixture.invalid/form", 201),
+                ("PATCH", "https://fixture.invalid/item", 200),
+                ("POST", "https://fixture.invalid/submit", 303),
+                ("GET", "https://fixture.invalid/done", 200),
+                ("DELETE", "failed:net::ERR_FAILED", 0),
+                ("GET", "https://fixture.invalid/unknown", 200),
+            ]
+        );
+        assert!(in_flight.is_empty());
+        assert!(request_methods.methods.is_empty());
+        assert!(request_methods.order.is_empty());
+    }
+
+    #[test]
+    fn in_flight_post_preserves_method_across_fragment_navigation() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        fn read_ws_command(sock: &mut std::net::TcpStream) -> Option<Value> {
+            let mut header = [0u8; 2];
+            if sock.read_exact(&mut header).is_err() {
+                return None;
+            }
+            assert_eq!(header[0], 0x81);
+            let len = match header[1] & 0x7f {
+                126 => {
+                    let mut b = [0u8; 2];
+                    sock.read_exact(&mut b).ok()?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => panic!("unexpected 64-bit test frame"),
+                n => usize::from(n),
+            };
+            let mut mask = [0u8; 4];
+            sock.read_exact(&mut mask).ok()?;
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).ok()?;
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            serde_json::from_slice(&body).ok()
+        }
+
+        fn send_ws_json(sock: &mut std::net::TcpStream, msg: &Value) {
+            let bytes = serde_json::to_vec(msg).unwrap();
+            let mut frame = vec![0x81];
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+            }
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).unwrap();
+            sock.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut handshake = Vec::new();
+            let mut chunk = [0u8; 256];
+            while !handshake.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                handshake.extend_from_slice(&chunk[..n]);
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+
+            while let Some(req) = read_ws_command(&mut sock) {
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                match method {
+                    "Page.navigate" => {
+                        // Same-document `#fragment` navigation omits `loaderId`.
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        // In-flight POST started before `navigate` finishes afterwards.
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "method": "Network.responseReceived",
+                                "sessionId": "session",
+                                "params": {
+                                    "requestId": "inflight-save",
+                                    "type": "Fetch",
+                                    "response": {"url": "https://fixture.invalid/api/save", "status": 200}
+                                }
+                            }),
+                        );
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "method": "Network.loadingFinished",
+                                "sessionId": "session",
+                                "params": {"requestId": "inflight-save"}
+                            }),
+                        );
+                    }
+                    "Runtime.evaluate" => {
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "id": id,
+                                "result": {"result": {"value": "https://fixture.invalid/app#saved"}}
+                            }),
+                        );
+                    }
+                    "Browser.close" => {
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        break;
+                    }
+                    _ => {
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                    }
+                }
+            }
+        });
+
+        let cdp = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port}/devtools"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let process = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let backend = HeadlessChromiumBackend::with_binary(None);
+        // Construct `HeadlessTab` with its exact 10 fields (matching protocol test fixtures).
+        let mut tab = HeadlessTab {
+            process,
+            cdp,
+            session_id: "session".to_owned(),
+            target_id: "target".to_owned(),
+            url: "https://fixture.invalid/app".to_owned(),
+            document_seq: 1,
+            viewport: DEFAULT_VIEWPORT,
+            console: Vec::new(),
+            network: Vec::new(),
+            in_flight: HashSet::new(),
+        };
+        tab.ingest(vec![CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: "Network.requestWillBeSent".to_owned(),
+            params: json!({
+                "requestId": "inflight-save",
+                "type": "Fetch",
+                "request": {"method": "POST", "url": "https://fixture.invalid/api/save"}
+            }),
+        }]);
+        lock(&backend.state).tabs.insert("tab".to_owned(), tab);
+
+        let doc = backend
+            .navigate("tab", "https://fixture.invalid/app#saved")
+            .unwrap();
+        assert_eq!(doc.url, "https://fixture.invalid/app#saved");
+
+        let log = backend.network("tab").unwrap();
+        let summary: Vec<(&str, &str, u16)> = log
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("POST", "https://fixture.invalid/api/save", 200)]
+        );
+        backend
+            .with_tab("tab", |t| {
+                assert!(t.process.request_methods.methods.is_empty());
+                assert!(t.process.request_methods.order.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        backend.close_tab("tab");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_method_tracker_skips_stale_evictions_and_compacts_queue() {
+        let mut tracker = RequestMethodTracker::default();
+        tracker.record("ignored", "   ");
+        assert_eq!(tracker.get("ignored"), None);
+
+        // Fill tracker to exact capacity with `"live"` as the oldest entry at the front of `order`.
+        tracker.record("live", "POST");
+        for i in 0..(MAX_PENDING_REQUEST_METHODS - 1) {
+            tracker.record(&format!("req-{i}"), "GET");
+        }
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+
+        // Overwrite `"live"` at capacity: its old sequence stays at the front of `order` as a stale
+        // entry while its new sequence sits at the back.
+        tracker.record("live", "PUT");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS + 1);
+
+        // Inserting one more distinct ID triggers eviction: the stale front entry for `"live"` must
+        // be skipped so `"live"` survives and `"req-0"` (the true oldest live ID) is evicted.
+        tracker.record("evictor", "DELETE");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("PUT"));
+        assert_eq!(tracker.get("req-0"), None);
+        assert_eq!(tracker.get("req-1"), Some("GET"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+
+        // Churn `"live"` up to the compaction threshold (`MAX_PENDING_REQUEST_METHODS * 2`) and
+        // then one step past it so queue compaction genuinely runs and strips all stale entries.
+        let before_threshold = MAX_PENDING_REQUEST_METHODS * 2 - tracker.order.len();
+        for i in 0..before_threshold {
+            let method = if i % 2 == 0 { "PATCH" } else { "PUT" };
+            tracker.record("live", method);
+        }
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS * 2);
+
+        tracker.record("live", "POST");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("POST"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+        assert_eq!(tracker.remove("live").as_deref(), Some("POST"));
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS - 1);
+    }
+
+    #[test]
     fn sandbox_launch_failure_matcher_discriminates_sandbox_errors() {
         assert!(is_sandbox_launch_failure(
             "[0101/000000.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!"
@@ -1322,3 +1793,9 @@ mod tests {
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
     }
 }
+
+#[cfg(all(test, unix))]
+mod protocol_tests;
+
+#[cfg(test)]
+mod process_tests;

@@ -231,3 +231,7 @@ impl ProcessWatch {
         unsafe { WaitForSingleObject(self.handle.raw(), 0) == WAIT_TIMEOUT }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/windows_process_watch.rs"]
+mod tests;

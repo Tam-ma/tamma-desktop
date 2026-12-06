@@ -11,7 +11,6 @@ import {
   formatCountdown,
   normalizeBudget,
   normalizeQuotaSnapshot,
-  poolFor,
   poolLimits,
   sessionRefillAt,
   weeklyExhausted,
@@ -234,10 +233,7 @@ describe("limits", () => {
     expect(poolLimits([noReset])[0]!.windows[0]!.segments[0]).toMatchObject({ leftPct: 0, restorePct: 0, restoreAt: null });
   });
 
-  it("finds one provider's pool, formats countdowns and the context bar", () => {
-    const pools = poolLimits([acct("a", [win("session", 1, null)]), acct("k", [win("session", 1, null)], { provider: "kimi" })]);
-    expect(poolFor(pools, "kimi")?.accounts[0]!.id).toBe("k");
-    expect(poolFor(pools, "nope")).toBeNull();
+  it("formats countdowns and the context bar", () => {
     expect(formatCountdown(90_000)).toMatch(/1m|2m/);
     expect(formatCountdown(50 * 3_600_000)).toBe("2d 2h");
     expect(contextBar({ usedTokens: 100, limitTokens: 200, compactAtTokens: 160 })).toEqual({ pct: 50, tickPct: 80 });

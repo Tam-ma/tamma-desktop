@@ -1,5 +1,6 @@
 //! Round-6 structural fail-closed layer (A1–A5) and regression tests (B1–B9) for the action
 //! levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -134,7 +135,9 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
         &[
             ("echo x &>/dev/null", "fs.read", 1),
             ("ls 2>&1", "fs.read", 1),
-            ("echo x |& cat", "shell.run", 85),
+            // dial-75: `|&` is not split into parts, so it is shell.opaque (101) and asks.
+            // #320: `|&` is not read by the normalizer: `unknown`, still 101.
+            ("echo x |& cat", "unknown", 101),
             ("echo a && echo b", "fs.read", 1),
         ],
     );
@@ -156,10 +159,10 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
             "(echo a; rm -rf ~)",
         ],
     );
-    // Round 7 A'1: `$'...'` is outside the simple subset and floors at 85.
+    // Round 7 A'1 floored `$'...'` at 85; dial-75 A5 decodes plain ANSI-C escapes to the word.
     table(
-        "B2 ANSI-C string floors at 85",
-        &[(r"echo $'hello\nworld'", "shell.run", 85)],
+        "B2 ANSI-C string is its decoded word",
+        &[(r"echo $'hello\nworld'", "fs.read", 1)],
     );
 
     // A1: Unbalanced quotes / brackets fail closed to `unknown` (101).

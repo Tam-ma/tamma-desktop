@@ -17,6 +17,7 @@
 //! change is recorded in a transactional outbox drained to the DCB event store. Providers are
 //! reached through the [`http::HttpTransport`] port; tests use deterministic fakes from
 //! the test-fixtures feature.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod cache;
 pub mod db;
@@ -27,6 +28,7 @@ pub mod github_projects;
 pub mod http;
 pub mod ids;
 pub mod jira;
+pub mod juice;
 pub mod linear;
 pub mod publish;
 mod service;
@@ -41,3 +43,9 @@ pub use service::{
     CachedPrLink, ConfirmAll, Connectors, ConnectorsConfig, Decision, DocumentSource, Faults,
     Governance, FAULT_POINTS, METHODS,
 };
+
+#[cfg(test)]
+#[path = "../tests/unit/test_locks.rs"]
+mod test_locks;
+#[cfg(test)]
+use test_locks::poison_test_lock;

@@ -2,13 +2,14 @@
 //! and models, falling back down the list. Reviews pick the most independent reviewer that is
 //! available — a different provider, else a different model, else the same model in a fresh
 //! session — and never block for want of a second provider.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::ProviderError;
+use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
@@ -289,21 +290,145 @@ fn several_providers_review_across_providers() {
 fn one_provider_with_several_models_reviews_with_another_model() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub, events) = open(dir.path());
-    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
-    // The ranking only names the author's own model: another model is still found.
+    add(
+        &factory,
+        &hub,
+        "claude-1",
+        "claude",
+        &["opus", "haiku", "sonnet"],
+    );
+    // The ranking only names the author's own model: another model is still found, one Tamma
+    // suggests (Sonnet) before one it does not (Haiku), whatever the account lists first.
     hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
         {"instance_id": "claude-1", "model": "opus"}
     ]}]})))
     .unwrap();
     let out = review(&hub, "wf-model", "claude-1", "opus");
     assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
-    assert_eq!(out["selected"]["model"], "haiku", "{out}");
+    assert_eq!(out["selected"]["model"], "sonnet", "{out}");
     assert_eq!(out["reviewer_independence"], "cross_model");
+    assert_eq!(out["reviewer_model_listed"], true);
     let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
         .pop()
         .unwrap();
     assert_eq!(last["reviewer_independence"], "cross_model");
-    assert_eq!(last["model"], "haiku");
+    assert_eq!(last["model"], "sonnet");
+    assert_eq!(last["reviewer_model_listed"], true);
+}
+
+/// v0.1.42 benchmark: every role ran on Claude Opus, and the review went to OpenCode's
+/// default (a 7B local model) only because it is another provider. A model Tamma does not
+/// suggest never reviews while one it suggests can: here another Claude model.
+#[test]
+fn an_unknown_model_never_reviews_before_a_suggested_one_for_being_another_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-msd",
+        "claude",
+        &["claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5"],
+    );
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    // As offered accounts join a role: the account's default, no model named.
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "opencode", "model": ""}
+        ]),
+        None,
+    );
+    let out = review(&hub, "wf-bench", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "claude-msd", "{out}");
+    assert_eq!(out["selected"]["model"], "claude-sonnet-5-5", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model");
+    assert_eq!(out["reviewer_model_listed"], true);
+    assert!(factory.account("opencode").requests().is_empty());
+
+    // With the suggested models out of the ranking, the unknown model still reviews (a review
+    // never blocks), and the run records that it is not a model Tamma suggests.
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}]),
+        None,
+    );
+    let out = review(&hub, "wf-bench-only", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    assert_eq!(out["reviewer_model_listed"], false);
+    let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .pop()
+        .unwrap();
+    assert_eq!(last["reviewer_model_listed"], false);
+    assert_eq!(
+        of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED")
+            .pop()
+            .unwrap()["reviewer_model_listed"],
+        false
+    );
+}
+
+/// The author's own suggested model in a fresh session reviews before another model Tamma
+/// does not suggest and nobody ranked (one the account lists, added for a second opinion).
+#[test]
+fn a_fresh_session_on_a_suggested_model_reviews_before_an_unknown_other_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        None,
+    );
+    let out = review(&hub, "wf-fresh-listed", "claude-1", "opus");
+    assert_eq!(out["selected"]["model"], "opus", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    assert_eq!(out["reviewer_model_listed"], true);
+}
+
+/// A reviewer the person ranked with a named model keeps its place, even a model Tamma does
+/// not suggest (a local model chosen for privacy or cost): only an unnamed default or a model
+/// Tamma added gives way to a suggested one. The run still says it is not a suggested model.
+#[test]
+fn a_ranked_unknown_model_named_by_the_person_still_reviews_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-msd",
+        "claude",
+        &["claude-opus-5-5", "claude-sonnet-5-5"],
+    );
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"}
+        ]),
+        None,
+    );
+    let out = review(&hub, "wf-chosen", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["selected"]["model"], "ollama/qwen2.5:7b", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    assert_eq!(out["reviewer_model_listed"], false);
+    assert!(factory.account("claude-msd").requests().is_empty());
 }
 
 #[test]
@@ -488,7 +613,7 @@ fn another_model_the_rules_deny_is_never_tried_and_the_review_runs_fresh() {
 fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub, _events) = open(dir.path());
-    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
     reviewer_ranking(
         &hub,
         json!([{"instance_id": "claude-1", "model": "opus"}]),
@@ -505,8 +630,226 @@ fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
     assert_eq!(out["reviewer_independence"], "fresh_session");
     let requests = factory.account("claude-1").requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].model, "haiku", "another model was tried first");
+    assert_eq!(requests[0].model, "sonnet", "another model was tried first");
     assert!(requests[1].native_thread_id.is_none(), "fresh session");
+}
+
+fn plan_review(hub: &ProviderHub, wf: &str) -> Value {
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+        "input": "review the plan"
+    })))
+    .unwrap()
+}
+
+const UNAVAILABLE: &str = "Upstream request failed: Model is unavailable.";
+
+fn failing(kind: ErrorKind, message: &str) -> ProviderError {
+    ProviderError::new(kind, message)
+}
+
+/// Reviewers ranked as in the tabby-currency benchmark: an opencode local model, then Claude.
+fn opencode_then_claude(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>, Events) {
+    let (factory, hub, events) = open(dir);
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    add(&factory, &hub, "claude-1", "claude", &["sonnet", "opus"]);
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-1", "model": "sonnet"}
+        ]),
+        None,
+    );
+    (factory, hub, events)
+}
+
+fn stored_route(dir: &std::path::Path, wf: &str) -> Value {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("providers/state.json")).unwrap()).unwrap();
+    state["routes"][wf].clone()
+}
+
+#[test]
+fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    // As opencode reports it: no kind the hub knows, only the upstream's words.
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    // Claude Opus wrote the work: the next reviewer is another Claude model.
+    let out = review(&hub, "wf-plan-review", "claude-1", "opus");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["selected"]["model"], "sonnet", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model", "{out}");
+    assert_eq!(out["attempts"][0]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["attempts"][0]["outcome"], "failed", "{out}");
+}
+
+#[test]
+fn when_every_reviewer_fails_the_review_says_no_reviewer_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = opencode_then_claude(dir.path());
+    for id in ["opencode", "claude-1"] {
+        factory
+            .account(id)
+            .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    }
+    let out = plan_review(&hub, "wf-no-reviewer");
+    assert_eq!(out["status"], "failed", "{out}");
+    assert_eq!(out["attempts"].as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        "No reviewer is left to take the review; every ranked reviewer failed \
+         (opencode: Upstream request failed: Model is unavailable.; \
+         claude-1: Upstream request failed: Model is unavailable.).",
+        "{out}"
+    );
+    // The turn, the stored route and the event log agree: a failed turn, not a suspension.
+    assert!(out.get("suspension").is_none(), "{out}");
+    assert!(
+        stored_route(dir.path(), "wf-no-reviewer")["suspended"].is_null(),
+        "{}",
+        stored_route(dir.path(), "wf-no-reviewer")
+    );
+    let suspended = of_type(&events, tamma_providers::events::ROUTING_SUSPENDED);
+    assert!(suspended.is_empty(), "{suspended:?}");
+    assert!(of_type(&events, tamma_providers::events::BUDGET_DENIED).is_empty());
+}
+
+#[test]
+fn a_pinned_review_left_with_no_reviewer_stores_no_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}]),
+        None,
+    );
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    // Pinned from the message box: the pinned try never becomes the conversation's route, so
+    // the fallback round that finds no reviewer left has no route to return to.
+    let out = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "run_id": "wf-pinned", "role": "reviewer",
+            "task": "review", "input": "review the plan",
+            "model": {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}
+        })))
+        .unwrap();
+    assert_eq!(out["status"], "failed", "{out}");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No reviewer is left"),
+        "{out}"
+    );
+    assert!(stored_route(dir.path(), "wf-pinned").is_null());
+    assert!(of_type(&events, tamma_providers::events::ROUTING_SUSPENDED).is_empty());
+}
+
+#[test]
+fn a_signed_out_reviewer_still_asks_to_sign_in_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    factory
+        .account("claude-1")
+        .fail_next_turn(failing(ErrorKind::AuthExpired, "sign in again"));
+    let out = plan_review(&hub, "wf-signed-out");
+    assert_eq!(out["status"], "suspended", "{out}");
+    let claude = out["suspension"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["instance_id"] == "claude-1")
+        .unwrap();
+    assert_eq!(claude["exclusions"][0]["reason"], "auth_required", "{out}");
+}
+
+#[test]
+fn a_reviewer_over_budget_keeps_the_budget_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    factory
+        .account("claude-1")
+        .fail_next_turn(failing(ErrorKind::BudgetExceeded, "spend cap reached"));
+    let out = plan_review(&hub, "wf-budget");
+    assert_eq!(out["status"], "suspended", "{out}");
+    assert_eq!(
+        out["suspension"]["reason"], "all_candidates_unavailable",
+        "{out}"
+    );
+}
+
+#[test]
+fn a_request_the_provider_refuses_as_invalid_never_goes_to_another_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory.account("opencode").fail_next_turn(failing(
+        ErrorKind::InvalidRequest,
+        "HTTP 400: messages: field required",
+    ));
+    let out = plan_review(&hub, "wf-bad-request");
+    assert_eq!(out["status"], "failed", "{out}");
+    assert_eq!(out["error"]["kind"], "invalid_request", "{out}");
+    assert_eq!(out["attempts"].as_array().map(Vec::len), Some(1), "{out}");
+    assert!(factory.account("claude-1").requests().is_empty());
+}
+
+#[test]
+fn the_no_reviewer_left_message_stays_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    // Six reviewers, each of its own provider (accounts of one vendor hold each other back).
+    let reviewers = [
+        ("r1", "claude"),
+        ("r2", "codex"),
+        ("r3", "opencode"),
+        ("r4", "antigravity"),
+        ("r5", "ollama"),
+        ("r6", "acpRegistry:kimi-code"),
+    ];
+    for (id, driver) in reviewers {
+        add(&factory, &hub, id, driver, &["m"]);
+        factory
+            .account(id)
+            .fail_next_turn(failing(ErrorKind::Unknown, &"x".repeat(2_000)));
+    }
+    let ids = reviewers.map(|(id, _)| id);
+    let entries: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"instance_id": id, "model": "m"}))
+        .collect();
+    reviewer_ranking(&hub, json!(entries), None);
+    let out = plan_review(&hub, "wf-long");
+    assert_eq!(out["status"], "failed", "{out}");
+    let message = out["error"]["message"].as_str().unwrap();
+    assert!(message.chars().count() <= 600, "{}", message.len());
+    assert!(message.contains("r1: x"), "{message}");
+    assert!(message.contains("and 2 more"), "{message}");
 }
 
 #[test]
@@ -960,4 +1303,79 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
     assert!(hub.select(spec(pick.clone())).is_err());
     pick["target_instance_id"] = json!("acct-a");
     hub.select(spec(pick)).unwrap();
+}
+
+#[path = "roles_routing/remove_chain.rs"]
+mod remove_chain;
+
+/// A workflow step's prompt carries all its inputs: on a route whose session already holds
+/// earlier steps, a turn that asks for a fresh session starts one with none of their
+/// conversation, so its own inputs are never compacted away under theirs. A follow-up that
+/// names the session the fresh turn made still resumes it.
+#[test]
+fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let only = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "architect", "entries": only}, {"role": "developer", "entries": only}
+    ]})))
+    .unwrap();
+    let wf = "wf-steps";
+    let fresh = |role: &str, input: &str| {
+        let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input
+        }));
+        s.fresh_session = true;
+        hub.run_turn(s).unwrap()
+    };
+    let planned = fresh("planner", "plan it");
+    let planner_session = planned["native_thread_id"].as_str().unwrap().to_owned();
+    let built = fresh("implementer", "build it");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert!(request.native_thread_id.is_none(), "fresh session");
+    assert!(
+        request.handoff.is_none(),
+        "no handoff of the planner's turn"
+    );
+    assert!(!request.input.contains("plan it"), "{}", request.input);
+    let built_session = built["native_thread_id"].as_str().unwrap().to_owned();
+    assert_ne!(built_session, planner_session);
+
+    // The implementer's report follow-up names the session it made and resumes it.
+    let mut follow_up: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "implementer", "task": "report",
+        "input": "report"
+    }));
+    follow_up.required_session = Some(("claude-1".into(), built_session.clone()));
+    let out = hub.run_turn(follow_up).unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert_eq!(
+        request.native_thread_id.as_deref(),
+        Some(built_session.as_str())
+    );
+}
+
+#[test]
+fn the_local_test_server_off_switch_is_kept_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, hub, _) = open(dir.path());
+    // On by default; a hub without a verified sandbox has nothing to give.
+    assert_eq!(
+        hub.local_test_server(),
+        json!({"enabled": true, "reach": "none"})
+    );
+    assert_eq!(
+        hub.set_local_test_server(false).unwrap(),
+        json!({"enabled": false, "reach": "none"})
+    );
+    drop(hub);
+    let (_, hub, _) = open(dir.path());
+    assert_eq!(hub.local_test_server()["enabled"], json!(false));
+    hub.set_local_test_server(true).unwrap();
+    drop(hub);
+    let (_, hub, _) = open(dir.path());
+    assert_eq!(hub.local_test_server()["enabled"], json!(true));
 }

@@ -8,6 +8,7 @@
   at a time instead of one long scroll.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
   import { tutorial } from "../../stores/tutorial.svelte";
@@ -26,6 +27,8 @@
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
+  import NetHostsPanel from "./NetHostsPanel.svelte";
+  import LocalServerSetting from "./LocalServerSetting.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
@@ -33,6 +36,7 @@
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
   import ServiceDetails from "./ServiceDetails.svelte";
+  import StoragePanel from "./StoragePanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
@@ -106,7 +110,7 @@
   <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
     <div class="relative mb-2">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
-      <input
+      <input {...plainText}
         type="search"
         class="field !h-8 !ps-8 text-xs"
         placeholder="Search settings…"
@@ -263,6 +267,9 @@
         </div>
       {:else if key === "agents/environments"}
         <EnvironmentsPanel />
+      {:else if key === "agents/net-hosts"}
+        <NetHostsPanel />
+        <div class="mx-auto flex max-w-[44rem] flex-col px-6 pb-6"><LocalServerSetting /></div>
       {:else if key === "agents/prompts"}
         <PromptsPanel />
       {:else if key === "agents/messaging"}
@@ -277,6 +284,8 @@
         <PreferencesView page={page.id === "window" ? "window" : "theme"} />
       {:else if section.id === "keybindings"}
         <KeybindingsEditor />
+      {:else if section.id === "storage"}
+        <StoragePanel />
       {:else if section.id === "tamma-ai"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">

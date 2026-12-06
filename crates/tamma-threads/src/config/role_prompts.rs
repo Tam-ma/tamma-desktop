@@ -472,12 +472,15 @@ fn stages_of(role: &str, action: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The user-layer file for a role+action override.
-pub fn user_file(global_dir: &Path, role: &str, action: &str) -> PathBuf {
-    global_dir
-        .join("templates")
+/// The user-layer folder for a role's overrides, relative to the user config folder.
+pub fn user_dir_rel(role: &str) -> PathBuf {
+    Path::new("templates")
         .join("prompts")
         .join("roles")
         .join(role)
-        .join(format!("{action}.md"))
+}
+
+/// The user-layer file name for an action's override, inside [`user_dir_rel`].
+pub fn user_file_name(action: &str) -> String {
+    format!("{action}.md")
 }

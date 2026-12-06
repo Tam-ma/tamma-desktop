@@ -2,6 +2,7 @@
 //! session, makes a project's folder a Git repository. A plain local client, an agent process,
 //! a client of an unattended data folder and a paired phone (Saqr) are refused, and no client
 //! can forge the events Desktop reads the repository from.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

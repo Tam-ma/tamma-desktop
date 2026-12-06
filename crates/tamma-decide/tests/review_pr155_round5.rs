@@ -1,5 +1,6 @@
 //! Round-5 security regression tests, performance stress test, nested link-following tree walks,
 //! macOS symlink-root robustness, and low-risk baseline carve-outs for the action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -153,7 +154,11 @@ fn high2_git_config_allowlist_for_dash_c_and_git_config_writes() {
             ("git -c color.ui=always diff", "git.read", 1),
             ("git -c core.quotepath=false status", "git.read", 1),
             ("git -c advice.detachedHead=false log", "git.read", 1),
-            ("git -c user.email=a@b.c commit -m msg", "shell.run", 85),
+            (
+                "git -c user.email=a@b.c commit -m msg",
+                "git.commit.shell",
+                101,
+            ),
             ("git config user.email a@b.c", "git.config.local", 85),
         ],
     );
@@ -187,7 +192,7 @@ fn high3_git_transport_exec_flags_across_subcommands() {
         &[
             ("git status -u", "git.read", 1),
             ("git add -u", "shell.run", 85),
-            ("git push -u origin tamma/fix-1", "shell.run", 85),
+            ("git push -u origin tamma/fix-1", "git.push.shell", 101),
         ],
     );
 }
@@ -442,15 +447,19 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
         &["git switch main", "git switch existing-branch"],
     );
     table(
-        "git switch -c / -C / --create creates branch (20)",
+        "git switch -c / --create creates branch (20)",
         &[
             ("git switch -c fix/x", "git.branch.create", 20),
-            ("git switch -C fix/x", "git.branch.create", 20),
             ("git switch --create fix/x", "git.branch.create", 20),
         ],
     );
+    floor(
+        "git switch -C / --force-create resets a branch that may exist, like checkout -B (85)",
+        85,
+        &["git switch -C fix/x", "git switch --force-create fix/x"],
+    );
     table(
-        "echo, printf, true, :, read-only sed stay low; heredocs floor at 85 (round 7 A')",
+        "echo, printf, true, :, read-only sed stay low; a heredoc is its command (dial-75 A5)",
         &[
             ("echo hi", "fs.read", 1),
             ("printf '%s\\n' hi", "fs.read", 1),
@@ -460,11 +469,12 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
             // sed is intentionally omitted from the initial command map -> 85; outside still -> 90.
             ("sed -n 1p src/x.rs", "shell.run", 85),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),
-            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "shell.run", 85),
+            // A5: a quoted heredoc is data, so the part is the redirect's write in the folder.
+            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "fs.write", 25),
             (
                 "cat > src/a.rs <<\"EOF\"\nfn main() {}\nEOF",
-                "shell.run",
-                85,
+                "fs.write",
+                25,
             ),
         ],
     );

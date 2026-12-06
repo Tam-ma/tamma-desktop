@@ -2,6 +2,7 @@
 //! zero requests, Paid mode registers the device and drives a full run with recursive
 //! sub-workflows, run status never carries directive content, and the seat value never
 //! reaches IPC responses or the event store.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -418,6 +419,24 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert!(mock.fan_in_verified());
     let run_id = run["run_id"].as_str().unwrap().to_owned();
 
+    let db =
+        rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE workflows RENAME TO disconnected_workflows")
+        .unwrap();
+    let error = c
+        .call("brain.run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .rpc()
+            .unwrap()
+            .message
+            .contains("workflow store error"),
+        "{error}"
+    );
+    db.execute_batch("ALTER TABLE disconnected_workflows RENAME TO workflows")
+        .unwrap();
     let status = c
         .call("brain.run.status", json!({"run_id": run_id}))
         .await
@@ -631,6 +650,9 @@ async fn hello_advertises_brain_feature() {
         .map(|a| a.capabilities.features.clone())
         .unwrap_or_default();
     assert!(features.iter().any(|f| f == "brain"), "{features:?}");
+    let diagnostic = format!("{c:?}");
+    assert!(diagnostic.contains("HelloAck") && diagnostic.contains("brain"));
+    assert!(!diagnostic.contains(d.user_session_secret()));
     drop(c);
     d.shutdown().await;
 }
@@ -787,6 +809,11 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
         "browser sign-in must wait for consent to register"
     );
     c.call("brain.workflow_consent", json!({})).await.unwrap();
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "brain.workflow_consent must be a pure local write"
+    );
     c.call("brain.device.register", json!({"label":"CI laptop"}))
         .await
         .unwrap();
@@ -858,6 +885,7 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
     let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
     model.push(ChatReply {
+        model: None,
         text: String::new(), provider_instance_id: None, output_tokens: 1,
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -871,7 +899,15 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         .unwrap();
     let proposal = &chat["tool_results"][0];
     assert_eq!(proposal["flow_title"], "bugfix-fast", "{proposal}");
-    assert_eq!(proposal["proposal"]["brief"], request);
+    assert!(proposal.get("proposal").is_none(), "{proposal}");
+    let details = c
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": "shop", "proposal_id": proposal["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["brief"], request);
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
     assert_eq!(consent["accepted"], true);
@@ -913,7 +949,7 @@ async fn chat_fixture(
     Arc<tamma_workflows::ports::ScriptedChat>,
 ) {
     use tamma_workflows::ports::ScriptedChat;
-    let fixture = "h.e30.s";
+    let fixture = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
     let home = Home::new();
     let mut cfg = home.config();
@@ -956,6 +992,7 @@ async fn propose(
     // An unconfirmed check requests a start card under every supported dial.
     args["test_command"] = json!(["cargo", "test"]);
     model.push(ChatReply {
+        model: None,
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,
@@ -998,7 +1035,10 @@ async fn terminal(c: &mut Client, query: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_dry_run_never_starts_remote_work() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
     let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    // A dry run whose real start would wait on the person (an unconfirmed check) makes no
+    // card: it says what the real start would need, and nothing reaches Tamma AI.
     let p = propose(
         &mut c,
         &model,
@@ -1006,8 +1046,42 @@ async fn cloud_dry_run_never_starts_remote_work() {
         json!({"definition_id":"adl.triage","dry_run":true}),
     )
     .await;
-    assert_eq!(p["proposal"]["dry_run"], true);
-    let q = approved(&mut c, &p).await;
+    assert_eq!(p["status"], "completed", "{p}");
+    assert_eq!(p["dry_run"], true, "{p}");
+    assert!(p.get("proposal_id").is_none(), "{p}");
+    assert_eq!(p["result"]["started"], false, "{p}");
+    assert!(
+        p["result"]["needs_person"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unconfirmed_test_command")),
+        "{p}"
+    );
+    // One that can run on its own is planned as a Tamma AI dry run, still with no remote work.
+    c.call("governance.dial.set", json!({"value":100}))
+        .await
+        .unwrap();
+    model.push(ChatReply {
+        model: None,
+        text: String::new(),
+        provider_instance_id: None,
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id":"adl.triage","dry_run":true}),
+        }],
+    });
+    let out = c
+        .call(
+            "orc.chat",
+            json!({"project_id":"shop","text":"Plan the fix"}),
+        )
+        .await
+        .unwrap();
+    let planned = &out["tool_results"][0];
+    assert_eq!(planned["status"], "completed", "{out}");
+    assert_eq!(planned["dry_run"], true, "{out}");
+    let q = json!({"workflow_id": planned["result"]["workflow_id"]});
     assert_eq!(terminal(&mut c, q).await["status"], "dry_run_completed");
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     d.shutdown().await;
@@ -1557,7 +1631,7 @@ async fn paid_without_test_command(
     .await
     .unwrap();
     rank_an_account(&mut c).await;
-    (mock, d, c, std::fs::canonicalize(ws).unwrap())
+    (mock, d, c, tamma_core::paths::canonicalize(ws).unwrap())
 }
 
 fn with(mut params: Value, key: &str, value: Value) -> Value {
@@ -1606,6 +1680,24 @@ async fn no_command_in_events(c: &mut Client, ws: &std::path::Path) {
 async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_person_confirms() {
     let home = Home::new();
     let (mock, d, mut c, ws) = paid_without_test_command(&home).await;
+    let db = rusqlite::Connection::open(home.root.path().join("threads/threads.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE config_runtime RENAME TO offline_settings")
+        .unwrap();
+    let failure = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .rpc()
+            .unwrap()
+            .message
+            .contains("thread store error"),
+        "{failure}"
+    );
+    assert_eq!(starts(&mock), 0);
+    db.execute_batch("ALTER TABLE offline_settings RENAME TO config_runtime")
+        .unwrap();
 
     let first = c
         .call("brain.run.start", start_params(false))
@@ -1643,7 +1735,28 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
         .map(|a| a.as_str().unwrap())
         .collect::<Vec<_>>()
         .join(" ");
-    let r = respond(&mut c, &cards[0], "accept", json!({"feedback": shown})).await;
+    // If the catalog cannot save the answer the workflow must leave the same card pending.
+    db.execute_batch(
+        "CREATE TRIGGER deny_fixture_command BEFORE INSERT ON config_runtime
+        BEGIN SELECT RAISE(ABORT, 'fixture settings unavailable'); END",
+    )
+    .unwrap();
+    let request = json!({"task_id":task_id,"expected_revision":cards[0]["revision"],
+        "command_id":tamma_core::CommandId::generate().to_string(),"response":"accept","feedback":shown});
+    assert!(c
+        .call("task.respond", request.clone())
+        .await
+        .unwrap_err()
+        .rpc()
+        .is_some());
+    assert_eq!(
+        test_command_cards(&mut c).await[0]["revision"],
+        cards[0]["revision"]
+    );
+    assert_eq!(starts(&mock), 0);
+    db.execute_batch("DROP TRIGGER deny_fixture_command")
+        .unwrap();
+    let r = c.call("task.respond", request).await.unwrap();
     assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
     let project = c
         .call(
@@ -1797,3 +1910,6 @@ async fn with_nobody_to_answer_a_run_without_a_test_command_ends_not_done() {
     assert_eq!(starts(&mock), 0);
     d.shutdown().await;
 }
+
+#[path = "brain/human_answer.rs"]
+mod human_answer;

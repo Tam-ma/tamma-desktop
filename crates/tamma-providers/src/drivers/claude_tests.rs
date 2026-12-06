@@ -203,11 +203,13 @@ fn stream_json_streams_deltas_tools_rate_limits_and_usage() {
         call_id: "t1".into(),
         name: "Bash".into(),
         input: json!({"command": "ls"}),
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
     }));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "ok".into(),
         is_error: false,
+        exit_code: None,
     }));
     assert!(events.iter().any(|e| matches!(e,
         TurnEvent::RateLimitObserved { window_id: Some(w), resets_at_ms: Some(ms), .. }
@@ -228,10 +230,9 @@ fn stream_json_approvals_allow_session_and_deny() {
         assert_eq!(a["response"]["request_id"], "r1");
         assert_eq!(a["response"]["response"]["behavior"], "allow");
         assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
-        assert_eq!(
-            a["response"]["response"]["updatedPermissions"][0]["type"],
-            "addRules"
-        );
+        // Item 6: a shell grant is never Claude's own (wider) rule; Tamma remembers the
+        // exact command, so the same `ls` below is answered without asking again.
+        assert!(a["response"]["response"]["updatedPermissions"].is_null());
         m.emit(can_use_tool("r2", "Bash"));
         let b = m.recv();
         assert_eq!(b["response"]["response"]["behavior"], "allow");
@@ -375,7 +376,7 @@ fn stream_json_steer_writes_follow_up_user_frames() {
         m.emit(ok_result("built"));
         m.emit(
             json!({"type": "result", "subtype": "success", "is_error": false,
-            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.25,
+            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.75,
             "usage": {"input_tokens": 1, "output_tokens": 1}}),
         );
         m.wait_eof();
@@ -388,6 +389,37 @@ fn stream_json_steer_writes_follow_up_user_frames() {
     assert_eq!(out.output, "built\n\ntests added");
     assert_eq!(out.reported_cost_micros, Some(750_000));
     assert_eq!(out.usage.input_tokens, 11);
+}
+
+/// A turn whose later result fails still reports every result's tokens, as a running total:
+/// the failed result's tokens are added to the earlier ones', so the hub records them all.
+#[test]
+fn stream_json_usage_is_a_running_total_through_a_failed_result() {
+    let (peer, _) = mock(|m| {
+        assert_eq!(user_text(&m.recv()), "build it");
+        m.recv();
+        m.emit(ok_result("built"));
+        m.emit(
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        );
+        m.wait_eof();
+    });
+    let (sink, mut exec) = collecting();
+    exec.steer_channel().send("also add tests".into()).unwrap();
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("build it")], &exec, limits()).unwrap_err();
+    let totals: Vec<(u64, u64)> = sink
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(10, 5), (13, 6)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (13, 6));
 }
 
 fn error_result(text: &str, errors: Value) -> Value {
@@ -519,6 +551,7 @@ fn bridge_interrupt_deny_and_errors() {
         input: Value::Null,
         tool_use_id: None,
         suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
     };
     assert_eq!(
         wire.approval_frame(&req, &ApprovalDecision::deny("no")),
@@ -659,6 +692,16 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
     assert!(!mcp_path.exists(), "removed with the session");
 
     let mut no_resume = TurnRequest::new("wf", "a", "m", "x");
+    let driver = ClaudeDriver::new().with_limits(SessionLimits::default());
+    let sink = Arc::new(CollectingSink::new());
+    let failure = driver
+        .fork_session(&ctx, &no_resume, &TurnExecutionContext::new(sink.clone()))
+        .unwrap_err();
+    assert!(failure.message.contains("native session"));
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
     no_resume.fork_session = true;
     assert!(ClaudeDriver::new().prepare(&ctx, &no_resume).is_err());
     assert!(ClaudeDriver::new()
@@ -732,7 +775,6 @@ fn missing_binary_is_unavailable_and_legacy_drivers_get_streaming_for_free() {
 #[cfg(unix)]
 #[test]
 fn real_spawn_smoke_with_isolated_env_and_mcp_config() {
-    use std::os::unix::fs::PermissionsExt;
     let scripts = tempfile::tempdir().unwrap();
     let record = scripts.path().join("argv.txt");
     let script = scripts.path().join("claude");
@@ -743,15 +785,14 @@ printf 'CFG=%s\n' "$CLAUDE_CONFIG_DIR" >> '{rec}'
 for a in "$@"; do case "$a" in --mcp-config=*) cat "${{a#--mcp-config=}}" >> '{rec}';; esac; done
 IFS= read -r first
 printf '%s\n' "$first" >> '{rec}'
-echo '{{"type":"system","subtype":"init","session_id":"real-1"}}'
+echo '{{"type":"system","subtype":"init","session_id":"s-0"}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"pong"}}}}}}'
-echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"real-1","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s-0","total_cost_usd":0.75,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
 cat > /dev/null
 "#,
         rec = record.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&script, body).unwrap();
 
     let (_tmp, mut ctx) = context(json!({"binary": script.to_string_lossy()}));
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
@@ -768,7 +809,8 @@ cat > /dev/null
         .run_turn_streaming(&ctx, &req, &exec)
         .unwrap();
     assert_eq!(out.output, "pong");
-    assert_eq!(out.native_thread_id.as_deref(), Some("real-1"));
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-0"));
+    assert_eq!(out.reported_cost_micros, Some(750_000));
     let rec = std::fs::read_to_string(&record).unwrap();
     assert!(rec.contains("--resume=s-0"), "{rec}");
     assert!(rec.contains("--permission-prompt-tool=stdio"));
@@ -786,13 +828,19 @@ cat > /dev/null
         .map(|d| d.count())
         .unwrap_or(0);
     assert_eq!(mcp_left, 0, "per-session MCP config is cleaned up");
+    let events = events.lock().unwrap();
     let n = events
-        .lock()
-        .unwrap()
         .iter()
         .filter(|e| matches!(e, TurnEvent::TextDelta { .. }))
         .count();
     assert_eq!(n, 1);
+    assert!(matches!(
+        events.last(),
+        Some(TurnEvent::TurnCompleted(TurnOutcome {
+            reported_cost_micros: None,
+            ..
+        }))
+    ));
 }
 
 #[test]
@@ -1095,7 +1143,6 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
 #[cfg(unix)]
 #[test]
 fn usage_probe_sends_only_a_usage_control_request() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("claude");
     let response: Value =
@@ -1114,8 +1161,7 @@ esac
 echo 'FIXTURE'
 "#
     .replace("FIXTURE", &response.to_string());
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&binary, script).unwrap();
     let (_dir, ctx) = context(json!({"binary":binary}));
     let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
     assert_eq!(result.windows.len(), 2);
@@ -1338,4 +1384,95 @@ fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
     let (peer, _) = one_ask_then_done();
     let err = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap_err();
     assert_eq!(err.message, "turn timed out");
+}
+
+/// Tamma keeps its own sandbox on for every agent command: a request that asked to turn the
+/// sandbox off and was allowed is answered with the flag removed, on both transports, so
+/// Claude Code's own sandbox (when the person has it on) stays on too. Other requests are
+/// answered exactly as before.
+#[test]
+fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
+    let off = ApprovalRequest {
+        request_id: "s1".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}),
+        tool_use_id: None,
+        suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
+    };
+    let plain = ApprovalRequest {
+        request_id: "s2".into(),
+        input: json!({"command": "npm run lint"}),
+        ..off.clone()
+    };
+    for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
+        let f = StreamJsonWire.approval_frame(&off, &decision);
+        let r = &f["response"]["response"];
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["updatedInput"], json!({"command": "npm run lint"}), "{f}");
+        let b = BridgeWire.approval_frame(&off, &decision);
+        assert_eq!(b["behavior"], "allow");
+        assert_eq!(b["updatedInput"], json!({"command": "npm run lint"}), "{b}");
+    }
+    // A plain request keeps its input on stream-json and sends no `updatedInput` to the bridge.
+    let f = StreamJsonWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        f["response"]["response"]["updatedInput"],
+        json!({"command": "npm run lint"})
+    );
+    let b = BridgeWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        b,
+        json!({"type": "approval", "requestId": "s2", "behavior": "allow", "scope": "once"})
+    );
+    // A deny carries no input at all.
+    let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
+    assert!(d.get("updatedInput").is_none());
+}
+
+/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
+/// runs with the ticket in front of it; a refused one loses its ticket; other requests are
+/// sent back as they came.
+#[test]
+fn an_allowed_ticketed_request_runs_with_its_ticket_and_others_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = crate::sandbox::LocalServerFiles {
+        tickets_dir: tmp.path().join("tickets"),
+        refused_marker: tmp.path().join("refused"),
+    };
+    std::fs::create_dir(&files.tickets_dir).unwrap();
+    let (_sink, exec) = collecting();
+    exec.sandbox_controller().arm_for_tests(files.clone());
+    let req = |id: &str| ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "npm test", "description": "tests"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    assert!(exec
+        .sandbox_controller()
+        .mint_local_server_ticket("t1", "npm test"));
+    let sent = with_ticket(&req("t1"), &exec, true);
+    let command = sent.input["command"].as_str().unwrap();
+    let ticket = command
+        .strip_prefix(&format!("{}=", crate::sandbox::LOCAL_SERVER_TICKET_ENV))
+        .and_then(|rest| rest.strip_suffix(" npm test"))
+        .unwrap();
+    assert!(files.tickets_dir.join(ticket).is_file());
+    assert_eq!(sent.input["description"], "tests");
+    let f = StreamJsonWire.approval_frame(&sent, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        f["response"]["response"]["updatedInput"]["command"],
+        command
+    );
+    // No ticket: unchanged.
+    assert_eq!(with_ticket(&req("t2"), &exec, true).input, req("t2").input);
+    // Refused: unchanged, and the ticket is gone.
+    assert!(exec
+        .sandbox_controller()
+        .mint_local_server_ticket("t3", "npm test"));
+    assert_eq!(with_ticket(&req("t3"), &exec, false).input, req("t3").input);
+    assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
 }

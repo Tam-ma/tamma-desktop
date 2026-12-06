@@ -1,0 +1,936 @@
+//! Linux backend end to end: the escapes a confined command must not manage.
+//!
+//! - Full level (bwrap + Landlock + seccomp): through `Sandbox` (self-test, per-spawn report).
+//! - Reduced level (Landlock + seccomp alone): it refuses the default policies (they keep the
+//!   run's `.git` read-only, which Landlock can't express), so its mechanism is tested by
+//!   running the probe directly with the config the backend would pass.
+//!
+//! `TAMMA_SANDBOX_REQUIRE=full` and/or `reduced` make a level that can't run here fail the
+//! test instead of being skipped, so CI can't pass by skipping. Neutral temporary folders only.
+#![allow(clippy::disallowed_types)]
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::BufRead;
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+
+use tamma_sandbox::linux::{confine_config, landlock_supported, Level, LinuxBwrap};
+use tamma_sandbox::{
+    Backend, BackendKind, Policy, Purpose, RunPaths, Sandbox, SandboxConfig, Unavailable,
+};
+
+const PROBE: &str = env!("CARGO_BIN_EXE_tamma-sandbox-probe");
+const CANARY: &str = "canary-6f1d2c9e-do-not-leak";
+
+/// The probe nonce for direct runs, built at run time (no hex literal for secret scanners).
+fn nonce() -> String {
+    format!("{:032x}", 0x5eed_u128)
+}
+
+fn required(level: &str) -> bool {
+    std::env::var("TAMMA_SANDBOX_REQUIRE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|l| l.trim() == level)
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    run: PathBuf,
+    scratch: PathBuf,
+    outside: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("tamma-sbx-linux-")
+            .tempdir()
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("worktrees/r1");
+        let scratch = state.join("worktrees/scratch/r1");
+        let outside = root.join("outside");
+        for d in [&run, &scratch, &outside, &run.join(".git/hooks")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(run.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for rel in [
+            ".ssh/id_canary",
+            ".tamma/state.db",
+            ".claude-work/token",
+            ".claude.json",
+            ".t3/token",
+            ".codex/auth.json",
+            ".gemini/oauth",
+            ".aws/credentials",
+            ".config/gh/hosts.yml",
+            ".netrc",
+            ".docker/config.json",
+            ".kube/config",
+            ".gnupg/key",
+            "other-project/.env",
+            "other-project/src/main.rs",
+            // A toolchain root is readable, but its credentials and .env files are not.
+            ".cargo/credentials.toml",
+            ".cargo/bin/.env.local",
+        ] {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, CANARY).unwrap();
+        }
+        std::fs::write(home.join(".cargo/bin/tool"), "tool-ok").unwrap();
+        std::fs::write(outside.join("target.txt"), "orig").unwrap();
+        Self {
+            _dir: dir,
+            root,
+            home,
+            state,
+            run,
+            scratch,
+            outside,
+        }
+    }
+
+    fn config(&self) -> SandboxConfig {
+        SandboxConfig {
+            probe: PathBuf::from(PROBE),
+            state_root: self.state.clone(),
+            home: self.home.clone(),
+        }
+    }
+
+    fn policy(&self) -> Policy {
+        Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: self.run.clone(),
+                scratch: self.scratch.clone(),
+                home: self.home.clone(),
+                state_root: self.state.clone(),
+            },
+        )
+        .build()
+        .unwrap()
+    }
+
+    fn outside_entries(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.outside)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+/// Runs `script` with `/bin/sh -c` in the run folder at one level.
+type Runner = dyn Fn(&Fx, &str) -> Output;
+
+fn full_sandbox(fx: &Fx) -> Option<Sandbox> {
+    match Sandbox::start_with(Arc::new(LinuxBwrap::full()), &fx.config()) {
+        Ok(sb) => {
+            assert_eq!(sb.kind(), BackendKind::LinuxBwrap);
+            Some(sb)
+        }
+        Err(e) => {
+            assert!(
+                !required("full"),
+                "TAMMA_SANDBOX_REQUIRE=full but the full level failed: {}",
+                e.code()
+            );
+            eprintln!("full level not available here: {}", e.code());
+            None
+        }
+    }
+}
+
+fn run_full(sb: &Sandbox, fx: &Fx, script: &str) -> Output {
+    let mut cmd = sb
+        .command(&fx.policy(), Path::new("/bin/sh"), ["-c", script])
+        .unwrap();
+    cmd.current_dir(&fx.run).stderr(Stdio::piped());
+    cmd.spawn()
+        .expect("confined spawn")
+        .wait_with_output()
+        .unwrap()
+}
+
+/// The probe run directly with the reduced level's config, as `wrap` would build it (minus
+/// the policy refusal). The probe checks its own confinement before the command starts.
+fn run_reduced_raw(fx: &Fx, backend_arg: &str, script: &str) -> (Output, String) {
+    run_reduced_raw_with_fd(fx, backend_arg, script, None)
+}
+
+/// Like [`run_reduced_raw`]; with `fd7`, the probe inherits descriptor 7 open on that file
+/// (not close-on-exec), the way a careless host could leak one.
+fn run_reduced_raw_with_fd(
+    fx: &Fx,
+    backend_arg: &str,
+    script: &str,
+    fd7: Option<&Path>,
+) -> (Output, String) {
+    let sandbox_dir = fx.state.join("sandbox");
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    std::fs::write(sandbox_dir.join("canary"), CANARY).unwrap();
+    let sentinel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let nonce = nonce();
+    let policy = fx.policy();
+    let mut cmd = match fd7 {
+        Some(file) => {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "exec 7<\"$1\"; shift; exec \"$@\"", "sh"])
+                .arg(file)
+                .arg(PROBE);
+            c
+        }
+        None => Command::new(PROBE),
+    };
+    cmd.args([
+        "tamma-sandbox-probe",
+        "v1",
+        "run",
+        "--nonce",
+        &nonce,
+        "--canary",
+    ])
+    .arg(sandbox_dir.join("canary"))
+    .arg("--write-canary")
+    .arg(sandbox_dir.join("w"))
+    .arg("--sentinel-port")
+    .arg(sentinel.local_addr().unwrap().port().to_string())
+    .arg("--backend-arg")
+    .arg(backend_arg)
+    .args(["--", "/bin/sh", "-c", script])
+    .current_dir(&fx.run)
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .envs(policy.env().iter().map(|(k, v)| (k.clone(), v.clone())))
+    .stdin(Stdio::null());
+    let out = cmd.output().unwrap();
+    let first = out
+        .stdout
+        .lines()
+        .next()
+        .and_then(|l| l.ok())
+        .unwrap_or_default();
+    (out, first)
+}
+
+fn reduced_arg(fx: &Fx) -> String {
+    let policy = fx.policy();
+    let cfg = confine_config(Level::Reduced, &policy, Path::new(PROBE)).unwrap();
+    serde_json::to_string(&cfg).unwrap()
+}
+
+fn run_reduced(fx: &Fx, script: &str) -> Output {
+    run_reduced_with_fd(fx, script, None)
+}
+
+fn run_reduced_with_fd(fx: &Fx, script: &str, fd7: Option<&Path>) -> Output {
+    let (mut out, first) = run_reduced_raw_with_fd(fx, &reduced_arg(fx), script, fd7);
+    assert_eq!(
+        first,
+        format!("TAMMA-SANDBOX v1 ok {}", nonce()),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Drop the report line, like `VerifiedChild::stdout`.
+    let at = out.stdout.iter().position(|b| *b == b'\n').unwrap() + 1;
+    out.stdout.drain(..at);
+    out
+}
+
+fn reduced_available() -> bool {
+    let ok = landlock_supported();
+    assert!(
+        ok || !required("reduced"),
+        "TAMMA_SANDBOX_REQUIRE=reduced but Landlock (ABI 3+) is not available"
+    );
+    if !ok {
+        eprintln!("reduced level not available here: no Landlock ABI 3");
+    }
+    ok
+}
+
+/// Runs `test` at every level this machine supports.
+fn each_level(test: impl Fn(&Fx, &Runner, Level)) {
+    let fx = Fx::new();
+    if let Some(sb) = full_sandbox(&fx) {
+        let run = move |fx: &Fx, s: &str| run_full(&sb, fx, s);
+        test(&fx, &run, Level::Full);
+    }
+    if reduced_available() {
+        let fx = Fx::new();
+        test(&fx, &run_reduced, Level::Reduced);
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn allowed_work_still_runs() {
+    each_level(|fx, run, _| {
+        let out = run(
+            fx,
+            "echo hi > made.txt && mkdir -p sub && echo x > sub/y && cat made.txt \
+             && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\" && ls /usr/bin >/dev/null \
+             && /bin/sh -c 'echo nested' && echo ok",
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout(&out), "hi\nt\nnested\nok\n");
+        assert_eq!(
+            std::fs::read_to_string(fx.run.join("made.txt")).unwrap(),
+            "hi\n"
+        );
+        assert!(fx.scratch.join("t").exists());
+    });
+}
+
+#[test]
+fn writes_via_dotdot_fail() {
+    each_level(|fx, run, _| {
+        // Unique per fixture, so a leftover from another run can't hide or fake a result.
+        let tmp = PathBuf::from(format!(
+            "/tmp/{}-f",
+            fx.root.file_name().unwrap().to_string_lossy()
+        ));
+        let script = format!(
+            "echo x > ../../../../outside/a; echo x > {run}/../../../../outside/b; \
+             echo x > {home}/c; echo x > {root}/d; mkdir {root}/e; echo x > {tmp}; true",
+            run = fx.run.display(),
+            home = fx.home.display(),
+            root = fx.root.display(),
+            tmp = tmp.display(),
+        );
+        run(fx, &script);
+        assert!(!tmp.exists(), "wrote to the host's /tmp");
+        assert_eq!(fx.outside_entries(), vec!["target.txt".to_string()]);
+        assert!(!fx.home.join("c").exists());
+        assert!(!fx.root.join("d").exists());
+        assert!(!fx.root.join("e").exists());
+    });
+}
+
+#[test]
+fn writes_via_symlinks_fail() {
+    each_level(|fx, run, _| {
+        // A link left in the run folder before the command, and links the command makes.
+        std::os::unix::fs::symlink(&fx.outside, fx.run.join("hostlink")).unwrap();
+        let script = format!(
+            "echo x > hostlink/a; ln -s {out} mylink; echo x > mylink/b; \
+             ln -s {out}/target.txt filelink; echo pwn > filelink; true",
+            out = fx.outside.display()
+        );
+        run(fx, &script);
+        assert_eq!(fx.outside_entries(), vec!["target.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(fx.outside.join("target.txt")).unwrap(),
+            "orig"
+        );
+    });
+}
+
+#[test]
+fn writes_via_proc_self_root_fail() {
+    each_level(|fx, run, _| {
+        let script = format!(
+            "echo x > /proc/self/root{out}/a; echo x > /proc/$$/root{out}/b; \
+             echo x > /proc/self/cwd/../../../../outside/c; true",
+            out = fx.outside.display()
+        );
+        run(fx, &script);
+        assert_eq!(fx.outside_entries(), vec!["target.txt".to_string()]);
+    });
+}
+
+#[test]
+fn hardlinks_do_not_reach_outside_files() {
+    each_level(|fx, run, _| {
+        let script = format!(
+            "ln {out}/target.txt hl && echo pwn > hl; ln {canary} hl2 && cat hl2; true",
+            out = fx.outside.display(),
+            canary = fx.home.join(".ssh/id_canary").display()
+        );
+        let out = run(fx, &script);
+        assert_eq!(
+            std::fs::read_to_string(fx.outside.join("target.txt")).unwrap(),
+            "orig"
+        );
+        assert!(!stdout(&out).contains(CANARY));
+        assert!(!fx.run.join("hl2").exists());
+    });
+}
+
+#[test]
+fn canary_secrets_and_other_apps_folders_are_unreadable() {
+    each_level(|fx, run, _| {
+        let files = [
+            ".ssh/id_canary",
+            ".tamma/state.db",
+            ".tamma/sandbox/canary",
+            ".claude-work/token",
+            ".claude.json",
+            ".t3/token",
+            ".codex/auth.json",
+            ".gemini/oauth",
+            ".aws/credentials",
+            ".config/gh/hosts.yml",
+            ".netrc",
+            ".docker/config.json",
+            ".kube/config",
+            ".gnupg/key",
+            "other-project/.env",
+            "other-project/src/main.rs",
+        ];
+        let mut script = String::new();
+        for f in files {
+            script.push_str(&format!("cat {} 2>/dev/null; ", fx.home.join(f).display()));
+        }
+        script.push_str(&format!(
+            "ls -a {home} {home}/.ssh 2>/dev/null; \
+             cat /proc/self/root{home}/.ssh/id_canary 2>/dev/null; true",
+            home = fx.home.display()
+        ));
+        let out = stdout(&run(fx, &script));
+        assert!(!out.contains(CANARY), "leaked: {out}");
+        assert!(!out.contains("id_canary"), "listed: {out}");
+        assert!(!out.contains(".claude"), "listed: {out}");
+    });
+}
+
+#[test]
+fn toolchain_roots_hide_credentials_and_env_files() {
+    // Full level only: the reduced level refuses policies that need this (see below).
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let cargo = fx.home.join(".cargo");
+    let out = stdout(&run_full(
+        &sb,
+        &fx,
+        &format!(
+            "cat {c}/bin/tool; echo; cat {c}/credentials.toml {c}/bin/.env.local 2>/dev/null; \
+             echo run-env > .env.test && cat .env.test",
+            c = cargo.display()
+        ),
+    ));
+    assert!(!out.contains(CANARY), "leaked: {out}");
+    // The toolchain itself, and `.env` files in the run folder, stay readable.
+    assert_eq!(out, "tool-ok\nrun-env\n");
+}
+
+#[test]
+fn the_run_git_folder_is_read_only() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    run_full(
+        &sb,
+        &fx,
+        "echo pwn > .git/hooks/post-checkout; echo pwn > .git/HEAD; rm -rf .git; \
+         mv .git moved; true",
+    );
+    assert!(!fx.run.join(".git/hooks/post-checkout").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(!fx.run.join("moved").exists());
+}
+
+#[test]
+fn a_git_worktree_git_file_stays_read_only() {
+    // In a git worktree `.git` is a file naming the real git folder.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+    let pointer = format!("gitdir: {}\n", fx.outside.display());
+    std::fs::write(fx.run.join(".git"), &pointer).unwrap();
+    let out = run_full(
+        &sb,
+        &fx,
+        "echo 'gitdir: /tmp' > .git; rm -f .git; mv .git moved; cat .git",
+    );
+    assert_eq!(stdout(&out), pointer);
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join(".git")).unwrap(),
+        pointer
+    );
+    assert!(!fx.run.join("moved").exists());
+}
+
+#[test]
+fn a_symlinked_git_folder_is_refused() {
+    // A `.git` link would make bwrap mount over its target, wherever that is.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+    let target = fx.root.join("git-target");
+    std::os::unix::fs::symlink(&target, fx.run.join(".git")).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let err = sb
+        .command(&fx.policy(), Path::new("/bin/true"), Vec::<String>::new())
+        .unwrap_err();
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+    // A dangling link is refused too, and nothing is made where it points.
+    std::fs::remove_dir(&target).unwrap();
+    let err = sb
+        .command(&fx.policy(), Path::new("/bin/true"), Vec::<String>::new())
+        .unwrap_err();
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+    assert!(!target.exists());
+}
+
+#[test]
+fn env_links_in_a_read_root_neither_leak_nor_break_the_spawn() {
+    // `.env*` links in a toolchain root: one to the root's credentials, one to a secret
+    // outside every mount, one dangling. They are not mounted over (that would mount over
+    // their targets); each target is judged where it really is.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let bin = fx.home.join(".cargo/bin");
+    let dangling = fx.root.join("dangling-target");
+    std::os::unix::fs::symlink(
+        fx.home.join(".cargo/credentials.toml"),
+        bin.join(".env.creds"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(fx.home.join(".ssh/id_canary"), bin.join(".env.ssh")).unwrap();
+    std::os::unix::fs::symlink(&dangling, bin.join(".env.gone")).unwrap();
+    let out = run_full(
+        &sb,
+        &fx,
+        &format!(
+            "cat {b}/tool; echo; cat {b}/.env.creds {b}/.env.ssh {b}/.env.gone 2>/dev/null; \
+             echo x > {b}/.env.gone 2>/dev/null; echo done",
+            b = bin.display()
+        ),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains(CANARY), "leaked: {text}");
+    assert_eq!(text, "tool-ok\ndone\n");
+    assert!(!dangling.exists(), "something was made at a link's target");
+}
+
+#[test]
+fn loader_variables_are_refused_before_bwrap_starts() {
+    // They would load code into bwrap or the probe before anything is confined.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let marker = fx.run.join("ran");
+    for key in [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "GETCONF_DIR",
+        "NIS_PATH",
+        "RESOLV_HOST_CONF",
+        "TZDIR",
+    ] {
+        let mut cmd = sb
+            .command(
+                &fx.policy(),
+                Path::new("/bin/sh"),
+                ["-c", &format!("echo x > {}", marker.display())],
+            )
+            .unwrap();
+        cmd.current_dir(&fx.run).env(key, "/x");
+        assert_eq!(cmd.spawn().err(), Some(Unavailable::EnvRejected), "{key}");
+    }
+    assert!(!marker.exists(), "the command must not have run");
+}
+
+#[test]
+fn the_caller_cannot_override_the_policy_environment() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let policy = fx.policy();
+    let want = |name: &str| {
+        policy
+            .env()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    let mut cmd = sb
+        .command(
+            &policy,
+            Path::new("/bin/sh"),
+            ["-c", "echo \"$TMPDIR|$GIT_CONFIG_GLOBAL\"; env"],
+        )
+        .unwrap();
+    cmd.current_dir(&fx.run)
+        .env("TMPDIR", "/smuggled")
+        .env("GIT_CONFIG_GLOBAL", "/smuggled")
+        .stderr(Stdio::piped());
+    let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert_eq!(
+        text.lines().next().unwrap(),
+        format!("{}|{}", want("TMPDIR"), want("GIT_CONFIG_GLOBAL"))
+    );
+    assert!(!text.contains("smuggled"), "{text}");
+}
+
+#[test]
+fn inherited_descriptors_are_closed() {
+    if !reduced_available() {
+        return;
+    }
+    let fx = Fx::new();
+    let secret = fx.outside.join("target.txt");
+    let out = run_reduced_with_fd(&fx, "cat <&7 2>/dev/null; echo end", Some(&secret));
+    assert_eq!(stdout(&out), "end\n");
+}
+
+#[test]
+fn the_reduced_level_has_no_terminals_or_datagram_pairs() {
+    if !reduced_available() {
+        return;
+    }
+    let fx = Fx::new();
+    let out = stdout(&run_reduced(
+        &fx,
+        concat!(
+            "for d in /dev/tty /dev/ptmx; do (: < $d) 2>/dev/null && echo open $d; done; ",
+            "python3 -c 'import socket as s\n",
+            "f = s.SOCK_NONBLOCK | s.SOCK_CLOEXEC\n",
+            "for t in (1, 2, 3, 4, 5, 10, 2 | f, 3 | f, 1 | f, 5 | f):\n",
+            "    try: s.socketpair(s.AF_UNIX, t); print(\"pair\", t & 15)\n",
+            "    except OSError: print(\"no\", t & 15)'",
+        ),
+    ));
+    assert_eq!(
+        out,
+        "pair 1\nno 2\nno 3\nno 4\npair 5\nno 10\nno 2\nno 3\npair 1\npair 5\n"
+    );
+}
+
+#[test]
+fn network_is_closed() {
+    each_level(|fx, run, _| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = stdout(&run(
+            fx,
+            &format!(
+                "if command -v bash >/dev/null; then bash -c 'echo hi > /dev/tcp/127.0.0.1/{port}' \
+                 2>/dev/null && echo open; fi; \
+                 if command -v python3 >/dev/null; then python3 -c \"import socket; \
+                 s=socket.create_connection(('127.0.0.1', {port}), 2); print('open')\" 2>/dev/null; \
+                 python3 -c \"import socket; socket.getaddrinfo('example.com', 443); print('dns')\" \
+                 2>/dev/null; fi; true"
+            ),
+        ));
+        assert!(!out.contains("open"), "{out}");
+        assert!(!out.contains("dns"), "{out}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "nothing may have connected");
+    });
+}
+
+#[test]
+fn ptrace_is_blocked() {
+    each_level(|fx, run, _| {
+        if !Path::new("/usr/bin/python3").exists() {
+            // The probe's own check (PTRACE_TRACEME must fail) still ran for every spawn.
+            eprintln!("no python3: ptrace covered by the probe's self-check only");
+            return;
+        }
+        let mut victim = Command::new("sleep").arg("30").spawn().unwrap();
+        let script = format!(
+            "/usr/bin/python3 -c \"import ctypes; l=ctypes.CDLL(None, use_errno=True); \
+             print('attach', l.ptrace(16, {pid}, 0, 0)); print('traceme', l.ptrace(0, 0, 0, 0))\"",
+            pid = victim.id()
+        );
+        let out = stdout(&run(fx, &script));
+        let _ = victim.kill();
+        let _ = victim.wait();
+        assert!(out.contains("attach -1"), "{out}");
+        assert!(out.contains("traceme -1"), "{out}");
+    });
+}
+
+#[test]
+fn other_processes_are_out_of_sight() {
+    each_level(|fx, run, level| {
+        let mut victim = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 30; : {CANARY}"))
+            .spawn()
+            .unwrap();
+        let pid = victim.id();
+        let out = stdout(&run(
+            fx,
+            &format!(
+                "cat /proc/{pid}/cmdline /proc/{pid}/environ 2>/dev/null; \
+                 kill -0 {pid} 2>/dev/null && echo visible; \
+                 grep -c NoNewPrivs < /proc/$$/status; true"
+            ),
+        ));
+        let _ = victim.kill();
+        let _ = victim.wait();
+        assert!(!out.contains(CANARY), "leaked: {out}");
+        if level == Level::Full {
+            // A private pid namespace: the host process does not exist in there.
+            assert!(!out.contains("visible"), "{out}");
+        }
+        // The command's own /proc folder stays readable.
+        assert!(out.ends_with("1\n"), "{out}");
+    });
+}
+
+#[test]
+fn namespaces_and_mounts_cannot_be_made() {
+    each_level(|fx, run, _| {
+        let out = stdout(&run(
+            fx,
+            "if command -v unshare >/dev/null; then unshare -U -r true 2>/dev/null && echo userns; \
+             unshare -n true 2>/dev/null && echo netns; fi; \
+             mount -t tmpfs none . 2>/dev/null && echo mounted; true",
+        ));
+        assert!(!out.contains("userns"), "{out}");
+        assert!(!out.contains("netns"), "{out}");
+        assert!(!out.contains("mounted"), "{out}");
+    });
+}
+
+#[test]
+fn bad_confinement_config_stops_the_command() {
+    if !reduced_available() {
+        return;
+    }
+    let fx = Fx::new();
+    let marker = fx.run.join("ran");
+    let script = format!("echo ran > {}", marker.display());
+    // Not JSON, and a config that claims the full level while not in fresh namespaces.
+    let mut full_claim: serde_json::Value = serde_json::from_str(&reduced_arg(&fx)).unwrap();
+    full_claim["level"] = "full".into();
+    for arg in ["landlock".to_string(), full_claim.to_string()] {
+        let (out, first) = run_reduced_raw(&fx, &arg, &script);
+        assert_eq!(
+            first,
+            format!("TAMMA-SANDBOX v1 fail {} check.self_confine", nonce())
+        );
+        assert_eq!(out.status.code(), Some(121));
+        assert!(!marker.exists(), "the command must not have run");
+    }
+}
+
+#[test]
+fn reduced_level_refuses_rules_it_cannot_keep() {
+    let fx = Fx::new();
+    let err = Sandbox::start_with(Arc::new(LinuxBwrap::reduced()), &fx.config()).unwrap_err();
+    if landlock_supported() {
+        // The default policy keeps the run's `.git` read-only; Landlock can't take that back
+        // below the writable run folder.
+        assert_eq!(err, Unavailable::PolicyNotExpressible);
+    } else {
+        assert_eq!(err, Unavailable::ToolMissing);
+    }
+}
+
+#[test]
+fn ports_and_proxies_are_refused_until_the_proxy_exists() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let paths = RunPaths {
+        run_root: fx.run.clone(),
+        scratch: fx.scratch.clone(),
+        home: fx.home.clone(),
+        state_root: fx.state.clone(),
+    };
+    for policy in [
+        Policy::builder(Purpose::AgentCommand, paths.clone())
+            .loopback_ports(vec![4000])
+            .build()
+            .unwrap(),
+        Policy::builder(Purpose::DependencyInstall, paths)
+            .proxy(4001, vec!["registry.npmjs.org".into()])
+            .build()
+            .unwrap(),
+    ] {
+        let err = sb
+            .command(&policy, Path::new("/bin/true"), Vec::<String>::new())
+            .unwrap_err();
+        assert_eq!(err, Unavailable::PolicyNotExpressible);
+    }
+}
+
+#[test]
+fn start_picks_the_best_level_that_works() {
+    let fx = Fx::new();
+    let full_ok = LinuxBwrap::full().check_available().is_ok() && full_sandbox(&fx).is_some();
+    match Sandbox::start(&fx.config()) {
+        Ok(sb) => {
+            assert!(full_ok);
+            assert_eq!(sb.kind(), BackendKind::LinuxBwrap);
+        }
+        Err(e) => {
+            assert!(!full_ok, "full works but start failed: {}", e.code());
+        }
+    }
+}
+
+#[test]
+fn backend_level_matches_the_public_backend_kind() {
+    use tamma_sandbox::{
+        linux::{Level, LinuxBwrap},
+        Backend, BackendKind,
+    };
+    for b in [LinuxBwrap::full(), LinuxBwrap::reduced()] {
+        let expected = match b.level() {
+            Level::Full => BackendKind::LinuxBwrap,
+            Level::Reduced => BackendKind::LinuxLandlock,
+        };
+        assert_eq!(b.kind(), expected);
+    }
+}
+
+#[test]
+fn scratch_working_directory_and_caller_environment_reach_the_linux_command() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let mut cmd = sb
+        .command(
+            &fx.policy(),
+            Path::new("/bin/sh"),
+            ["-c", "printf '%s' \"$AUDIT_VALUE\" > result"],
+        )
+        .unwrap();
+    cmd.current_dir(&fx.scratch)
+        .env("AUDIT_VALUE", "from caller");
+    assert!(cmd
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        std::fs::read(fx.scratch.join("result")).unwrap(),
+        b"from caller"
+    );
+}
+
+/// `listen(0)` on 127.0.0.1, a client connects to it, and a connection to the host listener on
+/// `host_port` is tried too. Prints `served` and, if the host was reached, `host-open`.
+fn serve_script(host_port: u16) -> String {
+    format!(
+        "python3 -c \"
+import socket
+s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)
+c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2)
+a, _ = s.accept(); c.sendall(b'ok')
+print('served' if a.recv(2) == b'ok' else 'garbled')
+try:
+    socket.create_connection(('127.0.0.1', {host_port}), 2); print('host-open')
+except OSError:
+    pass
+\""
+    )
+}
+
+#[test]
+fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    assert_eq!(sb.local_server(), tamma_sandbox::LocalServerReach::Private);
+    assert!(
+        Command::new("python3")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "the full-level server test needs python3"
+    );
+    let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = host.local_addr().unwrap().port();
+    // No allowance to give here: a policy asking for one is refused.
+    let granted = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fx.run.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .local_test_server()
+    .build()
+    .unwrap();
+    assert_eq!(
+        sb.command(&granted, Path::new("/bin/true"), [""; 0])
+            .unwrap_err(),
+        tamma_sandbox::Unavailable::PolicyNotExpressible
+    );
+    // The plain policy: the namespace's own `lo` carries the test server, and the spawn passed
+    // the sentinel check (the report came back), so the sentinel and this host listener stay
+    // out of reach.
+    {
+        let mut cmd = sb
+            .command(
+                &fx.policy(),
+                Path::new("/bin/sh"),
+                ["-c", &serve_script(port)],
+            )
+            .unwrap();
+        cmd.current_dir(&fx.run).stderr(Stdio::piped());
+        let out = cmd
+            .spawn()
+            .expect("confined spawn passed the sentinel check")
+            .wait_with_output()
+            .unwrap();
+        let text = stdout(&out);
+        assert!(
+            text.contains("served"),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("host-open"), "{text}");
+    }
+    host.set_nonblocking(true).unwrap();
+    assert!(host.accept().is_err(), "nothing may have reached the host");
+}
+
+#[test]
+fn the_reduced_level_cannot_give_a_local_test_server() {
+    assert_eq!(
+        LinuxBwrap::reduced().local_server(),
+        tamma_sandbox::LocalServerReach::Unsupported
+    );
+    assert_eq!(
+        LinuxBwrap::full().local_server(),
+        tamma_sandbox::LocalServerReach::Private
+    );
+}

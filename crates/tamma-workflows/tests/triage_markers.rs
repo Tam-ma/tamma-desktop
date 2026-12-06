@@ -1,5 +1,6 @@
 //! Stale `tamma:triaging` marker cleanup when a `desktop-triage` cell run is gone on resume
 //! or nudge, preserving human-added labels and markers Desktop did not set.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -258,6 +259,9 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
         .unwrap()
         .is_some());
     cloud.set_presence("cell-run-resume-gone", CellRunPresence::Missing);
+    let gone_scratch = wf.run_scratch_dir(&wf_gone).expect("run has temp dir");
+    std::fs::write(gone_scratch.join("scratch.txt"), "expired").unwrap();
+    assert!(gone_scratch.is_dir());
 
     let resumed_gone = wf
         .workflow_resume(json!({"workflow_id": wf_gone, "wait": false}), "local:test")
@@ -265,6 +269,10 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
     assert_eq!(resumed_gone["status"], "failed");
     assert_eq!(resumed_gone["escalation"]["code"], "run_expired");
     assert_eq!(resumed_gone["escalation"]["marker_removed"], true);
+    assert!(
+        !gone_scratch.exists(),
+        "expired-triage failure path must immediately clean up the run's temp folder"
+    );
 
     let i31 = issues.issue("acme/app#31").unwrap();
     assert!(!i31.triaging);

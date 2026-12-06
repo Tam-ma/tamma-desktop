@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{
@@ -1405,4 +1406,15 @@ fn none_fits_never_loosens_a_deny_baseline() {
     assert_eq!(d.outcome, DecisionOutcome::Refuse);
     assert!(!d.escalate);
     assert_eq!(d.choice, Some(ChoiceId::deny()));
+}
+
+#[test]
+fn a_refused_action_without_a_recorded_reason_still_returns_a_noninteractive_refusal() {
+    let mut action = ActionRef::single("fs.read", "Read", 10);
+    action.primary.refused = true;
+    let req = sample_request(DecisionKind::ToolApproval, action);
+    let decision = DecisionModule::with_rules(100).decide(&req);
+    assert_eq!(decision.outcome, DecisionOutcome::Refuse);
+    assert_eq!(decision.reason.code(), ReasonCode::NonInteractiveRefused);
+    assert_eq!(decision.level, 10);
 }

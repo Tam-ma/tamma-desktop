@@ -292,6 +292,7 @@ fn review() -> Shape {
                         Shape::Enum(&[
                             "correctness",
                             "security",
+                            "safety",
                             "performance",
                             "maintainability",
                             "style",

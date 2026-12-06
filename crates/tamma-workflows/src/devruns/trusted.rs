@@ -15,7 +15,7 @@ use crate::requirements::stages::sha256_hex;
 /// stay `None` when none matches. Node's summary is read last, so it never outranks another
 /// runner's.
 pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     let mut counts = RunCounts {
         passed: outcome.passed(),
         total: None,
@@ -56,98 +56,201 @@ fn summary_of(text: &str) -> Summary {
     {
         return Summary::None;
     }
-    if let Some((total, failed)) = other_runner(text) {
-        return Summary::Other { total, failed };
-    }
+    let other = other_runner(text);
     // node --test: the final summary block only, and only when its sums agree.
-    node_summary(text).map_or(Summary::None, Summary::Node)
+    let node = node_summary(text);
+    match (other, node) {
+        (Some((other_line, total, failed)), Some(n)) => {
+            // A genuine final Node summary (`ℹ ` spec block, or `# ` TAP block backed by TAP
+            // result lines) outranks earlier runner-like log chatter, while trailing `# ` comments
+            // without TAP results never outrank another runner's summary.
+            let genuine_node = n.spec || has_tap_results_above(text, n.start);
+            if genuine_node && n.end > other_line {
+                Summary::Node(n)
+            } else {
+                Summary::Other { total, failed }
+            }
+        }
+        (Some((_, total, failed)), None) => Summary::Other { total, failed },
+        (None, Some(n)) => Summary::Node(n),
+        (None, None) => Summary::None,
+    }
 }
 
-/// Every runner's summary but node's: `(total, failed)`.
-fn other_runner(text: &str) -> Option<(Option<u32>, Option<u32>)> {
+fn has_tap_results_above(text: &str, limit: usize) -> bool {
+    text.lines().take(limit).any(|l| {
+        let t = l.trim_start();
+        (t.starts_with("ok ") || t.starts_with("not ok ")) && t.contains(" - ")
+    })
+}
+
+fn has_pytest_duration(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find(" in ") {
+        let after = &rest[at + 4..];
+        if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Every runner's summary but node's: `(last_line_idx, total, failed)`.
+/// Evaluates all runners and picks the candidate appearing latest in the output so earlier
+/// runner-like log lines (e.g. a Cargo-style snippet in a Jest/Vitest test) never override the
+/// actual trailing summary.
+fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
     let wide = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut best: Option<(usize, Option<u32>, Option<u32>)> = None;
+    let mut consider = |idx: usize, total: Option<u32>, failed: Option<u32>| {
+        if best.is_none_or(|(best_idx, _, _)| idx > best_idx) {
+            best = Some((idx, total, failed));
+        }
+    };
+
     // cargo / libtest: "test result: FAILED. 3 passed; 2 failed; 1 ignored; ..."
-    let mut cargo: Option<(u32, u32)> = None;
-    for line in text.lines().filter(|l| l.contains("test result:")) {
+    let mut cargo: Option<(usize, u32, u32)> = None;
+    for (idx, line) in lines
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, l)| l.contains("test result:"))
+    {
         let p = number_before(line, " passed");
         let f = number_before(line, " failed");
         let i = number_before(line, " ignored");
         if p.is_some() || f.is_some() {
-            let (t0, f0) = cargo.unwrap_or((0, 0));
+            let (_, t0, f0) = cargo.unwrap_or((0, 0, 0));
             let (p, f, i) = (p.unwrap_or(0), f.unwrap_or(0), i.unwrap_or(0));
-            cargo = Some((t0 + p + f + i, f0 + f));
+            cargo = Some((idx, t0 + p + f + i, f0 + f));
         }
     }
-    if let Some((t, f)) = cargo {
-        return Some((Some(t), Some(f)));
+    if let Some((idx, t, f)) = cargo {
+        consider(idx, Some(t), Some(f));
     }
     // jest / vitest: "Tests:       2 failed, 5 passed, 7 total" / "Tests  2 failed | 5 passed (7)"
-    if let Some(line) = text
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with("Tests:") || l.trim_start().starts_with("Tests "))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                let t = line.trim_start();
+                if !(t.starts_with("Tests:") || t.starts_with("Tests ")) {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0)
+                    + number_before(line, " todo").unwrap_or(0);
+                let total = number_before(line, " total").or_else(|| number_in_parens(line));
+                (f + p > 0 || total.is_some())
+                    .then(|| (idx, Some(total.unwrap_or(f + p + s)), Some(f)))
+            })
     {
-        let f = number_before(line, " failed").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0)
-            + number_before(line, " todo").unwrap_or(0);
-        let total = number_before(line, " total").or_else(|| number_in_parens(line));
-        if f + p > 0 || total.is_some() {
-            return Some((Some(total.unwrap_or(f + p + s)), Some(f)));
-        }
+        consider(idx, total, failed);
     }
     // pytest: "==== 2 failed, 5 passed in 0.12s ====" ; "1 error"
-    if let Some(line) = text.lines().rev().find(|l| {
-        l.contains(" in ")
-            && (l.contains(" passed") || l.contains(" failed") || l.contains(" error"))
-    }) {
-        let f = number_before(line, " failed").unwrap_or(0)
-            + number_before(line, " error").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0);
-        if f + p > 0 {
-            return Some((Some(p + f + s), Some(f)));
-        }
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(has_pytest_duration(line)
+                    && (line.contains(" passed")
+                        || line.contains(" failed")
+                        || line.contains(" error")))
+                {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0)
+                    + number_before(line, " error").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0);
+                (f + p > 0).then_some((idx, Some(p + f + s), Some(f)))
+            })
+    {
+        consider(idx, total, failed);
     }
     // mocha: a line of its own, "  5 passing (12ms)" / "  2 failing"
-    let mocha_p = text.lines().find_map(|l| leading_count(l, "passing"));
-    let mocha_f = text.lines().find_map(|l| leading_count(l, "failing"));
+    let mocha_p = lines
+        .iter()
+        .copied()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| leading_count(l, "passing").map(|n| (i, n)));
+    let mocha_f = lines
+        .iter()
+        .copied()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| leading_count(l, "failing").map(|n| (i, n)));
     if mocha_p.is_some() || mocha_f.is_some() {
-        let (p, f) = (mocha_p.unwrap_or(0), mocha_f.unwrap_or(0));
-        return Some((Some(p + f), Some(f)));
+        let idx = mocha_p
+            .map_or(0, |(i, _)| i)
+            .max(mocha_f.map_or(0, |(i, _)| i));
+        let (p, f) = (mocha_p.map_or(0, |(_, n)| n), mocha_f.map_or(0, |(_, n)| n));
+        consider(idx, Some(p + f), Some(f));
     }
     // dotnet: "Failed!  - Failed:     2, Passed:     5, Skipped:     0, Total:     7"
-    if let Some(line) = text
-        .lines()
-        .find(|l| l.contains("Total:") && l.contains("Failed:"))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(line.contains("Total:") && line.contains("Failed:")) {
+                    return None;
+                }
+                let total = number_after(line, "Total:")?;
+                Some((idx, Some(total), number_after(line, "Failed:")))
+            })
     {
-        let total = number_after(line, "Total:");
-        if total.is_some() {
-            return Some((total, number_after(line, "Failed:")));
-        }
+        consider(idx, total, failed);
     }
     // JUnit / Maven / Gradle: "Tests run: 7, Failures: 1, Errors: 1, Skipped: 0"
-    if let Some(line) = text.lines().rev().find(|l| l.contains("Tests run:")) {
-        let total = number_after(line, "Tests run:");
-        let f = number_after(line, "Failures:").unwrap_or(0)
-            + number_after(line, "Errors:").unwrap_or(0);
-        if total.is_some() {
-            return Some((total, Some(f)));
-        }
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !line.contains("Tests run:") {
+                    return None;
+                }
+                let total = number_after(line, "Tests run:")?;
+                let f = number_after(line, "Failures:").unwrap_or(0)
+                    + number_after(line, "Errors:").unwrap_or(0);
+                Some((idx, Some(total), Some(f)))
+            })
+    {
+        consider(idx, total, failed);
     }
     // go test -v: "--- PASS: TestX" / "--- FAIL: TestY"
-    let go_p = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("--- PASS:"))
-        .count();
-    let go_f = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("--- FAIL:"))
-        .count();
-    if go_p + go_f > 0 {
-        return Some((Some(wide(go_p + go_f)), Some(wide(go_f))));
+    let mut go_p = 0usize;
+    let mut go_f = 0usize;
+    let mut go_last = 0usize;
+    for (idx, l) in lines.iter().copied().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with("--- PASS:") {
+            go_p += 1;
+            go_last = idx;
+        } else if t.starts_with("--- FAIL:") {
+            go_f += 1;
+            go_last = idx;
+        }
     }
-    None
+    if go_p + go_f > 0 {
+        consider(go_last, Some(wide(go_p + go_f)), Some(wide(go_f)));
+    }
+    best
 }
 
 /// The number a line of its own starts with, before `word` ("  5 passing (12ms)").
@@ -165,12 +268,16 @@ struct NodeSummary {
     tests: u32,
     fail: u32,
     cancelled: u32,
-    /// The line the block starts at: test lines after it are the failure recap.
+    /// The line the block starts at: test lines above it are the live run output.
     start: usize,
+    /// The last line of the summary block: lines after it may hold a failure recap.
+    end: usize,
+    /// True when the summary block uses Node spec reporter's `ℹ ` prefix (vs TAP `# `).
+    spec: bool,
 }
 
 /// The label and number of a node summary line: "ℹ tests 7" (spec) or "# tests 7" (TAP).
-fn node_summary_line(line: &str) -> Option<(&str, u64)> {
+fn node_summary_line(line: &str) -> Option<(bool, &str, u64)> {
     const LABELS: &[&str] = &[
         "tests",
         "suites",
@@ -182,7 +289,11 @@ fn node_summary_line(line: &str) -> Option<(&str, u64)> {
         "duration_ms",
     ];
     let t = line.trim();
-    let rest = t.strip_prefix("ℹ ").or_else(|| t.strip_prefix("# "))?;
+    let (spec, rest) = if let Some(r) = t.strip_prefix("ℹ ") {
+        (true, r)
+    } else {
+        (false, t.strip_prefix("# ")?)
+    };
     let (label, n) = rest.split_once(' ')?;
     if !LABELS.contains(&label) {
         return None;
@@ -190,7 +301,7 @@ fn node_summary_line(line: &str) -> Option<(&str, u64)> {
     // duration_ms is a decimal: only its presence matters.
     let n = n.trim();
     let whole = n.split('.').next().unwrap_or(n);
-    Some((label, whole.parse().ok()?))
+    Some((spec, label, whole.parse().ok()?))
 }
 
 /// The last contiguous node summary block, when its counts add up.
@@ -202,8 +313,10 @@ fn node_summary(text: &str) -> Option<NodeSummary> {
         start -= 1;
     }
     let mut got: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut all_spec = true;
     for l in &lines[start..=end] {
-        let (label, n) = node_summary_line(l)?;
+        let (spec, label, n) = node_summary_line(l)?;
+        all_spec &= spec;
         if got.insert(label, n).is_some() {
             return None;
         }
@@ -223,19 +336,56 @@ fn node_summary(text: &str) -> Option<NodeSummary> {
         fail: small(fail)?,
         cancelled: small(get("cancelled").unwrap_or(0))?,
         start,
+        end,
+        spec: all_spec,
     })
 }
 
-/// The leaf tests `node --test` reports as failing, read only above its summary block. A
-/// result line is a suite (not a leaf) when the result line before it is nested deeper:
-/// a suite's own line follows its children's.
-fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
-    let lines: Vec<&str> = text.lines().take(summary.start).collect();
+/// Every test a run names, passing or failing, for the runners that print each test they ran
+/// (`node --test`, `cargo test`). Empty for the others.
+pub fn ran_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    let text = outcome.full_text();
+    if let Summary::Node(summary) = summary_of(text) {
+        return node_results(text, &summary).ran;
+    }
+    // cargo: "test totals::adds ... ok" (or FAILED, or "ignored[, reason]").
+    text.lines()
+        .filter_map(|l| {
+            let (name, verdict) = l.trim().strip_prefix("test ")?.rsplit_once(" ... ")?;
+            let verdict = verdict.trim();
+            (verdict == "ok" || verdict == "FAILED" || verdict.starts_with("ignored"))
+                .then(|| name.trim().to_owned())
+        })
+        .collect()
+}
+
+/// The leaf tests a `node --test` run names.
+struct NodeResults {
+    failing: BTreeSet<String>,
+    ran: BTreeSet<String>,
+}
+
+/// The leaf tests `node --test` reports, read above its summary block, with the failing ones
+/// supplemented by Node's `ℹ failing tests:` / `✖ failing tests:` recap section (excluding
+/// known suite names) so truncated middle output never drops failing leaf names.
+fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
+    let all_lines: Vec<&str> = text.lines().collect();
+    let lines = &all_lines[..summary.start.min(all_lines.len())];
     // (indent, failed, name) of each result line.
     let mut results: Vec<(usize, bool, String)> = Vec::new();
-    for l in &lines {
+    let mut suite_headers: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut suite_names: BTreeSet<String> = BTreeSet::new();
+    for l in lines {
         let indent = l.len() - l.trim_start().len();
         let t = l.trim();
+        if let Some(suite_name) = t.strip_prefix("▶ ") {
+            let s = suite_name.trim();
+            if !s.is_empty() {
+                suite_headers.insert((indent, s.to_owned()));
+                suite_names.insert(s.to_owned());
+            }
+            continue;
+        }
         let parsed = if let Some(rest) = t.strip_prefix("✖ ") {
             Some((true, rest.rsplit_once(" (").map_or(rest, |(n, _)| n)))
         } else if let Some(rest) = t.strip_prefix("✔ ").or_else(|| t.strip_prefix("﹣ ")) {
@@ -255,13 +405,53 @@ fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
         }
     }
     let mut names = BTreeSet::new();
+    let mut ran = BTreeSet::new();
     for (i, (indent, failed, name)) in results.iter().enumerate() {
-        let suite = i > 0 && results[i - 1].0 > *indent;
-        if *failed && !suite && !name.is_empty() {
+        let suite = (i > 0 && results[i - 1].0 > *indent)
+            || suite_headers.contains(&(*indent, name.clone()));
+        if name.is_empty() {
+            continue;
+        }
+        if suite {
+            suite_names.insert(name.clone());
+            continue;
+        }
+        ran.insert(name.clone());
+        if *failed {
             names.insert(name.clone());
         }
     }
-    names
+    // Also read Node's trailing `ℹ failing tests:` / `✖ failing tests:` recap so leaf failures
+    // omitted from the middle of a >2 MiB capture are still recovered consistently with
+    // `test_report::parse_failures`. Suite-only names are excluded.
+    let recap_start = (summary.end + 1).min(all_lines.len());
+    let mut in_recap = false;
+    for l in &all_lines[recap_start..] {
+        let t = l.trim();
+        if t == "ℹ failing tests:" || t == "✖ failing tests:" {
+            in_recap = true;
+            continue;
+        }
+        if !in_recap {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("✖ ") {
+            let raw_name = rest.rsplit_once(" (").map_or(rest, |(n, _)| n);
+            let lower = raw_name.to_ascii_lowercase();
+            if lower.contains("# skip") || lower.contains("# todo") {
+                continue;
+            }
+            let name = raw_name.split(" # ").next().unwrap_or(raw_name).trim();
+            if !name.is_empty() && !suite_names.contains(name) {
+                names.insert(name.to_owned());
+                ran.insert(name.to_owned());
+            }
+        }
+    }
+    NodeResults {
+        failing: names,
+        ran,
+    }
 }
 
 /// Whether the output shows the tests did not build.
@@ -282,33 +472,34 @@ pub fn compile_error(text: &str) -> bool {
     SIGNS.iter().any(|s| text.contains(s))
 }
 
+const MISSING_CODE_MARKERS: &[&str] = &[
+    "error[E0425]",
+    "error[E0412]",
+    "error[E0432]",
+    "error[E0433]",
+    "error[E0599]",
+    "error[E0560]",
+    "error[E0609]",
+    "Cannot find module",
+    "ERR_MODULE_NOT_FOUND",
+    "does not provide an export named",
+    "has no exported member",
+    "error TS2305",
+    "error TS2307",
+    "error TS2339",
+    "error TS2304",
+    "ModuleNotFoundError",
+    "ImportError",
+    "undefined: ",
+    "error CS0246",
+    "error CS0103",
+    "cannot find symbol",
+];
+
 /// Whether a failed build is red's "missing code": the tests name something that does not
 /// exist yet (a module, an export, a function), and the test files themselves parse. A
 /// syntax error in a test is never missing code.
 pub fn missing_code(text: &str) -> bool {
-    const MISSING: &[&str] = &[
-        "error[E0425]",
-        "error[E0412]",
-        "error[E0432]",
-        "error[E0433]",
-        "error[E0599]",
-        "error[E0560]",
-        "error[E0609]",
-        "Cannot find module",
-        "ERR_MODULE_NOT_FOUND",
-        "does not provide an export named",
-        "has no exported member",
-        "error TS2305",
-        "error TS2307",
-        "error TS2339",
-        "error TS2304",
-        "ModuleNotFoundError",
-        "ImportError",
-        "undefined: ",
-        "error CS0246",
-        "error CS0103",
-        "cannot find symbol",
-    ];
     let broken_syntax = text.lines().any(|l| {
         (l.contains("SyntaxError") && !l.contains("does not provide an export named"))
             || l.contains("IndentationError")
@@ -316,7 +507,34 @@ pub fn missing_code(text: &str) -> bool {
             || l.contains("error TS1005")
             || l.contains("syntax error")
     });
-    !broken_syntax && MISSING.iter().any(|s| text.contains(s))
+    !broken_syntax && MISSING_CODE_MARKERS.iter().any(|s| text.contains(s))
+}
+
+/// Whether a missing-code diagnostic in `text` appears alongside one of `files` (within a small
+/// local window around the diagnostic line), so an unrelated mention of a filename elsewhere in a
+/// large capture cannot satisfy red's missing-code check.
+pub fn output_names_missing_code_file(text: &str, files: &[&str]) -> bool {
+    const WINDOW: usize = 8;
+    if files.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !MISSING_CODE_MARKERS.iter().any(|m| line.contains(m)) {
+            continue;
+        }
+        let lo = idx.saturating_sub(WINDOW);
+        let hi = (idx + WINDOW).min(lines.len().saturating_sub(1));
+        for ctx in &lines[lo..=hi] {
+            if files.iter().any(|f| {
+                ctx.contains(*f)
+                    || (cfg!(windows) && ctx.replace('\\', "/").contains(&f.replace('\\', "/")))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn number_before(line: &str, word: &str) -> Option<u32> {
@@ -353,9 +571,9 @@ fn number_in_parens(line: &str) -> Option<u32> {
 /// Empty when it names none; compare the size with the run's failed count to know the list
 /// is complete.
 pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
-        return node_failing(text, &summary);
+        return node_results(text, &summary).failing;
     }
     let mut names = BTreeSet::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -403,9 +621,18 @@ pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
     names
 }
 
-/// The test names the added lines declare, exactly as written: a function test (`fn`, `def`,
-/// `func`, `void`, `fun`) or a `test(…)` / `it(…)` / `t.test(…)` title.
-pub fn declared_tests(added: &str) -> BTreeSet<String> {
+/// The tests the added lines declare.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Declared {
+    /// Names exactly as written: a function test (`fn`, `def`, `func`, `void`, `fun`) or a
+    /// `test(…)` / `it(…)` / `t.test(…)` title.
+    pub names: BTreeSet<String>,
+    /// Backtick titles with a `${…}` placeholder: each gives one name per value it runs with.
+    pub templates: BTreeSet<String>,
+}
+
+/// The tests the added lines declare (see [`Declared`]).
+pub fn declared_tests(added: &str) -> Declared {
     use regex::Regex;
     use std::sync::OnceLock;
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -418,44 +645,213 @@ pub fn declared_tests(added: &str) -> BTreeSet<String> {
         )
         .ok()
     });
+    let mut declared = Declared::default();
     let Some(re) = re else {
-        return BTreeSet::new();
+        return declared;
     };
-    re.captures_iter(added)
-        .filter_map(|c| {
-            (1..=4)
-                .find_map(|i| c.get(i))
-                .map(|m| m.as_str().trim().to_owned())
-        })
-        .filter(|n| !n.is_empty())
-        .collect()
-}
-
-/// Whether a failing test is one of `declared`: its leaf name (after the last `::`, ` › ` or
-/// ` > `, a pytest parameter cut off, and for a dotted name its last part) is one exactly.
-pub fn named_in(name: &str, declared: &BTreeSet<String>) -> bool {
-    let leaf = [" › ", " > ", "::"]
-        .iter()
-        .fold(name, |n, sep| n.rsplit(sep).next().unwrap_or(n));
-    let leaf = leaf.split('[').next().unwrap_or(leaf).trim();
-    if declared.contains(leaf) {
-        return true;
+    for c in re.captures_iter(added) {
+        // Only a backtick title is a template literal; in quotes `${x}` is plain text.
+        if let Some(t) = c
+            .get(4)
+            .map(|m| m.as_str().trim())
+            .filter(|t| t.contains("${"))
+        {
+            declared.templates.insert(t.to_owned());
+        } else if let Some(n) = (1..=4)
+            .find_map(|i| c.get(i))
+            .map(|m| m.as_str().trim())
+            .filter(|n| !n.is_empty())
+        {
+            declared.names.insert(n.to_owned());
+        }
     }
-    leaf.rsplit_once('.')
-        .is_some_and(|(_, last)| declared.contains(last))
+    declared
 }
 
-/// What red's test run shows against the run before it: how many tests red added and how many
-/// of them fail, and why: `assertion`, or `missing_code` when they do not build because what
-/// they test does not exist yet. Otherwise the reason red is refused: `old_test_broke` (a
-/// test that was there before now fails), `old_test_missing` (one is gone), `unnamed` (the
-/// run does not name its failing tests, so new and old cannot be told apart) or
-/// `test_error`. Without a readable run before red there is no verdict at all.
+/// The name a failing test has in its file: after the last `::`, ` › ` or ` > `.
+fn leaf_of(name: &str) -> &str {
+    [" › ", " > ", "::"]
+        .iter()
+        .fold(name, |n, sep| n.rsplit(sep).next().unwrap_or(n))
+        .trim()
+}
+
+impl Declared {
+    /// Whether a failing test's leaf name (a pytest parameter cut off, and for a dotted name its
+    /// last part) is a declared name exactly.
+    pub fn exact(&self, name: &str) -> bool {
+        let leaf = leaf_of(name);
+        let short = leaf.split('[').next().unwrap_or(leaf).trim();
+        self.names.contains(short)
+            || short
+                .rsplit_once('.')
+                .is_some_and(|(_, last)| self.names.contains(last))
+    }
+
+    /// Whether a failing test's leaf name fits a declared template title. A template can also
+    /// fit an old test's name, so [`red_counts`] never lets it claim a test that ran before red.
+    /// For a runner that does not print the tests it ran ([`ran_tests`] is empty: Vitest, Jest,
+    /// pytest and go test without verbose output), that check has nothing to go on: a template
+    /// with a long fixed piece can still claim an old test red broke while a new test passes.
+    pub fn template(&self, name: &str) -> bool {
+        // A template's run-time names may hold `[` or `.`, so it is matched on the whole leaf.
+        let leaf = leaf_of(name);
+        self.templates.iter().any(|t| fits_template(t, leaf))
+    }
+}
+
+/// Whether a failing test is one of `declared`, by name or by template.
+pub fn named_in(name: &str, declared: &Declared) -> bool {
+    declared.exact(name) || declared.template(name)
+}
+
+/// Letters and digits one fixed piece of a template title (the text before the first
+/// placeholder, between two, or after the last) needs before the title can stand for tests.
+/// One contiguous piece, not a total over pieces: a piece is what anchors a name to the title,
+/// while the same count scattered over pieces (`` `a${w}a${x}a${y}…` ``) fits almost any name.
+/// 8 is a chosen floor, not a derived one; a title below it is refused, never guessed.
+const MIN_TEMPLATE_FIXED: usize = 8;
+
+/// Whether `name` is what template title `template` gives for some values: its fixed text, in
+/// order, from start to end, with at least one character for each `${…}`. A title with too
+/// little fixed text, or an unclosed `${`, names no test.
+fn fits_template(template: &str, name: &str) -> bool {
+    let mut fixed: Vec<&str> = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find("${") {
+        let Some(close) = rest[open..].find('}') else {
+            return false;
+        };
+        fixed.push(&rest[..open]);
+        rest = &rest[open + close + 1..];
+    }
+    fixed.push(rest);
+    let anchor = fixed
+        .iter()
+        .map(|f| f.chars().filter(|c| c.is_alphanumeric()).count())
+        .max()
+        .unwrap_or(0);
+    if anchor < MIN_TEMPLATE_FIXED {
+        return false;
+    }
+    let (first, last) = (fixed[0], fixed[fixed.len() - 1]);
+    let Some(mut middle) = name.strip_prefix(first).and_then(|n| n.strip_suffix(last)) else {
+        return false;
+    };
+    // Each fixed piece between placeholders comes after at least one character.
+    for piece in &fixed[1..fixed.len() - 1] {
+        let Some(c) = middle.chars().next() else {
+            return false;
+        };
+        let after = &middle[c.len_utf8()..];
+        let Some(at) = after.find(piece) else {
+            return false;
+        };
+        middle = &after[at + piece.len()..];
+    }
+    !middle.is_empty()
+}
+
+/// Why red's new tests fail, when every one of them does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    /// They fail on an assertion.
+    Assertion,
+    /// They do not build because what they test does not exist yet.
+    MissingCode,
+}
+
+/// Why red is refused before its tests are counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RedCounts {
-    pub tests_written: Option<u32>,
-    pub tests_failed: Option<u32>,
-    pub fail_reason: &'static str,
+pub enum Refusal {
+    /// A test that was there before now fails: the newly failing tests red's added lines do
+    /// not declare.
+    OldTestBroke { undeclared: Vec<String> },
+    /// Fewer of the existing tests ran.
+    OldTestMissing,
+    /// The run does not name every failing test, so new and old cannot be told apart.
+    Unnamed,
+}
+
+/// What red's test run shows against the run before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedCounts {
+    /// No readable run before or after red: nothing to measure.
+    Unread,
+    /// Red added `written` tests and `failed` of them fail, for `reason`.
+    Counted {
+        written: u32,
+        failed: u32,
+        reason: Counted,
+    },
+    /// Red added `written` tests (by the totals) and was refused; none of its tests count.
+    Refused { written: u32, reason: Refusal },
+}
+
+impl RedCounts {
+    pub fn tests_written(&self) -> Option<u32> {
+        match self {
+            RedCounts::Unread => None,
+            RedCounts::Counted { written, .. } | RedCounts::Refused { written, .. } => {
+                Some(*written)
+            }
+        }
+    }
+
+    pub fn tests_failed(&self) -> Option<u32> {
+        match self {
+            RedCounts::Unread => None,
+            RedCounts::Counted { failed, .. } => Some(*failed),
+            RedCounts::Refused { .. } => Some(0),
+        }
+    }
+
+    /// The receipt's reason, from its closed set ([`super::coding::FAIL_REASONS`]): a
+    /// refusal is `test_error`, and its own reason reaches the next attempt as a note
+    /// ([`refusal_note`]).
+    pub fn receipt_reason(&self) -> &'static str {
+        match self {
+            RedCounts::Counted {
+                reason: Counted::Assertion,
+                ..
+            } => "assertion",
+            RedCounts::Counted {
+                reason: Counted::MissingCode,
+                ..
+            } => "missing_code",
+            RedCounts::Unread | RedCounts::Refused { .. } => "test_error",
+        }
+    }
+
+    /// The reason as a label (for logs and tests).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            RedCounts::Unread => "test_error",
+            RedCounts::Counted { .. } => self.receipt_reason(),
+            RedCounts::Refused { reason, .. } => match reason {
+                Refusal::OldTestBroke { .. } => "old_test_broke",
+                Refusal::OldTestMissing => "old_test_missing",
+                Refusal::Unnamed => "unnamed",
+            },
+        }
+    }
+
+    /// The newly failing tests red did not declare (for an old test it broke).
+    #[cfg(test)]
+    pub fn undeclared(&self) -> &[String] {
+        match self {
+            RedCounts::Refused {
+                reason: Refusal::OldTestBroke { undeclared },
+                ..
+            } => undeclared,
+            RedCounts::Unread
+            | RedCounts::Counted { .. }
+            | RedCounts::Refused {
+                reason: Refusal::OldTestMissing | Refusal::Unnamed,
+                ..
+            } => &[],
+        }
+    }
 }
 
 /// What red is judged on, all measured here.
@@ -465,6 +861,8 @@ pub struct RedInput<'a> {
     pub after: &'a RunCounts,
     /// The failing tests each run names.
     pub baseline_failing: Option<&'a BTreeSet<String>>,
+    /// Every test the run before red names ([`ran_tests`]): none of them is new.
+    pub baseline_ran: Option<&'a BTreeSet<String>>,
     pub after_failing: &'a BTreeSet<String>,
     /// Test markers red added, and the lines it added, in the files it changed.
     pub added_markers: u32,
@@ -475,14 +873,110 @@ pub struct RedInput<'a> {
     pub output_names_red_file: bool,
 }
 
-/// Why red was refused, for the next attempt, when [`red_counts`] gives a reason beyond the
-/// receipt's closed set (the receipt says `test_error`).
-pub fn refusal_note(reason: &str) -> Option<&'static str> {
+/// How many undeclared failing tests a note names before it says how many more there are.
+const NAMED_IN_NOTE: usize = 10;
+
+/// Why red was refused, for the next attempt (the receipt says `test_error`).
+pub fn refusal_note(rc: &RedCounts) -> Option<String> {
+    let RedCounts::Refused { reason, .. } = rc else {
+        return None;
+    };
     Some(match reason {
-        "old_test_broke" => "A test that was there before red now fails. Red adds failing tests only: leave the existing tests and the code as they were.",
-        "old_test_missing" => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.",
-        "unnamed" => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).",
-        _ => return None,
+        Refusal::OldTestBroke { undeclared } => {
+            let mut names: Vec<String> = undeclared
+                .iter()
+                .take(NAMED_IN_NOTE)
+                .map(|n| format!("`{n}`"))
+                .collect();
+            let more = undeclared.len().saturating_sub(NAMED_IN_NOTE);
+            if more > 0 {
+                names.push(format!("and {more} more"));
+            }
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", names.join(", "))
+        }
+        Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
+        Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
+    })
+}
+
+/// Why red's measured result is not accepted, with what the person is told about it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum RedRefusal {
+    NoNewTests,
+    TestsAlreadyPass {
+        passing: u32,
+        written: u32,
+    },
+    OldTestBroke {
+        undeclared: usize,
+    },
+    OldTestMissing,
+    Unnamed,
+    TestError,
+    /// Counts, but no changed test file or no test report to check them against.
+    NoEvidence,
+}
+
+impl RedRefusal {
+    /// The closed code the card and the event carry.
+    pub fn code(&self) -> &'static str {
+        match self {
+            RedRefusal::NoNewTests => "no_new_tests",
+            RedRefusal::TestsAlreadyPass { .. } => "tests_already_pass",
+            RedRefusal::OldTestBroke { .. } => "old_test_broke",
+            RedRefusal::OldTestMissing => "old_test_missing",
+            RedRefusal::Unnamed => "unnamed",
+            RedRefusal::TestError => "test_error",
+            RedRefusal::NoEvidence => "no_evidence",
+        }
+    }
+
+    /// The refusal in words for the person.
+    pub fn text(&self) -> String {
+        match self {
+            RedRefusal::NoNewTests => "the test run has no new tests".into(),
+            RedRefusal::TestsAlreadyPass { passing, written } => format!(
+                "{passing} of the {written} new tests already pass, so they do not show the change is needed"
+            ),
+            RedRefusal::OldTestBroke { undeclared: 1 } => "1 failing test in the run is not a test the new tests declare, so Tamma counted it as an existing test that broke".into(),
+            RedRefusal::OldTestBroke { undeclared } => format!("{undeclared} failing tests in the run are not tests the new tests declare, so Tamma counted them as existing tests that broke"),
+            RedRefusal::OldTestMissing => "fewer of the existing tests ran after the new tests were added".into(),
+            RedRefusal::Unnamed => "Tamma could not name every failing test in the run, so it could not tell the new tests from the old ones".into(),
+            RedRefusal::TestError => "Tamma could not read how many tests ran and failed".into(),
+            RedRefusal::NoEvidence => "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added".into(),
+        }
+    }
+}
+
+/// Why red's measured result is not accepted, or `None` when it is. The agent's next attempt
+/// is judged by [`super::coding::red_verdict`] on the receipt built from `rc`: no counts is
+/// "no run evidence", a refusal is a wrong reason, and counted tests get
+/// [`super::coding::counted_verdict`], the same function this reads, so the card, the event and
+/// the agent always agree. `hashed` and `reported`: red changed a file Tamma hashed, and the
+/// run left a test report.
+pub fn red_refusal(rc: &RedCounts, hashed: bool, reported: bool) -> Option<RedRefusal> {
+    use super::coding::{counted_verdict, CountedVerdict};
+    Some(match rc {
+        RedCounts::Unread => RedRefusal::TestError,
+        RedCounts::Refused { reason, .. } => match reason {
+            Refusal::OldTestBroke { undeclared } => RedRefusal::OldTestBroke {
+                undeclared: undeclared.len(),
+            },
+            Refusal::OldTestMissing => RedRefusal::OldTestMissing,
+            Refusal::Unnamed => RedRefusal::Unnamed,
+        },
+        RedCounts::Counted {
+            written, failed, ..
+        } => match counted_verdict(*written, *failed, hashed, reported) {
+            CountedVerdict::Accepted { .. } => return None,
+            CountedVerdict::NoNewTests => RedRefusal::NoNewTests,
+            CountedVerdict::AlreadyPassing { written, failed } => RedRefusal::TestsAlreadyPass {
+                passing: written - failed,
+                written,
+            },
+            CountedVerdict::Unchecked => RedRefusal::NoEvidence,
+        },
     })
 }
 
@@ -498,45 +992,47 @@ fn complete(names: Option<&BTreeSet<String>>, failed: Option<u32>) -> Option<&BT
 
 pub fn red_counts(inp: &RedInput) -> RedCounts {
     let (baseline, after) = (inp.baseline, inp.after);
-    let none = RedCounts {
-        tests_written: None,
-        tests_failed: None,
-        fail_reason: "test_error",
-    };
+    let none = RedCounts::Unread;
     // No readable run before red: nothing to measure against.
     let (Some(before_total), Some(_)) = (baseline.total, baseline.failed) else {
         return none;
     };
     if let (Some(total), Some(_)) = (after.total, after.failed) {
-        let refuse = |reason| RedCounts {
-            tests_written: Some(total.saturating_sub(before_total)),
-            tests_failed: Some(0),
-            fail_reason: reason,
+        let refuse = |reason| RedCounts::Refused {
+            written: total.saturating_sub(before_total),
+            reason,
         };
         if total < before_total {
-            return refuse("old_test_missing");
+            return refuse(Refusal::OldTestMissing);
         }
         let written = total - before_total;
         let (Some(before), Some(now)) = (
             complete(inp.baseline_failing, baseline.failed),
             complete(Some(inp.after_failing), after.failed),
         ) else {
-            return refuse("unnamed");
+            return refuse(Refusal::Unnamed);
         };
         // By name: every test failing now that did not before must be one red declared.
         let declared = declared_tests(inp.added_text);
         let new: Vec<&String> = now.difference(before).collect();
-        if new.iter().any(|n| !named_in(n, &declared)) {
-            return refuse("old_test_broke");
+        // A template may fit an old test's name: one that ran before red is never red's.
+        let ran_before = |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n));
+        let undeclared: Vec<String> = new
+            .iter()
+            .filter(|n| !(declared.exact(n) || (declared.template(n) && !ran_before(n))))
+            .map(|n| (*n).clone())
+            .collect();
+        if !undeclared.is_empty() {
+            return refuse(Refusal::OldTestBroke { undeclared });
         }
         let ours = u32::try_from(new.len()).unwrap_or(u32::MAX);
         if ours > written {
-            return refuse("old_test_missing");
+            return refuse(Refusal::OldTestMissing);
         }
-        return RedCounts {
-            tests_written: Some(written),
-            tests_failed: Some(ours),
-            fail_reason: "assertion",
+        return RedCounts::Counted {
+            written,
+            failed: ours,
+            reason: Counted::Assertion,
         };
     }
     // The tests do not build: missing code only when the build was fine before red, the
@@ -548,10 +1044,10 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         && !baseline.compile_error
         && (inp.only_tests_changed || inp.output_names_red_file)
     {
-        return RedCounts {
-            tests_written: Some(inp.added_markers),
-            tests_failed: Some(inp.added_markers),
-            fail_reason: "missing_code",
+        return RedCounts::Counted {
+            written: inp.added_markers,
+            failed: inp.added_markers,
+            reason: Counted::MissingCode,
         };
     }
     none
@@ -835,6 +1331,7 @@ mod tests {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text.into(),
+            full_output: None,
         }
     }
 
@@ -873,6 +1370,7 @@ mod tests {
             baseline,
             after,
             baseline_failing: before_failing,
+            baseline_ran: None,
             after_failing,
             added_markers: 0,
             added_text: "",
@@ -912,10 +1410,10 @@ mod tests {
         inp.added_text = "fn adds() {}\nfn subtracts() {}\nfn rejects_empty() {}";
         assert_eq!(
             red_counts(&inp),
-            RedCounts {
-                tests_written: Some(3),
-                tests_failed: Some(3),
-                fail_reason: "assertion"
+            RedCounts::Counted {
+                written: 3,
+                failed: 3,
+                reason: Counted::Assertion,
             }
         );
         // A run that does not name its failing tests cannot tell new from old: the counts
@@ -926,27 +1424,27 @@ mod tests {
             ..input(&base, &after, None, &unnamed)
         };
         let rc = red_counts(&inp);
-        assert_eq!((rc.fail_reason, rc.tests_failed), ("unnamed", Some(0)));
+        assert_eq!((rc.reason(), rc.tests_failed()), ("unnamed", Some(0)));
 
         let gone = missing();
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &gone, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        assert_eq!(red_counts(&inp).reason(), "missing_code");
         // A build that fails for another reason (a test that does not parse) is not.
         let broken = counts(None, None, true);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
         let unreadable = counts(None, None, false);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &unreadable, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
     }
 
     /// Scenario B: no readable run before red. It used to count as zero tests, so every test
@@ -960,18 +1458,13 @@ mod tests {
             added_text: "fn a() {}\nfn b() {}\nfn c() {}",
             ..input(&unread, &after, None, &failing)
         };
-        let none = RedCounts {
-            tests_written: None,
-            tests_failed: None,
-            fail_reason: "test_error",
-        };
-        assert_eq!(red_counts(&inp), none);
+        assert_eq!(red_counts(&inp), RedCounts::Unread);
         let gone = missing();
         let inp = RedInput {
             added_markers: 2,
             ..input(&unread, &gone, None, &failing)
         };
-        assert_eq!(red_counts(&inp), none);
+        assert_eq!(red_counts(&inp), RedCounts::Unread);
     }
 
     #[test]
@@ -987,7 +1480,7 @@ mod tests {
             ..input(&base, &after, None, &failing)
         });
         assert_eq!(
-            (rc.fail_reason, rc.tests_failed),
+            (rc.reason(), rc.tests_failed()),
             ("old_test_broke", Some(0))
         );
         // Red removes an old test and adds a failing one: the total does not move.
@@ -997,11 +1490,11 @@ mod tests {
             added_text: added,
             ..input(&base, &after, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "old_test_missing");
+        assert_eq!(rc.reason(), "old_test_missing");
         // Fewer tests ran than before.
         let after = counts(Some(9), Some(0), false);
         let rc = red_counts(&input(&base, &after, None, &BTreeSet::new()));
-        assert_eq!(rc.fail_reason, "old_test_missing");
+        assert_eq!(rc.reason(), "old_test_missing");
         // A test that already failed before red is not red's either way.
         let base = counts(Some(10), Some(1), false);
         let after = counts(Some(11), Some(2), false);
@@ -1011,13 +1504,13 @@ mod tests {
             added_text: added,
             ..input(&base, &after, Some(&before), &failing)
         });
-        assert_eq!((rc.fail_reason, rc.tests_failed), ("assertion", Some(1)));
+        assert_eq!((rc.reason(), rc.tests_failed()), ("assertion", Some(1)));
         // The list before red must be complete too.
         let rc = red_counts(&RedInput {
             added_text: added,
             ..input(&base, &after, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "unnamed");
+        assert_eq!(rc.reason(), "unnamed");
     }
 
     #[test]
@@ -1031,19 +1524,19 @@ mod tests {
             only_tests_changed: false,
             ..input(&base, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
         let inp = RedInput {
             output_names_red_file: true,
             ..inp
         };
-        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        assert_eq!(red_counts(&inp).reason(), "missing_code");
         // The build was already broken before red.
         let base_broken = counts(Some(0), Some(0), true);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base_broken, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
     }
 
     #[test]
@@ -1084,10 +1577,10 @@ mod tests {
         });
         assert_eq!(
             rc,
-            RedCounts {
-                tests_written: Some(2),
-                tests_failed: Some(2),
-                fail_reason: "assertion"
+            RedCounts::Counted {
+                written: 2,
+                failed: 2,
+                reason: Counted::Assertion,
             }
         );
     }
@@ -1116,7 +1609,7 @@ mod tests {
                 added_text: added,
                 ..input(&b, &c, Some(&bf), &failing)
             });
-            assert_eq!(rc.fail_reason, "old_test_broke", "{text}");
+            assert_eq!(rc.reason(), "old_test_broke", "{text}");
         }
         // Subtests inside a test count the parent as a test too: the names cannot cover the
         // count, so red is refused rather than guessed.
@@ -1129,7 +1622,7 @@ mod tests {
             added_text: added,
             ..input(&base, &c, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "unnamed");
+        assert_eq!(rc.reason(), "unnamed");
     }
 
     #[test]
@@ -1190,8 +1683,9 @@ mod tests {
         let declared = declared_tests(
             "#[test]\nfn rounds_half_up() {}\nit('rounds half up', () => {\ntest.only(\"keeps USD\", async () => {\ndef test_add(a, b):\nfunc TestRound(t *testing.T) {\n",
         );
+        assert!(declared.templates.is_empty());
         assert_eq!(
-            declared,
+            declared.names,
             names(&[
                 "TestRound",
                 "keeps USD",
@@ -1259,6 +1753,320 @@ mod tests {
         assert_eq!(
             test_markers("#[test]\nfn a() {}\n    #[test]\nfn b() {}\nit('x', () => {})"),
             3
+        );
+    }
+
+    #[test]
+    fn trailing_node_summary_outranks_earlier_chatter_and_recovers_recap_failures() {
+        // Earlier runner-like log lines inside test stdout must not override a genuine trailing
+        // Node summary block (`ℹ tests ...`).
+        let noisy_node = "▶ currency\n\
+            1 error in parser validation\n\
+            Tests: 1 failed, 1 passed, 2 total\n\
+            2 failing\n  ✔ keeps USD (0.3ms)\n\
+            ...[middle output omitted due to capture size cap]...\n\
+            ✖ currency (1.2ms)\n\
+            ℹ tests 502\n\
+            ℹ suites 1\n\
+            ℹ pass 500\n\
+            ℹ fail 2\n\
+            ℹ cancelled 0\n\
+            ℹ skipped 0\n\
+            ℹ todo 0\n\
+            ℹ duration_ms 142.0\n\n\
+            ℹ failing tests:\n\n\
+            test at test/currency.test.js:40:3\n\
+            ✖ ac1_negative_eur (1.1ms)\n  AssertionError [ERR_ASSERTION]: bad\n\n\
+            test at test/currency.test.js:68:3\n\
+            ✖ ac2_unknown_code (0.8ms)\n  AssertionError [ERR_ASSERTION]: missing throw\n\n\
+            ✖ currency (1.2ms)\n";
+        let outcome = out(1, noisy_node);
+        let counts = parse_counts(&outcome);
+        assert_eq!((counts.total, counts.failed), (Some(502), Some(2)));
+        // Both leaf failures are recovered from `ℹ failing tests:` while the suite `currency` is
+        // excluded.
+        assert_eq!(
+            failing_tests(&outcome),
+            names(&["ac1_negative_eur", "ac2_unknown_code"])
+        );
+    }
+
+    #[test]
+    fn output_names_missing_code_file_requires_proximity_to_diagnostic() {
+        let mut far_apart = String::from("running tests/new_feature.test.js\n");
+        for i in 0..30 {
+            far_apart.push_str(&format!("log line {i}\n"));
+        }
+        far_apart.push_str("Error [ERR_MODULE_NOT_FOUND]: Cannot find module './other' imported from src/other.js\n");
+        assert!(
+            !output_names_missing_code_file(&far_apart, &["tests/new_feature.test.js"]),
+            "filename far from diagnostic must not match"
+        );
+
+        let adjacent = "error[E0425]: cannot find function `convert` in this scope\n  --> tests/new_feature.rs:12:5\n";
+        assert!(output_names_missing_code_file(
+            adjacent,
+            &["tests/new_feature.rs"]
+        ));
+    }
+
+    #[test]
+    fn later_runner_summary_wins_across_all_runners_and_leaf_sharing_suite_name_survives() {
+        // An earlier Cargo-like snippet inside a Jest/Vitest test log must not outrank the real
+        // trailing Jest summary.
+        let jest_after_cargo_log =
+            "fixture output: test result: ok. 1 passed; 0 failed; 0 ignored\n\
+            FAIL src/a.test.ts\n\
+              ● currency › ac1_eur\n\
+            Tests:       1 failed, 9 passed, 10 total\n";
+        let jc = parse_counts(&out(1, jest_after_cargo_log));
+        assert_eq!((jc.total, jc.failed), (Some(10), Some(1)));
+
+        // A failing Node leaf test with the exact same name as its enclosing suite must be kept.
+        let same_name = "▶ parse\n  ✖ parse (1.2ms)\n    AssertionError: boom\n✖ parse (1.5ms)\n\
+            ℹ tests 1\nℹ suites 1\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\n";
+        let sc = parse_counts(&out(1, same_name));
+        assert_eq!((sc.total, sc.failed), (Some(1), Some(1)));
+        assert_eq!(failing_tests(&out(1, same_name)), names(&["parse"]));
+
+        // Trailing loose-pattern chatter with invalid counts must not hide an earlier valid summary.
+        let jest_with_trailing_chatter =
+            "Tests:       2 failed, 8 passed, 10 total\nTests: completed cleanup\n";
+        let jwc = parse_counts(&out(1, jest_with_trailing_chatter));
+        assert_eq!((jwc.total, jwc.failed), (Some(10), Some(2)));
+
+        let pytest_with_trailing_chatter =
+            "==== 1 failed, 4 passed in 0.12s ====\nwarning: error in 5ms cleanup hook\n";
+        let pwc = parse_counts(&out(1, pytest_with_trailing_chatter));
+        assert_eq!((pwc.total, pwc.failed), (Some(5), Some(1)));
+
+        let junit_with_trailing_chatter =
+            "Tests run: 7, Failures: 1, Errors: 0, Skipped: 0\nTests run: done\n";
+        let juwc = parse_counts(&out(1, junit_with_trailing_chatter));
+        assert_eq!((juwc.total, juwc.failed), (Some(7), Some(1)));
+    }
+
+    /// What the driver puts on the card for `rc`: the verdict on the receipt built from it,
+    /// with a changed test file and a report unless `evidence` says otherwise.
+    fn card_with(rc: &RedCounts, evidence: bool) -> Option<RedRefusal> {
+        red_refusal(rc, evidence, evidence)
+    }
+
+    fn card(rc: &RedCounts) -> Option<RedRefusal> {
+        card_with(rc, true)
+    }
+
+    const ROOMBOOK_BEFORE: &str = include_str!("../../tests/fixtures/node-red-roombook/before.txt");
+    const ROOMBOOK_AFTER: &str = include_str!("../../tests/fixtures/node-red-roombook/after.txt");
+    const ROOMBOOK_ADDED: &str = include_str!("../../tests/fixtures/node-red-roombook/added.js");
+
+    /// The roombook red run (v0.1.42): `node --test` names a test declared with a template
+    /// title once per loop value. Every new test fails for the missing behaviour, so red counts
+    /// all of them; it used to read the two loop names as old tests red broke and count 0.
+    #[test]
+    fn a_node_red_run_with_a_template_title_counts_every_new_failing_test() {
+        let (before, after) = (out(0, ROOMBOOK_BEFORE), out(1, ROOMBOOK_AFTER));
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        assert_eq!(
+            (b.total, b.failed, a.total, a.failed),
+            (Some(4), Some(0), Some(9), Some(5))
+        );
+        let failing = failing_tests(&after);
+        assert!(failing.contains("ac20_old_data_file_still_works (array file)"));
+        assert!(failing.contains("ac20_old_data_file_still_works ({bookings} file)"));
+        let bf = failing_tests(&before);
+        let rc = red_counts(&RedInput {
+            added_text: ROOMBOOK_ADDED,
+            added_markers: 5,
+            ..input(&b, &a, Some(&bf), &failing)
+        });
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed(), rc.reason()),
+            (Some(5), Some(5), "assertion")
+        );
+        assert!(rc.undeclared().is_empty());
+        assert_eq!(card(&rc), None);
+    }
+
+    #[test]
+    fn a_template_title_matches_only_the_names_its_fixed_text_allows() {
+        let declared = declared_tests(
+            "  test(`old_data_file (${shape} file)`, async () => {\n  it(`${a} plus ${b} makes a total`, () => {});\n  test(`${name}`, () => {});\n",
+        );
+        assert!(declared.names.is_empty(), "{declared:?}");
+        assert!(named_in("old_data_file (array file)", &declared));
+        assert!(named_in("old_data_file ({bookings} file)", &declared));
+        assert!(named_in("suite > old_data_file (array file)", &declared));
+        assert!(named_in("1 plus 2 makes a total", &declared));
+        // Each placeholder stands for some text, and the fixed text must all be there.
+        assert!(!named_in("old_data_file ( file)", &declared));
+        assert!(!named_in("new_data_file (array file)", &declared));
+        assert!(!named_in("old_data_file (array file) again", &declared));
+        assert!(!named_in("1 plus  makes a total", &declared));
+        // A title that is only a placeholder names no test.
+        assert!(!named_in("an existing test", &declared));
+        // An unclosed placeholder is no template (and never panics).
+        let unclosed = declared_tests("test(`old_data_file (${shape file`, () => {});\n");
+        assert!(!named_in("old_data_file (array file", &unclosed));
+    }
+
+    /// The fixed text that lets a template stand for tests is one piece of at least
+    /// [`MIN_TEMPLATE_FIXED`] letters or digits: 7 is refused, 8 accepted, and scattered
+    /// characters never add up to it.
+    #[test]
+    fn a_template_needs_one_fixed_piece_of_eight_letters_or_digits() {
+        let seven = declared_tests("test(`${a}: abcdefg`, () => {});\n");
+        assert!(!named_in("x: abcdefg", &seven));
+        let eight = declared_tests("test(`${a}: abcdefgh`, () => {});\n");
+        assert!(named_in("x: abcdefgh", &eight));
+        let scattered = declared_tests("test(`a${w}a${x}a${y}a${z}_abcdefg`, () => {});\n");
+        assert!(!named_in("a1a2a3a4_abcdefg", &scattered));
+        let loose = declared_tests("test(`${a}_${b}`, () => {});\ntest(`case ${n}`, () => {});\n");
+        assert!(!named_in("existing_total", &loose));
+        assert!(!named_in("case 1", &loose));
+    }
+
+    /// Only a backtick title is a template: in `'…'` and `"…"` a `${x}` is plain text, matched
+    /// exactly like any other title.
+    #[test]
+    fn only_a_backtick_title_is_a_template() {
+        let declared = declared_tests(
+            "test('old_data ${shape} file', () => {});\nit(\"old_data ${kind} rows\", () => {});\n",
+        );
+        assert!(declared.templates.is_empty(), "{declared:?}");
+        assert!(named_in("old_data ${shape} file", &declared));
+        assert!(!named_in("old_data array file", &declared));
+        assert!(!named_in("old_data csv rows", &declared));
+    }
+
+    /// A template can fit an old test's name. A test that ran before red is never one of red's,
+    /// so it cannot be claimed even when a passing new test leaves the counts unchanged.
+    #[test]
+    fn a_template_never_claims_a_test_that_ran_before_red() {
+        let before = out(0, "✔ parser should throw an error (0.4ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n");
+        // Red adds "lexer …", which passes, and breaks the old "parser …".
+        let after = out(1, "✖ parser should throw an error (0.4ms)\n✔ lexer should throw an error (0.3ms)\nℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n");
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
+        assert_eq!(ran, names(&["parser should throw an error"]));
+        let added = "for (const kind of ['lexer']) {\n  test(`${kind} should throw an error`, () => {});\n}\n";
+        let rc = red_counts(&RedInput {
+            added_text: added,
+            baseline_ran: Some(&ran),
+            ..input(&b, &a, Some(&bf), &failing)
+        });
+        assert_eq!(rc.reason(), "old_test_broke");
+        assert_eq!(rc.undeclared(), ["parser should throw an error"]);
+        // Cargo prints every test it ran, too.
+        let cargo = out(0, "test totals::adds ... ok\ntest totals::rounds ... ignored\ntest result: ok. 1 passed; 0 failed; 1 ignored");
+        assert_eq!(
+            ran_tests(&cargo),
+            names(&["totals::adds", "totals::rounds"])
+        );
+    }
+
+    /// A refusal tells the next attempt which failing tests it read as old ones, and the person
+    /// why the result was not accepted.
+    #[test]
+    fn a_refused_red_names_the_failing_tests_red_did_not_declare() {
+        let (before, after) = (out(0, ROOMBOOK_BEFORE), out(1, ROOMBOOK_AFTER));
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing) = (failing_tests(&before), failing_tests(&after));
+        let added = ROOMBOOK_ADDED.replace("${shape} file", "old file");
+        let rc = red_counts(&RedInput {
+            added_text: &added,
+            ..input(&b, &a, Some(&bf), &failing)
+        });
+        assert_eq!(
+            (rc.reason(), rc.tests_failed()),
+            ("old_test_broke", Some(0))
+        );
+        assert_eq!(
+            rc.undeclared(),
+            [
+                "ac20_old_data_file_still_works (array file)",
+                "ac20_old_data_file_still_works ({bookings} file)"
+            ]
+        );
+        let note = refusal_note(&rc).unwrap();
+        assert!(
+            note.contains("ac20_old_data_file_still_works (array file)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("ac20_old_data_file_still_works ({bookings} file)"),
+            "{note}"
+        );
+        assert_eq!(card(&rc), Some(RedRefusal::OldTestBroke { undeclared: 2 }));
+        assert_eq!(
+            card(&rc).unwrap().text(),
+            "2 failing tests in the run are not tests the new tests declare, so Tamma counted them as existing tests that broke"
+        );
+    }
+
+    #[test]
+    fn every_refused_red_result_has_a_reason_for_the_person() {
+        let counted = |written, failed, reason| RedCounts::Counted {
+            written,
+            failed,
+            reason,
+        };
+        let refused = |written, reason| RedCounts::Refused { written, reason };
+        let said = |rc: RedCounts| {
+            let r = card(&rc);
+            (
+                r.as_ref().map(RedRefusal::code),
+                r.as_ref().map(RedRefusal::text),
+            )
+        };
+        assert_eq!(said(counted(3, 3, Counted::Assertion)), (None, None));
+        assert_eq!(said(counted(2, 2, Counted::MissingCode)), (None, None));
+        assert_eq!(
+            said(counted(3, 1, Counted::Assertion)),
+            (
+                Some("tests_already_pass"),
+                Some(
+                    "2 of the 3 new tests already pass, so they do not show the change is needed"
+                        .into()
+                )
+            )
+        );
+        assert_eq!(
+            said(counted(0, 0, Counted::Assertion)),
+            (
+                Some("no_new_tests"),
+                Some("the test run has no new tests".into())
+            )
+        );
+        assert_eq!(
+            said(refused(1, Refusal::OldTestMissing)),
+            (
+                Some("old_test_missing"),
+                Some("fewer of the existing tests ran after the new tests were added".into())
+            )
+        );
+        assert_eq!(
+            said(refused(1, Refusal::Unnamed)),
+            (Some("unnamed"), Some("Tamma could not name every failing test in the run, so it could not tell the new tests from the old ones".into()))
+        );
+        assert_eq!(
+            said(RedCounts::Unread),
+            (
+                Some("test_error"),
+                Some("Tamma could not read how many tests ran and failed".into())
+            )
+        );
+        let unchecked = card_with(&counted(3, 3, Counted::Assertion), false).unwrap();
+        assert_eq!(
+            (unchecked.code(), unchecked.text().as_str()),
+            (
+                "no_evidence",
+                "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added"
+            )
         );
     }
 }

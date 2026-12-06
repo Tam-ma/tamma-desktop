@@ -1,4 +1,5 @@
 //! Same-user desktop peer verification and `Purpose::DesktopPeer` sealed envelopes in Saqr.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +61,41 @@ fn pair_desktop(
         "device.pair.approve",
         json!({"requestId": request_id, "sas": sas}),
     )
+}
+
+#[test]
+fn peer_configure_applies_route_and_envelope_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = open_host(dir.path(), Some("fixture"));
+    let peer = DeviceKeys::generate();
+    pair_desktop(&host, &peer, "fixture", "host-remote", "fixture").unwrap();
+    let configure = |params| host.call("device.peer.configure", params);
+    let original = configure(json!({"deviceId":peer.device_id})).unwrap();
+    let route = "wss://peer.example.invalid/saqr";
+    assert!(configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route, "envelopeSecret": "invalid",
+    }))
+    .is_err());
+    assert!(configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route,
+        "envelopeSecret": b64url(&[7; 32]), "envelopeEpoch": u64::MAX,
+    }))
+    .is_err());
+    assert_eq!(
+        configure(json!({"deviceId":peer.device_id})).unwrap(),
+        original
+    );
+
+    let err =
+        configure(json!({"deviceId":peer.device_id,"envelopeSecret":b64url(&[7;32])})).unwrap_err();
+    assert!(err.message.contains("envelopeEpoch"));
+    let updated = configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route,
+        "envelopeSecret": b64url(&[7; 32]), "envelopeEpoch": 2,
+    }))
+    .unwrap();
+    assert_eq!(updated["peerRoute"], route);
+    assert_eq!(updated["envelopeEpoch"], 2);
 }
 
 #[test]
@@ -480,6 +516,14 @@ fn paired_computer_cannot_pose_as_a_phone_live_or_held() {
         .finish(&b64url_decode(resp["message"].as_str().unwrap()).unwrap())
         .unwrap();
 
+    assert!(
+        host.verify_same_user_peer(
+            &studio.device_id,
+            Some(&account_subject("alice@example.com"))
+        )
+        .unwrap()
+        .online
+    );
     // Live: a non-peer method over the computer's own session is refused.
     let wire = session
         .command(
@@ -625,3 +669,6 @@ fn relay_device_key_signs_as_the_paired_device_and_is_deleted_on_revoke() {
             .unwrap();
     assert_eq!(row, (None, None));
 }
+
+#[path = "peer_same_user/configuration.rs"]
+mod configuration;

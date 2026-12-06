@@ -53,6 +53,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       void devruns.refresh();
       return;
     case "policy": {
+      if (effect.change.old !== null && effect.change.old === effect.change.new) return;
       const running = affectedWorkflows(daemon.state.projects);
       announcer.announce("policy", { old: effect.change.old ?? "—", new: effect.change.new, surface: effect.change.surface });
       // Mid-run toast only when a workflow is running: it re-reads policy at its next gate.
@@ -121,8 +122,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           if (r.decisionId) ui.focusDecision = r.decisionId;
           return;
         case "decision":
-          ui.focusDecision = r.decisionId;
-          ui.openRight("lawh");
+          ui.openDecision(r.decisionId);
           return;
         case "settings":
           ui.showSettings(ui.settingsSection, ui.settingsPage);

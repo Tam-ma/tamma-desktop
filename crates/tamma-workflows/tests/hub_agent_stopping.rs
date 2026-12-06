@@ -1,6 +1,7 @@
 //! Once Tamma is stopping, every provider-backed turn (document stages and coding steps)
 //! ends as "Tamma is stopping", never as a failed or retryable turn, and a tool that ends its
 //! own turn as cancelled is a failed turn, not Tamma's stop.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -15,12 +16,14 @@ use tamma_workflows::devruns::stages::{DevAgent, DevTurn};
 use tamma_workflows::devruns::Kind;
 use tamma_workflows::documents::DocumentTypeKey as K;
 use tamma_workflows::ports::{
-    Agent, AgentRequest, HubAgent, PortError, DAEMON_STOPPING, TURN_CANCELLED,
+    Agent, AgentRequest, HubAgent, ImplementRequest, Implementer, PortError, DAEMON_STOPPING,
+    TURN_CANCELLED,
 };
 
 struct Rig {
     _dir: tempfile::TempDir,
     factory: Arc<ScriptedFactory>,
+    hub: Arc<ProviderHub>,
     turns: Arc<ActiveTurnRegistry>,
     agent: HubAgent,
 }
@@ -49,17 +52,22 @@ fn rig() -> Rig {
         "account_home": "isolated", "display_name": "Tool", "models": ["m"],
     })))
     .unwrap();
-    for role in ["implementer", "planner"] {
+    hub.register(spec(json!({
+        "instance_id": "b", "driver": "codex", "models": ["m"],
+    })))
+    .unwrap();
+    for role in ["implementer", "planner", "reviewer"] {
         hub.set_chain(spec(json!({"chain": {
             "id": role, "scope": {"role": role},
-            "entries": [{"instance_id": "a", "model": "m"}],
+            "entries": [{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}],
         }})))
         .unwrap();
     }
     let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
     Rig {
         _dir: dir,
-        agent: HubAgent::new(hub, turns.clone()),
+        agent: HubAgent::new(hub.clone(), turns.clone()),
+        hub,
         factory,
         turns,
     }
@@ -67,6 +75,7 @@ fn rig() -> Rig {
 
 fn dev_turn() -> DevTurn {
     DevTurn {
+        work_stage: None,
         op_id: "op-1".into(),
         workflow_id: "wf-1".into(),
         project_id: "proj".into(),
@@ -83,6 +92,7 @@ fn dev_turn() -> DevTurn {
 
 fn request() -> AgentRequest {
     AgentRequest {
+        stage_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),
@@ -105,6 +115,7 @@ fn request() -> AgentRequest {
         round: 0,
         role_prompt: None,
         may_ask_person: true,
+        env_facts: None,
     }
 }
 
@@ -141,4 +152,119 @@ fn a_tool_that_cancels_its_own_coding_turn_is_a_failed_turn() {
     let e = r.agent.turn(&dev_turn()).unwrap_err();
     assert_ne!(e.reason.as_deref(), Some(TURN_CANCELLED), "{e:?}");
     assert_ne!(e.reason.as_deref(), Some(DAEMON_STOPPING), "{e:?}");
+}
+
+fn choose_stage(r: &Rig, stage: &str, role: &str) {
+    r.hub
+        .switch_route(tamma_providers::hub::SwitchRouteSpec {
+            workflow_id: "wf-1".into(),
+            project_id: "proj".into(),
+            role: role.into(),
+            stage_id: Some(stage.into()),
+            target_instance_id: Some("b".into()),
+            target_model: None,
+            next_fallback: false,
+            allow_outside_fallback: false,
+            authorized_kind: None,
+            context: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_diff_review_round_uses_the_switch_for_its_graph_stage() {
+    let r = rig();
+    choose_stage(&r, "diff_review", "reviewer");
+    let mut req = request();
+    req.stage_id = Some("diff_review".into());
+    req.sub_thread_id = "wf-1:diff_review-r1".into();
+    req.role = "reviewer".into();
+    req.document_type = K::Review;
+    req.review_authors.push("a".into());
+    req.review_author_models.push("m".into());
+    let output = r.agent.run(&req).unwrap();
+    assert_eq!(output.provider_instance_id.as_deref(), Some("b"));
+    let calls = r.factory.account("b").requests();
+    assert_eq!(
+        calls[0].handoff.as_ref().unwrap().generator,
+        "orchestrator_handoff"
+    );
+    assert_eq!(
+        r.hub.route_role("wf-1", "proj", "diff_review").as_deref(),
+        Some("reviewer")
+    );
+}
+
+#[test]
+fn the_legacy_implementation_port_uses_its_graph_stage_switch() {
+    let r = rig();
+    choose_stage(&r, "implement", "implementer");
+    r.factory.account("b").next_turn(spec(json!({
+        "output": r#"{"changed_files":[],"summary":"Implemented"}"#,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })));
+    let req: ImplementRequest = spec(json!({
+        "stage_id": "implement", "workflow_id": "wf-1", "project_id": "proj",
+        "worktree_path": tamma_core::paths::canonicalize(r._dir.path()).unwrap(),
+        "phase": "green", "plan": {}, "attempt": 0
+    }));
+    r.agent.implement(&req).unwrap();
+    assert_eq!(r.factory.account("a").counters().turns, 0);
+    assert_eq!(r.factory.account("b").counters().turns, 1);
+    assert_eq!(
+        r.hub.route_role("wf-1", "proj", "implement").as_deref(),
+        Some("implementer")
+    );
+}
+
+#[test]
+fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
+    use tamma_workflows::ports::HubRequirements;
+    use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
+
+    let r = rig();
+    let requirements = HubRequirements::new(r.hub.clone(), r.turns.clone());
+    r.turns.cancel_all();
+    let error = requirements
+        .turn(&RequirementsTurn {
+            op_id: "assess-1".into(),
+            workflow_id: "wf-1".into(),
+            project_id: "proj".into(),
+            cwd: None,
+            stage: "assess".into(),
+            action: "assess".into(),
+            prompt: "Assess the requirements.".into(),
+        })
+        .unwrap_err();
+    assert_stopping(&error);
+    assert_eq!(r.factory.account("a").counters().turns, 0);
+    assert_eq!(r.factory.account("b").counters().turns, 0);
+}
+
+/// A review turn reports whether its reviewer ran on a model Tamma suggests, read from the
+/// hub's turn result, so the review's title and run history can say so.
+#[test]
+fn a_review_turn_says_whether_its_model_is_one_tamma_suggests() {
+    let r = rig();
+    let mut req = request();
+    req.sub_thread_id = "wf-1:plan:review:1".into();
+    req.role = "reviewer".into();
+    req.document_type = K::Review;
+    req.review_authors.push("a".into());
+    req.review_author_models.push("m".into());
+    let output = r.agent.run(&req).unwrap();
+    assert_eq!(output.provider_instance_id.as_deref(), Some("b"));
+    assert_eq!(output.reviewer_model_listed, Some(false), "{output:?}");
+
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"},
+            "entries": [{"instance_id": "b", "model": "gpt-6.2-sol"}],
+        }})))
+        .unwrap();
+    req.workflow_id = "wf-2".into();
+    req.sub_thread_id = "wf-2:plan:review:1".into();
+    let output = r.agent.run(&req).unwrap();
+    assert_eq!(output.model.as_deref(), Some("gpt-6.2-sol"), "{output:?}");
+    assert_eq!(output.reviewer_model_listed, Some(true), "{output:?}");
 }

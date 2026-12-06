@@ -36,6 +36,19 @@ export type DaemonOp =
       op: "governance_environments_set";
       targets: { kind: "connector" | "ssh" | "kube" | "db"; name: string; environment: "local" | "dev" | "qa" | "staging" | "prod"; read_only_role: boolean; redacting: boolean }[];
     }
+  // The secret scan's hosts per project (H6): approved hosts and the caller-info lists.
+  // Only the person changes them; tammad refuses agents and the CLI.
+  | { op: "governance_hosts_list"; project_id: string }
+  | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
+  | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
+  | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Settings → Storage: what Tamma keeps and how big each part is. Reading is cached and
+  // measured in the background; a clear shows its preview first and needs the person.
+  | { op: "storage_report" }
+  | { op: "storage_refresh" }
+  | { op: "storage_clear_preview"; section: string; row: string }
+  /** `token` names the preview the person confirmed: only what it listed may go. */
+  | { op: "storage_clear"; section: string; row: string; token: string }
   // The automation tutorial: nothing runs by itself until it is finished.
   | { op: "governance_tutorial_status" }
   | { op: "governance_tutorial_levels" }
@@ -45,6 +58,9 @@ export type DaemonOp =
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
+  // Whether the confirmed test command may run a local test server; only the person sets it.
+  | { op: "sandbox_local_server_get" }
+  | { op: "sandbox_local_server_set"; enabled: boolean }
   | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
   // One project's own Tamma chat model (outranks the global order for that project only).
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
@@ -52,6 +68,8 @@ export type DaemonOp =
   | { op: "tamma_status"; project_id?: string }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
+  | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
+  | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
   | {
       op: "orc_peer_send";
       message_id?: string;
@@ -70,6 +88,7 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  | { op: "workflow_timing"; workflow_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
@@ -158,6 +177,8 @@ export type DaemonOp =
   | { op: "provider_agy_version"; instance_id: string }
   | { op: "provider_agy_hint"; instance_id: string }
   | { op: "provider_agy_update"; instance_id: string }
+  | { op: "provider_cli_install_plan"; driver: string }
+  | { op: "provider_cli_install"; driver: string; confirmed?: boolean; allow_elevation?: boolean; rows?: number; cols?: number }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }
@@ -179,6 +200,9 @@ export type DaemonOp =
   | { op: "project_git_init"; project_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
+  | { op: "secret_hook_status" }
+  | { op: "secret_hook_set"; enabled: boolean }
+  | { op: "project_secret_hook_set"; project_id: string; enabled: boolean | null }
   | { op: "repo_hygiene_status"; project_id: string }
   | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "repo_hygiene_proposal"; workflow_id: string }
@@ -268,7 +292,7 @@ export type DaemonOp =
       change?: string;
       command_id?: string;
     }
-  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" }
+  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" | "dismiss" }
   | { op: "requirements_cancel"; run_id: string }
   | { op: "devruns_list"; project_id?: string; thread_id?: string; open_only?: boolean; limit?: number }
   | { op: "devruns_get"; run_id: string }
@@ -277,12 +301,13 @@ export type DaemonOp =
       op: "devruns_respond";
       run_id: string;
       wait_id: string;
-      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort";
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort";
       answers?: { question_id: string; answer: string }[];
       note?: string;
       command_id?: string;
     }
   | { op: "devruns_cancel"; run_id: string }
+  | { op: "devruns_retry"; run_id: string; command_id?: string }
   | { op: "brain_run_respond"; run_id: string; wait_id: string; choice: string; answer?: string }
   // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
   // or login id goes out; replies carry the user code and verification link, never a device
@@ -317,7 +342,13 @@ export type DaemonOp =
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }
   | { op: "decision_key_check" }
-  | { op: "decision_key_verify" };
+  | { op: "decision_key_verify" }
+  // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
+  | { op: "connector_juice_status" }
+  | { op: "connector_juice_sign_in_start" }
+  | { op: "connector_juice_sign_in_cancel" }
+  | { op: "connector_juice_key_set"; key: string }
+  | { op: "connector_juice_sign_out" };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

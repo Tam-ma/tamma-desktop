@@ -2,14 +2,17 @@
   The requirements stage of a thread's work request: a status line ("Gathering requirements —
   waiting for your answers, round 2") with Cancel, Tamma's questions as answer cards with
   suggested answers, the requirements document to approve or change, and, for a chat message
-  Tamma held, "Answer to the open questions, or a new request?". Answers go to tammad only.
+  Tamma held, "Answer to the open questions, or a new request?" (or, when it may reply to what
+  Tamma asked in chat, "Is this your reply to Tamma…?"). Answers go to tammad only.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import {
     MAX_REQUIREMENTS_ANSWER,
     requirements,
+    type HeldRoute,
     type RequirementsDetail,
     type RequirementsRun,
   } from "../../requirements/requirements.svelte";
@@ -67,7 +70,22 @@
     }
   });
 
-  async function route(messageId: string, to: "answer" | "new_request"): Promise<void> {
+  // A held message that may reply to Tamma's open chat question says so, and offers to send
+  // it to Tamma as that reply (also once the run ended); any other is an answer or a request.
+  function heldTitle(tammaAsked: boolean): MessageKey {
+    if (tammaAsked) return active ? "requirements.route.tammaTitle" : "requirements.route.tammaEndedTitle";
+    return active ? "requirements.route.title" : "requirements.route.endedTitle";
+  }
+  function toTamma(tammaAsked: boolean): MessageKey {
+    if (!tammaAsked) return "requirements.route.newRequest";
+    return active ? "requirements.route.toTamma" : "requirements.route.sendAnswer";
+  }
+  function toTammaLabel(tammaAsked: boolean): MessageKey {
+    if (!tammaAsked) return "requirements.route.newRequestLabel";
+    return active ? "requirements.route.toTammaLabel" : "requirements.route.sendAnswerLabel";
+  }
+
+  async function route(messageId: string, to: HeldRoute): Promise<void> {
     if (routing) return;
     routing = messageId;
     try {
@@ -126,7 +144,7 @@
               {/each}
             </div>
           {/if}
-          <textarea
+          <textarea {...plainText}
             id="{uid}-q{i}"
             class="field mt-1 min-h-10 w-full text-xs"
             aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
@@ -140,7 +158,7 @@
       {/each}
     </ol>
     <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t("requirements.note")}</label>
-    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
+    <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
     <div class="mt-2 flex flex-wrap items-center gap-2">
       <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="requirements-send">{sending === "answer" ? i18n.t("requirements.sending") : i18n.t("requirements.send")}</button>
       {#if offers.has("proceed")}
@@ -165,7 +183,7 @@
     {/if}
     {#if changing}
       <label class="mt-2 block text-2xs text-muted" for="{uid}-change">{i18n.t("requirements.changeLabel")}</label>
-      <textarea id="{uid}-change" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={change} disabled={sending !== null} data-testid="requirements-change-text"></textarea>
+      <textarea {...plainText} id="{uid}-change" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={change} disabled={sending !== null} data-testid="requirements-change-text"></textarea>
     {/if}
     <div class="mt-2 flex flex-wrap items-center gap-2">
       <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !documentReady} onclick={() => void send("approve")} data-testid="requirements-approve">{sending === "approve" ? i18n.t("requirements.sending") : i18n.t("requirements.approve")}</button>
@@ -178,17 +196,20 @@
   {/if}
 
   {#each held as m (m.messageId)}
+    {@const short = m.text.slice(0, 80)}
     <div class="mt-2 rounded-control border border-line px-2 py-1.5" role="group" aria-labelledby="{uid}-route-{m.messageId}" data-testid="requirements-route" data-message={m.messageId}>
-      <p id="{uid}-route-{m.messageId}" class="font-medium">{i18n.t(active ? "requirements.route.title" : "requirements.route.endedTitle")}</p>
+      <p id="{uid}-route-{m.messageId}" class="font-medium">{i18n.t(heldTitle(m.tammaAsked))}</p>
       <p class="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-muted select-text">{m.text}</p>
       <div class="mt-1.5 flex flex-wrap gap-2">
         {#if active}
-          <button type="button" class="btn btn-sm btn-primary" aria-label={i18n.t("requirements.route.answerLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "answer")} data-testid="requirements-route-answer">{i18n.t("requirements.route.answer")}</button>
+          <button type="button" class="btn btn-sm btn-primary" aria-label={i18n.t(m.tammaAsked ? "requirements.route.answerQuestionsLabel" : "requirements.route.answerLabel", { message: short })} disabled={routing !== null} onclick={() => void route(m.messageId, "answer")} data-testid="requirements-route-answer">{i18n.t(m.tammaAsked ? "requirements.route.answerQuestions" : "requirements.route.answer")}</button>
         {/if}
-        <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.route.newRequestLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "new_request")} data-testid="requirements-route-new">{routing === m.messageId ? i18n.t("requirements.sending") : i18n.t("requirements.route.newRequest")}</button>
+        <!-- A new request and a reply to Tamma both go to a Tamma turn; only the words differ. -->
+        <button type="button" class="btn btn-sm" class:btn-primary={m.tammaAsked && !active} aria-label={i18n.t(toTammaLabel(m.tammaAsked), { message: short })} disabled={routing !== null} onclick={() => void route(m.messageId, "new_request")} data-testid="requirements-route-new">{routing === m.messageId ? i18n.t("requirements.sending") : i18n.t(toTamma(m.tammaAsked))}</button>
+        <button type="button" class="btn btn-sm btn-ghost" aria-label={i18n.t("requirements.route.dismissLabel", { message: short })} disabled={routing !== null} onclick={() => void route(m.messageId, "dismiss")} data-testid="requirements-route-dismiss">{i18n.t("requirements.route.dismiss")}</button>
       </div>
     </div>
   {/each}
 
-  {#if requirements.error}<p class="mt-1 text-danger" role="alert">{requirements.error}</p>{/if}
+  {#if requirements.error}<p class="mt-1 text-danger" role="alert" data-testid="requirements-error">{i18n.t(requirements.error)}</p>{/if}
 </section>

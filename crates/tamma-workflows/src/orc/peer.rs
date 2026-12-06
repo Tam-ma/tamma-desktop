@@ -1525,6 +1525,7 @@ impl Workflows {
             run_id: None,
             model: None,
             options: None,
+            strict_pin: false,
         };
         let chat_reply = self.cfg.ports.chat.reply(&req).map_err(|e| {
             WorkflowError::internal(format!("receiving Tamma could not reply: {}", e.message))

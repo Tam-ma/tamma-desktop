@@ -1,6 +1,7 @@
 //! No workflow starts while the agent is not ready (no account ranked for the work), whatever
 //! started it: a direct start, Chat starting it on its own at a high dial, a schedule, or an
 //! approval. A dry run only previews, so it still runs.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -42,6 +43,7 @@ fn nothing_starts_without_a_ranking_whatever_starts_it() {
 
     // Chat starting work on its own (workflow control is automated at the shipped dial).
     h.chat.push(ChatReply {
+        model: None,
         text: "Starting a triage.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),

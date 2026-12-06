@@ -192,9 +192,9 @@ impl StageOutput {
 fn block_closer() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\[([ \t]*)/([ \t]*[A-Za-z0-9_-]+[ \t]*)\]").unwrap_or_else(|_| {
-            Regex::new("$^").unwrap_or_else(|_| unreachable!("a constant regex compiles"))
-        })
+        // A constant pattern: a broken one must fail loudly, never fall back to matching
+        // nothing and leave block closers un-neutralised.
+        Regex::new(r"\[([ \t]*)/([ \t]*[A-Za-z0-9_-]+[ \t]*)\]").expect("a constant regex compiles")
     })
 }
 
@@ -216,7 +216,9 @@ fn path_like() -> &'static Regex {
             | (?:[A-Za-z]:)?(?:[~.]{0,2}[\\/])?(?:[\w.@+-]+[\\/])+[\w.@+-]*   # a path
             | \b[\w-]+\.(?:rs|ts|tsx|js|jsx|svelte|py|go|java|kt|swift|rb|cs|cpp|c|h|hpp|json|toml|yaml|yml|md|sql|sh|html|css|scss|lock|env|txt|xml|csv)\b",
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+        // A constant pattern: never fall back to matching nothing, which would send paths and
+        // emails to the server unscrubbed.
+        .expect("a constant regex compiles")
     })
 }
 
@@ -403,7 +405,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
                 ));
             }
-            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
+            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
             contract.push_str(&format!(
                 "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -599,7 +601,22 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     } else {
         Verdict::Clarify
     };
-    let seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
+    let mut seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
+    if verdict == Verdict::Escalate {
+        if let Some(rationale) = body["rationale"]
+            .as_str()
+            .or_else(|| body["reason"].as_str())
+            .map(|s| clip(s, 1000))
+            .filter(|s| !s.is_empty())
+        {
+            if !seeds.iter().any(|s| s.trim() == rationale.trim()) {
+                seeds.push(rationale);
+            }
+        }
+        if seeds.is_empty() && !inp.seeds.is_empty() {
+            seeds.clone_from(&inp.seeds);
+        }
+    }
     let cause_unknown = inp.is_bug.then_some(body["causeUnknown"] == true);
     let mut out = StageOutput::of(ReqReceipt {
         verdict: Some(verdict),
@@ -924,33 +941,53 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         &assumptions,
         inp,
     );
-    // The points the person has not settled stay open (unless they chose to skip the
-    // questions): the writer's own list, and every open point it was given.
+    // A writer can rephrase open points. If it returns a partial list, request a
+    // complete rewrite before dropping any unsettled seeds.
     let mut open = strings(&body["openPoints"]);
-    open.extend(deferred);
-    // Unanswered points (the rounds ran out, or no answer came) stay open; low points and the
-    // points of a person who skipped the questions take concrete decisions, and stay open
-    // only when none was written.
     let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
-    if (inp.assumed && !skipped) || assumptions.is_empty() {
-        for seed in &inp.seeds {
-            if !open.iter().any(|o| o.trim() == seed.trim()) {
-                open.push(seed.clone());
-            }
-        }
+    let point_keys = |points: &[String]| {
+        points
+            .iter()
+            .map(|p| policy::question_key(p))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut fallback = if (inp.assumed && !skipped) || assumptions.is_empty() {
+        inp.seeds.clone()
+    } else {
+        Vec::new()
+    };
+    let has_answers = inp
+        .answers
+        .iter()
+        .any(|r| r.note.is_some() || !r.answers.is_empty());
+    if let Some(earlier) = inp.earlier.as_ref().filter(|earlier| {
+        inp.assumed && !skipped && !has_answers && inp.request.trim() == earlier.request.trim()
+    }) {
+        let mut keys = point_keys(&fallback);
+        fallback.extend(
+            earlier
+                .open_points
+                .iter()
+                .filter(|p| keys.insert(policy::question_key(p)))
+                .cloned(),
+        );
     }
-    if let Some(e) = &inp.earlier {
-        for p in &e.open_points {
-            if !open.iter().any(|o| o.trim() == p.trim())
-                && !inp
-                    .answers
-                    .iter()
-                    .any(|r| r.note.is_some() || !r.answers.is_empty())
-            {
-                open.push(p.clone());
-            }
-        }
+    if open.is_empty() {
+        open = fallback;
+    } else if inp.assumed && !skipped && point_keys(&open).len() < point_keys(&fallback).len() {
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(format!(
+            "openPoints omitted unsettled questions. Include one entry per supplied point ({} total), even if you rephrase them.",
+            point_keys(&fallback).len()
+        ));
+        return out;
     }
+    let mut keys = point_keys(&open);
+    open.extend(
+        deferred
+            .into_iter()
+            .filter(|p| keys.insert(policy::question_key(p))),
+    );
     let document = with_open_points(document, &open);
     if document.len() > MAX_DOCUMENT_BYTES {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
@@ -1267,5 +1304,82 @@ mod tests {
         ] {
             assert!(!defers(concrete), "{concrete}");
         }
+    }
+}
+
+#[cfg(test)]
+mod open_point_regression {
+    use super::*;
+
+    #[test]
+    fn partial_open_point_rewrites_require_the_missing_seeds() {
+        let inputs = StageInputs {
+            seeds: vec![
+                "Which format?".into(),
+                "Which time zone?".into(),
+                "Which audience?".into(),
+            ],
+            assumed: true,
+            ..Default::default()
+        };
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": ["What format should the file use?"],
+            }),
+        );
+        assert_eq!(output.receipt.status, ReceiptStatus::NeedsRevision);
+        assert!(output.retry_note.unwrap().contains("3 total"));
+        assert!(output.document.is_none());
+    }
+
+    #[test]
+    fn deferred_assumptions_do_not_hide_earlier_open_points() {
+        let request = "Sort items";
+        let inputs = StageInputs {
+            request: request.into(),
+            assumed: true,
+            earlier: Some(Earlier {
+                request: request.into(),
+                open_points: vec!["Which time zone?".into()],
+                ..Default::default()
+            }),
+            retry_note: Some(DEFERRED_NOTE.into()),
+            ..Default::default()
+        };
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": [],
+                "assumptions": ["The implementer decides the order."],
+            }),
+        );
+        assert_eq!(
+            open_points(&output.document.unwrap()),
+            ["Which time zone?", "The implementer decides the order.",]
+        );
+    }
+
+    #[test]
+    fn rewritten_open_points_replace_seed_wording() {
+        let inputs = StageInputs {
+            seeds: (1..=7).map(|n| format!("Seed question {n}?")).collect(),
+            assumed: true,
+            ..Default::default()
+        };
+        let questions: Vec<String> = (1..=7)
+            .map(|n| format!("Please clarify point {n}."))
+            .collect();
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "summary": "Sort items",
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": questions,
+            }),
+        );
+        assert_eq!(open_points(&output.document.unwrap()), questions);
     }
 }

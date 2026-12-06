@@ -65,8 +65,12 @@ pub const MAX_REASON_CHARS: usize = 500;
 pub const MAX_NOTES_CHARS: usize = 2_000;
 
 pub const CHOICE_RETRY: &str = "retry";
+/// Try again with the person's guidance (at a [`super::debug::REPEATING`] wait).
+pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_ABORT: &str = "abort";
 pub const NEEDS_DEBUG: &str = "needs_debug";
+/// Why an attempt failed when its turn was stopped before it finished.
+pub const TURN_STOPPED: &str = "turn_stopped";
 
 pub const STATUSES: &[&str] = &["done", "n/a", "failed"];
 pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "environment"];
@@ -121,8 +125,8 @@ pub fn must_be_done(stage: &str, id: &str) -> bool {
 pub fn check_text(stage: &str, id: &str) -> &'static str {
     match (stage, id) {
         (DESIGN, "conventions") => "read the code around the change and the project's conventions; name the patterns this change follows",
-        (DESIGN, "error_handling") => "error handling: which failures are expected, what is retried, what fails closed, what the user sees; no swallowed errors",
-        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger",
+        (DESIGN, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
+        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
         (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
         (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility",
         (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
@@ -140,8 +144,8 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (VERIFY, "logs") => "the logs it produces were read: no noise, no secrets, errors logged once with context",
         (VERIFY, "traces") => "the traces or metrics it adds show up",
         (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one",
-        (SELF_REVIEW, "error_handling") => "error handling matches the design notes; no swallowed errors",
-        (SELF_REVIEW, "logging") => "logging matches the design notes; no secrets or personal data",
+        (SELF_REVIEW, "error_handling") => "error handling matches the design notes, in the new code and in the existing code the change edits or relies on; no swallowed errors on those paths",
+        (SELF_REVIEW, "logging") => "logging matches the design notes: each failure on the existing paths the change edits or relies on is reported where a person or an operator sees it; no secrets or personal data",
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
         (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
@@ -274,6 +278,12 @@ pub struct State {
     pub reason_code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// The checklist items the latest receipt with gaps had no evidence for (closed ids).
+    #[serde(default)]
+    pub last_gaps: Vec<String>,
+    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    #[serde(default)]
+    pub steps_base: u32,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -283,41 +293,88 @@ pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
 const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
+/// Why an attempt failed when Tamma could not run the tests (so it cannot say they failed).
+pub const TESTS_NOT_RUN: &str = "tests_not_run";
+const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
 const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
-/// The verdict on a red receipt.
+/// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedVerdict {
-    Accepted,
+    /// No counts: the run could not be read.
     NoRunEvidence,
-    AlreadyPassing,
+    /// A reason other than a failing assertion or missing code: Tamma's run refused the
+    /// tests (its failing count is then 0, which says nothing about whether they pass).
     WrongReason,
+    /// Counted tests, judged by [`counted_verdict`].
+    Counted(CountedVerdict),
 }
 
-/// Red counts only when the tests ran and every new test failed for the right reason. The
-/// failing count comes from the run's output and must equal the count written.
-pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
-    let c = receipt.coding.clone().unwrap_or_default();
-    let (Some(written), Some(failed)) = (c.tests_written, c.tests_failed) else {
+/// The verdict on red's counted tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountedVerdict {
+    Accepted {
+        written: u32,
+        failed: u32,
+    },
+    /// The run shows no new tests (red may have changed no file, so there is nothing to hash).
+    NoNewTests,
+    AlreadyPassing {
+        written: u32,
+        failed: u32,
+    },
+    /// The counts cannot be checked: no changed test file Tamma hashed, no test report, or more
+    /// failing new tests than new tests.
+    Unchecked,
+}
+
+/// Red counts only when the tests ran and every new test failed for the right reason. The one
+/// ordering both the agent's next attempt ([`judge_red`]) and the card
+/// ([`super::trusted::red_refusal`]) are judged by: a run that cannot be read, then a reason
+/// other than a failing assertion or missing code, then the counts ([`counted_verdict`]).
+pub fn red_verdict(
+    written: Option<u32>,
+    failed: Option<u32>,
+    reason: Option<&str>,
+    hashed: bool,
+    reported: bool,
+) -> RedVerdict {
+    let (Some(written), Some(failed)) = (written, failed) else {
         return RedVerdict::NoRunEvidence;
     };
-    if written == 0
-        || failed > written
-        || c.red_tests_sha256.is_none()
-        || !receipt
-            .documents
-            .iter()
-            .any(|d| d.kind == DocKind::TestReport && d.byte_len > 0)
-    {
-        return RedVerdict::NoRunEvidence;
+    if !matches!(reason, Some("assertion" | "missing_code")) {
+        return RedVerdict::WrongReason;
+    }
+    RedVerdict::Counted(counted_verdict(written, failed, hashed, reported))
+}
+
+/// Counted tests: no new tests, then the evidence, then whether every new test fails.
+pub fn counted_verdict(written: u32, failed: u32, hashed: bool, reported: bool) -> CountedVerdict {
+    if written == 0 {
+        return CountedVerdict::NoNewTests;
+    }
+    if failed > written || !hashed || !reported {
+        return CountedVerdict::Unchecked;
     }
     if failed < written {
-        return RedVerdict::AlreadyPassing;
+        return CountedVerdict::AlreadyPassing { written, failed };
     }
-    match c.fail_reason.as_deref() {
-        Some("assertion" | "missing_code") => RedVerdict::Accepted,
-        _ => RedVerdict::WrongReason,
-    }
+    CountedVerdict::Accepted { written, failed }
+}
+
+/// [`red_verdict`] on a red receipt.
+pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
+    let c = receipt.coding.clone().unwrap_or_default();
+    red_verdict(
+        c.tests_written,
+        c.tests_failed,
+        c.fail_reason.as_deref(),
+        c.red_tests_sha256.is_some(),
+        receipt
+            .documents
+            .iter()
+            .any(|d| d.kind == DocKind::TestReport && d.byte_len > 0),
+    )
 }
 
 /// The checklist items of `stage` the receipt does not show as done with evidence.
@@ -406,6 +463,8 @@ impl State {
             last_stage: None,
             reason_code: None,
             message: None,
+            last_gaps: Vec::new(),
+            steps_base: 0,
             now_ms: 0,
         }
     }
@@ -424,7 +483,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: Vec::new(),
-                expires_at_ms: Some(w.expires_at_ms),
+                expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
         match self.stage.as_str() {
@@ -470,6 +529,19 @@ impl State {
     }
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let next = self.advance_inner(receipt, now_ms);
+        // The backstop: a run that keeps going without finishing asks the person, whatever
+        // mix of results kept it going.
+        if !next.is_terminal()
+            && next.pending.is_none()
+            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
+        {
+            return next.step_limit_wait();
+        }
+        next
+    }
+
+    fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -477,16 +549,17 @@ impl State {
         next.steps += 1;
         next.pending = None;
         next.now_ms = now_ms;
-        if next.steps > MAX_STEPS {
-            let message = format!("More than {MAX_STEPS} steps without finishing.");
-            return next.terminal(HALT, "step_budget_exhausted", &message);
-        }
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
         match outcome {
             Outcome::Blocked => {
-                let m = format!("The {stage} step reported it is blocked.");
-                return next.terminal(ESCALATE, "blocked", &m);
+                let note = format!(
+                    "The {stage} step reported it is blocked. Investigate an alternative approach and keep working."
+                );
+                return match stage.as_str() {
+                    GREEN => next.revise(GREEN, GREEN, Some(&note), true, "blocked"),
+                    s => next.revise(s, s, Some(&note), true, "blocked"),
+                };
             }
             Outcome::NeedsApproval => {
                 let m = format!("The {stage} step's commit needs approval.");
@@ -500,6 +573,11 @@ impl State {
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
+                    (Some(r), _) if r.turn_stopped => TURN_STOPPED,
+                    // The revision is the tests' own answer: Tamma saw them fail.
+                    (Some(r), Outcome::NeedsRevision) if r.tests_passed == Some(false) => {
+                        "tests_not_passing"
+                    }
                     (_, Outcome::NeedsRevision) => "needs_revision",
                     _ => "step_failed",
                 };
@@ -523,6 +601,7 @@ impl State {
         };
         let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
         if !gaps.is_empty() {
+            next.last_gaps.clone_from(&gaps);
             let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
             return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
         }
@@ -552,28 +631,39 @@ impl State {
                     return next.go(GREEN);
                 }
                 match judge_red(receipt) {
-                    RedVerdict::Accepted => {
+                    RedVerdict::Counted(CountedVerdict::Accepted { written, failed }) => {
                         next.red_tests_sha256 = c.red_tests_sha256;
-                        next.tests_written = c.tests_written.unwrap_or(0);
-                        next.red_tests_failed = c.tests_failed.unwrap_or(0);
+                        next.tests_written = written;
+                        next.red_tests_failed = failed;
                         next.go(GREEN)
                     }
-                    RedVerdict::AlreadyPassing => {
-                        let written = c.tests_written.unwrap_or(0);
-                        let passing = written - c.tests_failed.unwrap_or(0);
+                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
+                        let passing = written - failed;
                         next.red_rewrites += 1;
                         let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done.");
                         next.revise(RED, RED, Some(&note), true, "tests_already_pass")
                     }
                     RedVerdict::WrongReason => {
                         next.red_rewrites += 1;
-                        let note = format!("The new tests fail for the wrong reason ({}). Fix the tests so they fail on the missing behaviour (an assertion, or code that does not exist yet).", c.fail_reason.as_deref().unwrap_or("none reported"));
+                        let note = format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported"));
                         next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
+                    RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
                     RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
+                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
                 }
             }
             GREEN => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        GREEN,
+                        GREEN,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(
                         GREEN,
@@ -629,6 +719,16 @@ impl State {
                 next.after_green()
             }
             REFACTOR => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        REFACTOR,
+                        REFACTOR,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(REFACTOR, REFACTOR, Some("Tests are not green after the refactor. Keep the behaviour and the tests green."), true, "tests_not_passing");
                 }
@@ -639,13 +739,23 @@ impl State {
                 next.go(VERIFY)
             }
             VERIFY => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        VERIFY,
+                        GREEN,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(
                         VERIFY,
                         GREEN,
                         Some(VERIFY_FAILED_NOTE),
                         true,
-                        "verify_failed",
+                        "tests_not_passing",
                     );
                 }
                 next.go(SELF_REVIEW)
@@ -681,11 +791,7 @@ impl State {
         next.pending = None;
         next.now_ms = now_ms;
         let Some(choice) = choice else {
-            return next.terminal(
-                HALT,
-                "wait_expired",
-                "Nobody answered the debug hand-off in time.",
-            );
+            return self.clone();
         };
         if self.pending.is_none() {
             return next.terminal(
@@ -693,6 +799,27 @@ impl State {
                 "unexpected_response",
                 "The run was not waiting for an answer.",
             );
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|w| w.reason_code == super::debug::REPEATING)
+        {
+            if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
+                next.steps_base = next.steps;
+                let key = Self::budget_key(&self.stage).to_owned();
+                next.attempts.insert(key.clone(), 0);
+                next.failures.remove(&key);
+                next.is_revision = true;
+                if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
+                    next.last_notes = Some(truncate(
+                        &format!("The person's guidance: {a}"),
+                        MAX_NOTES_CHARS,
+                    ));
+                }
+                return next;
+            }
+            return next.terminal(HALT, "stopped", "Stopped by the person.");
         }
         match choice.trim().to_ascii_lowercase().as_str() {
             CHOICE_RETRY => match answer.map(str::trim).filter(|a| !a.is_empty()) {
@@ -758,10 +885,13 @@ impl State {
         let key = Self::budget_key(from).to_owned();
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
-        self.failures
-            .entry(key.clone())
-            .or_default()
-            .push(code.to_owned());
+        // A verify or review failure spends green's budget: its code says which stage it was.
+        let recorded = if from == key {
+            code.to_owned()
+        } else {
+            format!("{from}:{code}")
+        };
+        self.failures.entry(key.clone()).or_default().push(recorded);
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
         }
@@ -773,11 +903,35 @@ impl State {
             if key == GREEN {
                 return self.debug_handoff();
             }
-            let m = format!(
-                "The {from} stage did not succeed after {used} attempts{}.",
+            // The same result at every attempt of the wave: another wave would get it again.
+            // A failed reply and a turn error are results (`step_failed`); only a turn stopped
+            // before it finished is not, and keeps going (bounded by `MAX_STEPS`).
+            let codes = self.failures.get(&key).cloned().unwrap_or_default();
+            if codes.len() >= super::debug::MAX_SAME_RESULTS as usize
+                && codes.iter().all(|c| *c == codes[0])
+                && !codes[0].ends_with(TURN_STOPPED)
+            {
+                self.stage = to.into();
+                self.is_revision = true;
+                return self.repeating_wait(from, &codes[0], used);
+            }
+            // Wave boundary: reset the per-stage attempt counter and keep working with a
+            // reflection note instead of terminating unfinished work.
+            let reflection = format!(
+                "The {from} stage did not succeed after {used} attempts{}. Re-examine the failure cause and try a fresh approach.",
                 self.failures_of(&key)
             );
-            return self.terminal(ESCALATE, "retries_exhausted", &m);
+            self.attempts.insert(key.clone(), 0);
+            self.failures.remove(&key);
+            self.last_notes = Some(match self.last_notes.take() {
+                Some(prev) if !prev.trim().is_empty() => {
+                    truncate(&format!("{prev}\n{reflection}"), MAX_NOTES_CHARS)
+                }
+                _ => truncate(&reflection, MAX_NOTES_CHARS),
+            });
+            self.stage = to.into();
+            self.is_revision = true;
+            return self;
         }
         self.stage = to.into();
         self.is_revision = true;
@@ -785,14 +939,6 @@ impl State {
     }
 
     fn debug_handoff(self) -> State {
-        if self.debug_rounds >= MAX_DEBUG_ROUNDS {
-            let m = format!(
-                "The implementation still fails after {} debug rounds{}.",
-                self.debug_rounds,
-                self.failures_of(GREEN)
-            );
-            return self.terminal(ESCALATE, "retries_exhausted", &m);
-        }
         self.needs_debug_wait("")
     }
 
@@ -822,20 +968,149 @@ impl State {
     fn needs_debug_wait(mut self, prefix: &str) -> State {
         self.wait_seq += 1;
         self.stage = GREEN.into();
-        let expires_at_ms = self
-            .now_ms
-            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        // `0` means no deadline (consistent with server `await_human` contract).
+        let expires_at_ms = 0;
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
             kind: "escalation".into(),
             reason_code: NEEDS_DEBUG.into(),
-            question: format!("{prefix}The implementation failed {} times against its tests. Debug it and retry with the root cause, or stop?", self.max_green_attempts),
+            question: format!(
+                "{prefix}{} Debug it and retry with the root cause, or stop?",
+                self.green_failures_text()
+            ),
             options: vec![
                 WaitChoice::new(CHOICE_RETRY, "Retry with the root cause"),
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
             ],
             questions: Vec::new(),
             expires_at_ms,
+        });
+        self
+    }
+
+    /// What happened at the attempts that spent green's budget, from their recorded codes: it
+    /// says the tests failed only for attempts whose tests Tamma ran and saw fail, and that it
+    /// could not run them when it could not. The test results themselves are added by the
+    /// driver from its own runs.
+    pub fn green_failures_text(&self) -> String {
+        let codes = self.failures.get(GREEN).cloned().unwrap_or_default();
+        if codes.is_empty() {
+            return format!(
+                "The change did not get through {} attempts.",
+                self.max_green_attempts
+            );
+        }
+        if codes
+            .iter()
+            .all(|c| c == "tests_not_passing" || c.ends_with(":tests_not_passing"))
+        {
+            return format!("The change failed its tests {} times.", codes.len());
+        }
+        let mut grouped: Vec<(String, usize)> = Vec::new();
+        for code in &codes {
+            let text = self.failure_text(code);
+            match grouped.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, n)) => *n += 1,
+                None => grouped.push((text, 1)),
+            }
+        }
+        let parts: Vec<String> = grouped
+            .into_iter()
+            .map(|(t, n)| {
+                if n == 1 {
+                    t
+                } else {
+                    format!("{t} ({n} times)")
+                }
+            })
+            .collect();
+        format!(
+            "The change did not get through {} attempts: {}.",
+            codes.len(),
+            parts.join("; ")
+        )
+    }
+
+    fn failure_text(&self, code: &str) -> String {
+        let (stage, code) = code.split_once(':').unwrap_or((GREEN, code));
+        let place = match stage {
+            VERIFY => "verification",
+            SELF_REVIEW => "the self-review",
+            RED_REVIEW => "the review of the test change",
+            REFACTOR => "the refactor",
+            RED => "the failing tests",
+            DESIGN => "the design notes",
+            _ => "the change",
+        };
+        match code {
+            TESTS_NOT_RUN => "Tamma could not run the tests".to_owned(),
+            "tests_not_passing" => format!("the tests failed at {place}"),
+            "evidence_missing" if !self.last_gaps.is_empty() => format!(
+                "{place} did not show evidence for {}",
+                self.last_gaps.join(", ")
+            ),
+            "evidence_missing" => format!("{place} did not show its evidence"),
+            "blocked" => format!("{place} reported it was blocked"),
+            "review_not_approved" => format!("{place} found more to fix"),
+            "red_change_rejected" => "the change to the failing tests was rejected".to_owned(),
+            "red_tests_edited" => "the failing tests were edited".to_owned(),
+            "red_hash_missing" => "the failing tests could not be checked".to_owned(),
+            "wrong_fail_reason" => {
+                "the new tests were not accepted as failing for the missing behaviour".to_owned()
+            }
+            "tests_already_pass" => "some of the new tests already passed".to_owned(),
+            "no_run_evidence" => "the reply did not show a test run".to_owned(),
+            "no_new_tests" => "the test run had no new tests".to_owned(),
+            "no_evidence" => "there was no changed test file or test report to check".to_owned(),
+            "receipt_unreadable" => format!("the reply at {place} could not be read"),
+            "step_failed" => format!(
+                "{place} failed: the agent reported it failed, or its turn ended with an error"
+            ),
+            TURN_STOPPED => format!("the turn at {place} was stopped before it finished"),
+            _ => format!("{place} failed ({code})"),
+        }
+    }
+
+    /// Waits for the person after a wave of attempts at `from` that all got the same result.
+    fn repeating_wait(mut self, from: &str, code: &str, used: u32) -> State {
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        let what = self.failure_text(&if from == Self::budget_key(from) {
+            format!("{from}:{code}")
+        } else {
+            code.to_owned()
+        });
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: super::debug::REPEATING.into(),
+            question: format!("{}: the same result {used} times in a row ({what}). Tamma stopped instead of trying again the same way. Tell it what to change and it tries again, or stop.", stage_label(from, false)),
+            options: vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
+        self
+    }
+
+    /// Waits for the person after [`MAX_STEPS`] steps without finishing.
+    fn step_limit_wait(mut self) -> State {
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        let steps = self.steps.saturating_sub(self.steps_base);
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: super::debug::REPEATING.into(),
+            question: format!("{}: the run took {steps} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
+            options: vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: 0,
         });
         self
     }
@@ -931,7 +1206,7 @@ impl State {
             RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when the test was wrong and the change keeps testing the acceptance criteria; otherwise reject it (review_approved: false). Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (report coding.red_tests_sha256). Report tests_passed from the full run.".into(),
-            VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Report tests_passed and lint_passed. Change no files.".into(),
+            VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
             SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
             _ => String::new(),
         }
@@ -940,8 +1215,9 @@ impl State {
 
 /// A short label for the stage, for the thread's status line.
 pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
+    // A coding run waits on the person only when it stopped repeating a result.
     if waiting_for_human {
-        return "Waiting for a root cause";
+        return "Waiting for your guidance";
     }
     match stage {
         DESIGN => "Writing the design notes",
@@ -1092,21 +1368,59 @@ mod tests {
             .contains("2 of the 3 new tests already pass"));
         let wrong = s.advance(Some(&red(2, 2, "test_error")), 0);
         assert_eq!(wrong.stage, RED);
+        // Refused by Tamma's own run (its count of the new failing tests is 0): never "already
+        // pass", which the run's output would contradict.
+        assert_eq!(
+            judge_red(&red(72, 0, "test_error")),
+            RedVerdict::WrongReason
+        );
+        let refused = s.advance(Some(&red(72, 0, "test_error")), 0);
+        assert!(
+            !refused.brief().contains("already pass"),
+            "{}",
+            refused.brief()
+        );
         let mut no_report = red(2, 2, "assertion");
         no_report.documents.clear();
-        assert_eq!(judge_red(&no_report), RedVerdict::NoRunEvidence);
+        assert_eq!(
+            judge_red(&no_report),
+            RedVerdict::Counted(CountedVerdict::Unchecked)
+        );
         assert_eq!(
             judge_red(&red(0, 0, "assertion")),
-            RedVerdict::NoRunEvidence
+            RedVerdict::Counted(CountedVerdict::NoNewTests)
+        );
+        // A refusal measured with no new tests is still the refusal (red removed an old test).
+        assert_eq!(judge_red(&red(0, 0, "test_error")), RedVerdict::WrongReason);
+        // Red changed no file: nothing to hash, and the run shows no new tests.
+        let mut unchanged = red(0, 0, "assertion");
+        if let Some(c) = unchanged.coding.as_mut() {
+            c.red_tests_sha256 = None;
+        }
+        assert_eq!(
+            judge_red(&unchanged),
+            RedVerdict::Counted(CountedVerdict::NoNewTests)
+        );
+        assert_eq!(
+            judge_red(&red(3, 3, "assertion")),
+            RedVerdict::Counted(CountedVerdict::Accepted {
+                written: 3,
+                failed: 3
+            })
         );
         assert_eq!(
             judge_red(&red(2, 3, "assertion")),
-            RedVerdict::NoRunEvidence
+            RedVerdict::Counted(CountedVerdict::Unchecked)
         );
+        let mut no_counts = red(0, 0, "assertion");
+        if let Some(c) = no_counts.coding.as_mut() {
+            c.tests_written = None;
+        }
+        assert_eq!(judge_red(&no_counts), RedVerdict::NoRunEvidence);
     }
 
     #[test]
-    fn genuine_red_failures_still_exhaust_at_three_and_the_escalation_says_why() {
+    fn genuine_red_failures_roll_into_a_fresh_wave_with_reflection() {
         let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         let mut no_report = red(4, 4, "assertion");
         no_report.documents.clear();
@@ -1115,29 +1429,23 @@ mod tests {
         let s = s.advance(Some(&red(4, 4, "test_error")), 0);
         assert_eq!((s.stage.as_str(), s.attempts[RED]), (RED, 2));
         let s = s.advance(Some(&no_report), 0);
-        let DevDecision::Escalate {
-            stage_id,
-            reason_code,
-            message,
-        } = s.decision()
-        else {
-            panic!("not escalated: {:?}", s.stage);
-        };
-        assert_eq!(
-            (stage_id.as_str(), reason_code.as_str()),
-            (RED, "retries_exhausted")
-        );
-        assert_eq!(
-            message,
-            "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
-             attempt 2: wrong_fail_reason; attempt 3: no_run_evidence)."
+        assert_eq!(s.stage, RED);
+        assert_eq!(s.attempts[RED], 0);
+        assert!(s.is_revision);
+        let notes = s.last_notes.as_deref().unwrap_or_default();
+        assert!(
+            notes.contains(
+                "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
+                 attempt 2: wrong_fail_reason; attempt 3: no_evidence)."
+            ),
+            "{notes}"
         );
     }
 
     #[test]
-    fn the_escalation_names_failed_turns_and_missing_evidence_by_code_only() {
+    fn wave_reflection_names_failed_turns_and_missing_evidence_by_code_only() {
         let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
-        // A reply with no checklist (the run's evidence text never reaches the message).
+        // A reply with no checklist (the run's evidence text never reaches the reflection note).
         let mut bare = red(2, 2, "assertion");
         if let Some(c) = bare.coding.as_mut() {
             c.checks = None;
@@ -1146,13 +1454,14 @@ mod tests {
         assert!(s.brief().contains("missing evidence for: acceptance"));
         let s = s.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
         let s = s.advance(None, 0);
-        assert_eq!(s.reason_code.as_deref(), Some("retries_exhausted"));
-        assert_eq!(
-            s.message.as_deref(),
-            Some(
+        assert_eq!(s.stage, RED);
+        let notes = s.last_notes.as_deref().unwrap_or_default();
+        assert!(
+            notes.contains(
                 "The red stage did not succeed after 3 attempts (attempt 1: evidence_missing; \
                  attempt 2: step_failed; attempt 3: receipt_unreadable)."
-            )
+            ),
+            "{notes}"
         );
     }
 
@@ -1166,10 +1475,10 @@ mod tests {
         let old: State = serde_json::from_value(v).unwrap();
         assert!(old.failures.is_empty());
         let done = old.advance(Some(&red(4, 1, "assertion")), 0);
-        assert_eq!(
-            done.message.as_deref(),
-            Some("The red stage did not succeed after 3 attempts (attempt 3: tests_already_pass).")
-        );
+        assert_eq!(done.stage, RED);
+        assert!(done.last_notes.as_deref().unwrap_or_default().contains(
+            "The red stage did not succeed after 3 attempts (attempt 3: tests_already_pass)."
+        ));
         // With nothing kept at all the message has no list.
         let mut none = done.clone();
         none.failures.clear();
@@ -1222,6 +1531,227 @@ mod tests {
         assert_eq!(accepted.stage, REFACTOR);
         assert_eq!(accepted.red_tests_sha256.as_deref(), Some(SHA2));
         assert!(accepted.red_tests_changed);
+    }
+
+    /// A stage that gets the same result at every attempt of a wave asks the person instead of
+    /// starting another wave: with what keeps happening, a retry with guidance, or a stop.
+    #[test]
+    fn a_wave_with_the_same_result_every_time_asks_the_person() {
+        let no_notes = || {
+            let mut r = ok(DESIGN, CodingReceipt::default());
+            r.documents.clear();
+            r
+        };
+        let mut s = State::initial(&[], 0);
+        for _ in 0..3 {
+            assert!(s.pending.is_none());
+            s = s.advance(Some(&no_notes()), 0);
+        }
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(super::super::debug::REPEATING)
+        );
+        assert!(w.question.contains("3 times in a row"), "{}", w.question);
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        // Retry with guidance: the stage runs again with the person's words and a fresh budget.
+        let retry = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Write the plan as a document."),
+            0,
+        );
+        assert!(retry.pending.is_none() && !retry.is_terminal());
+        assert_eq!(retry.stage, DESIGN);
+        assert!(retry.brief().contains("Write the plan as a document."));
+        let again = retry.advance(Some(&no_notes()), 0);
+        assert!(again.pending.is_none(), "the budget started over");
+        // Stop ends the run.
+        let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
+        assert!(stopped.is_terminal());
+        assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+    }
+
+    /// The roombook loop (v0.1.42): red refused the same way at every attempt ran 33 times.
+    /// Red is capped like every stage: after three identical refusals it asks the person, in
+    /// words, with a way forward besides stopping.
+    #[test]
+    fn a_red_step_refused_the_same_way_three_times_asks_the_person() {
+        let mut s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        for _ in 0..3 {
+            assert!(s.pending.is_none() && s.stage == RED, "{s:?}");
+            s = s.advance(Some(&red(72, 0, "test_error")), 0);
+        }
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(super::super::debug::REPEATING)
+        );
+        assert_eq!(w.stage_id, RED);
+        assert!(
+            w.question.starts_with("Writing failing tests: the same result 3 times in a row (the new tests were not accepted as failing for the missing behaviour)."),
+            "{}",
+            w.question
+        );
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        let retry = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Give the looped tests literal titles."),
+            0,
+        );
+        assert_eq!((retry.stage.as_str(), retry.pending.is_none()), (RED, true));
+        assert!(retry
+            .brief()
+            .contains("Give the looped tests literal titles."));
+    }
+
+    #[test]
+    fn red_refusals_read_as_words_not_codes() {
+        let s = State::initial(&[], 0);
+        for (code, text) in [
+            (
+                "red:wrong_fail_reason",
+                "the new tests were not accepted as failing for the missing behaviour",
+            ),
+            (
+                "red:tests_already_pass",
+                "some of the new tests already passed",
+            ),
+            ("red:no_run_evidence", "the reply did not show a test run"),
+            ("red:no_new_tests", "the test run had no new tests"),
+            (
+                "red:no_evidence",
+                "there was no changed test file or test report to check",
+            ),
+        ] {
+            assert_eq!(s.failure_text(code), text);
+        }
+    }
+
+    /// The card and event say why red was refused ([`super::super::trusted::red_refusal`]);
+    /// the agent is told by the step that follows ([`State::advance`]). For every result Tamma
+    /// can measure, with or without a changed test file and a test report, the two agree.
+    #[test]
+    fn the_card_and_the_agent_agree_on_every_measured_result() {
+        use super::super::trusted::{red_refusal, Counted, RedCounts, RedRefusal, Refusal};
+        let refused = |written, reason| RedCounts::Refused { written, reason };
+        let counted = |written, failed, reason| RedCounts::Counted {
+            written,
+            failed,
+            reason,
+        };
+        let at_red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        for rc in [
+            counted(3, 3, Counted::Assertion),
+            counted(2, 2, Counted::MissingCode),
+            counted(3, 1, Counted::Assertion),
+            counted(2, 3, Counted::Assertion),
+            counted(0, 0, Counted::Assertion),
+            refused(0, Refusal::OldTestMissing),
+            refused(2, Refusal::OldTestMissing),
+            refused(
+                2,
+                Refusal::OldTestBroke {
+                    undeclared: vec!["totals".into()],
+                },
+            ),
+            refused(2, Refusal::Unnamed),
+            RedCounts::Unread,
+        ] {
+            for (hashed, reported) in [(true, true), (false, true), (true, false), (false, false)] {
+                // The receipt as the driver builds it from the counts.
+                let reason = rc.receipt_reason();
+                let mut receipt = ok(
+                    RED,
+                    CodingReceipt {
+                        tests_written: rc.tests_written(),
+                        tests_failed: rc.tests_failed(),
+                        fail_reason: Some(reason.into()),
+                        red_tests_sha256: hashed.then(|| SHA.into()),
+                        ..CodingReceipt::default()
+                    },
+                );
+                if reported {
+                    receipt
+                        .documents
+                        .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
+                }
+                // What the driver puts on the card.
+                let card = red_refusal(&rc, hashed, reported);
+                let next = at_red.advance(Some(&receipt), 0);
+                let told = next
+                    .failures
+                    .get(RED)
+                    .and_then(|f| f.last())
+                    .map(String::as_str);
+                let want = match &card {
+                    None => None,
+                    Some(RedRefusal::NoNewTests) => Some("no_new_tests"),
+                    Some(RedRefusal::TestsAlreadyPass { .. }) => Some("tests_already_pass"),
+                    Some(RedRefusal::TestError) => Some("no_run_evidence"),
+                    Some(RedRefusal::NoEvidence) => Some("no_evidence"),
+                    Some(
+                        RedRefusal::OldTestBroke { .. }
+                        | RedRefusal::OldTestMissing
+                        | RedRefusal::Unnamed,
+                    ) => Some("wrong_fail_reason"),
+                };
+                assert_eq!(
+                    told, want,
+                    "{rc:?} hashed={hashed} reported={reported} card={card:?}"
+                );
+                assert_eq!(
+                    next.stage == GREEN,
+                    card.is_none(),
+                    "{rc:?} {hashed} {reported}"
+                );
+            }
+        }
+    }
+
+    /// Mixed results keep the waves going (each wave reflects on what failed).
+    #[test]
+    fn a_wave_with_different_results_keeps_working() {
+        let mut s = State::initial(&[], 0);
+        let mut no_notes = ok(DESIGN, CodingReceipt::default());
+        no_notes.documents.clear();
+        s = s.advance(Some(&no_notes), 0);
+        s = s.advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
+        s = s.advance(Some(&no_notes), 0);
+        assert!(s.pending.is_none() && !s.is_terminal());
+        assert_eq!(s.stage, DESIGN);
+    }
+
+    #[test]
+    fn the_hand_off_says_what_failed_from_the_recorded_codes() {
+        let mut s = at_green();
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let mut not_run = green(true, SHA);
+        not_run.tests_passed = None;
+        s = s.advance(Some(&not_run), 0);
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait");
+        };
+        assert!(
+            w.question.contains("Tamma could not run the tests")
+                && w.question
+                    .contains("the tests failed at the change (2 times)"),
+            "{}",
+            w.question
+        );
+        assert!(!w.question.contains("failed its tests"), "{}", w.question);
+        // Only when every attempt saw the tests fail does it say so.
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert!(s.green_failures_text().contains("failed its tests 3 times"));
     }
 
     #[test]

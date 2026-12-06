@@ -14,6 +14,7 @@
 //! - M3: conservative fact-inference audit (`git branch -d --force` / `-df` stays 55; runtime-fact-gated
 //!   rules stay at 85 without runtime facts and hit their rule levels when trusted facts are supplied).
 //! - LOW: per-root walk memoization keeps 250x repeated `rg` / `rg -L` fast.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,7 +174,8 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
         &c,
         "H7 benign cd stays low",
         &[
-            ("cd crates && cargo test", "test.run", 30),
+            // In the run folder itself only (#320, fourth review H5).
+            ("cd crates && cd .. && cargo test", "test.run", 30),
             ("cd src && ls", "fs.read", 1),
         ],
     );
@@ -239,9 +241,13 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table(
         "H9 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "shell.run", 85),
-            ("git push -u origin HEAD:tamma/x", "shell.run", 85),
-            ("git push origin HEAD:refs/heads/tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
+            ("git push -u origin HEAD:tamma/x", "git.push.shell", 101),
+            (
+                "git push origin HEAD:refs/heads/tamma/x",
+                "git.push.shell",
+                101,
+            ),
         ],
     );
 
@@ -293,7 +299,8 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
                 101,
             ),
             ("git push origin :tamma/x", "git.branch.delete.remote", 101),
-            ("git push origin tamma/x:main", "git.push.default", 97),
+            // `git.push.default` (97) matches; a shell push asks above it (repo-hygiene PR 5).
+            ("git push origin tamma/x:main", "git.push.shell", 101),
             (
                 "git push --no-verify origin tamma/x",
                 "checks.skip.local",
@@ -314,7 +321,7 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table_with(
         &c_owned,
         "H9 git push deferred from initial map -> 85",
-        &[("git push origin HEAD", "shell.run", 85)],
+        &[("git push origin HEAD", "git.push.shell", 101)],
     );
     floor_with(
         &c_owned,
@@ -473,7 +480,7 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
             ("zip -r out.zip clean", "shell.run", 85),
             ("cp -r clean cp_clean", "fs.write", 25),
             ("git show HEAD~1 --stat", "git.read", 1),
-            ("git stash", "git.stash", 25),
+            ("git stash list", "git.stash", 25),
         ],
     );
     // Round 11 (M10): content-printing `git show` and `git stash show -p` always floor at 85.

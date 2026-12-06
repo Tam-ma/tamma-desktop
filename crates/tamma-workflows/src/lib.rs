@@ -15,6 +15,7 @@
 //! [`Workflows`] is the single service object the daemon owns. Every domain write commits with
 //! its DCB events in one SQLite transaction (the outbox in [`events`]); the daemon drains the
 //! outbox into `tamma-store`.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod canonical;
 mod check_pin;
@@ -22,7 +23,9 @@ pub mod cloud_inputs;
 pub mod completion;
 pub mod db;
 pub mod decision;
+pub mod deps;
 pub(crate) mod design_snapshot;
+pub mod design_tools;
 pub mod devruns;
 pub mod docs;
 pub mod documents;
@@ -31,13 +34,16 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod evidence;
+pub mod git_commit_push;
 pub mod governance;
 pub mod handoff;
+pub mod hook_commands;
 pub mod inputs;
 pub mod intake;
 pub mod issue_sources;
 pub mod issues;
 pub mod lifecycle;
+pub mod net_hosts;
 pub mod open_points;
 pub mod orc;
 pub mod policy;
@@ -64,5 +70,6 @@ pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
 /// Whether a principal is Tamma itself, a schedule or an agent rather than the person.
 pub use requirements::driver::is_agent_principal;
 pub use service::{
-    Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink, FAULT_POINTS,
+    DelayedKicker, Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink,
+    FAULT_POINTS,
 };

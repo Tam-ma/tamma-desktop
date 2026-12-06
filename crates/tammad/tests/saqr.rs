@@ -2,6 +2,7 @@
 //! with a DPoP command → offline envelope ingest with idempotent dedup → immediate revocation
 //! that rejects replays → daemon restart with revocation persisted → Argon2id backup export /
 //! restore → remote PTY refusal. The phone side is the `tamma_saqr::client` reference client.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -299,6 +300,15 @@ async fn saqr_release_demo() {
         Some(codes::PTY_FORBIDDEN)
     );
 
+    // Local-only start proposal details are never reachable from a remote Saqr peer.
+    assert_eq!(
+        send(&mut ws, &mut s, "orc.start_proposal", &cid())
+            .await
+            .err()
+            .as_deref(),
+        Some(codes::METHOD_FORBIDDEN)
+    );
+
     // Offline envelope ingest (and pairing/session wire methods) are refused over local IPC and
     // accepted only over the remote gateway/relay transport (`op = 6` on the LAN WebSocket gateway).
     let c2 = cid();
@@ -506,7 +516,14 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
     let home = Home::new();
-    let daemon = start(&home).await;
+    let mut cfg = home.config();
+    cfg.providers.factory = tamma_providers::drivers::ScriptedFactory::new();
+    cfg.threads.auto_drive = false;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = tamma_workflows::ports::ScriptedAgent::new();
+    cfg.schedule_tick = None;
+    cfg.saqr.backup_params = KdfParams::MIN;
+    let daemon = tammad::start(cfg).await.unwrap();
     let mut ipc = client(&daemon).await;
     call(
         &mut ipc,
@@ -565,6 +582,121 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         }};
     }
     assert_eq!(command!("remote.ping", json!({}))["ok"], true);
+    call(&mut ipc, "governance.dial.set", json!({"value": 40})).await;
+    let run = call(
+        &mut ipc,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "phone-project"}),
+    )
+    .await;
+    let workflow = json!({"workflow_id": run["workflow_id"]});
+    let state = command!("workflow.read", workflow.clone());
+    assert_eq!(state["status"], "waiting", "{state}");
+    let inbox = command!("inbox.list", workflow.clone());
+    let task = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "acceptance")
+        .unwrap();
+    let reason = "Have the project owner review the planned change";
+    let decided = command!(
+        "task.respond",
+        json!({
+            "task_id": task["task_id"], "expected_revision": task["revision"],
+            "response": "escalate", "reason": reason
+        })
+    );
+    assert_eq!(decided["task"]["state"], "resolved", "{decided}");
+    let queued = call(&mut ipc, "task.inbox", workflow).await;
+    let next = queued["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["escalated_from"] == task["task_id"])
+        .unwrap();
+    assert_eq!(next["subject"]["escalation_reason"], reason);
+    call(
+        &mut ipc,
+        "provider.account.register",
+        json!({
+            "instance_id": "phone-test", "driver": "claude", "account": "phone-test",
+            "models": ["claude-opus-5-5"]
+        }),
+    )
+    .await;
+    common::rank_every_role(&mut ipc, &[("phone-test", "claude-opus-5-5")]).await;
+    let invalid_diff = session
+        .command(
+            "diff.read",
+            json!({"checkpoint_id":"missing"}),
+            &cid(),
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws_op(&mut ws, 4, &invalid_diff).await.unwrap_err(),
+        codes::COMMAND_FAILED
+    );
+    let quota = command!("quota.read", json!({}));
+    let local = call(&mut ipc, "provider.quota.snapshot", json!({})).await;
+    // Only the allowlisted fields of each account leave: its id, name, provider, availability
+    // and limit windows, never its credential generation, plan or model list. (The window
+    // fields are pinned in remote_reads.rs; this test account has no windows yet.)
+    let account = &local["accounts"][0];
+    let remote = &quota["accounts"][0];
+    let keys: Vec<&str> = remote
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["instance_id", "projection", "unavailable", "windows"]
+    );
+    assert_eq!(remote["instance_id"], account["instance_id"]);
+    assert_eq!(
+        remote["projection"],
+        json!({
+            "account": account["projection"]["account"],
+            "provider": account["projection"]["provider"],
+        })
+    );
+    assert!(account["credential_generation"].is_number());
+    let budget = call(&mut ipc, "provider.budget.status", json!({})).await;
+    assert_eq!(quota["cost"]["totals"], budget["totals"]);
+    assert_eq!(quota["cost"].as_object().map(|c| c.len()), Some(1));
+
+    let thread = call(&mut ipc, "thread.create", json!({"title": "Export review"})).await;
+    let thread_id = &thread["thread_id"];
+    let before = call(&mut ipc, "thread.get", json!({"thread_id": thread_id})).await;
+    let steer = "Retain the export contract";
+    let queued = command!(
+        "orc.prompt",
+        json!({"thread_id":thread_id, "text":"Review the exported file"})
+    );
+    assert_eq!(queued["work_state"], "working");
+    let steered = command!("orc.steer", json!({"thread_id": thread_id, "text": steer}));
+    assert_eq!(steered["mode"], "steer");
+    let stop = "Wait for the signed invoice";
+    let stopped = command!("orc.stop", json!({"thread_id": thread_id, "text": stop}));
+    assert_eq!(stopped["mode"], "interrupt");
+    let transcript = command!("thread.read", json!({"thread_id": thread_id}));
+    let messages = transcript["messages"].as_array().unwrap();
+    for expected in [steer, stop] {
+        assert!(messages.iter().any(|m| m["text"] == expected), "{expected}");
+    }
+    let generation = before["thread"]["generation"].as_u64().unwrap();
+    let after = call(&mut ipc, "thread.get", json!({"thread_id": thread_id})).await;
+    assert_eq!(after["thread"]["generation"], generation + 1);
+    // The remote transcript names the thread and its state, but not its folders or options.
+    assert_eq!(transcript["thread"]["thread_id"], *thread_id);
+    assert_eq!(transcript["thread"]["generation"], generation + 1);
+    for local in ["repo_path", "worktree_path", "options"] {
+        assert!(transcript["thread"].get(local).is_none(), "{transcript}");
+    }
+
     let cursor = command!("events.resume", json!({}));
     let initial = command!(
         "events.resume",
@@ -754,5 +886,42 @@ async fn relay_connects_with_host_proof_and_resyncs_after_disconnect() {
         }
         ws.close(None).await.unwrap();
     }
+    daemon.shutdown().await;
+}
+
+/// A start that fails at the socket, after an existing remote-access identity was reopened,
+/// releases that runtime so the next start keeps the same identity and mints no second one.
+#[tokio::test]
+async fn a_failed_bind_releases_the_reopened_remote_identity_for_the_retry() {
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let host_id = call(&mut c, "remote.status", json!({})).await["hostId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(c);
+    daemon.shutdown().await;
+
+    let socket = home.root.socket_path();
+    std::fs::create_dir(&socket).unwrap();
+    let mut config = home.config();
+    config.schedule_tick = None;
+    config.saqr.backup_params = KdfParams::MIN;
+    let error = tammad::start(config).await.unwrap_err();
+    assert!(matches!(error, tammad::StartError::Bind(_)), "{error}");
+    assert!(tammad::lock::read_pid_info(&home.root).is_none());
+    std::fs::remove_dir(&socket).unwrap();
+
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let status = call(&mut c, "remote.status", json!({})).await;
+    assert_eq!(status["hostId"], json!(host_id));
+    let identities = store_events(&mut c)
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == "REMOTE.IDENTITY.CREATED")
+        .count();
+    assert_eq!(identities, 1);
     daemon.shutdown().await;
 }

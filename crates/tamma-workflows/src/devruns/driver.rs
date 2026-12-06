@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 use super::receipt::{DocKind, DocSummary, Status, StepReceipt};
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
-use super::trusted;
-use super::{coding, debug, DevAdvance, DevBackend, DevDecision, Kind, LocalBackend, StartSpec};
+use super::{
+    coding, debug, shell, test_report, trusted, DevAdvance, DevBackend, DevDecision, Kind,
+    LocalBackend, StartSpec,
+};
 use crate::docs::parse;
 use crate::engine::load_workflow;
 use crate::error::{Result, WorkflowError};
@@ -31,8 +33,6 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 
 /// Longest answer or note kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
-/// Longest test output kept for prompts and hand-offs (bytes, cut on a character boundary).
-const MAX_OUTPUT: usize = 8 * 1024;
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
 pub(crate) const HANDOFF: &str = "debug_handoff";
 /// A hand-off whose coding run no longer waits for it.
@@ -225,6 +225,14 @@ struct RunRef {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetryParams {
+    run_id: String,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListParams {
     #[serde(default)]
     project_id: Option<String>,
@@ -236,6 +244,26 @@ struct ListParams {
     open_only: Option<bool>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+/// What Tamma saw of the tests when it last ran them: passed, failed, could not run, or did
+/// not run (no test command). Never more than it saw.
+fn test_results_sentence(facts: &Facts) -> &'static str {
+    match (facts.tests_ran, facts.tests_passed) {
+        (Some(true), Some(true)) => "The tests passed when Tamma last ran them.",
+        (Some(true), Some(false)) => "The tests failed when Tamma last ran them.",
+        (Some(false), _) if facts.test_command.is_some() => {
+            "Tamma could not run the tests at the last attempt."
+        }
+        _ => "Tamma did not run the tests (the project has no test command).",
+    }
+}
+
+/// Whether a command Tamma ran got to run: it ended with an exit code or hit its time limit
+/// (no exit code without a timeout means it could not start, so it says nothing about the
+/// tests).
+fn ran(o: &crate::ports::CommandOutcome) -> bool {
+    o.exit_code.is_some() || o.timed_out
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -250,6 +278,22 @@ const MAX_DIFF: usize = 48 * 1024;
 /// turn counts as a failed attempt, so a turn that keeps being stopped cannot loop forever.
 pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
+const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
+
+/// Whether the run holds its step: the last turn's outcome is unknown, so it may have changed
+/// the workspace, and the step is not replayed until the person runs it again
+/// (`devruns.retry`). The drive loop stops on it and `devruns.retry` lifts only this hold.
+fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    Ok(row.status == status::ACTIVE
+        && row.phase == phase::STEP
+        && row.pending_receipt.is_none()
+        && row.last_error.is_some()
+        && store::data(conn, &row.run_id)?
+            .facts
+            .last_error_code
+            .as_deref()
+            == Some(RECONCILE_TURN))
+}
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
@@ -267,19 +311,45 @@ fn head(text: &str, max: usize) -> String {
     )
 }
 
-fn tail(text: &str) -> String {
-    if text.len() <= MAX_OUTPUT {
-        return text.to_owned();
-    }
-    let mut start = text.len() - MAX_OUTPUT;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
-}
-
 /// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
 /// and its runs with it). A run with no local work run never counts as ended here.
+/// The run at the top of `row`'s hand-off chain (the coding run a debug run works for).
+fn root_run_id(tx: &Connection, row: &DevRunRow) -> Result<String> {
+    let mut root = row.clone();
+    while let Some(parent) = root.parent_run_id.clone() {
+        root = store::load(tx, &parent)?;
+    }
+    Ok(root.run_id)
+}
+
+/// The run to cancel when command `cid` answered "Stop" at a stop wait of `run_id` and the
+/// run is still active there (the cancel after the saved answer did not land).
+fn stop_not_cancelled(
+    tx: &Connection,
+    run_id: &str,
+    cid: &str,
+    choice: &str,
+) -> Result<Option<String>> {
+    let Ok(row) = store::load(tx, run_id) else {
+        return Ok(None);
+    };
+    let at_stop_wait = row.wait.as_ref().is_some_and(|w| {
+        matches!(
+            w.reason_code.as_deref(),
+            Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS)
+        )
+    });
+    if choice != coding::CHOICE_ABORT
+        || row.status != status::ACTIVE
+        || row.phase != phase::HUMAN
+        || !at_stop_wait
+        || row.choice_command_id.as_deref() != Some(cid)
+    {
+        return Ok(None);
+    }
+    root_run_id(tx, &row).map(Some)
+}
+
 fn work_ended(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     let Some(work) = row.work_workflow_id.as_deref() else {
         return Ok(false);
@@ -397,14 +467,51 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         Kind::Coding => json!({
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
+            "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
+            "tests_ran": facts.tests_ran.unwrap_or(false),
             "lint_passed": facts.lint_passed,
+            "lint_ran": facts.lint_ran.unwrap_or(false),
+            // The lint command this run checks with (`null`: none), so a card tells a lint that
+            // did not run from a project with no lint command.
+            "lint_command": facts.lint_command,
             "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
             "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
             "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),
         }),
     }
+}
+
+/// Allowlisted closed keys persisted on `Facts.last_error_data` and emitted on
+/// `DEVRUN.RUN.STALLED` when a devrun stalls on `IMPLEMENT.DEPS.PENDING`. Raw or unallowlisted
+/// error payload fields are stripped before persistence so `devruns.list`, `devruns.get`, and
+/// events never leak paths, package names, or arbitrary error payloads.
+const DEPS_PENDING_DATA_ALLOWLIST: &[&str] = &[
+    "code",
+    "reason",
+    "worktree_id",
+    "task_id",
+    "bookmark_id",
+    "ecosystem",
+    "action_id",
+    "action_level",
+    "script_packages",
+    "project_config_escalation",
+];
+
+pub(crate) fn allowlisted_error_data(code: Option<&str>, data: Option<&Value>) -> Option<Value> {
+    if code != Some("IMPLEMENT.DEPS.PENDING") {
+        return None;
+    }
+    let src = data.and_then(Value::as_object)?;
+    let mut filtered = serde_json::Map::new();
+    for &key in DEPS_PENDING_DATA_ALLOWLIST {
+        if let Some(val) = src.get(key) {
+            filtered.insert(key.to_owned(), val.clone());
+        }
+    }
+    (!filtered.is_empty()).then_some(Value::Object(filtered))
 }
 
 /// The view of a run the Desktop list and thread show.
@@ -428,6 +535,17 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let facts = store::data(conn, &row.run_id)
         .map(|d| d.facts)
         .unwrap_or_default();
+    if row.last_error.is_some() {
+        if let Some(code) = &facts.last_error_code {
+            v["last_error_code"] = json!(code);
+        }
+        if let Some(err_data) = allowlisted_error_data(
+            facts.last_error_code.as_deref(),
+            facts.last_error_data.as_ref(),
+        ) {
+            v["last_error_data"] = err_data;
+        }
+    }
     let children = store::children(conn, &row.run_id)?;
     v["summary"] = summary(row, &facts, &children);
     if let Some(work) = row.work_workflow_id.as_deref() {
@@ -489,10 +607,7 @@ impl Workflows {
         if !super::is_run_id(run_id) {
             return Ok(None);
         }
-        self.read(|c| {
-            let row = store::load(c, run_id)?;
-            Ok(Some((row.status, row.outcome_code)))
-        })
+        self.read(|c| Ok(store::find(c, run_id)?.map(|row| (row.status, row.outcome_code))))
     }
 
     /// Stops a debug or coding run that Tamma (not a person) started for a work run.
@@ -705,7 +820,7 @@ impl Workflows {
             }
             event(tx, "DEVRUN.RUN.STARTED", &row, json!({"labels": start.labels.len()}))?;
             let note = match (kind, start.parent_run_id.is_some()) {
-                (Kind::Debug, true) => "The change kept failing its tests. Tamma is debugging it before trying again.",
+                (Kind::Debug, true) => "The change did not get through its attempts. Tamma is debugging it before trying again.",
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
                 (Kind::Coding, _) => "Tamma is writing this change test-first: design notes, failing tests, the change, then checks.",
             };
@@ -760,8 +875,18 @@ impl Workflows {
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
+            let deferred = lock(&self.deferred_cleanups)
+                .remove(run_id)
+                .unwrap_or_default();
             self.drive_done.notify_all();
             drop(driving);
+            for (wf_id, full_cancel) in deferred {
+                if full_cancel {
+                    self.cancel_cleanup(&wf_id);
+                } else {
+                    let _ = self.cleanup_or_defer_run_temp(&wf_id);
+                }
+            }
             if let Some((work, parent)) = wake {
                 self.devrun_after(After::Wake { work, parent });
             }
@@ -770,9 +895,12 @@ impl Workflows {
     }
 
     fn devrun_pass(&self, run_id: &str) -> Result<String> {
-        for _ in 0..(debug::MAX_STEPS * 4) {
+        loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
+                return Ok(row.status);
+            }
+            if self.read(|c| held(c, &row))? {
                 return Ok(row.status);
             }
             // The daemon is stopping: no call, turn or test run starts; the step stays for
@@ -799,8 +927,25 @@ impl Workflows {
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
-                    let labels = self.read(|c| Ok(store::data(c, &row.run_id)?.labels))?;
-                    backend.start(&row.run_id, &ctx, &StartSpec { labels }, now_ms)
+                    let data = self.read(|c| store::data(c, &row.run_id))?;
+                    if let Some(until) = data.facts.retry_after_ms.filter(|&u| now_ms < u) {
+                        let delay_ms = u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0);
+                        self.kick_after(&row.run_id, delay_ms);
+                        return Ok(row.status);
+                    }
+                    let start_key = if data.facts.restart_seq == 0 {
+                        row.run_id.clone()
+                    } else {
+                        format!("{}:c{}", row.run_id, data.facts.restart_seq)
+                    };
+                    backend.start(
+                        &start_key,
+                        &ctx,
+                        &StartSpec {
+                            labels: data.labels,
+                        },
+                        now_ms,
+                    )
                 }
                 phase::STEP => {
                     let receipt: StepReceipt = match &row.pending_receipt {
@@ -810,6 +955,19 @@ impl Workflows {
                             Ok(None) => continue,
                             // Stopped by the shutdown: the step stays for the restart.
                             Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
+                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                                self.devrun_error(&row, &e)?;
+                                if let Some(work_id) =
+                                    self.read(|c| devrun_root_work_id(c, &row))?
+                                {
+                                    if let Ok(wf) =
+                                        self.read(|c| crate::engine::load_workflow(c, &work_id))
+                                    {
+                                        let _ = self.wait_for_limits(&wf, &e);
+                                    }
+                                }
                                 return Ok(row.status);
                             }
                             Err(e) => {
@@ -832,25 +990,6 @@ impl Workflows {
                 }
                 phase::HUMAN => {
                     if self.devrun_handoff(&row)? {
-                        continue;
-                    }
-                    let expired = row
-                        .wait
-                        .as_ref()
-                        .and_then(|w| w.expires_at_ms)
-                        .is_some_and(|at| at <= now_ms);
-                    if row.engine == "local" && expired {
-                        self.tx(|tx| {
-                            let mut r = store::load(tx, run_id)?;
-                            if r.phase == phase::HUMAN {
-                                r.phase = phase::RESPOND.into();
-                                r.pending_choice = Some("expired".into());
-                                r.choice_at_ms = Some(now_ms);
-                                r.updated_at_ms = now_ms;
-                                store::save(tx, &r)?;
-                            }
-                            Ok(())
-                        })?;
                         continue;
                     }
                     return Ok(row.status);
@@ -883,20 +1022,54 @@ impl Workflows {
                 }
             }
         }
-        Err(WorkflowError::internal(format!(
-            "run {run_id} did not converge"
-        )))
     }
 
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
-        tracing::warn!(run_id = %row.run_id, code = e.stable_code().unwrap_or("unknown"), "devrun call failed");
+        let code = e.stable_code().map(str::to_owned);
+        let is_deps_pending = code.as_deref() == Some("IMPLEMENT.DEPS.PENDING");
+        let filtered_data = allowlisted_error_data(code.as_deref(), e.data.as_ref());
+        tracing::warn!(run_id = %row.run_id, code = code.as_deref().unwrap_or("unknown"), "devrun call failed");
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {
+            // Said once, when the run first stops on a failed call (or when transitioning to
+            // `IMPLEMENT.DEPS.PENDING`). The error's message stays in the store; closed code and
+            // allowlisted structured approval details are filtered BEFORE persistence and preserved
+            // on both the devrun status and `DEVRUN.RUN.STALLED`.
+            let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
+            let mut local = store::data(tx, &row.run_id)?;
+            let code_changed = local.facts.last_error_code != code;
+            local.facts.last_error_code = code.clone();
+            local.facts.last_error_data = filtered_data.clone();
+            store::save_facts(tx, &row.run_id, &local.facts)?;
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
+            if !was_stalled || (is_deps_pending && code_changed) {
+                let now = store::load(tx, &row.run_id)?;
+                let mut payload = if is_deps_pending {
+                    json!({
+                        "reasonCode": crate::engine::CODING_STALLED_DEPS_PENDING,
+                        "errorCode": "IMPLEMENT.DEPS.PENDING",
+                    })
+                } else {
+                    json!({"reasonCode": crate::engine::CODING_STALLED_CALL_FAILED})
+                };
+                if is_deps_pending {
+                    if let (Some(obj), Some(src)) = (
+                        payload.as_object_mut(),
+                        filtered_data.as_ref().and_then(Value::as_object),
+                    ) {
+                        for (key, val) in src {
+                            if key != "code" && key != "reason" {
+                                obj.insert(key.clone(), val.clone());
+                            }
+                        }
+                    }
+                }
+                event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
+            }
             Ok(())
         })
     }
@@ -923,8 +1096,12 @@ impl Workflows {
             let data = self.read(|c| store::data(c, &row.run_id))?;
             let design = self.read(|c| store::latest_doc(c, &row.run_id, coding::DESIGN, None))?;
             let failing = data.facts.last_test_output.clone().unwrap_or_default();
+            // The hand-off says what the card says: what failed, and what the tests showed.
+            let what_failed = wait
+                .question
+                .replace(" Debug it and retry with the root cause, or stop?", "");
             let mut request = format!(
-                "{}\n\nThe implementation of this task failed its tests at every attempt. Find the root cause of the failure and fix it. The last test output:\n{failing}",
+                "{}\n\n{what_failed} Find the root cause and fix it. The last test output:\n{failing}",
                 data.request
             );
             // What the coding run settled: the design, the red tests it froze (the fix must
@@ -1017,7 +1194,7 @@ impl Workflows {
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
                 return Ok(());
             }
-            let choice = if root_cause.is_some() { coding::CHOICE_RETRY } else { coding::CHOICE_ABORT };
+            let choice = coding::CHOICE_RETRY;
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
                 d.facts.root_cause = Some(doc.body.clone());
@@ -1027,6 +1204,18 @@ impl Workflows {
                 }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
+            } else {
+                // Debug child ended without confirming a root cause: never abort coding;
+                // feed back its status and findings so coding keeps working.
+                let mut d = store::data(tx, &r.run_id)?;
+                let note = format!(
+                    "Previous debug run ({}) ended ({}) without confirming a root cause. Re-examine the failing behavior and try a different approach.",
+                    child.run_id,
+                    child.outcome_code.as_deref().unwrap_or(child.status.as_str())
+                );
+                d.facts.root_cause = Some(note.clone());
+                store::save_facts(tx, &r.run_id, &d.facts)?;
+                r.pending_answer = Some(note);
             }
             r.phase = phase::RESPOND.into();
             r.pending_choice = Some(choice.into());
@@ -1042,35 +1231,133 @@ impl Workflows {
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
-    /// and the project's pinned checks, #256), with edits only for stages that edit.
+    /// and the project's pinned checks, #256), with edits only for stages that edit, and a real
+    /// per-run private temp folder (`scratch_dir`) even for standalone dev runs.
     fn devrun_policy(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
-        edits: bool,
+        root: &Path,
+        run_id: &str,
+        kind: Kind,
+        stage: &str,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let edits = stages::edits(kind, stage);
         let mut policy = match work {
-            Some(wf) if edits => self.implement_policy(wf)?,
+            Some(wf) if kind == Kind::Coding || edits || stage == debug::VERIFY => {
+                self.implement_policy(wf)?
+            }
             Some(wf) => self.approval_policy(wf)?,
-            None => tamma_providers::approvals::ReadPolicy {
-                dial: self.read(crate::policy::load_policy)?.global_dial,
-                ..Default::default()
-            },
+            None => {
+                let read_roots = self
+                    .cfg
+                    .ports
+                    .workspace
+                    .as_deref()
+                    .and_then(|ws| {
+                        ws.worktree_containing(root)
+                            .and_then(|rec| self.original_checkout_for(ws, &rec))
+                    })
+                    .into_iter()
+                    .collect();
+                tamma_providers::approvals::ReadPolicy {
+                    dial: self.read(crate::policy::load_policy)?.global_dial,
+                    read_roots,
+                    net: self.net_hosts_for(""),
+                    ..Default::default()
+                }
+            }
         };
+        if policy.scratch_dir.is_none() {
+            policy.scratch_dir = self.run_temp_dir(run_id).ok();
+        }
         policy.worktree_edits = edits;
         Ok(policy)
     }
 
+    fn gate_devrun_deps(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
+    ) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        let Some(wt) = ws.worktree_containing(root) else {
+            return Ok(());
+        };
+        if let Some(wf) = work {
+            match self.before_step_deps_check(
+                wf,
+                &wt.worktree_id,
+                crate::deps::StepClass::TestOrRun,
+            )? {
+                crate::deps::DepsGate::Proceed => self.ensure_deps_ready_for_exec(&wt.worktree_id),
+                crate::deps::DepsGate::Wait {
+                    task_id,
+                    bookmark_id,
+                } => {
+                    let live_deps = ws.get(&wt.worktree_id).ok().and_then(|r| r.deps);
+                    let mut payload = json!({
+                        "code": "IMPLEMENT.DEPS.PENDING",
+                        "reason": "IMPLEMENT.DEPS.PENDING",
+                        "worktree_id": wt.worktree_id,
+                        "task_id": task_id,
+                        "bookmark_id": bookmark_id,
+                    });
+                    if let Some(d) = live_deps {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ecosystem".into(), json!(d.ecosystem));
+                            if let Some(aid) = d.action_id {
+                                obj.insert("action_id".into(), json!(aid));
+                            }
+                            if let Some(lvl) = d.action_level {
+                                obj.insert("action_level".into(), json!(lvl));
+                            }
+                            obj.insert("script_packages".into(), json!(d.script_packages));
+                            obj.insert(
+                                "project_config_escalation".into(),
+                                json!(d.project_config_escalation),
+                            );
+                        }
+                    }
+                    Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Worktree dependencies require install approval before running tests.",
+                    )
+                    .with_data(payload))
+                }
+                crate::deps::DepsGate::Declined => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.DECLINED",
+                    "Worktree dependency install was declined before running tests.",
+                )),
+                crate::deps::DepsGate::Failed(msg) => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.FAILED",
+                    msg,
+                )),
+            }
+        } else {
+            self.ensure_deps_ready_or_auto_install(&wt.worktree_id)
+        }
+    }
+
     fn run_tests(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
-    ) -> Option<crate::ports::CommandOutcome> {
-        cmd.filter(|c| !c.is_empty()).map(|c| {
-            self.cfg
-                .ports
-                .runner
-                .run(root, c, self.cfg.limits.test_timeout)
-        })
+    ) -> Result<Option<crate::ports::CommandOutcome>> {
+        let Some(c) = cmd.filter(|c| !c.is_empty()) else {
+            return Ok(None);
+        };
+        self.gate_devrun_deps(work, root)?;
+        Ok(Some(self.cfg.ports.runner.run(
+            root,
+            c,
+            self.cfg.limits.test_timeout,
+        )))
     }
 
     /// Runs the current stage here and records its receipt before it is sent, so a retry
@@ -1084,6 +1371,17 @@ impl Workflows {
             .clone()
             .map(PathBuf::from)
             .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
         let work = match row.work_workflow_id.as_deref() {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
@@ -1092,7 +1390,7 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
-            let before = self.run_tests(&root, facts.test_command.as_ref());
+            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref())?;
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -1102,6 +1400,9 @@ impl Workflows {
             facts.baseline_failing = before
                 .as_ref()
                 .map(|o| trusted::failing_tests(o).into_iter().collect());
+            facts.baseline_ran = before
+                .as_ref()
+                .map(|o| trusted::ran_tests(o).into_iter().collect());
             facts.dirty_before = git
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
@@ -1325,16 +1626,28 @@ impl Workflows {
             base_oid: base,
             work: work_text,
         };
-        let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), edits)?;
+        let approval_policy =
+            self.devrun_policy(work.as_ref(), &root, &row.run_id, kind, &stage)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
+        let env_note = approval_policy.environment_facts_note(Some(&root));
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
+            work_stage: row
+                .work_stage
+                .as_deref()
+                .and_then(|s| s.split('/').next())
+                .map(str::to_owned),
             project_id: row.project_id.clone(),
             cwd: Some(root.clone()),
             kind,
@@ -1362,6 +1675,13 @@ impl Workflows {
         let mut stopped = false;
         let reply = match reply {
             Ok(reply) => reply,
+            Err(e) if e.outcome_unknown => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    RECONCILE_TURN,
+                    "The agent may have changed the workspace. Inspect its state before starting new work.",
+                ));
+            }
             // The daemon is stopping: nothing is counted or recorded, and no new turn starts
             // here; the step runs after the restart.
             Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
@@ -1371,8 +1691,16 @@ impl Workflows {
                     "Tamma is stopping; the step runs again after the restart.",
                 ));
             }
+            // Every account is out of limits: park cleanly and resume when limits reset.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
             // No account now: the step waits and runs again on the next drive.
-            Err(e) if e.retryable => {
+            Err(e) if !e.outcome_unknown && e.retryable => {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "DEVRUN.AGENT.UNAVAILABLE",
@@ -1391,11 +1719,18 @@ impl Workflows {
             }
             Err(_) => stages::DevReply::default(),
         };
+        // An agent whose shell refuses every command cannot run commands: the turn
+        // says nothing about the change, so it feeds neither the flow nor a repair. The run
+        // stops and shows the person what the shell said.
+        let shell_streak = shell::extend_streak(&facts.shell_failures, &reply.shell);
+        if let Some(seen) = shell::broken(&shell_streak).cloned() {
+            return self.devrun_shell_stop(row, shell_streak, &seen);
+        }
         let mut parsed = if stopped {
             let mut facts = facts.clone();
             facts.notes = Some(STOPPED_TURN_NOTE.into());
             stages::Parsed {
-                receipt: Some(StepReceipt::with_status(Status::Failed)),
+                receipt: StepReceipt::stopped(),
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
@@ -1403,11 +1738,12 @@ impl Workflows {
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
         };
-        let mut receipt = parsed
-            .receipt
-            .take()
-            .unwrap_or_else(|| StepReceipt::with_status(Status::Failed));
+        let mut receipt = std::mem::replace(
+            &mut parsed.receipt,
+            StepReceipt::with_status(Status::Failed),
+        );
         let mut facts = parsed.facts.clone();
+        facts.shell_failures = shell_streak;
         if let Some(id) = reply.provider_instance_id.clone() {
             let author = (id, reply.model.clone().unwrap_or_default());
             if !facts.authors.contains(&author) {
@@ -1418,21 +1754,27 @@ impl Workflows {
         match kind {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
+                work.as_ref(),
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
             Kind::Debug => self.measure_debug(
+                work.as_ref(),
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
         }
         let now_ms = self.now_ms();
         self.tx(|tx| {
@@ -1488,6 +1830,63 @@ impl Workflows {
         })
     }
 
+    /// Stops the run at a wait for the person: its agent cannot run commands (`seen` is the
+    /// last failure of the streak). The wait's question carries the shell's words; events and
+    /// the thread note carry fixed text only.
+    fn devrun_shell_stop(
+        &self,
+        row: &DevRunRow,
+        streak: Vec<shell::ShellFailure>,
+        seen: &shell::ShellFailure,
+    ) -> Result<Option<StepReceipt>> {
+        let now_ms = self.now_ms();
+        let now = self.now();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            let mut data = store::data(tx, &row.run_id)?;
+            data.facts.shell_failures = streak.clone();
+            let wait_id = format!("wait-shell-{}", r.step_seq);
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.wait = Some(crate::requirements::ReqWait {
+                wait_id: wait_id.clone(),
+                stage_id: r.stage.clone(),
+                kind: "escalation".into(),
+                reason_code: Some(shell::CANNOT_RUN_COMMANDS.into()),
+                question: shell::question(seen),
+                options: vec![
+                    crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
+                    crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                ],
+                questions: Vec::new(),
+                expires_at_ms: None,
+            });
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            store::save_facts(tx, &row.run_id, &data.facts)?;
+            event(
+                tx,
+                "DEVRUN.RUN.WAITING",
+                &r,
+                json!({"waitId": wait_id, "reasonCode": shell::CANNOT_RUN_COMMANDS, "questions": 0}),
+            )?;
+            thread_note(
+                tx,
+                &r,
+                "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.",
+                &now,
+            )?;
+            Ok(None)
+        })
+    }
+
     /// Whether the daemon is stopping (the dev agent's provider turns are being stopped).
     fn devrun_stopping(&self) -> bool {
         self.cfg
@@ -1524,23 +1923,22 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         let red_hash = |facts: &Facts| {
             (!facts.red_files.is_empty()).then(|| trusted::red_tests_sha256(root, &facts.red_files))
         };
         match stage {
             coding::RED => {
-                let after = self.run_tests(root, facts.test_command.as_ref());
-                let counts = after
-                    .as_ref()
-                    .map(trusted::parse_counts)
-                    .unwrap_or_default();
+                let after = self.run_tests(work, root, facts.test_command.as_ref())?;
                 let dirty = git
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
@@ -1552,6 +1950,18 @@ impl Workflows {
                     .collect();
                 let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
                 facts.red_files = if tests.is_empty() { changed } else { tests };
+                if facts.test_command.is_none() {
+                    let c = receipt.coding.get_or_insert_with(Default::default);
+                    if c.red_tests_sha256.is_none() {
+                        c.red_tests_sha256 = red_hash(facts);
+                    }
+                    facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                    return Ok(());
+                }
+                let counts = after
+                    .as_ref()
+                    .map(trusted::parse_counts)
+                    .unwrap_or_default();
                 let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
                 // The test markers and the lines red added to the files it changed.
                 let mut added = 0u32;
@@ -1582,10 +1992,11 @@ impl Workflows {
                 }
                 let output = after
                     .as_ref()
-                    .map(|o| o.output_tail.as_str())
+                    .map(crate::ports::CommandOutcome::full_text)
                     .unwrap_or_default();
+                let marked_refs: Vec<&str> = marked_files.iter().map(|p| p.as_str()).collect();
                 let output_names_red_file =
-                    marked_files.iter().any(|p| output.contains(p.as_str()));
+                    trusted::output_names_missing_code_file(output, &marked_refs);
                 let after_failing = after
                     .as_ref()
                     .map(trusted::failing_tests)
@@ -1594,11 +2005,14 @@ impl Workflows {
                     .baseline_failing
                     .clone()
                     .map(|v| v.into_iter().collect());
+                let baseline_ran: Option<std::collections::BTreeSet<String>> =
+                    facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
                 let rc = trusted::red_counts(&trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
+                    baseline_ran: baseline_ran.as_ref(),
                     after_failing: &after_failing,
                     added_markers: added,
                     added_text: &added_text,
@@ -1606,41 +2020,71 @@ impl Workflows {
                     output_names_red_file,
                 });
                 let c = receipt.coding.get_or_insert_with(Default::default);
-                c.tests_written = rc.tests_written;
-                c.tests_failed = rc.tests_failed;
-                // The receipt's reasons are a closed set; the specific one reaches the next
-                // attempt as a note.
-                match trusted::refusal_note(rc.fail_reason) {
-                    Some(note) => {
-                        c.fail_reason = Some("test_error".into());
-                        facts.notes = Some(note.to_owned());
-                    }
-                    None => c.fail_reason = Some(rc.fail_reason.into()),
+                c.tests_written = rc.tests_written();
+                c.tests_failed = rc.tests_failed();
+                // The receipt's reasons are a closed set; a refusal's own reason reaches the
+                // next attempt as a note.
+                c.fail_reason = Some(rc.receipt_reason().into());
+                if let Some(note) = trusted::refusal_note(&rc) {
+                    facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
-                facts.tests_written = rc.tests_written;
-                facts.tests_failed = rc.tests_failed;
+                facts.tests_written = rc.tests_written();
+                facts.tests_failed = rc.tests_failed();
                 if let Some(out) = after {
-                    let report = tail(&out.output_tail);
+                    let report = test_report::build_and_save(
+                        root,
+                        git,
+                        &test_report::test_output_filename(run_id, stage, step_seq),
+                        out.full_text(),
+                    );
                     facts.last_test_output = Some(report.clone());
                     if !report.trim().is_empty() {
                         docs.retain(|(k, _)| *k != DocKind::TestReport);
                         docs.push((DocKind::TestReport, report));
                     }
                 }
+                // The card says what the agent's next attempt is told, on this receipt (its
+                // documents are these `docs`).
+                facts.red_refused = trusted::red_refusal(
+                    &rc,
+                    c.red_tests_sha256.is_some(),
+                    docs.iter()
+                        .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
+                );
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                let run = self.run_tests(root, facts.test_command.as_ref());
-                let passed = run
-                    .as_ref()
-                    .is_some_and(crate::ports::CommandOutcome::passed);
+                let run = self.run_tests(work, root, facts.test_command.as_ref())?;
+                // A pass or a failure is claimed only for a test command Tamma ran and saw
+                // end. With no command the agent's own report drives the gate, and the card
+                // says the tests did not run.
+                facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+                if run.as_ref().is_some_and(|o| !ran(o)) {
+                    facts.tests_passed = None;
+                    receipt.tests_passed = None;
+                    facts.last_test_output = run
+                        .as_ref()
+                        .map(|o| clip(o.full_text(), coding::MAX_NOTES_CHARS));
+                    return Ok(());
+                }
+                let passed = match &run {
+                    Some(o) => o.passed(),
+                    None => receipt.tests_passed.unwrap_or(true),
+                };
                 let output = run
                     .as_ref()
-                    .map(|o| tail(&o.output_tail))
+                    .map(|o| {
+                        test_report::build_and_save(
+                            root,
+                            git,
+                            &test_report::test_output_filename(run_id, stage, step_seq),
+                            o.full_text(),
+                        )
+                    })
                     .unwrap_or_default();
                 facts.last_test_output = Some(output.clone());
-                facts.tests_passed = Some(passed);
+                facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 if stage != coding::VERIFY && stage != coding::SELF_REVIEW {
@@ -1655,12 +2099,23 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
-                        if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+                        let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
+                        facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
+                        if !facts.lint_ran.unwrap_or(false) {
+                            facts.lint_passed = None;
+                        }
+                        if let Some(lint) = lint_run.filter(ran) {
                             let ok = lint.passed();
-                            facts.last_lint_output = Some(tail(&lint.output_tail));
+                            let lint_report = test_report::build_and_save(
+                                root,
+                                git,
+                                &test_report::lint_output_filename(run_id, stage, step_seq),
+                                lint.full_text(),
+                            );
+                            facts.last_lint_output = Some(lint_report);
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
-                            stages::set_check(receipt, facts, stage, "lint", ok, &lint.output_tail);
+                            stages::set_check(receipt, facts, stage, "lint", ok, lint.full_text());
                         }
                         if !output.trim().is_empty() {
                             docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -1672,30 +2127,51 @@ impl Workflows {
             }
             _ => {}
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
-            return;
+            return Ok(());
         }
-        // Only Desktop's own test run counts: the model's claim never does. With no test
-        // command to run there is no evidence, and the step is blocked.
-        let run = self.run_tests(root, facts.test_command.as_ref());
-        receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
-        if run.is_none() {
-            receipt.status = Status::Blocked;
+        let run = self.run_tests(work, root, facts.test_command.as_ref())?;
+        facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+        match &run {
+            Some(o) if ran(o) => {
+                receipt.tests_passed = Some(o.passed());
+                facts.tests_passed = Some(o.passed());
+            }
+            // The test command could not start: no pass, no failure.
+            Some(_) => {
+                receipt.tests_passed = None;
+                facts.tests_passed = None;
+            }
+            None => {
+                if receipt.tests_passed.is_none() {
+                    receipt.tests_passed = Some(true);
+                }
+                facts.tests_passed = None;
+            }
         }
         if let Some(o) = &run {
-            facts.last_test_output = Some(tail(&o.output_tail));
+            facts.last_test_output = Some(test_report::build_and_save(
+                root,
+                git,
+                &test_report::test_output_filename(run_id, stage, step_seq),
+                o.full_text(),
+            ));
         }
         let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
         let diff = git
@@ -1708,8 +2184,16 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
-                facts.last_lint_output = Some(tail(&lint.output_tail));
+            let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
+            facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
+            if let Some(lint) = lint_run.filter(ran) {
+                facts.lint_passed = Some(lint.passed());
+                facts.last_lint_output = Some(test_report::build_and_save(
+                    root,
+                    git,
+                    &test_report::lint_output_filename(run_id, stage, step_seq),
+                    lint.full_text(),
+                ));
                 receipt.lint_passed = Some(lint.passed());
             }
             let d = receipt.debug.get_or_insert_with(Default::default);
@@ -1722,6 +2206,7 @@ impl Workflows {
             d.masking = Some(masking.clone());
             facts.masking = masking;
         }
+        Ok(())
     }
 
     /// Records one backend answer: the token, the new stage or wait, or the run's end.
@@ -1730,8 +2215,9 @@ impl Workflows {
         advance.decision = closed_decision(advance.decision);
         let now_ms = self.now_ms();
         let now = self.now();
-        let after = self.tx(|tx| {
+        let (after, is_done, retry_delay_ms) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
+            let from_start = row.phase == phase::START;
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
                 if row.status != status::CANCELLED || advance.decision.is_terminal() || row.engine == "local" {
@@ -1739,14 +2225,18 @@ impl Workflows {
                         row.bookmark_token = None;
                         store::save(tx, &row)?;
                     }
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false, None));
                 }
                 if row.bookmark_token.as_deref() == Some(advance.token.as_str()) {
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false, None));
                 }
                 row.bookmark_token = Some(advance.token.clone());
                 store::save(tx, &row)?;
-                return Ok(After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()));
+                return Ok((
+                    After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()),
+                    false,
+                    None,
+                ));
             }
             let mut data = store::data(tx, run_id)?;
             row.pending_choice = None;
@@ -1758,16 +2248,35 @@ impl Workflows {
                 row.remote_run_id = Some(id.clone());
             }
             row.pending_receipt = None;
-            row.last_error = None;
+            // A run that had stopped on a failed call goes on: said even on the same step.
+            let recovered = row.last_error.take().is_some();
+            data.facts.last_error_code = None;
+            data.facts.last_error_data = None;
             row.updated_at_ms = now_ms;
             let wake = After::Wake {
                 work: row.work_workflow_id.clone().filter(|_| row.parent_run_id.is_none()),
                 parent: row.parent_run_id.clone(),
             };
             let mut after = After::Nothing;
+            let mut retry_delay_ms: Option<u64> = None;
+            let mut resync = false;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
+                    // Only clear the consecutive `unknown_instance` streak after a post-start
+                    // `next_step`/`respond` actually succeeds against the remote instance; a
+                    // replacement `START -> Execute` that immediately 404s on its first step
+                    // must keep accumulating backoff.
+                    if !from_start {
+                        data.facts.consecutive_unknown_instance = 0;
+                    }
+                    data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
+                    // Red runs again because Tamma did not accept its result: the event says why.
+                    let red_refused = (kind == Kind::Coding
+                        && row.stage == coding::RED
+                        && stage_id == coding::RED)
+                        .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
+                        .flatten();
                     if row.engine == "local" {
                         data.facts.brief = brief;
                         row.round = round;
@@ -1781,16 +2290,28 @@ impl Workflows {
                             row.round += 1;
                         }
                     }
+                    // Past red (accepted, or a revision that adds no tests), nothing is refused.
+                    if stage_id != coding::RED {
+                        data.facts.red_refused = None;
+                    }
                     row.stage = stage_id;
                     row.step_seq = step_seq;
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
-                    if moved {
-                        event(tx, "DEVRUN.RUN.STEPPED", &row, json!({}))?;
+                    if moved || recovered {
+                        let payload = match red_refused {
+                            Some(code) => json!({"redRefused": code}),
+                            None => json!({}),
+                        };
+                        event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }
                 }
                 DevDecision::Await(mut w) => {
+                    if !from_start {
+                        data.facts.consecutive_unknown_instance = 0;
+                    }
+                    data.facts.retry_after_ms = None;
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     for q in &mut w.questions {
                         if let Some(l) = data.facts.questions.iter().find(|l| l.id == q.id) {
@@ -1799,24 +2320,45 @@ impl Workflows {
                         }
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
+                    // What Tamma itself saw of the tests, so the card never says more than it saw.
+                    if handoff && fresh && kind == Kind::Coding {
+                        w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
+                    }
+                    // Red stopped repeating a refused result: the person reads why it was refused.
+                    if let Some(why) = data.facts.red_refused.as_ref().map(trusted::RedRefusal::text).filter(|_| {
+                        fresh
+                            && kind == Kind::Coding
+                            && w.stage_id == coding::RED
+                            && w.reason_code.as_deref() == Some(debug::REPEATING)
+                    }) {
+                        w.question = format!("The failing tests were not accepted: {why}. {}", w.question);
+                    }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();
                     row.waiting_for = if handoff { "debug".into() } else { "human".into() };
                     let (wait_id, reason, questions) = (w.wait_id.clone(), w.reason_code.clone(), w.questions.len());
                     row.wait = Some(w);
+                    // Its work run's stage now waits on the person (or, for a hand-off, not).
+                    resync = fresh || recovered;
                     if fresh {
                         event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                         let note = match reason.as_deref() {
-                            Some(coding::NEEDS_DEBUG) => "The change failed its tests three times. Tamma is handing it to debugging.",
+                            Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
+                            Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
                             _ if questions == 1 => "Tamma has a question about this bug.",
                             _ => "Tamma has questions about this bug.",
                         };
                         thread_note(tx, &row, note, &now)?;
+                    } else if recovered {
+                        // Back on the same wait after a failed call: said again, no new note.
+                        event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                     }
                 }
                 DevDecision::Complete { body } => {
+                    data.facts.consecutive_unknown_instance = 0;
+                    data.facts.retry_after_ms = None;
                     row.status = status::COMPLETED.into();
                     row.phase = phase::DONE.into();
                     row.waiting_for = "none".into();
@@ -1834,36 +2376,106 @@ impl Workflows {
                     thread_note(tx, &row, note, &now)?;
                     after = wake;
                 }
-                DevDecision::Escalate { reason_code, .. } => {
+                DevDecision::Escalate {
+                    stage_id,
+                    reason_code,
+                    message,
+                } => {
                     row.status = status::ESCALATED.into();
                     row.phase = phase::DONE.into();
                     row.waiting_for = "none".into();
                     row.wait = None;
                     row.outcome_code = Some(reason_code.clone());
-                    event(tx, "DEVRUN.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
-                    thread_note(tx, &row, "Tamma could not finish this and handed it to a person.", &now)?;
+                    let detail = store::latest_doc(tx, run_id, &stage_id, None)?
+                        .map(|d| d.body)
+                        .filter(|b| !b.trim().is_empty())
+                        .or_else(|| {
+                            (!message.trim().is_empty()).then(|| message.clone())
+                        });
+                    if let Some(note) = &detail {
+                        data.facts.notes = Some(clip(note, coding::MAX_NOTES_CHARS));
+                    }
+                    event(
+                        tx,
+                        "DEVRUN.RUN.ESCALATED",
+                        &row,
+                        json!({"code": reason_code, "stageId": stage_id}),
+                    )?;
+                    let note_text = match detail {
+                        Some(text) => format!(
+                            "The {} stage paused and needs input: {}",
+                            stage_id,
+                            clip(&text, 400)
+                        ),
+                        None => format!(
+                            "The {} stage paused ({}) and needs input.",
+                            stage_id, reason_code
+                        ),
+                    };
+                    thread_note(tx, &row, &note_text, &now)?;
                     after = wake;
                 }
                 DevDecision::Halt { code, .. } => {
                     let cancelled = code == "cancelled";
-                    row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(code.clone());
-                    let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
-                    event(tx, ty, &row, json!({"code": code}))?;
-                    if !cancelled {
-                        thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                    if !cancelled && code == "unknown_instance" && row.engine != "local" {
+                        // Remote cell pruned the run past retention: restart cleanly from local
+                        // persisted state using a fresh continuation idempotency key while
+                        // preserving the person's facts (their answers were written to the facts
+                        // when submitted; `pending_answer` was cleared above). Repeated
+                        // consecutive 404s apply bounded exponential backoff so a failing server
+                        // cannot hot-spin.
+                        data.facts.restart_seq = data.facts.restart_seq.saturating_add(1);
+                        data.facts.consecutive_unknown_instance =
+                            data.facts.consecutive_unknown_instance.saturating_add(1);
+                        if data.facts.consecutive_unknown_instance >= 2 {
+                            let shift = (data.facts.consecutive_unknown_instance - 2).min(8);
+                            let backoff_ms = (1_000_i64 << shift).min(300_000);
+                            data.facts.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
+                            retry_delay_ms = u64::try_from(backoff_ms).ok();
+                            row.last_error = Some(
+                                "Remote run expired repeatedly; waiting before restarting."
+                                    .into(),
+                            );
+                        } else {
+                            data.facts.retry_after_ms = None;
+                        }
+                        row.phase = phase::START.into();
+                        row.remote_run_id = None;
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
+                        event(tx, ty, &row, json!({"code": code}))?;
+                        if !cancelled {
+                            thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                        }
+                        after = wake;
                     }
-                    after = wake;
                 }
             }
             store::save(tx, &row)?;
+            if resync {
+                self.sync_work_sub_thread(tx, &row)?;
+            }
             store::save_facts(tx, run_id, &data.facts)?;
-            Ok(after)
+            Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
+        if is_done {
+            self.remove_run_temp_dir(run_id);
+        }
         self.devrun_after(after);
+        if let Some(delay_ms) = retry_delay_ms {
+            self.kick_after(run_id, delay_ms);
+        }
         Ok(())
     }
 
@@ -1876,11 +2488,19 @@ impl Workflows {
                 } else if let Some(work) = work {
                     let now = self.now();
                     let woke = self.tx(|tx| {
-                        tx.execute(
+                        let changed = tx.execute(
                             "UPDATE workflows SET status = 'running', updated_at = ?2
                              WHERE workflow_id = ?1 AND status = 'waiting'",
                             params![work, now],
                         )?;
+                        // Said, so a view that showed the work run coding follows it on.
+                        if changed == 1 {
+                            crate::engine::emit_resumed_event(
+                                tx,
+                                &load_workflow(tx, &work)?,
+                                "devrun",
+                            )?;
+                        }
                         Ok(())
                     });
                     if let Err(e) = woke {
@@ -1943,17 +2563,13 @@ impl Workflows {
             let rows = store::list(
                 c,
                 p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                p.work_workflow_id.as_deref(),
                 p.open_only.unwrap_or(true),
                 limit,
             )?;
             let runs = rows
                 .iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .filter(|r| {
-                    p.work_workflow_id
-                        .as_deref()
-                        .is_none_or(|w| Some(w) == r.work_workflow_id.as_deref())
-                })
                 .map(|r| view(c, r))
                 .collect::<Result<Vec<_>>>()?;
             Ok(json!({"runs": runs}))
@@ -1992,32 +2608,43 @@ impl Workflows {
                 "Only the person can answer Tamma's debugging and coding questions.",
             ));
         }
-        if let Some(cid) = &p.command_id {
-            if let (_, Some(previous)) =
-                self.read(|c| receipt_lookup(c, "devruns.respond", cid, &normalized))?
-            {
-                return Ok(previous);
-            }
-        }
         let choice = p.choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
         let on_device = self.device_of(principal);
-        let response = self.tx(|tx| {
+        let (response, replayed, cancel_root) = self.tx(|tx| {
+            let receipt_entry = match &p.command_id {
+                Some(cid) => {
+                    let (digest, previous) =
+                        receipt_lookup(tx, "devruns.respond", cid, &normalized)?;
+                    if let Some(mut prev) = previous {
+                        if prev.get("status").is_none() || prev.get("phase").is_none() {
+                            let stored_run_id = prev["run_id"].as_str().unwrap_or(&p.run_id);
+                            prev = view(tx, &store::load(tx, stored_run_id)?)?;
+                        }
+                        prev["replayed"] = json!(true);
+                        // "Stop" at a stop wait saves the answer, then cancels: a cancel that
+                        // did not land (it failed, or the daemon stopped in between) runs again.
+                        let cancel_root = stop_not_cancelled(tx, &p.run_id, cid, &choice)?;
+                        return Ok((prev, true, cancel_root));
+                    }
+                    Some((cid.as_str(), digest))
+                }
+                None => None,
+            };
             let mut row = store::load(tx, &p.run_id)?;
             let Some(wait) = row.wait.clone().filter(|w| w.wait_id == p.wait_id && row.status == status::ACTIVE) else {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             };
             if row.phase == phase::RESPOND {
                 if p.command_id.is_some() && row.choice_command_id == p.command_id {
-                    return Ok(json!({"run_id": p.run_id, "replayed": true}));
+                    let mut v = view(tx, &row)?;
+                    v["replayed"] = json!(true);
+                    return Ok((v, true, None));
                 }
                 return Err(WorkflowError::conflict("This was already answered."));
             }
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
-            }
-            if row.engine == "local" && wait.expires_at_ms.is_some_and(|at| at <= now_ms) {
-                return Err(WorkflowError::conflict("The time to answer has passed."));
             }
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
@@ -2039,6 +2666,9 @@ impl Workflows {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
             let count = answers.len() + usize::from(note.is_some());
+            let forwarded_answer = note
+                .clone()
+                .or_else(|| (!answers.is_empty()).then(|| answers.join("\n")));
             if count > 0 {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.answers.extend(answers);
@@ -2047,26 +2677,139 @@ impl Workflows {
                 }
                 store::save_facts(tx, &p.run_id, &d.facts)?;
             }
-            row.phase = phase::RESPOND.into();
-            row.pending_choice = Some(choice.clone());
+            // The waits a run stops at instead of looping: stopping there ends the whole run
+            // (with its coding run, when it is a hand-off), never a continuation; trying again
+            // after a broken shell runs the same step again from a clean streak.
+            let reason = wait.reason_code.as_deref();
+            let stop_wait = matches!(reason, Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS));
+            let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id.clone_from(&p.command_id);
             row.answered_by = Some("person".into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            if stop_wait && choice == coding::CHOICE_ABORT {
+                cancel_root = Some(root_run_id(tx, &row)?);
+            } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
+                let mut d = store::data(tx, &p.run_id)?;
+                d.facts.shell_failures.clear();
+                store::save_facts(tx, &p.run_id, &d.facts)?;
+                row.phase = phase::STEP.into();
+                row.waiting_for = "step".into();
+                row.wait = None;
+                row.pending_receipt = None;
+            } else {
+                row.phase = phase::RESPOND.into();
+                row.pending_choice = Some(choice.clone());
+                let forwards = choice == coding::CHOICE_RETRY || choice == coding::CHOICE_MORE_INFO;
+                if forwards && reason != Some(coding::NEEDS_DEBUG) {
+                    row.pending_answer = forwarded_answer;
+                }
+            }
             store::save(tx, &row)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
-            let response = json!({"run_id": p.run_id, "replayed": false});
-            if let Some(cid) = &p.command_id {
-                let (digest, _) = receipt_lookup(tx, "devruns.respond", cid, &normalized)?;
+            self.sync_work_sub_thread(tx, &row)?;
+            let response = view(tx, &row)?;
+            if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;
             }
-            Ok(response)
+            Ok((response, false, cancel_root))
         })?;
-        if response["replayed"] != true {
+        if let Some(root) = cancel_root {
+            self.devrun_cancel_run(&root, "person", false, true)?;
+            // A root that had already ended leaves the answered run to end on its own.
+            self.devrun_cancel_run(&p.run_id, "person", false, true)?;
+            let mut v = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+            if replayed {
+                v["replayed"] = json!(true);
+            }
+            return Ok(v);
+        }
+        if replayed {
+            return Ok(response);
+        }
+        self.kick_devrun(&p.run_id);
+        if self.has_kicker() {
+            return Ok(response);
+        }
+        let latest = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+        if let Some(cid) = &p.command_id {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE receipts SET response = ?3 WHERE scope = ?1 AND command_id = ?2",
+                    params!["devruns.respond", cid, serde_json::to_string(&latest)?],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(latest)
+    }
+
+    /// Says on the work run's stage sub-thread whether the person is now needed, after this
+    /// run's wait opened, was answered or the run was cancelled. The row must already be
+    /// saved.
+    fn sync_work_sub_thread(&self, tx: &Connection, row: &DevRunRow) -> Result<()> {
+        match row.work_workflow_id.as_deref() {
+            Some(work) if !work.is_empty() => self.sync_coding_sub_thread(tx, work),
+            _ => Ok(()),
+        }
+    }
+
+    /// `devruns.retry`: runs a held step again. A turn whose outcome is unknown may have
+    /// changed the workspace, so the run holds the step (`DEVRUN.AGENT.RECONCILE_REQUIRED`)
+    /// instead of replaying it. Only the person, once they have checked the workspace, lifts
+    /// the hold; the step then runs as a fresh turn. Idempotent per `command_id`.
+    pub fn devruns_retry(&self, raw: Value, principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: RetryParams = parse(raw)?;
+        if is_agent_principal(principal) {
+            return Err(WorkflowError::invalid(
+                "Only the person can run a held step again.",
+            ));
+        }
+        let now_ms = self.now_ms();
+        let (response, replayed) = self.tx(|tx| {
+            let receipt_entry = match &p.command_id {
+                Some(cid) => {
+                    let (digest, previous) = receipt_lookup(tx, "devruns.retry", cid, &normalized)?;
+                    if let Some(mut prev) = previous {
+                        prev["replayed"] = json!(true);
+                        return Ok((prev, true));
+                    }
+                    Some((cid.as_str(), digest))
+                }
+                None => None,
+            };
+            let row = store::load(tx, &p.run_id)?;
+            if !held(tx, &row)? {
+                return Err(WorkflowError::conflict("Tamma is not holding this step."));
+            }
+            let mut local = store::data(tx, &p.run_id)?;
+            local.facts.last_error_code = None;
+            local.facts.last_error_data = None;
+            store::save_facts(tx, &p.run_id, &local.facts)?;
+            tx.execute(
+                "UPDATE dev_runs SET last_error = NULL, updated_at_ms = ?2 WHERE run_id = ?1",
+                params![p.run_id, now_ms],
+            )?;
+            let now = store::load(tx, &p.run_id)?;
+            self.sync_work_sub_thread(tx, &now)?;
+            event(
+                tx,
+                "DEVRUN.RUN.RETRIED",
+                &now,
+                json!({"retriedBy": "person"}),
+            )?;
+            let response = view(tx, &now)?;
+            if let Some((cid, digest)) = receipt_entry {
+                receipt_store(tx, "devruns.retry", cid, &digest, &response)?;
+            }
+            Ok((response, false))
+        })?;
+        if !replayed {
             self.kick_devrun(&p.run_id);
         }
-        self.read(|c| view(c, &store::load(c, &p.run_id)?))
+        Ok(response)
     }
 
     /// `devruns.cancel`: ends the run (and its debug hand-off). Idempotent. The work run that
@@ -2124,6 +2867,9 @@ impl Workflows {
                 &row,
                 json!({"code": "cancelled", "cancelledBy": by, "withReason": with_reason}),
             )?;
+            // A cancelled debug hand-off that was asking the person leaves its coding run
+            // working on its own: the stage sub-thread no longer waits on the person.
+            self.sync_work_sub_thread(tx, &row)?;
             let children: Vec<String> = store::children(tx, run_id)?
                 .into_iter()
                 .filter(|c| c.status == status::ACTIVE)
@@ -2146,6 +2892,7 @@ impl Workflows {
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
+        let _ = self.cleanup_or_defer_run_temp(run_id);
         for child in &children {
             self.devrun_cancel_run(child, by, false, false)?;
         }
@@ -2199,32 +2946,38 @@ impl Workflows {
         // interrupted (a restart), so nothing will collect its result. It ends, with its
         // hand-off; it is never driven on its own.
         let orphans: Vec<String> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| r.parent_run_id.is_none())
-                .filter(|r| {
-                    r.work_stage
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("child/"))
-                })
-                .filter(|r| {
-                    let key = child_key(
-                        r.work_workflow_id.as_deref().unwrap_or_default(),
-                        r.work_stage.as_deref().unwrap_or_default(),
-                    );
-                    !lock(&self.live_children).contains_key(&key)
-                })
-                .map(|r| r.run_id)
-                .collect())
+            Ok(
+                store::list(c, p.project_id.as_deref(), None, None, true, 200)?
+                    .into_iter()
+                    .filter(|r| r.parent_run_id.is_none())
+                    .filter(|r| {
+                        r.work_stage
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("child/"))
+                    })
+                    .filter(|r| {
+                        let key = child_key(
+                            r.work_workflow_id.as_deref().unwrap_or_default(),
+                            r.work_stage.as_deref().unwrap_or_default(),
+                        );
+                        !lock(&self.live_children).contains_key(&key)
+                    })
+                    .map(|r| r.run_id)
+                    .collect(),
+            )
         })?;
         for id in orphans {
             self.devrun_stop(&id)?;
         }
         let open: Vec<DevRunRow> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .collect())
+            store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                None,
+                true,
+                200,
+            )
         })?;
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =
@@ -2313,6 +3066,25 @@ pub(crate) fn closed_decision(d: DevDecision) -> DevDecision {
     }
 }
 
+/// Walks up `parent_run_id` to find the work workflow id that owns this devrun (if any).
+fn devrun_root_work_id(conn: &Connection, row: &DevRunRow) -> Result<Option<String>> {
+    if let Some(work_id) = &row.work_workflow_id {
+        return Ok(Some(work_id.clone()));
+    }
+    let mut cur = row.parent_run_id.clone();
+    for _ in 0..8 {
+        let Some(parent_id) = cur else {
+            break;
+        };
+        let parent = store::load(conn, &parent_id)?;
+        if let Some(work_id) = parent.work_workflow_id {
+            return Ok(Some(work_id));
+        }
+        cur = parent.parent_run_id;
+    }
+    Ok(None)
+}
+
 /// Whether a run belongs to an issue cycle's coding child (the child itself or its debug
 /// hand-off): its driver is the spawning cycle's, never `devruns.resume`.
 fn is_spawned_child(wf: &Workflows, row: &DevRunRow) -> Result<bool> {
@@ -2350,6 +3122,84 @@ mod tests {
     }
 
     #[test]
+    fn non_editing_devrun_turns_inherit_confirmed_project_checks() {
+        use crate::engine::load_workflow;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                temp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let git = |args: &[&str]| {
+            workspace
+                .git()
+                .cmd(&repo)
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        git(&["add", "package.json"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "initial",
+        ]);
+        let mut config = crate::WorkflowsConfig::new(
+            temp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.workspace = Some(workspace.clone());
+        let service = Workflows::open(config, Arc::new(|_| Ok(()))).unwrap();
+        let started = service
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "wait": false,
+            "repo_path": repo}),
+                "local:test",
+            )
+            .unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let mut row = service.read(|c| load_workflow(c, id)).unwrap();
+        row.params["confirmed_commands"] = json!([["npm", "test"]]);
+        let checkout = workspace
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: id.to_owned(),
+                base_ref: "main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        for (kind, stage, edits) in [
+            (Kind::Coding, coding::DESIGN, false),
+            (Kind::Coding, coding::GREEN, true),
+            (Kind::Debug, debug::VERIFY, false),
+        ] {
+            let policy = service
+                .devrun_policy(Some(&row), &checkout.worktree_path, id, kind, stage)
+                .unwrap();
+            assert!(policy.project_checks.is_some());
+            assert!(policy.declared_checks);
+            assert_eq!(policy.worktree_edits, edits);
+            assert!(!policy.sandbox_verified);
+        }
+    }
+
+    #[test]
     fn only_closed_codes_and_ids_pass() {
         let DevDecision::Await(w) = closed_decision(DevDecision::Await(wait("experiment", "w-1")))
         else {
@@ -2378,5 +3228,35 @@ mod tests {
             closed_decision(DevDecision::Halt { code: "a b".into(), message: String::new() }),
             DevDecision::Halt { ref code, .. } if code == "halted"
         ));
+    }
+
+    #[test]
+    fn allowlisted_error_data_strips_raw_fields_and_non_deps_pending_codes() {
+        let raw = json!({
+            "code": "IMPLEMENT.DEPS.PENDING",
+            "reason": "IMPLEMENT.DEPS.PENDING",
+            "worktree_id": "wt-1",
+            "ecosystem": "npm",
+            "action_id": "deps.change",
+            "action_level": 85,
+            "script_packages": 2,
+            "secret_path": "/srv/private/repo",
+            "package_name": "evil-secret-pkg",
+        });
+        let filtered = allowlisted_error_data(Some("IMPLEMENT.DEPS.PENDING"), Some(&raw)).unwrap();
+        let obj = filtered.as_object().unwrap();
+        assert_eq!(obj.get("worktree_id"), Some(&json!("wt-1")));
+        assert_eq!(obj.get("action_id"), Some(&json!("deps.change")));
+        assert_eq!(obj.get("action_level"), Some(&json!(85)));
+        assert_eq!(obj.get("script_packages"), Some(&json!(2)));
+        assert!(!obj.contains_key("secret_path"));
+        assert!(!obj.contains_key("package_name"));
+
+        // Non-IMPLEMENT.DEPS.PENDING errors never persist raw error data.
+        assert_eq!(
+            allowlisted_error_data(Some("DEVRUN.AGENT.UNAVAILABLE"), Some(&raw)),
+            None
+        );
+        assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
     }
 }

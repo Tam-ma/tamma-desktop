@@ -20,12 +20,14 @@
 //! never guesses. Files are opened read-only (`query_only`), no link is followed (not the
 //! database and not its WAL, shared-memory or journal file), every read is bounded, and nothing
 //! read here leaves this computer.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::OpenFlags;
+use sha2::{Digest, Sha256};
 
 /// Larger databases, and larger WAL, shared-memory or journal files, are refused.
 const MAX_DB_BYTES: u64 = 1 << 30;
@@ -40,6 +42,9 @@ const MAX_RETRIES: usize = 64;
 const MAX_ROWS: i64 = 100_000;
 /// Calls kept per database.
 const MAX_CALLS: usize = 200_000;
+/// Longer response IDs are represented by a UTF-8 prefix and a digest.
+const MAX_RESPONSE_ID_BYTES: usize = 128;
+const RESPONSE_ID_FIELDS: [u64; 3] = [11, 12, 7];
 /// A database being written waits this long, then is reported busy.
 const BUSY_MS: u64 = 100;
 
@@ -125,10 +130,10 @@ impl<'a> Msg<'a> {
         Msg::decode(self.bytes(n)?)
     }
 
-    fn text(&self, n: u64) -> String {
+    fn text(&self, n: u64) -> &str {
         self.bytes(n)
             .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.trim().chars().take(128).collect())
+            .map(str::trim)
             .unwrap_or_default()
     }
 }
@@ -214,6 +219,18 @@ struct Candidate {
     reasoning: u64,
     cache_read: u64,
     cache_write: u64,
+}
+
+fn response_key(id: &str) -> String {
+    if id.len() <= MAX_RESPONSE_ID_BYTES {
+        return id.to_owned();
+    }
+    let mut end = MAX_RESPONSE_ID_BYTES;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    // The digest suffix keeps this representation longer than any literal key.
+    format!("{}:sha256:{:x}", &id[..end], Sha256::digest(id.as_bytes()))
 }
 
 #[derive(Debug, Default)]
@@ -302,7 +319,7 @@ fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
     };
     let names: Vec<String> = name_fields
         .iter()
-        .map(|f| model_name(&model.text(*f)))
+        .map(|f| model_name(&model.text(*f).chars().take(128).collect::<String>()))
         .collect();
     let name = names
         .iter()
@@ -345,10 +362,11 @@ fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
             .max(usage.uint(9).saturating_add(usage.uint(10)));
         let reasoning = usage.uint(9).min(total_out);
         let c = Candidate {
-            keys: [11, 12, 7]
-                .iter()
-                .map(|k| usage.text(*k))
+            keys: RESPONSE_ID_FIELDS
+                .into_iter()
+                .map(|field| usage.text(field))
                 .filter(|k| !k.is_empty())
+                .map(response_key)
                 .collect(),
             fallback_id: format!("{session}:{source}:{rowid}:{slot}"),
             model_id,
@@ -495,7 +513,7 @@ fn read_database_inner(path: &Path, session: &str) -> rusqlite::Result<Option<Db
 /// One model call, merged from every row that recorded it.
 #[derive(Debug, Clone)]
 struct Merged {
-    /// Response ids and row ids: how this call is recognised again.
+    /// Response keys and row ids: how this call is recognised again.
     ids: Vec<String>,
     model_id: u64,
     name: String,
@@ -508,12 +526,42 @@ struct Merged {
 
 /// The same call recorded in several rows (a generation and its step) is one call: the largest
 /// counts and a concrete model name win.
-fn merge(candidates: &[Candidate]) -> Vec<Merged> {
-    let mut merged: Vec<Merged> = Vec::new();
+fn merge(candidates: Vec<Candidate>) -> Vec<Merged> {
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+
+    // Resolve every alias before accumulating usage, including links between earlier groups.
+    // The smallest row index names each group, so aggregation keeps the original row order.
+    let mut parents: Vec<usize> = (0..candidates.len()).collect();
+    let mut first_keys = vec![[true; RESPONSE_ID_FIELDS.len()]; candidates.len()];
     let mut by_key: HashMap<&str, usize> = HashMap::new();
-    for c in candidates {
-        let found = c.keys.iter().find_map(|k| by_key.get(k.as_str()).copied());
-        let i = match found {
+    for (i, c) in candidates.iter().enumerate() {
+        for (key, first) in c.keys.iter().zip(&mut first_keys[i]) {
+            if let Some(other) = by_key.insert(key, i) {
+                *first = false;
+                let left = root(&mut parents, i);
+                let right = root(&mut parents, other);
+                parents[left.max(right)] = left.min(right);
+            }
+        }
+    }
+    drop(by_key);
+
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut group_indices = vec![None::<usize>; candidates.len()];
+    for (i, c) in candidates.into_iter().enumerate() {
+        let group = root(&mut parents, i);
+        let keys = c
+            .keys
+            .into_iter()
+            .zip(first_keys[i])
+            .filter_map(|(key, first)| first.then_some(key));
+        match group_indices[group] {
             Some(i) => {
                 let m = &mut merged[i];
                 m.input = m.input.max(c.input);
@@ -522,7 +570,7 @@ fn merge(candidates: &[Candidate]) -> Vec<Merged> {
                 m.cache_read = m.cache_read.max(c.cache_read);
                 m.cache_write = m.cache_write.max(c.cache_write);
                 if !concrete(&m.name) && (concrete(&c.name) || m.name.is_empty()) {
-                    m.name = c.name.clone();
+                    m.name = c.name;
                     if c.model_id != 0 {
                         m.model_id = c.model_id;
                     }
@@ -530,31 +578,24 @@ fn merge(candidates: &[Candidate]) -> Vec<Merged> {
                 if m.model_id == 0 {
                     m.model_id = c.model_id;
                 }
-                m.ids.push(c.fallback_id.clone());
-                m.ids.extend(c.keys.iter().cloned());
-                i
+                m.ids.push(c.fallback_id);
+                m.ids.extend(keys);
             }
             None => {
+                group_indices[group] = Some(merged.len());
+                let mut ids: Vec<_> = keys.collect();
+                ids.push(c.fallback_id);
                 merged.push(Merged {
-                    ids: c
-                        .keys
-                        .iter()
-                        .cloned()
-                        .chain([c.fallback_id.clone()])
-                        .collect(),
+                    ids,
                     model_id: c.model_id,
-                    name: c.name.clone(),
+                    name: c.name,
                     input: c.input,
                     output: c.output,
                     reasoning: c.reasoning,
                     cache_read: c.cache_read,
                     cache_write: c.cache_write,
                 });
-                merged.len() - 1
             }
-        };
-        for k in &c.keys {
-            by_key.insert(k.as_str(), i);
         }
     }
     merged
@@ -583,7 +624,7 @@ fn model_for(m: &Merged, learned: &HashMap<u64, Option<String>>) -> Option<Strin
 /// One model call in a single conversation, with its model named from that conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
-    /// How this call is recognised again: `agy`'s response ids and its row ids.
+    /// How this call is recognised again: response keys and row ids.
     pub ids: Vec<String>,
     pub model: Option<String>,
     pub input: u64,
@@ -617,7 +658,7 @@ pub fn conversation_calls(path: &Path) -> Result<Vec<Call>, Unread> {
         Read::NotConversation => return Err(Unread::NotConversation),
         Read::Busy => return Err(Unread::Busy),
     };
-    Ok(merge(&db.candidates)
+    Ok(merge(db.candidates)
         .into_iter()
         .map(|m| Call {
             model: model_for(&m, &db.names),
@@ -764,6 +805,82 @@ mod tests {
         assert_eq!(model_name("  "), "");
         assert!(concrete("gemini-3-flash-preview"));
         assert!(!concrete("model_placeholder_m26"));
+    }
+
+    #[test]
+    fn an_alias_chain_keeps_usage_and_ids_from_each_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.db");
+        let conn = db(&path);
+        for (i, row) in [
+            usage(1016, 7, 0, 0, 0, "first"),
+            usage(1016, 0, 3, 0, 0, "second").text(7, "second-alias"),
+            usage(1016, 0, 0, 5, 0, "third"),
+            usage(1016, 7, 0, 0, 0, "first").text(12, "second"),
+            usage(1016, 0, 0, 5, 0, "third").text(12, "second-alias"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(
+                &conn,
+                "gen_metadata",
+                "data",
+                i as i64,
+                &generation(1016, "Gemini 3.1 Pro", T, row),
+            );
+        }
+        let calls = conversation_calls(&path).unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!((call.input, call.output, call.cache_read), (7, 3, 5));
+        for id in ["first", "second", "second-alias", "third"] {
+            assert!(call.ids.iter().any(|existing| existing == id));
+        }
+        assert_eq!(
+            call.ids
+                .iter()
+                .filter(|id| id.starts_with("calls:gen:"))
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn long_response_ids_remain_distinct_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.db");
+        let conn = db(&path);
+        let literal = "r".repeat(MAX_RESPONSE_ID_BYTES);
+        let prefix = format!("{}💡{}", &literal[1..], "r".repeat(8 * 1024));
+        let first = format!("{prefix}a");
+        let second = format!("{prefix}b");
+        for (row, id, input) in [
+            (1, &first, 2),
+            (2, &second, 3),
+            (3, &first, 2),
+            (4, &literal, 4),
+        ] {
+            put(
+                &conn,
+                "gen_metadata",
+                "data",
+                row,
+                &generation(1016, "", T, usage(1016, input, 0, 0, 0, id).text(12, id)),
+            );
+        }
+        let calls = conversation_calls(&path).unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.iter().map(|call| call.input).sum::<u64>(), 9);
+        assert!(calls[2].ids.contains(&literal));
+        assert_ne!(calls[0].ids[0], calls[1].ids[0]);
+        for (call, row_count) in calls.iter().take(2).zip([2, 1]) {
+            assert_eq!(call.ids.len(), row_count + 1);
+            let key = &call.ids[0];
+            assert!(key.len() > MAX_RESPONSE_ID_BYTES);
+            assert!(key.len() <= MAX_RESPONSE_ID_BYTES + ":sha256:".len() + 64);
+            assert!(key.starts_with(&format!("{}:sha256:", &literal[1..])));
+        }
     }
 
     #[test]
@@ -1233,3 +1350,6 @@ mod tests {
         assert_eq!(conversation_calls(&path).unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod response_identity_tests;

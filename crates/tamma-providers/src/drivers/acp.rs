@@ -400,6 +400,51 @@ struct AcpTurn {
     streamed_reported: crate::driver::UsageReported,
 }
 
+/// What a permission request's tool call is given: its raw input, plus every file the call
+/// says it touches (its `locations` and its diffs' paths), so a read or edit is judged by
+/// all of its paths.
+fn acp_tool_input(tool: &Value) -> Value {
+    let mut input = match tool.get("rawInput") {
+        Some(Value::Object(raw)) => raw.clone(),
+        Some(other) => return other.clone(),
+        None => tool.as_object().cloned().unwrap_or_default(),
+    };
+    // Every file the call says it touches is judged, and the strictest wins: its locations,
+    // the files its diffs write, and any locations its raw input names.
+    let mut locations: Vec<Value> = input
+        .get("locations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    locations.extend(
+        tool.get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    let diffs = tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for diff in diffs.filter(|c| c.get("type").and_then(Value::as_str) == Some("diff")) {
+        if let Some(path) = diff.get("path").filter(|p| p.is_string()) {
+            locations.push(json!({ "path": path }));
+        }
+    }
+    let mut seen = Vec::new();
+    locations.retain(|l| {
+        let new = !seen.contains(l);
+        seen.push(l.clone());
+        new
+    });
+    if !locations.is_empty() {
+        input.insert("locations".into(), Value::Array(locations));
+    }
+    Value::Object(input)
+}
+
 impl AcpTurn {
     fn on_update(&mut self, params: &Value, exec: &TurnExecutionContext) {
         if str_at(params, "sessionId").is_some_and(|s| s != self.session_id) {
@@ -429,11 +474,13 @@ impl AcpTurn {
                 if kind == "tool_call" && self.started.insert(id.clone()) {
                     exec.sink.on_event(TurnEvent::ToolCallStarted {
                         call_id: id.clone(),
-                        name: str_at(update, "title")
-                            .or_else(|| str_at(update, "kind"))
-                            .unwrap_or("tool")
-                            .to_owned(),
-                        input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                        name: crate::tool_actions::acp_tool_name(
+                            str_at(update, "kind"),
+                            str_at(update, "title"),
+                        ),
+                        // The input the approval request carries, so both name the same action.
+                        input: acp_tool_input(update),
+                        tool_set: Some(crate::tool_actions::ToolSet::Acp),
                     });
                 }
                 let status = str_at(update, "status");
@@ -445,6 +492,7 @@ impl AcpTurn {
                             TOOL_OUTPUT_BUDGET,
                         ),
                         is_error: status == Some("failed"),
+                        exit_code: None,
                     });
                 }
             }
@@ -910,18 +958,18 @@ impl AcpDriver {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     },
-                    tool_name: str_at(tool, "title")
-                        .or_else(|| str_at(tool, "kind"))
-                        .unwrap_or("tool")
-                        .to_owned(),
-                    input: tool
-                        .get("rawInput")
-                        .cloned()
-                        .unwrap_or_else(|| tool.clone()),
+                    // Mapped by the protocol's tool kind, never by the free-text title.
+                    tool_name: crate::tool_actions::acp_tool_name(
+                        str_at(tool, "kind"),
+                        str_at(tool, "title"),
+                    ),
+                    input: acp_tool_input(tool),
                     tool_use_id: str_at(tool, "toolCallId").map(str::to_owned),
                     // Native option ids survive normalization: they are the only valid replies.
                     suggestions: Some(options.clone()),
+                    tool_set: Some(crate::tool_actions::ToolSet::Acp),
                 };
+                crate::tool_actions::log_if_unknown(&self.kind.to_string(), &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
                 let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);
@@ -930,6 +978,7 @@ impl AcpDriver {
                 } else {
                     exec.decide(&req)
                 };
+                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, acp_permission_outcome(&options, &decision));
             }
             "fs/read_text_file" => {
@@ -1207,6 +1256,7 @@ impl AcpDriver {
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             };
             if !st.reported().any() {
                 self.fill_from_session_log(
@@ -1243,6 +1293,9 @@ impl AcpDriver {
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         let (mut conn, slot) = self.acquire(ctx, exec)?;
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         let (result, reusable) = self.turn(&mut conn, ctx, req, exec);
         if reusable {
             self.pool.put(slot, conn);
@@ -1269,10 +1322,22 @@ impl AcpDriver {
         ctx: &DriverContext,
         cancel: &crate::driver::TurnControl,
     ) -> Result<(), ProviderError> {
-        let result = conn
+        self.open_quiet_session(conn, ctx, cancel)?;
+        Self::confirm_sign_in(conn)
+    }
+
+    /// `session/new` in the account's folder with no MCP servers, nothing prompted: the
+    /// sign-in check and the model list both open one. Returns the session id and the answer.
+    fn open_quiet_session(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<(String, Value), ProviderError> {
+        let opened = conn
             .call(
                 "session/new",
-                json!({"cwd":ctx.profile_root, "mcpServers":[]}),
+                json!({"cwd": ctx.profile_root, "mcpServers": []}),
                 self.limits.request_timeout,
                 cancel,
             )
@@ -1280,12 +1345,114 @@ impl AcpDriver {
                 CallError::Rpc(r) => Self::rpc_failure(&r),
                 other => call_error("session/new", other, conn),
             })?;
-        if str_at(&result, "sessionId").is_none() {
+        let session = str_at(&opened, "sessionId")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderError::new(ErrorKind::Unknown, "The agent did not open a session.")
+            })?
+            .to_owned();
+        Ok((session, opened))
+    }
+
+    /// The models a fresh session advertises (`session/new` → `configOptions` or `models`).
+    /// An agent that names fewer than two there may settle its catalog shortly after, in a
+    /// `config_option_update`; that is awaited for [`RpcLimits::catalog_grace`]. The session
+    /// is then deleted (or closed) when the agent can; nothing is prompted. An agent that
+    /// opens the session and lists no model has no model list (`Unsupported`).
+    fn session_models(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<Vec<String>, ProviderError> {
+        let (session, opened) = self.open_quiet_session(conn, ctx, cancel)?;
+        let models = Self::confirm_sign_in(conn).map(|()| {
+            let models = crate::probers::acp_session_models(&opened);
+            if models.len() > 1 {
+                return models;
+            }
+            self.settled_models(conn, &session).unwrap_or(models)
+        });
+        conn.discard_queued(|f| {
+            matches!(f, Frame::Notification { method, params }
+                if method == "session/update" && str_at(params, "sessionId") == Some(&session))
+        });
+        // A failed sign-in proof has already stopped the process.
+        if conn.alive() {
+            self.end_session(conn, &session, cancel);
+        }
+        let models = models?;
+        if models.is_empty() {
             return Err(ProviderError::unsupported(
-                "The agent did not open a session.",
+                "the agent opened a session and listed no models",
             ));
         }
-        Self::confirm_sign_in(conn)
+        Ok(models)
+    }
+
+    /// The catalog the last `config_option_update` for `session` gave within the grace
+    /// (each replaces the whole option set); stops early at one that lists two or more. An
+    /// update that lists no model (only a mode or thinking change) leaves the catalog as it was.
+    fn settled_models(&self, conn: &mut RpcConn, session: &str) -> Option<Vec<String>> {
+        let deadline = Instant::now() + self.limits.catalog_grace;
+        let mut settled = None;
+        while let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            let Ok(Frame::Notification { method, params }) = conn.read(left) else {
+                // A timeout or a closed peer ends the wait; other frames are not ours.
+                if !conn.alive() {
+                    break;
+                }
+                continue;
+            };
+            let update = &params["update"];
+            if method != "session/update"
+                || str_at(&params, "sessionId") != Some(session)
+                || update["sessionUpdate"] != "config_option_update"
+            {
+                continue;
+            }
+            let models = crate::probers::acp_session_models(update);
+            if models.is_empty() {
+                continue;
+            }
+            let done = models.len() > 1;
+            settled = Some(models);
+            if done {
+                break;
+            }
+        }
+        settled
+    }
+
+    /// Ends a session Tamma opened only to read it: `session/delete` when the agent offers
+    /// it (so no empty session stays in its history), else `session/close`.
+    fn end_session(&self, conn: &mut RpcConn, session: &str, cancel: &crate::driver::TurnControl) {
+        let offers = |name: &str| {
+            conn.agent
+                .pointer(&format!("/agentCapabilities/sessionCapabilities/{name}"))
+                .is_some_and(|v| !v.is_null())
+        };
+        let method = if offers("delete") {
+            "session/delete"
+        } else if offers("close") {
+            "session/close"
+        } else {
+            return;
+        };
+        if conn
+            .call(
+                method,
+                json!({"sessionId": session}),
+                self.limits.request_timeout,
+                cancel,
+            )
+            .is_err()
+        {
+            tracing::debug!(method, "the agent did not end the model-list session");
+        }
     }
 
     /// Discover the vendor's terminal method only on explicit sign-in. The executable
@@ -1407,8 +1574,9 @@ impl ProviderDriver for AcpDriver {
         self.read_usage(ctx, true)
     }
 
-    /// Explicit catalog refresh from the models the agent advertises in `initialize`
-    /// (`agentCapabilities._meta.models`); no session is created to list them.
+    /// Explicit catalog refresh: the models the agent advertises in `initialize`
+    /// (`agentCapabilities._meta.models`), else those a fresh session advertises (see
+    /// [`AcpDriver::session_models`]). Nothing is prompted.
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         let launch = self.launch(ctx)?;
         // `agy models` has no way to name a folder: a separate account on 1.5.22+ lists the
@@ -1442,13 +1610,14 @@ impl ProviderDriver for AcpDriver {
             }
         }
         let cancel = crate::driver::TurnControl::new();
-        self.with_agent(ctx, &cancel, |_, init| {
-            crate::probers::acp_advertised_models(init).ok_or_else(|| {
-                ProviderError::unsupported(
-                    "this ACP agent does not advertise its model catalog without a session",
-                )
-            })
-        })
+        self.with_agent(
+            ctx,
+            &cancel,
+            |conn, init| match crate::probers::acp_advertised_models(init) {
+                Some(models) => Ok(models),
+                None => self.session_models(conn, ctx, &cancel),
+            },
+        )
     }
 
     /// ACP sign-in: the agent's own `authenticate` flow with the first advertised auth method
@@ -1543,7 +1712,14 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -1583,3 +1759,6 @@ impl ProviderDriver for AcpDriver {
         ))
     }
 }
+
+#[cfg(test)]
+mod update_tests;

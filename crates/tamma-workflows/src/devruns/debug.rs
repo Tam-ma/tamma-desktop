@@ -60,12 +60,26 @@ pub const DEFAULT_WAIT_SECS: u64 = 86_400;
 pub const MAX_STEPS: u32 = 60;
 pub const MAX_RETRIES: u32 = 2;
 pub const MAX_HYPOTHESES: usize = 5;
+/// How many times in a row a stage may get the same result before the run asks the person:
+/// the first attempt and the two repair turns `Limits::max_repairs` allows by default, the
+/// bound #442 put on review, settle and repair loops.
+pub const MAX_SAME_RESULTS: u32 = 3;
 
 pub const CHOICE_ANSWER: &str = "answer";
 pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_NO_REPRO: &str = "no_repro";
+/// The reason code of the wait a stage stops at after the same result in a row.
+pub const REPEATING: &str = "repeating";
+/// Stop the run (at a [`REPEATING`] wait).
+pub const CHOICE_ABORT: &str = "abort";
+
+/// Why a stage's receipt was not accepted, as closed codes (the "same result" a stage gets).
+const WHY_BLOCKED: &str = "blocked";
+const WHY_FAILED: &str = "failed";
+const WHY_MISSING: &str = "missing_evidence";
+const WHY_INCOMPLETE: &str = "incomplete";
 
 pub const ENVIRONMENTS: &[&str] = &["local", "target_runtime", "staging", "prod"];
 pub const MASKING_CODES: &[&str] = &[
@@ -100,8 +114,10 @@ pub const EVIDENCE_STAGES: &[&str] = &[
 
 /// Whether a hypothesis id is the cell's opaque `h1`…`h99`.
 pub fn is_hypothesis_id(id: &str) -> bool {
-    id.strip_prefix('h')
-        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    matches!(
+        id.as_bytes(),
+        [b'h', b'1'..=b'9'] | [b'h', b'1'..=b'9', b'0'..=b'9']
+    )
 }
 
 /// Whether a receipt is inside the cell's limits (`DesktopDebugPolicy.ReceiptJsonFor`: the
@@ -317,6 +333,15 @@ pub struct State {
     pub reason_code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// The last result a retried stage got (stage, why and what was missing; closed codes
+    /// only), and how many times in a row it got it.
+    #[serde(default)]
+    pub last_result: Option<String>,
+    #[serde(default)]
+    pub same_results: u32,
+    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    #[serde(default)]
+    pub steps_base: u32,
 }
 
 impl State {
@@ -361,6 +386,9 @@ impl State {
             last_stage: None,
             reason_code: None,
             message: None,
+            last_result: None,
+            same_results: 0,
+            steps_base: 0,
         }
     }
 
@@ -379,7 +407,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
-                expires_at_ms: Some(w.expires_at_ms),
+                expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
         match self.stage.as_str() {
@@ -415,6 +443,25 @@ impl State {
 
     /// The receipt of the current stage.
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let mut next = self.advance_inner(receipt, now_ms);
+        // The backstop: a run that keeps going without finishing asks the person, whatever
+        // mix of results kept it going.
+        if !next.is_terminal()
+            && next.pending.is_none()
+            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
+        {
+            let question = format!(
+                "{}: the run took {} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.",
+                stage_label(&next.stage, false),
+                next.steps.saturating_sub(next.steps_base)
+            );
+            let stage = next.stage.clone();
+            next.pause_repeating(&stage, question);
+        }
+        next
+    }
+
+    fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -422,30 +469,19 @@ impl State {
         next.steps += 1;
         next.pending = None;
         next.is_revision = false;
-        if next.steps > MAX_STEPS {
-            return next.terminal(
-                HALT,
-                "step_budget_exhausted",
-                "The debugging flow used its step budget.",
-            );
-        }
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         if outcome == Outcome::Blocked {
-            return next.terminal(
-                ESCALATE,
-                "blocked",
-                "A step is blocked; a person needs to look.",
-            );
+            return next.retry(Vec::new(), WHY_BLOCKED);
         }
         // A succeeded receipt with a `false` gate is the step's answer (a rejected root cause,
         // a rejected fix): the stage rules below handle it.
         let gate_answer = outcome == Outcome::NeedsRevision
             && receipt.is_some_and(|r| r.status == super::receipt::Status::Succeeded);
         if outcome != Outcome::Succeeded && !gate_answer {
-            return next.retry(Vec::new());
+            return next.retry(Vec::new(), WHY_FAILED);
         }
         let Some(receipt) = receipt else {
-            return next.retry(Vec::new());
+            return next.retry(Vec::new(), WHY_FAILED);
         };
         let d = receipt.debug.clone().unwrap_or_default();
         let doc = receipt.documents.first().cloned();
@@ -455,7 +491,7 @@ impl State {
         }
         let missing = missing_evidence(self, receipt);
         if !missing.is_empty() {
-            return next.retry(missing);
+            return next.retry(missing, WHY_MISSING);
         }
         next.missing.clear();
 
@@ -465,12 +501,12 @@ impl State {
                     next.environment = Some(env.clone());
                 }
                 if next.environment.is_none() {
-                    return next.retry(Vec::new());
+                    return next.retry(Vec::new(), WHY_INCOMPLETE);
                 }
                 match d.verdict.as_deref() {
                     Some("ready") => next.go(GATHER),
                     Some("clarify") => next.after_clarify(d.questions.as_deref(), now_ms),
-                    _ => next.retry(Vec::new()),
+                    _ => next.retry(Vec::new(), WHY_INCOMPLETE),
                 }
             }
             GATHER => match d.evidence.as_deref() {
@@ -481,14 +517,14 @@ impl State {
                 }
                 // Still thin after instrumenting: reproduce with what there is.
                 Some("thin") => next.go(REPRODUCE),
-                _ => next.retry(Vec::new()),
+                _ => next.retry(Vec::new(), WHY_INCOMPLETE),
             },
             INSTRUMENT => match d.instrumentation_added {
-                None => next.retry(Vec::new()),
+                None => next.retry(Vec::new(), WHY_INCOMPLETE),
                 Some(_) => next.go(GATHER),
             },
             REPRODUCE => match d.reproduced {
-                None => next.retry(Vec::new()),
+                None => next.retry(Vec::new(), WHY_INCOMPLETE),
                 Some(true) => {
                     next.reproduction = receipt
                         .documents
@@ -501,7 +537,7 @@ impl State {
             },
             HYPOTHESIZE => {
                 let Some(hs) = &d.hypotheses else {
-                    return next.retry(Vec::new());
+                    return next.retry(Vec::new(), WHY_INCOMPLETE);
                 };
                 let mut list: Vec<Hypothesis> = hs
                     .iter()
@@ -525,7 +561,7 @@ impl State {
             }
             EXPERIMENT => next.after_experiment(d.results.as_deref(), doc, now_ms),
             ROOT_CAUSE => match doc {
-                None => next.retry(Vec::new()),
+                None => next.retry(Vec::new(), WHY_INCOMPLETE),
                 Some(doc) => {
                     next.root_cause = Some(doc);
                     next.go(ROOT_CAUSE_REVIEW)
@@ -539,11 +575,11 @@ impl State {
                     next.confirmed_id = None;
                     next.end_round(now_ms)
                 }
-                None => next.retry(Vec::new()),
+                None => next.retry(Vec::new(), WHY_INCOMPLETE),
             },
             FIX => {
                 if receipt.tests_passed.is_none() || (!next.no_repro && d.repro_passed.is_none()) {
-                    return next.retry(Vec::new());
+                    return next.retry(Vec::new(), WHY_INCOMPLETE);
                 }
                 next.fix = receipt
                     .documents
@@ -559,7 +595,7 @@ impl State {
                     || d.masking.is_none()
                     || (!next.no_repro && d.repro_passed.is_none())
                 {
-                    return next.retry(Vec::new());
+                    return next.retry(Vec::new(), WHY_INCOMPLETE);
                 }
                 let rejection = verify_rejection(&next, receipt);
                 if rejection.is_empty() {
@@ -575,7 +611,7 @@ impl State {
                     next.terminal(COMPLETE, "fixed", "Root cause found and fixed.")
                 }
                 Some(false) => next.send_back_to_fix(vec!["review_changes".into()]),
-                None => next.retry(Vec::new()),
+                None => next.retry(Vec::new(), WHY_INCOMPLETE),
             },
             other => {
                 let message = format!("Unknown debugging stage '{other}'.");
@@ -592,7 +628,7 @@ impl State {
         let mut next = self.clone();
         next.pending = None;
         let Some(choice) = choice else {
-            return next.terminal(HALT, "wait_expired", "Nobody answered in time.");
+            return self.clone();
         };
         if self.pending.is_none() {
             return next.terminal(
@@ -602,6 +638,26 @@ impl State {
             );
         }
         let c = choice.trim().to_ascii_lowercase();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|w| w.reason_code == REPEATING)
+        {
+            // The person's guidance reaches the stage's next turn as their answer; the stage
+            // runs again with a fresh count, and a fix sent back too often gets one more round.
+            if c != CHOICE_MORE_INFO {
+                return next.terminal(HALT, "stopped", "Stopped by the person.");
+            }
+            next.attempts.remove(&self.stage);
+            next.last_result = None;
+            next.same_results = 0;
+            next.steps_base = next.steps;
+            next.is_revision = true;
+            if self.stage == FIX && next.fix_rounds >= next.max_fix_rounds {
+                next.max_fix_rounds = next.fix_rounds + 1;
+            }
+            return next;
+        }
         match (self.stage.as_str(), c.as_str()) {
             (INTAKE, CHOICE_ANSWER) => next.go(INTAKE),
             (INTAKE, CHOICE_PROCEED) => next.go(GATHER),
@@ -661,7 +717,7 @@ impl State {
             })
             .collect();
         if tested.iter().filter(|h| h.result.is_some()).count() == before {
-            return self.retry(Vec::new());
+            return self.retry(Vec::new(), WHY_INCOMPLETE);
         }
         let confirmed = tested
             .iter()
@@ -670,7 +726,7 @@ impl State {
             .cloned();
         if let Some(c) = confirmed {
             let Some(evidence) = evidence else {
-                return self.retry(Vec::new());
+                return self.retry(Vec::new(), WHY_INCOMPLETE);
             };
             self.hypotheses = tested;
             self.confirmed_id = Some(c.id);
@@ -702,22 +758,17 @@ impl State {
 
     fn send_back_to_fix(mut self, reasons: Vec<String>) -> State {
         self.fix_rounds += 1;
-        let masks = reasons.iter().any(|r| r.starts_with("masking:"));
         self.rejection = reasons;
-        if self.fix_rounds > self.max_fix_rounds {
-            let code = if masks {
-                "fix_masks_symptom"
-            } else {
-                "fix_rejected"
-            };
-            self.terminal(
-                ESCALATE,
-                code,
-                "The fix kept being sent back; a person needs to look.",
-            )
-        } else {
-            self.go(FIX)
+        if self.fix_rounds >= self.max_fix_rounds {
+            let question = format!(
+                "The fix was sent back {} times ({}). Tamma stopped instead of trying again the same way. Tell it what to change and it fixes again, or stop.",
+                self.fix_rounds,
+                self.rejection.join(", ")
+            );
+            self.pause_repeating(FIX, question);
+            return self;
         }
+        self.go(FIX)
     }
 
     fn not_reproduced(mut self, now_ms: i64) -> State {
@@ -746,26 +797,52 @@ impl State {
         self.attempts.remove(&self.stage);
         self.attempts.remove(stage);
         self.stage = stage.into();
+        self.last_result = None;
+        self.same_results = 0;
         self
     }
 
-    fn retry(mut self, missing: Vec<String>) -> State {
+    /// The stage runs again, unless it got the same result [`MAX_SAME_RESULTS`] times in a
+    /// row: then the run asks the person. The result compared is the stage, why its receipt
+    /// was not accepted and what it was missing, as closed codes: never the reply's text, so
+    /// a report reworded at each attempt is still the same result.
+    fn retry(mut self, missing: Vec<String>, why: &str) -> State {
         let used = self.attempts.get(&self.stage).copied().unwrap_or(0) + 1;
         self.attempts.insert(self.stage.clone(), used);
         self.is_revision = true;
-        let evidence = !missing.is_empty();
-        self.missing = missing;
-        if used <= MAX_RETRIES {
-            self
+        let mut codes = missing.clone();
+        codes.sort();
+        codes.dedup();
+        let result = format!("{}|{why}|{}", self.stage, codes.join(","));
+        if self.last_result.as_deref() == Some(result.as_str()) {
+            self.same_results += 1;
         } else {
-            let message = format!("The {} step kept failing.", self.stage);
-            let code = if evidence {
-                "evidence_missing"
-            } else {
-                "step_failed"
-            };
-            self.terminal(ESCALATE, code, &message)
+            self.last_result = Some(result);
+            self.same_results = 1;
         }
+        self.missing = missing;
+        if self.same_results >= MAX_SAME_RESULTS {
+            let question = repeating_question(&self, why);
+            let stage = self.stage.clone();
+            self.pause_repeating(&stage, question);
+        }
+        self
+    }
+
+    /// Waits for the person at `stage`: try again with their guidance, or stop.
+    fn pause_repeating(&mut self, stage: &str, question: String) {
+        self.wait(
+            stage,
+            "escalation",
+            REPEATING,
+            question,
+            vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            Vec::new(),
+            0,
+        );
     }
 
     fn terminal(mut self, stage: &str, reason: &str, message: &str) -> State {
@@ -818,8 +895,9 @@ impl State {
     ) {
         self.wait_seq += 1;
         self.stage = stage.into();
-        let expires_at_ms = now_ms
-            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        // `0` means no deadline (consistent with server `await_human` contract).
+        let _ = now_ms;
+        let expires_at_ms = 0;
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{stage}-{}", self.wait_seq),
             kind: kind.into(),
@@ -904,6 +982,38 @@ impl State {
     pub fn brief(&self) -> String {
         brief_for(self)
     }
+}
+
+/// A missing-evidence code in plain words.
+fn missing_text(code: &str) -> String {
+    if let Some(check) = code.strip_prefix("check:") {
+        format!("the {check} check")
+    } else if let Some(check) = code.strip_prefix("commands:") {
+        format!("the commands of the {check} check")
+    } else if let Some(check) = code.strip_prefix("failed:") {
+        format!("a passing {check} check")
+    } else {
+        code.replace('_', " ")
+    }
+}
+
+/// What keeps happening at a stage that got the same result [`MAX_SAME_RESULTS`] times.
+fn repeating_question(s: &State, why: &str) -> String {
+    let what = match why {
+        WHY_BLOCKED => "the agent reported it is blocked".to_owned(),
+        WHY_FAILED => "the step failed, or its reply could not be read".to_owned(),
+        WHY_MISSING => {
+            let mut missing: Vec<String> = s.missing.iter().map(|m| missing_text(m)).collect();
+            missing.dedup();
+            format!("its report was missing {}", missing.join(", "))
+        }
+        _ => "its report did not give what this step needs".to_owned(),
+    };
+    format!(
+        "{}: the same result {} times in a row ({what}). Tamma stopped instead of trying again the same way. Tell it what to change and it tries again, or stop.",
+        stage_label(&s.stage, false),
+        s.same_results
+    )
 }
 
 /// What a successful receipt for the current stage is missing (closed codes; empty when
@@ -1247,6 +1357,56 @@ mod tests {
         }
     }
 
+    /// Results that change every time never trip the same-result cap; the step backstop
+    /// still stops the run, and the person's "try again" gives it a fresh allowance.
+    #[test]
+    fn a_run_that_never_settles_asks_the_person_at_the_step_backstop() {
+        let mut s = State::initial(0);
+        let failed = StepReceipt::with_status(Status::Failed);
+        let blocked = StepReceipt::with_status(Status::Blocked);
+        for i in 0..MAX_STEPS {
+            assert!(s.pending.is_none(), "asked early, at step {i}");
+            s = s.advance(Some(if i % 2 == 0 { &failed } else { &blocked }), 0);
+        }
+        assert_eq!(s.steps, MAX_STEPS);
+        let wait = s.pending.clone().expect("the backstop asks the person");
+        assert_eq!(wait.reason_code, REPEATING);
+        assert!(
+            wait.question
+                .contains(&format!("{MAX_STEPS} steps without finishing")),
+            "{}",
+            wait.question
+        );
+        let s = s.apply_human(Some(CHOICE_MORE_INFO));
+        assert!(s.pending.is_none());
+        let s = s.advance(Some(&failed), 0);
+        assert!(
+            s.pending.is_none(),
+            "a fresh allowance after the person's answer"
+        );
+    }
+
+    #[test]
+    fn hypothesis_receipts_reject_zero_and_noncanonical_ids() {
+        for (id, valid) in [
+            ("h0", false),
+            ("h01", false),
+            ("h1", true),
+            ("h99", true),
+            ("h100", false),
+        ] {
+            let mut receipt = StepReceipt::succeeded();
+            receipt.debug = Some(super::super::receipt::DebugReceipt {
+                hypotheses: Some(vec![super::super::receipt::HypothesisRef {
+                    id: id.into(),
+                    rank: 1,
+                }]),
+                ..Default::default()
+            });
+            assert_eq!(receipt_valid(&receipt), valid, "{id}");
+        }
+    }
+
     #[test]
     fn a_confirmed_cause_is_fixed_verified_and_reviewed() {
         let s = to_experiment();
@@ -1345,8 +1505,9 @@ mod tests {
         assert!(s1.missing.contains(&"check:logs".to_owned()));
         assert!(s1.brief().contains("Missing: evidence_document"));
         let s3 = s1.advance(Some(&bare), 0).advance(Some(&bare), 0);
-        assert_eq!(s3.stage, ESCALATE);
-        assert_eq!(s3.reason_code.as_deref(), Some("evidence_missing"));
+        assert_eq!(s3.stage, GATHER);
+        assert!(s3.is_revision);
+        assert_eq!(s3.attempts[GATHER], 3);
     }
 
     #[test]
@@ -1384,10 +1545,11 @@ mod tests {
         assert_eq!(on.stage, HYPOTHESIZE);
         assert!(on.no_repro);
         assert_eq!(s.apply_human(Some("escalate")).stage, ESCALATE);
-        assert_eq!(
-            s.apply_human(None).reason_code.as_deref(),
-            Some("wait_expired")
-        );
+        // Expiry never halts an open wait; it stays waiting for an answer or explicit cancel.
+        assert!(matches!(
+            s.apply_human(None).decision(),
+            DevDecision::Await(_)
+        ));
     }
 
     #[test]
@@ -1477,7 +1639,8 @@ mod tests {
         assert_eq!(s.apply_human(Some("answer")).stage, INTAKE);
         let blocked =
             State::initial(0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
-        assert_eq!(blocked.reason_code.as_deref(), Some("blocked"));
+        assert_eq!(blocked.stage, INTAKE);
+        assert!(blocked.is_revision);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! `jev.decide`: Jev as the orchestrator's reasoning step. Off by default per project; when on,
 //! `full` context mode (the default) sends real text with secrets kept out, `abstract` mode
 //! sends only abstract requests, and a Jev failure is a typed result the turn carries on past.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -111,6 +112,7 @@ fn ask(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value) -> Valu
 
 fn ask_in(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value, chat: Value) -> Value {
     h.chat.push(ChatReply {
+        model: None,
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "jev.decide".into(),
@@ -120,6 +122,7 @@ fn ask_in(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value, chat
         output_tokens: 1,
     });
     h.chat.push(ChatReply {
+        model: None,
         text: "Done.".into(),
         tool_calls: vec![],
         provider_instance_id: None,

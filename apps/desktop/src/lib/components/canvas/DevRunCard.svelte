@@ -7,6 +7,7 @@
   tammad only.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import {
@@ -16,6 +17,7 @@
     NO_DOCUMENTS,
     devruns,
     keyDocuments,
+    type CodingSummary,
     type DevChoice,
     type DevDetail,
     type DevRun,
@@ -33,16 +35,20 @@
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);
+  /** The last turn's outcome is unknown and it may have changed the workspace: Tamma holds the
+   * step until the person has checked the workspace and runs it again. It never retries alone. */
+  const held = $derived(active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED");
   let section = $state<HTMLElement | null>(null);
 
   let answers = $state<Record<string, string>>({});
   let note = $state("");
   let sending = $state<string | null>(null);
-  /** The wait's time ran out (a local run): tammad answers it; the card reads where it went. */
+  /** A finite deadline passed; refresh to check server status, but never lock out late answers. */
   let expired = $state(false);
 
   $effect(() => {
-    const at = wait?.expiresAtMs ?? null;
+    const raw = wait?.expiresAtMs ?? null;
+    const at = raw !== null && raw > 0 ? raw : null;
     expired = at !== null && at <= Date.now();
     if (at === null || expired) return;
     const t = setTimeout(() => {
@@ -51,7 +57,16 @@
     }, Math.min(at - Date.now(), 2_147_000_000));
     return () => clearTimeout(t);
   });
-  const locked = $derived(sending !== null || expired);
+  const locked = $derived(sending !== null);
+
+  async function runAgain(): Promise<void> {
+    sending = "retry";
+    try {
+      await devruns.retry(run.runId);
+    } finally {
+      sending = null;
+    }
+  }
 
   // A new wait (or another run) starts with empty answers.
   let lastWait = "";
@@ -97,6 +112,7 @@
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
+      if (reason === "repeating" || reason === "cannot_run_commands") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
       return i18n.t("devruns.status.questions", { name });
     }
     return i18n.t("devruns.status.working", { name, stage: stageName(run.stage) });
@@ -123,6 +139,22 @@
     return i18n.t(v ? "devruns.yes" : "devruns.no");
   }
 
+  /** A pass or a failure only for a run Tamma saw end; otherwise that the tests did not run. */
+  function testsStatus(v: boolean | null, ran: boolean | null): string {
+    if (ran === false) return i18n.t("devruns.didNotRun");
+    return yesNo(v);
+  }
+
+  /**
+   * What Tamma measured with the run's lint command: a pass or a failure, or that it did not
+   * run. "Not configured" for a run that has no lint command at all: the command is fixed when
+   * the run starts, so that holds whether the run is still going, ended, or was stopped.
+   */
+  function lintStatus(c: CodingSummary): string {
+    if (c.lintCommand === null) return i18n.t("devruns.notConfigured");
+    return testsStatus(c.lintPassed, c.lintRan);
+  }
+
   function hypothesisStatus(status: string): string {
     return i18n.t(`devruns.hypothesis.${status === "confirmed" || status === "ruled_out" || status === "inconclusive" ? status : "untested"}` as MessageKey);
   }
@@ -132,6 +164,7 @@
     more_info: "devruns.choice.more_info",
     no_repro: "devruns.choice.no_repro",
     escalate: "devruns.choice.escalate",
+    retry: "devruns.choice.retry",
     abort: "devruns.choice.abort",
   };
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
@@ -147,7 +180,13 @@
       <button type="button" class="btn btn-sm" aria-label={i18n.t("devruns.dismissLabel", { name })} onclick={() => devruns.dismiss(run.runId)} data-testid="devrun-dismiss">{i18n.t("devruns.dismiss")}</button>
     {/if}
   </div>
-  {#if run.lastError && active}
+  {#if held}
+    <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="group" aria-labelledby="{uid}-held" data-testid="devrun-held">
+      <p id="{uid}-held" class="font-medium">{i18n.t("devruns.held.title")}</p>
+      <p class="mt-1 text-muted">{i18n.t("devruns.held.body")}</p>
+      <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
+    </div>
+  {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
   {/if}
 
@@ -192,10 +231,18 @@
       <dt class="text-muted">{i18n.t("devruns.coding.testsFailed")}</dt>
       <dd class="tabular-nums" data-testid="devrun-tests-failed">{run.coding.testsFailed ?? "—"}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.testsPassed")}</dt>
-      <dd data-testid="devrun-tests-passed">{yesNo(run.coding.testsPassed)}</dd>
+      <dd data-testid="devrun-tests-passed">{testsStatus(run.coding.testsPassed, run.coding.testsRan)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
-      <dd>{yesNo(run.coding.lintPassed)}</dd>
+      <dd data-testid="devrun-lint-passed">
+        {lintStatus(run.coding)}{#if run.coding.lintCommand}<span class="text-muted"> · <code dir="ltr" data-testid="devrun-lint-command">{run.coding.lintCommand}</code></span>{/if}
+      </dd>
     </dl>
+    {#if run.stage === "red" && run.coding.redRefused}
+      <p class="mt-1 text-2xs text-warn" role="status" data-testid="devrun-red-refused" data-code={run.coding.redRefused}>
+        {i18n.t("devruns.coding.redRefusedTitle")}: {i18n.t(`devruns.coding.redRefused.${run.coding.redRefused}`)}
+        <span class="text-muted">{i18n.t(wait ? "devruns.coding.redRefusedAsked" : "devruns.coding.redRefusedHint")}</span>
+      </p>
+    {/if}
   {/if}
 
   {#if (run.debug?.checks.length ?? 0) + (run.coding?.checks.length ?? 0) > 0}
@@ -284,6 +331,9 @@
     {#if expired}
       <p class="mt-2 text-2xs text-warn" role="status" data-testid="devrun-expired">{i18n.t("devruns.expired")}</p>
     {/if}
+    {#if !wait.questions.length && wait.question}
+      <p class="mt-2 whitespace-pre-wrap break-words text-fg" data-testid="devrun-wait-question">{wait.question}</p>
+    {/if}
     {#if wait.questions.length}
       <h3 class="mt-2 font-medium">{i18n.t("devruns.questions.title")}</h3>
       <ol class="mt-1.5 space-y-2">
@@ -297,7 +347,7 @@
                 {/each}
               </div>
             {/if}
-            <textarea
+            <textarea {...plainText}
               id="{uid}-q{i}"
               class="field mt-1 min-h-10 w-full text-xs"
               aria-label={i18n.t("devruns.answerLabel", { question: q.text })}
@@ -312,7 +362,7 @@
       </ol>
     {/if}
     <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t(wait.questions.length ? "devruns.note" : "devruns.moreInfo")}</label>
-    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={locked} data-testid="devrun-note"></textarea>
+    <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={locked} data-testid="devrun-note"></textarea>
     <div class="mt-2 flex flex-wrap items-center gap-2">
       {#if offers.has("answer") || wait.questions.length}
         <button type="button" class="btn btn-sm btn-primary" disabled={locked || !canAnswer} onclick={() => void send("answer")} data-testid="devrun-send">{sending === "answer" ? i18n.t("devruns.sending") : i18n.t("devruns.send")}</button>

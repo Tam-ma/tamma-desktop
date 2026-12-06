@@ -7,6 +7,7 @@
 //! frozen per Jev model version for #206's benchmark mode.
 //!
 //! Tests and CI use [`jev::FakeJev`]; only the CLI's `--live` flag calls the real API.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod case;
 pub mod context;

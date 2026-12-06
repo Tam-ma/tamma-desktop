@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,9 @@ pub enum ErrorKind {
     Unavailable,
     /// The request does not fit the model's context window.
     ContextOverflow,
+    /// The provider refused the request itself as malformed (HTTP 400/422): another account
+    /// would refuse the same request, so it never goes to the next one.
+    InvalidRequest,
     /// A provider-side or local spend cap refused the request.
     BudgetExceeded,
     /// The driver does not support the requested operation (no effect happened).
@@ -59,6 +63,9 @@ impl ErrorKind {
 pub enum ReasonCode {
     /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
     AgySignInUnconfirmed,
+    /// On Windows, a message with a line break can't go through the tool's `.cmd` file
+    /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
+    MultilineThroughBatchShim,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -68,6 +75,7 @@ impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
             ReasonCode::Other => "other",
         }
     }
@@ -251,6 +259,12 @@ pub struct Capabilities {
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
     pub enforces_max_turns: bool,
+    /// The driver wraps every agent shell command it runs in Tamma's verified OS sandbox when
+    /// one is active for the turn (`CLAUDE_CODE_SHELL_PREFIX` for Claude Code `stream_json`).
+    /// Drivers that report `false` (Codex, ACP without client terminal, etc.) keep
+    /// `sandbox_verified = false` (strict fail-closed).
+    #[serde(default)]
+    pub supports_command_sandbox: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -274,6 +288,7 @@ impl Capabilities {
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
             enforces_max_turns: false,
+            supports_command_sandbox: false,
             notes: Vec::new(),
         }
     }
@@ -774,6 +789,10 @@ pub struct TurnOutcome {
     /// The turn was exactly one model request (its prompt size is known per request).
     #[serde(default)]
     pub single_request: bool,
+    /// True if any tool or command activity was observed during the turn (including drivers that
+    /// manage their own internal execution context such as non-streaming ACP).
+    #[serde(default)]
+    pub tool_activity: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -819,8 +838,10 @@ pub trait ProviderDriver: Send + Sync + Debug {
         false
     }
 
-    /// Account model catalog discovery. Quiet: never creates a model session,
-    /// runs hooks, opens a browser or spends. Never called by background health checks.
+    /// Account model catalog discovery. Quiet: never sends a prompt, opens a browser or
+    /// spends (an ACP agent may need a fresh session to list its models; it is deleted
+    /// afterwards when the agent can). Never called by background health checks.
+    /// `Unsupported` means the tool has no model list, never that the list call failed.
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
@@ -946,6 +967,11 @@ pub struct ApprovalRequest {
     /// Harness-proposed permission updates for an "allow for this session" answer.
     #[serde(default)]
     pub suggestions: Option<serde_json::Value>,
+    /// The harness whose tool names `tool_name` is one of: the gate maps a name only within
+    /// its own harness's set ([`crate::tool_actions::resolve`]). `None` for a request in one
+    /// of the gate's own shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 /// The answer to an [`ApprovalRequest`].
@@ -998,14 +1024,24 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        /// The harness whose tool names `name` is one of, as on its approval requests
+        /// ([`ApprovalRequest::tool_set`]), so the call's act events name the action the gate
+        /// would decide for it. Never sent to clients.
+        #[serde(skip)]
+        tool_set: Option<crate::tool_actions::ToolSet>,
     },
     ToolCallCompleted {
         call_id: String,
         output: String,
         is_error: bool,
+        /// The command's exit status, when the harness reports one (Codex `exitCode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     ApprovalRequested(ApprovalRequest),
     UserQuestionRequested(UserQuestionRequest),
+    /// What the harness reported loaded for its session (names and statuses only).
+    SessionInventory(SessionInventory),
     RateLimitObserved {
         /// Harness status (`allowed`, `allowed_warning`, `rejected`, …).
         status: String,
@@ -1020,6 +1056,36 @@ pub enum TurnEvent {
     UsageUpdated(TokenUsage),
     TurnCompleted(TurnOutcome),
     TurnFailed(ProviderError),
+}
+
+/// What a harness reported loaded for its session: its MCP servers with their status, and its
+/// plugins, skills, slash commands and sub-agents by name. Names only, never their contents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInventory {
+    /// `(server name, status)` as the harness reports it (`connected`, `failed`, `needs-auth`…).
+    #[serde(default)]
+    pub mcp_servers: Vec<(String, String)>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    /// How many tools the harness offers the model.
+    #[serde(default)]
+    pub tools: usize,
+}
+
+impl SessionInventory {
+    /// True when the harness reported any plugin, skill, slash command or sub-agent.
+    pub fn has_extensions(&self) -> bool {
+        !(self.plugins.is_empty()
+            && self.skills.is_empty()
+            && self.slash_commands.is_empty()
+            && self.agents.is_empty())
+    }
 }
 
 /// Receives [`TurnEvent`]s as they happen. Must not block for long: it runs on the turn loop.
@@ -1088,6 +1154,11 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
+    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
+    /// with a policy re-checks refusals and requests that must ask a person.
+    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
+        true
+    }
 }
 
 /// The fail-closed default: every tool request is denied.
@@ -1261,6 +1332,13 @@ pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
     /// Rate-limit state the tool reported during the turn (copied off the event stream).
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    /// True once any tool call event has been streamed during the current attempt.
+    tool_activity: Arc<AtomicBool>,
+    /// The turn's tokens so far: the last `UsageUpdated` (no driver emits deltas, only running
+    /// totals), so a turn that fails or is cancelled still has its spent tokens recorded. Cursor,
+    /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
+    /// theirs records none.
+    usage: Arc<Mutex<Option<TokenUsage>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1269,6 +1347,13 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Per-turn verified OS sandbox controller shared with the approval evaluator.
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
+    /// Anchor (PID + start time) recorded for the spawned agent process of this turn.
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
+    /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
+    xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1297,31 +1382,44 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
-/// Passes every event on and keeps a copy of rate-limit reports for the usage store.
+/// Passes every event on and keeps a copy of rate-limit reports and the turn's latest usage
+/// for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    tool_activity: Arc<AtomicBool>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 impl TurnEventSink for RateLimitTap {
     fn on_event(&self, event: TurnEvent) {
-        if let TurnEvent::RateLimitObserved {
-            status,
-            window_id,
-            resets_at_ms,
-            utilization,
-        } = &event
-        {
-            if let Ok(mut seen) = self.seen.lock() {
-                if seen.len() < 256 {
-                    seen.push(ObservedRateLimit {
-                        status: status.clone(),
-                        window_id: window_id.clone(),
-                        resets_at_ms: *resets_at_ms,
-                        utilization: *utilization,
-                    });
+        match &event {
+            TurnEvent::RateLimitObserved {
+                status,
+                window_id,
+                resets_at_ms,
+                utilization,
+            } => {
+                if let Ok(mut seen) = self.seen.lock() {
+                    if seen.len() < 256 {
+                        seen.push(ObservedRateLimit {
+                            status: status.clone(),
+                            window_id: window_id.clone(),
+                            resets_at_ms: *resets_at_ms,
+                            utilization: *utilization,
+                        });
+                    }
                 }
             }
+            TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+            }
+            TurnEvent::UsageUpdated(u) => {
+                if let Ok(mut usage) = self.usage.lock() {
+                    *usage = Some(*u);
+                }
+            }
+            _ => {}
         }
         self.inner.on_event(event);
     }
@@ -1330,12 +1428,18 @@ impl TurnEventSink for RateLimitTap {
 impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
+        let tool_activity = Arc::new(AtomicBool::new(false));
+        let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
+            tool_activity: tool_activity.clone(),
+            usage: usage.clone(),
         });
         TurnExecutionContext {
             rate_limits,
+            tool_activity,
+            usage,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1343,7 +1447,40 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            sandbox: Arc::default(),
+            agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
+            xdg_config_home: Arc::default(),
         }
+    }
+
+    pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.xdg_config_home = slot;
+        self
+    }
+
+    /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
+    pub fn record_xdg_config_home(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+    }
+
+    /// Shares an explicit [`TurnAnchorSlot`] so the turn host sees the agent PID + start time
+    /// recorded by the driver at spawn.
+    pub fn with_agent_anchor(mut self, slot: crate::run_ports::TurnAnchorSlot) -> Self {
+        self.agent_anchor = slot;
+        self
+    }
+
+    /// Records the spawned agent process's PID and OS start time as the ancestry anchor for this
+    /// turn.
+    pub fn record_agent_pid(&self, pid: u32) {
+        self.agent_anchor.record(pid);
+    }
+
+    /// Returns the recorded agent process anchor for this turn, if any.
+    pub fn agent_anchor(&self) -> Option<crate::run_ports::ProcessAnchor> {
+        self.agent_anchor.get()
     }
 
     pub fn with_approvals(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
@@ -1385,12 +1522,40 @@ impl TurnExecutionContext {
             .unwrap_or_default()
     }
 
+    /// Takes the tokens the current attempt reported so far (its last running total).
+    pub fn take_usage(&self) -> Option<TokenUsage> {
+        self.usage.lock().ok().and_then(|mut u| u.take())
+    }
+
+    /// Resets per-attempt tool activity tracking before a dispatch attempt starts.
+    pub fn reset_tool_activity(&self) {
+        self.tool_activity.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns whether any tool call event has streamed during the current attempt without
+    /// clearing the flag.
+    pub fn saw_tool_activity(&self) -> bool {
+        self.tool_activity.load(Ordering::Relaxed)
+    }
+
+    /// Returns and resets whether any tool call event streamed during the last attempt.
+    pub fn take_tool_activity(&self) -> bool {
+        self.tool_activity.swap(false, Ordering::Relaxed)
+    }
+
     /// Next pending steer message, if any (non-blocking).
     pub fn try_steer(&self) -> Option<String> {
         if let Some(next) = &self.durable_steer {
             return next();
         }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
+    }
+
+    /// Whether an earlier session grant may answer `req` (no handler: never).
+    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        self.approvals
+            .as_ref()
+            .is_some_and(|h| h.session_grant_applies(req))
     }
 
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
@@ -1428,6 +1593,26 @@ impl TurnExecutionContext {
         now.saturating_duration_since(started)
             .saturating_sub(credit)
     }
+
+    /// Shares a per-turn OS sandbox controller with the approval handler.
+    pub fn with_sandbox_controller(
+        mut self,
+        controller: Arc<crate::sandbox::TurnSandboxController>,
+    ) -> Self {
+        self.sandbox = controller;
+        self
+    }
+
+    /// The per-turn OS command sandbox controller shared between `ProviderHub`, the driver,
+    /// and the approval evaluator.
+    pub fn sandbox_controller(&self) -> &Arc<crate::sandbox::TurnSandboxController> {
+        &self.sandbox
+    }
+
+    /// Whether a verified `Confined` OS sandbox wrapper is actively mounted for this dispatch.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox.is_verified()
+    }
 }
 
 /// Emits the synthesized event sequence for a completed legacy turn.
@@ -1458,6 +1643,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default();
         assert!(!exec.decide(&req).is_allow());
@@ -1550,6 +1736,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
             |_: &ApprovalRequest| {
@@ -1606,6 +1793,7 @@ mod streaming_tests {
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
     }

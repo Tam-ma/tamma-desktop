@@ -6,7 +6,15 @@
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+pub mod env_facts;
+pub mod git_write;
+pub mod local_hosts;
 mod matcher;
+mod normalize;
+mod plat_path;
+pub mod risky_services;
+
+pub use normalize::{DataHeredocs, PlainStage};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -19,17 +27,36 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_
 use crate::state::ToolKind;
 
 pub use command_map::{
-    build_command_shape, is_safe_shape_option_name, redact_option_for_shape, ArgKind,
-    CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy,
-    DroppedForm, FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
-    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND,
-    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS,
-    PROD_COMMAND_MAP_KEYS,
+    awk_program_is_safe, awk_var_assign_name_ok, build_command_shape, is_awk_operand_assignment,
+    is_non_neg_decimal, is_non_neg_int, is_safe_awk_user_var, is_safe_shape_option_name,
+    is_unanchored_awk_glob, redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap,
+    CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy, DroppedForm, FormExamples,
+    FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML,
+    COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES,
+    MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
+pub use env_facts::{
+    environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
+    EnvFacts, EnvFactsContext,
+};
+pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, Classification, FactSet, MatchContext,
-    ShellCheckResult, ToolCall,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
+    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_flat_text,
+    shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts, shell_plain_list,
+    shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet, MatchContext,
+    PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING,
+    SHELL_OPAQUE,
+};
+pub use normalize::assignment_is_local as is_safe_local_var_name;
+pub use risky_services::{
+    classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
+    is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
+    match_risky_by_port, ListenerFacts, LocalServiceClass, NetTargetEvent, PortClass, PortRange,
+    RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
+    RISKY_SERVICES,
 };
 
 /// Embedded shipped v2 action matrix TOML.
@@ -153,6 +180,55 @@ impl ActionCost {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+        }
+    }
+}
+
+/// What an action does (`verb` in `[[action]]`): read, write, delete or execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionVerb {
+    Read,
+    Write,
+    Delete,
+    Execute,
+}
+
+impl ActionVerb {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Delete => "delete",
+            Self::Execute => "execute",
+        }
+    }
+}
+
+/// Where an action's verb lands (`where` in `[[action]]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionWhere {
+    /// On this computer, inside the project folder (the run's folder and its scratch folder included).
+    In,
+    /// On this computer, outside the project folder.
+    Out,
+    /// Another computer or service: the git remote, a tracker, the web, a cloud.
+    Remote,
+    /// Tamma's own data.
+    Tamma,
+    /// Cannot be told until the call is seen; a fallback.
+    Any,
+}
+
+impl ActionWhere {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Remote => "remote",
+            Self::Tamma => "tamma",
+            Self::Any => "any",
         }
     }
 }
@@ -336,6 +412,14 @@ pub struct MatrixAction {
     #[serde(default)]
     pub locked: bool,
     pub traits: MatrixTraits,
+    /// The app the action belongs to (`git`, `fs`, `tracker`, …).
+    #[serde(default)]
+    pub app: String,
+    /// What the action does; `verb[i]` lands at `where[i]`.
+    #[serde(default)]
+    pub verb: Vec<ActionVerb>,
+    #[serde(default, rename = "where")]
+    pub where_: Vec<ActionWhere>,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
@@ -408,6 +492,12 @@ pub enum MatrixError {
     UnknownFallbackTarget { key: String, target: String },
     #[error("action `{id}` has unknown trait group `{group}`")]
     UnknownGroup { id: String, group: String },
+    #[error("action `{id}` has {verbs} verbs but {wheres} `where` entries")]
+    VerbWhereMismatch {
+        id: String,
+        verbs: usize,
+        wheres: usize,
+    },
 }
 
 /// Resolution result for any v2 id or v1 alias.
@@ -607,6 +697,13 @@ impl ActionMatrix {
                     group: a.traits.group.clone(),
                 });
             }
+            if a.verb.len() != a.where_.len() {
+                return Err(MatrixError::VerbWhereMismatch {
+                    id: a.id.clone(),
+                    verbs: a.verb.len(),
+                    wheres: a.where_.len(),
+                });
+            }
             if a.match_rules.is_empty() && !a.judged && !a.command_map {
                 return Err(MatrixError::UnmatchableAction { id: a.id.clone() });
             }
@@ -681,6 +778,22 @@ impl ActionMatrix {
             alias_to_action,
             alias_to_plumbing,
         })
+    }
+
+    /// The action as people read it: `git · read · remote + write · in`. No paths, hosts or URLs.
+    pub fn describe_action(action: &MatrixAction, app: Option<&str>) -> String {
+        let app = app.filter(|a| !a.is_empty()).unwrap_or(&action.app);
+        let effects: Vec<String> = action
+            .verb
+            .iter()
+            .zip(&action.where_)
+            .map(|(v, w)| format!("{} · {}", v.as_str(), w.as_str()))
+            .collect();
+        if effects.is_empty() {
+            app.to_owned()
+        } else {
+            format!("{app} · {}", effects.join(" + "))
+        }
     }
 
     /// Looks up a canonical v2 action by its exact v2 ID.
@@ -800,6 +913,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_action_names_its_app_verb_and_where() {
+        let m = shipped_matrix();
+        for a in &m.actions {
+            assert!(!a.app.is_empty(), "{} has no app", a.id);
+            assert!(!a.verb.is_empty(), "{} has no verb", a.id);
+            assert_eq!(a.verb.len(), a.where_.len(), "{}", a.id);
+            // An action that lands only on this computer's project folder is scoped there.
+            if matches!(a.traits.scope, ActionScope::Run) {
+                assert!(
+                    a.where_
+                        .iter()
+                        .any(|w| matches!(w, ActionWhere::In | ActionWhere::Remote)),
+                    "{} is scope run but lands nowhere in the folder",
+                    a.id
+                );
+            }
+            if matches!(a.traits.scope, ActionScope::Machine) {
+                assert!(
+                    !a.where_.contains(&ActionWhere::In) || a.where_.contains(&ActionWhere::Out),
+                    "{} is scope machine but lands only in the folder",
+                    a.id
+                );
+            }
+        }
+        let fetch = m.action_by_id("git.fetch").unwrap();
+        assert_eq!(
+            ActionMatrix::describe_action(fetch, None),
+            "git · read · remote"
+        );
+        let pull = m.action_by_id("git.pull").unwrap();
+        assert_eq!(
+            ActionMatrix::describe_action(pull, None),
+            "git · read · remote + write · in"
+        );
+    }
+
+    #[test]
     fn shipped_matrix_loads_and_validates_cleanly() {
         let m = shipped_matrix();
         assert_eq!(m.schema, EXPECTED_SCHEMA);
@@ -808,12 +958,12 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 272);
+        assert_eq!(m.actions.len(), 330);
         assert_eq!(m.plumbing.len(), 6);
-        assert_eq!(m.facts.len(), 35);
+        assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 41);
+        assert_eq!(always_ask_count, 58);
 
         let locked: Vec<&str> = m
             .actions
@@ -824,11 +974,44 @@ mod tests {
         assert_eq!(
             locked,
             vec![
+                "net.request.local.tamma",
+                "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
+                "shell.run.unsandboxed",
                 "governance.change",
             ]
         );
+    }
+
+    /// A shell request that asks to turn the sandbox off is its own action: always asks, can
+    /// never be overridden, and is at least as strict as every other sandbox escape or
+    /// administrator command in the table.
+    #[test]
+    fn running_a_command_without_the_sandbox_is_its_own_locked_always_ask_action() {
+        let m = shipped_matrix();
+        let a = m
+            .action_by_id("shell.run.unsandboxed")
+            .expect("shell.run.unsandboxed is in the shipped matrix");
+        assert_eq!(a.level, ALWAYS_HUMAN);
+        assert!(a.locked, "no account override may lower it");
+        assert!(m
+            .overrides
+            .locked
+            .iter()
+            .any(|id| id == "shell.run.unsandboxed"));
+        for stricter_than in ["shell.run", "shell.run.elevated", "shell.run.sandboxed"] {
+            let other = m.action_by_id(stricter_than).expect(stricter_than);
+            assert!(
+                a.level >= other.level,
+                "shell.run.unsandboxed ({}) must be at least as strict as {stricter_than} ({})",
+                a.level,
+                other.level
+            );
+        }
+        assert_eq!(a.app, "shell");
+        assert!(a.verb.contains(&ActionVerb::Execute));
+        assert!(a.where_.contains(&ActionWhere::Any));
     }
 
     #[test]
@@ -867,6 +1050,8 @@ mod tests {
             "governance.change",
             "fs.write.agent_permissions",
             "account.credentials.change",
+            "net.request.local.tamma",
+            "shell.run.unsandboxed",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),
@@ -1017,5 +1202,47 @@ aliases = ["platform-task:governance.policy.update"]
             ActionMatrix::from_toml(&bad),
             Err(MatrixError::LockedActionNotAlwaysAsk { id, level: 90 }) if id == "governance.change"
         ));
+    }
+
+    #[test]
+    fn orc_ask_and_history_tools_are_catalogued_in_v2_matrix() {
+        let m = shipped_matrix();
+        let ask = m.action_by_id("orc.ask").expect("orc.ask exists");
+        assert_eq!(ask.level, 15);
+        assert_eq!(ask.traits.group, "planning-and-analysis");
+        assert_eq!(ask.traits.scope, ActionScope::Project);
+        assert!(ask.traits.flags.contains(&MatrixFlag::ReadOnly));
+        assert_eq!(m.canonical_action_id("tool:orc.ask"), Some("orc.ask"));
+        for rule in [
+            "mcp__tamma__tamma_ask_orchestrator",
+            "mcp__tamma__tamma_ask_orchestrator_reply",
+            "rpc(orc.agent.request)",
+            "rpc(orc.agent.reply)",
+        ] {
+            assert!(
+                ask.match_rules.iter().any(|r| r == rule),
+                "orc.ask missing match rule {rule}"
+            );
+        }
+
+        let data_read = m.action_by_id("data.read").expect("data.read exists");
+        assert_eq!(data_read.level, 1);
+        assert_eq!(
+            m.canonical_action_id("tool:chat.history"),
+            Some("data.read")
+        );
+        assert_eq!(
+            m.canonical_action_id("tool:thread.history"),
+            Some("data.read")
+        );
+        for rule in [
+            "mcp__tamma__tamma_chat_history",
+            "mcp__tamma__tamma_thread_history",
+        ] {
+            assert!(
+                data_read.match_rules.iter().any(|r| r == rule),
+                "data.read missing match rule {rule}"
+            );
+        }
     }
 }

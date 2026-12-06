@@ -33,6 +33,7 @@ pub const LIMIT_RESET_DETECTED: &str = "PROVIDER.LIMIT.RESET_DETECTED";
 pub const FAILOVER_SWITCHED: &str = "PROVIDER.FAILOVER.SWITCHED";
 pub const FAILOVER_TRIGGERED: &str = "PROVIDER.FAILOVER.TRIGGERED";
 pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";
+pub const ROUTE_SWITCHED: &str = "PROVIDER_FAILOVER.ROUTE.SWITCHED";
 pub const ROUTING_SELECTED: &str = "PROVIDER_FAILOVER.SELECT.SUCCEEDED";
 pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
 /// Work moved on to the next ranked account because its account ran out of usage
@@ -50,6 +51,9 @@ pub const ROLES_SET_UP: &str = "PROVIDER_FAILOVER.ROLES_SETUP.COMPLETED";
 /// been offered (metadata: account id, work roles, chains revision).
 pub const ROLES_ACCOUNT_APPENDED: &str = "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED";
 pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
+/// A turn completed. `model` is the model routing asked for; `actualModel` is present only when
+/// the tool reported the model it ran; `resolvedModel` is the usage record's model, with
+/// `modelSource` saying where it came from. None of these is filled from another.
 pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
 pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
 pub const CREDIT_REDEEMED: &str = "QUOTA.CREDIT.SUCCEEDED";

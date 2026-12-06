@@ -1,6 +1,7 @@
 //! End-to-end integration tests for Tamma's completion decision (`WORKFLOW.COMPLETION.CHECKED`),
 //! shared `DecisionModule` (`DecisionKind::Completion`) governance, per-project Tamma ownership,
 //! abstract-only Jev inputs, and standalone Tamma AI runs.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -24,7 +25,7 @@ const SECRET_CANARY: &str = "CANARY_COMPLETION_SECRET_ASK_991";
 /// Minimal local-merge forge that performs a real `git merge --ff-only` into the base branch,
 /// matching `workflow_forge.rs` in local-only mode.
 #[derive(Debug)]
-struct LocalMergeForge;
+struct LocalMergeForge(Arc<tamma_git::Workspace>);
 
 impl Forge for LocalMergeForge {
     fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -49,6 +50,10 @@ impl Forge for LocalMergeForge {
         assert_eq!(req.action_key, "effect:forge.pr.merge");
         let repo = req.repo_path.as_deref().unwrap();
         let head = req.head.as_deref().unwrap();
+        let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
+        self.0
+            .materialize_commit(req.worktree_id.as_deref().unwrap(), head, &tree)
+            .unwrap();
         let base = req
             .base_branch
             .as_deref()
@@ -194,6 +199,7 @@ impl ChatModel for CompletionChat {
             .map(|i| self.fail_task_index != Some(i))
             .collect();
         Ok(ChatReply {
+            model: None,
             text: json!({
                 "landing_goal": self.landing_goal,
                 "sources": groups,
@@ -213,7 +219,9 @@ fn open_with_local_forge(
     chat: Option<Arc<dyn ChatModel>>,
 ) -> Workflows {
     let mut cfg = h.config();
-    cfg.ports.forge = Arc::new(LocalMergeForge);
+    if let Some(workspace) = &h.workspace {
+        cfg.ports.forge = Arc::new(LocalMergeForge(workspace.clone()));
+    }
     if let Some(d) = decisions {
         cfg.ports.decisions = d;
     }
@@ -391,6 +399,267 @@ fn partially_delivered_ask_with_all_preconditions_passing_gives_no_stamp_and_lis
     assert_eq!(check["next_step"]["label"], "Continue");
 }
 
+#[derive(Debug)]
+struct SortRequirementsChat;
+
+impl ChatModel for SortRequirementsChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let (instructions, raw) = req
+            .prompt
+            .split_once("Evidence:\n")
+            .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
+        let evidence: Value = serde_json::from_str(raw).unwrap();
+        let sources = evidence["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 4, "{sources:?}");
+        assert_eq!(sources[0], "Add sort controls.");
+        assert!(sources[1]
+            .as_str()
+            .unwrap()
+            .starts_with("Approved requirements:"));
+        let clarification: Value = serde_json::from_str(sources[2].as_str().unwrap()).unwrap();
+        assert_eq!(
+            clarification["answer"]["answers"][0]["answer"],
+            "Use Sort A→Z and choose a data-testid."
+        );
+        let acceptance: Value = serde_json::from_str(sources[3].as_str().unwrap()).unwrap();
+        assert_eq!(acceptance["answer"]["feedback"], "Keep the sort stable.");
+        assert!(instructions.contains("supporting context"));
+        assert!(instructions.contains("wording variations settled by the approved requirements"));
+        CompletionChat::all_done().reply(req)
+    }
+}
+
+#[test]
+fn completion_uses_requirements_and_clarifications_without_gate_confirmations_or_retry_notes() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(SortRequirementsChat)));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/sort.rs",
+            "#[test]\nfn ac1_sort_labels() { assert_eq!(true, true); }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Add sort controls.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, max_rounds,
+            started_at_ms, updated_at_ms)
+         VALUES ('req-sort', 'adl.requirements', 'local', 'shop', 'orc:shop', 't', 'chat',
+            'completed', 'done', 'approve', 'none', 3, 0, 0);
+         INSERT INTO requirements_data (run_id, request, document)
+         VALUES ('req-sort', 'sort', '## Acceptance criteria
+
+         - AC-1: The Sort A to Z button has data-testid=sort-a-to-z.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, json!({"state": "accepted", "run_id": "req-sort", "engine": "local"}).to_string()],
+    ).unwrap();
+    for (gate, subject, response) in [
+        (
+            "clarification",
+            "plan",
+            json!({"decision": "accept", "answers": [
+                {"questionId": "labels", "answer": "Use Sort A→Z and choose a data-testid."}
+            ]}),
+        ),
+        (
+            "test_command",
+            "project",
+            json!({"decision": "accept", "feedback": "npm test"}),
+        ),
+        (
+            "acceptance",
+            "approve",
+            json!({"decision": "accept", "feedback": "  ", "answers": []}),
+        ),
+        ("user_escalation", "plan", json!({"decision": "accept"})),
+        (
+            "acceptance",
+            "stable-sort",
+            json!({"decision": "accept", "feedback": "Keep the sort stable."}),
+        ),
+        (
+            "user_escalation",
+            "not_done",
+            json!({"decision": "request_revision", "feedback": "Please look again."}),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+             subject_revision, attempt, request, response_schema, opened_at, closed_at, consumed_by, response)
+             VALUES (?1, ?2, 0, ?3, ?4, 'seed', 1, '{}', 'seed', '2000', '2000', 'local:test', ?5)",
+            rusqlite::params![format!("seed-{gate}-{subject}"), id, gate, subject, response.to_string()],
+        ).unwrap();
+    }
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for _ in 0..8 {
+        let task = common::pending_task(&wf, id);
+        if task.is_null() || task["subject"]["kind"] == "not_done" {
+            break;
+        }
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let after = common::status(&wf, id);
+    assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
+    assert!(failed_check_ids(&after["completion_check"]).is_empty());
+}
+
+#[derive(Debug)]
+struct CompletionRepairChat {
+    fail_task: bool,
+    feedback: Option<&'static str>,
+}
+
+impl ChatModel for CompletionRepairChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let (_, raw) = req
+            .prompt
+            .split_once("Evidence:\n")
+            .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
+        let evidence: Value = serde_json::from_str(raw).unwrap();
+        let diff = evidence["merged_diff"].as_str().unwrap();
+        // The second check still sees the first change.
+        assert!(diff.contains("pub fn page_count()"), "{diff}");
+        let needs_repair = !diff.contains("pub fn range_error()");
+        let sources = evidence["sources"].as_array().unwrap();
+        let follow_up = self.feedback.filter(|_| !needs_repair);
+        assert_eq!(
+            sources.len(),
+            1 + usize::from(follow_up.is_some()),
+            "{sources:?}"
+        );
+        if let Some(note) = follow_up {
+            assert_eq!(sources[1], note);
+        }
+        CompletionChat {
+            landing_goal: "local_merge".into(),
+            missing_item: (needs_repair && !self.fail_task).then(|| "Keep the RangeError".into()),
+            fail_task_index: (needs_repair && self.fail_task).then_some(0),
+        }
+        .reply(req)
+    }
+}
+
+#[test]
+fn checking_again_repairs_landed_ask_and_task_gaps_even_without_feedback() {
+    for (failed, feedback) in [
+        ("ask_completed", Some("Keep the original error text.")),
+        ("ask_completed", None),
+        ("tasks", None),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CompletionRepairChat {
+            fail_task: failed == "tasks",
+            feedback,
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer.set_route("original-author", "original-model");
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[
+                ("src/lib.rs", "pub fn page_count() {}\n"),
+                (
+                    "tests/pages.rs",
+                    "#[test]\nfn pagination() { assert_eq!(true, true); }\n",
+                ),
+            ],
+        );
+        h.implementer.on(
+            ImplementPhase::Fix,
+            &[("src/errors.rs", "pub fn range_error() {}\n")],
+        );
+        h.runner
+            .outcomes(&[false, true, true, true, true, true, true]);
+        let first = start_local_adl(
+            &wf,
+            &repo,
+            "shop",
+            "Fix pagination, add a regression test and keep the RangeError.",
+        );
+        assert_eq!(
+            first["escalation"]["failed_checks"],
+            json!([failed]),
+            "{first}"
+        );
+        let id = first["workflow_id"].as_str().unwrap();
+        let old_head = git(&repo, &["rev-parse", "HEAD"]);
+        h.implementer.set_route("repair-author", "repair-model");
+        let task = common::pending_task(&wf, id);
+        let response = common::respond(
+            &wf,
+            &task,
+            "request_revision",
+            json!({"feedback": feedback}),
+        );
+        let after = common::status(&wf, id);
+        assert_eq!(response["workflow"]["status"], "completed", "{after}");
+        assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^"]), old_head);
+        let calls = h.implementer.calls();
+        assert_eq!(
+            calls.iter().map(|c| c.phase).collect::<Vec<_>>(),
+            [
+                ImplementPhase::Red,
+                ImplementPhase::Green,
+                ImplementPhase::Fix
+            ]
+        );
+        assert_ne!(calls[1].worktree_path, calls[2].worktree_path);
+        let diagnosis = calls[2].diagnosis.as_ref().unwrap();
+        assert!(
+            diagnosis["issues"][0]["description"]
+                .as_str()
+                .unwrap()
+                .contains(if failed == "tasks" {
+                    "Plan tasks not finished: P1 Mutex."
+                } else {
+                    "RangeError"
+                }),
+            "{diagnosis}"
+        );
+        assert_eq!(diagnosis["personFeedback"].as_str(), feedback);
+        let reviews: Vec<_> = h
+            .agent
+            .calls()
+            .into_iter()
+            .filter(|call| call.stage_id.as_deref() == Some("diff_review"))
+            .collect();
+        assert_eq!(reviews.len(), 2, "{reviews:?}");
+        let original = &reviews[0];
+        assert_eq!(original.review_authors, ["original-author"]);
+        assert_eq!(original.review_author_models, ["original-model"]);
+        let repair = &reviews[1];
+        assert_eq!(repair.review_authors, ["repair-author", "original-author"]);
+        assert_eq!(
+            repair.review_author_models,
+            ["repair-model", "original-model"]
+        );
+        let stages: Vec<_> = h
+            .events_of("WORKFLOW.STAGE.COMPLETED")
+            .into_iter()
+            .filter(|event| event["generation"] == after["generation"])
+            .map(|event| event["stage_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(stages.starts_with(&["implement".into()]), "{stages:?}");
+        assert!(
+            stages.iter().any(|stage| stage == "diff_review"),
+            "{stages:?}"
+        );
+        assert_eq!(stages.last().map(String::as_str), Some("merge"));
+    }
+}
+
 #[test]
 fn base_branch_test_failure_after_merge_blocks_done_with_rerun_tests_button() {
     let (h, repo) = Harness::new().with_git();
@@ -420,8 +689,7 @@ fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true]);
-    // First review is for plan (clean approve); second review is diff review with 1 non-blocking
-    // issue left unaddressed.
+    // The diff review approves but leaves one major issue unanswered.
     h.agent.push(
         K::Review,
         Scripted::Review {
@@ -435,7 +703,7 @@ fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
             verdict: "approve".into(),
             issues: vec![json!({
                 "id": "note-1",
-                "severity": "minor",
+                "severity": "major",
                 "category": "style",
                 "description": "Rename temporary variable.",
                 "proposedAction": "Use a clearer name."
@@ -563,6 +831,12 @@ fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_comple
     assert_eq!(not_done.len(), 1, "{not_done:?}");
     assert_eq!(not_done[0]["workflow_id"], "brain-run-completed-1");
     assert_eq!(not_done[0]["server_status"], "completed");
+    // A standalone Tamma AI run has no workflow row: something called it directly.
+    assert_eq!(not_done[0]["origin"], "direct");
+    assert_eq!(
+        h.events_of(tamma_workflows::completion::EVENT)[0]["origin"],
+        "direct"
+    );
     assert_eq!(not_done[0]["failed_checks"], json!(failed));
     assert_eq!(
         not_done[0]["message"],
@@ -672,6 +946,7 @@ impl ChatModel for RawChat {
     fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
         match &self.reply {
             Ok(text) => Ok(ChatReply {
+                model: None,
                 text: text.clone(),
                 tool_calls: vec![],
                 provider_instance_id: Some("tamma-chat".into()),
@@ -787,28 +1062,8 @@ impl Forge for PrMergeForge {
             })),
             "effect:forge.pr.merge" => {
                 let merge_sha = if self.real_merge_commit {
-                    // Create a real merge commit distinct from `head`.
-                    let base_oid = git(repo, &["rev-parse", &format!("refs/heads/{base}")]);
-                    let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
-                    git(
-                        repo,
-                        &[
-                            "-c",
-                            "user.name=GitHub",
-                            "-c",
-                            "user.email=merge@example.invalid",
-                            "-c",
-                            "commit.gpgsign=false",
-                            "commit-tree",
-                            &tree,
-                            "-p",
-                            &base_oid,
-                            "-p",
-                            head,
-                            "-m",
-                            "Merge pull request #7",
-                        ],
-                    )
+                    git(repo, &["merge", "--no-ff", "--no-edit", head]);
+                    git(repo, &["rev-parse", &format!("refs/heads/{base}")])
                 } else {
                     "ffffffffffffffffffffffffffffffffffffffff".to_owned()
                 };
@@ -871,6 +1126,16 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+    let landed = git(&repo, &["rev-parse", "main"]);
+    assert_ne!(s1["outputs"]["implement"]["head"], landed);
+    let evidence_dir = wf
+        .run_evidence(s1["workflow_id"].as_str().unwrap())
+        .unwrap();
+    let done: Value = serde_json::from_str(
+        &std::fs::read_to_string(evidence_dir.join("done-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done["revision"], landed);
 
     // 2. Unresolvable merge_sha -> fails closed (never falls back to PR head).
     let (h2, repo2) = Harness::new().with_git();
@@ -1081,8 +1346,8 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
         .iter()
         .any(|c| c["id"] == "end_state" && c["ok"] == false));
 
-    // 2. Failed workflow (missing test command).
-    let (h2, repo2) = Harness::new().with_git();
+    // 2. Failed workflow (missing repository folder).
+    let (h2, _repo2) = Harness::new().with_git();
     let wf2 = open_with_local_forge(&h2, None, Some(CompletionChat::all_done()));
     wf2.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
@@ -1091,8 +1356,7 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
             json!({
                 "definition_id": "adl.issue-to-pr",
                 "project_id": "shop",
-                "repo_path": repo2.to_string_lossy(),
-                "brief": "Fix without configured test command."
+                "brief": "Fix without configured repository."
             }),
             "local:test",
         )
@@ -1105,29 +1369,27 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
         .iter()
         .any(|c| c["id"] == "end_state" && c["ok"] == false));
 
-    // 3. Rejected workflow (reviewer rejects plan).
+    // 3. Rejected workflow (person rejects plan acceptance gate).
     let (h3, repo3) = Harness::new().with_git();
     let wf3 = open_with_local_forge(&h3, None, Some(CompletionChat::all_done()));
-    wf3.governance_dial_set(json!({"value": 100}), "local:test")
+    wf3.governance_dial_set(json!({"value": 0}), "local:test")
         .unwrap();
-    h3.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "reject".into(),
-            issues: vec![],
-        },
-    );
-    let rejected = wf3
+    let waiting = wf3
         .workflow_start(
             json!({
                 "definition_id": "adl.plan",
                 "project_id": "shop",
                 "repo_path": repo3.to_string_lossy(),
-                "brief": "Plan rejected by reviewer."
+                "brief": "Plan rejected by person."
             }),
             "local:test",
         )
         .unwrap();
+    assert_eq!(waiting["status"], "waiting");
+    let wf3_id = waiting["workflow_id"].as_str().unwrap();
+    let task = common::pending_task(&wf3, wf3_id);
+    common::respond(&wf3, &task, "reject", json!({"reason": "Stop here."}));
+    let rejected = wf3.workflow_status(json!({"workflow_id": wf3_id})).unwrap();
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["completion_check"]["verdict"], "not_finished");
     assert!(rejected["completion_check"]["checks"]
@@ -1169,6 +1431,7 @@ impl ChatModel for SteerCheckChat {
             .collect();
         let task_count = ev["plan_tasks"].as_array().map_or(0, Vec::len);
         Ok(ChatReply {
+            model: None,
             text: json!({
                 "landing_goal": "local_merge",
                 "sources": groups,
@@ -1309,6 +1572,24 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     let calls_after_first = h.runner.calls().len();
     assert_eq!(calls_after_first, 4);
 
+    // Legacy persisted runs can be completed with a non-final completion report and
+    // have no open not-done card. Exercise re-verification and caching for those runs.
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let restore_legacy_status = || {
+        db.execute("UPDATE bookmarks SET closed_at = opened_at WHERE workflow_id = ?1 AND closed_at IS NULL", [&wf_id]).unwrap();
+        db.execute(
+            "UPDATE tasks SET state = 'cancelled' WHERE workflow_id = ?1 AND state = 'pending'",
+            [&wf_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE workflows SET status = 'completed', escalation = NULL WHERE workflow_id = ?1",
+            [&wf_id],
+        )
+        .unwrap();
+    };
+    restore_legacy_status();
+
     // Resume without force_retest on the same commit -> hits cache, 0 extra runner calls.
     let s2 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
@@ -1321,6 +1602,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     );
 
     // Resume with force_retest: true -> busts cache and re-runs the command.
+    restore_legacy_status();
     let s3 = wf
         .workflow_resume(
             json!({"workflow_id": wf_id, "force_retest": true}),
@@ -1338,6 +1620,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     // `force_retest: true`.
     h.runner.outcomes(&[true]);
     h.clock.advance(301_000);
+    restore_legacy_status();
     let s4 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
         .unwrap();
@@ -1667,12 +1950,10 @@ fn failed_check_ids(check: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The v0.1.22 benchmark run: an approved plan review with one nit, an approved diff review
-/// with one nit, and a local merge the person approved at automation level 75. The reviewers
-/// accepted both nits as optional polish, so they are not unanswered comments: the check,
-/// run after the merge is recorded, reaches `all_done`.
+/// An approved plan with a minor finding and an approved diff with a nit can both
+/// proceed to a local merge and finish.
 #[test]
-fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
+fn approved_reviews_with_minor_and_nit_findings_reach_all_done() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
     wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -1684,7 +1965,7 @@ fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
         K::Review,
         Scripted::Review {
             verdict: "approve".into(),
-            issues: vec![review_issue("verify-files-list", "nit")],
+            issues: vec![review_issue("verify-files-list", "minor")],
         },
     );
     h.agent.push(
@@ -1755,81 +2036,6 @@ fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
     );
 }
 
-/// Only a nit on an approved review is accepted. A `minor` issue next to it on the same
-/// approved review still needs a response, and is the only one counted.
-#[test]
-fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
-    let (h, repo) = Harness::new().with_git();
-    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
-        .unwrap();
-    h.implementer
-        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h.runner.outcomes(&[false, true, true]);
-    h.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "approve".into(),
-            issues: vec![review_issue("plan-nit", "nit")],
-        },
-    );
-    h.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "approve".into(),
-            issues: vec![
-                review_issue("diff-nit", "nit"),
-                review_issue("diff-minor", "minor"),
-            ],
-        },
-    );
-
-    let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_ended(&st);
-    let check = &st["completion_check"];
-    assert_eq!(check["verdict"], "not_finished", "{check}");
-    assert_eq!(check["summary"], "1 review comment still needs a response.");
-    assert_eq!(check["next_step"]["action"], "address_review");
-    // Tamma's item check never ran: the plan tasks and the ask say they were skipped.
-    let reasons: BTreeMap<String, String> = check["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["ok"] == false)
-        .map(|c| {
-            (
-                c["id"].as_str().unwrap().to_owned(),
-                c["reason"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        reasons.keys().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "acceptance",
-            "ask_completed",
-            "review",
-            "run_command",
-            "tasks",
-            "test_count",
-            "tests_kept",
-            "tests_on_base"
-        ],
-        "{check}"
-    );
-    for id in [
-        "tasks",
-        "ask_completed",
-        "tests_on_base",
-        "tests_kept",
-        "test_count",
-        "acceptance",
-        "run_command",
-    ] {
-        assert_eq!(reasons[id], "Skipped until earlier checks pass.", "{check}");
-    }
-}
-
 /// Jev P5 acting: it classifies the first issue of a review as blocking and asks for another
 /// round, even when the review approved with that issue as a nit. Every other point gets the
 /// normal rule.
@@ -1866,6 +2072,7 @@ impl DecisionEngine for EscalateNitP5 {
 struct AnsweringImplementer {
     inner: Arc<tamma_workflows::ports::ScriptedImplementer>,
     answer: Option<&'static str>,
+    completion_repair_only: bool,
 }
 
 impl tamma_workflows::ports::Implementer for AnsweringImplementer {
@@ -1874,7 +2081,16 @@ impl tamma_workflows::ports::Implementer for AnsweringImplementer {
         req: &tamma_workflows::ports::ImplementRequest,
     ) -> Result<tamma_workflows::ports::ImplementReport, PortError> {
         let mut report = self.inner.implement(req)?;
-        if req.phase == ImplementPhase::Fix {
+        if req.phase == ImplementPhase::Fix
+            && (!self.completion_repair_only
+                || req.diagnosis.as_ref().is_some_and(|review| {
+                    review["issues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|issue| issue["review_id"].is_string())
+                }))
+        {
             if let Some(answer) = self.answer {
                 report.summary = format!("{}\n{answer}", report.summary);
             }
@@ -1887,14 +2103,22 @@ impl tamma_workflows::ports::Implementer for AnsweringImplementer {
 /// for a fix round, and the stored review still says `approve` / `nit`. The nit is not
 /// accepted: it needs the fix's answer.
 fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
+    escalated_nit_fixture(answer, false).2
+}
+
+fn escalated_nit_fixture(
+    answer: Option<&'static str>,
+    completion_repair_only: bool,
+) -> (Harness, Workflows, Value) {
     let (h, repo) = Harness::new().with_git();
     let mut cfg = h.config();
-    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.forge = Arc::new(LocalMergeForge(h.workspace.clone().unwrap()));
     cfg.ports.decisions = Arc::new(EscalateNitP5);
     cfg.ports.chat = CompletionChat::all_done();
     cfg.ports.implementer = Arc::new(AnsweringImplementer {
         inner: h.implementer.clone(),
         answer,
+        completion_repair_only,
     });
     let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
@@ -1932,7 +2156,7 @@ fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
     let fixes = st["outputs"]["implement"]["fixes"].as_array().unwrap();
     assert_eq!(fixes.len(), 1, "P5 sent the approved review back: {st}");
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
-    st
+    (h, wf, st)
 }
 
 #[test]
@@ -1950,4 +2174,814 @@ fn an_escalated_nit_answered_by_the_fix_reaches_all_done() {
     let check = &st["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
     assert_eq!(failed_check_ids(check), Vec::<String>::new(), "{check}");
+}
+
+#[test]
+fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_gate() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge(h.workspace.clone().unwrap()));
+    cfg.ports.chat = CompletionChat::all_done();
+    cfg.ports.implementer = Arc::new(AnsweringImplementer {
+        inner: h.implementer.clone(),
+        answer: Some("R9 - Kept equal results in their original order."),
+        completion_repair_only: false,
+    });
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
+    wf.governance_dial_set(
+        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
+        "local:test",
+    ).unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
+    h.implementer
+        .on(ImplementPhase::Fix, &[("sort.txt", "stable\n")]);
+    h.runner.outcomes(&[false, true]);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    let issue = json!({"id":"R9", "severity":"major", "category":"correctness",
+        "description":"Keep equal results in their original order.", "proposedAction":"Use stable sorting."});
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![issue, review_issue("note", "nit")],
+        },
+    );
+    let first = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
+    let id = first["workflow_id"].as_str().unwrap();
+    let fixes = h.implementer.calls();
+    let fix = fixes
+        .iter()
+        .find(|call| call.phase == ImplementPhase::Fix)
+        .expect("the failing review goes back to implementation before a person is asked");
+    assert_eq!(
+        fix.diagnosis.as_ref().unwrap()["issues"][0]["description"],
+        "Keep equal results in their original order."
+    );
+    let task = common::pending_task(&wf, id);
+    if !task.is_null() {
+        assert_eq!(task["subject"]["verdict"], "approve", "{task}");
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let done = common::status(&wf, id);
+    assert_eq!(done["completion_check"]["verdict"], "all_done", "{done}");
+    assert_eq!(
+        done["outputs"]["implement"]["fixes"][0]["addressedComments"][0]["issueId"],
+        "R9"
+    );
+}
+
+#[test]
+fn completion_cards_reenter_the_engine_for_every_failed_gate_and_resume_action() {
+    let mut failures = Vec::new();
+    for gate in [
+        "end_state",
+        "tasks",
+        "review",
+        "tests_on_base",
+        "tests_on_head",
+        "landed",
+        "nothing_waiting",
+        "ask_completed",
+        "visual_verify",
+        "tests_kept",
+        "test_count",
+        "acceptance",
+        "run_command",
+        "decision_gate",
+        "base_current",
+        "premerge",
+        "branch_pushed",
+    ] {
+        for (action, feedback) in [
+            ("request_revision", None),
+            ("request_revision", Some("Keep the examples.")),
+            ("resume", None),
+        ] {
+            let h = Harness::new();
+            let wf = open_with_local_forge(
+                &h,
+                None,
+                Some(Arc::new(CompletionChat {
+                    landing_goal: "document".into(),
+                    missing_item: Some("Include examples".into()),
+                    fail_task_index: None,
+                })),
+            );
+            wf.governance_dial_set(json!({"value": 100}), "local:test")
+                .unwrap();
+            let started = wf.workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "shop", "input": {"original_request": "Plan pagination and include examples."}}),
+                "local:test",
+            ).unwrap();
+            let id = started["workflow_id"].as_str().unwrap();
+            let task = common::pending_task(&wf, id);
+            assert_eq!(task["subject"]["kind"], "not_done", "{started}");
+            let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+                .unwrap();
+            // Inject each gate as the reported failure. Real lifecycle turns and completion
+            // verification run after either response path.
+            db.execute(
+                "UPDATE bookmarks SET request = json_set(request, '$.failed_checks', json(?2))
+                 WHERE bookmark_id = ?1",
+                rusqlite::params![
+                    task["bookmark_id"].as_str().unwrap(),
+                    json!([gate]).to_string()
+                ],
+            )
+            .unwrap();
+            let before = h.agent.calls().len();
+            if action == "resume" {
+                wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+                    .unwrap();
+            } else {
+                common::respond(&wf, &task, action, json!({"feedback": feedback}));
+            }
+            let after = common::status(&wf, id);
+            if h.agent.calls().len() <= before
+                || after["completion_check"]["audit_id"].is_null()
+                || after["completion_check"]["audit_id"] == started["completion_check"]["audit_id"]
+            {
+                failures.push(format!(
+                    "{gate} via {action} with {feedback:?}: {}",
+                    after["status"]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn review_card_replies_reach_the_next_review_and_survive_a_second_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(
+        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
+        "local:test",
+    ).unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
+    h.runner.outcomes(&[false, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let first = "Check the order for duplicate keys.";
+    let second = "Also check how empty values are ordered.";
+    for reply in [first, second] {
+        let task = common::pending_task(&wf, id);
+        assert_eq!(task["kind"], "acceptance", "{task}");
+        common::respond(&wf, &task, "request_revision", json!({"feedback": reply}));
+    }
+    let latest = h
+        .agent
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| c.action == "review-diff")
+        .unwrap();
+    let prompt = latest.render_prompt();
+    assert!(
+        prompt.contains(first) && prompt.contains(second),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn landed_review_failure_resumes_with_the_original_unanswered_comment() {
+    for action in ["check_again", "resume", "address_review"] {
+        let (h, wf, stalled) =
+            escalated_nit_fixture(Some("n-1 - Tidied the helper as suggested."), true);
+        let id = stalled["workflow_id"].as_str().unwrap();
+        assert_eq!(
+            stalled["escalation"]["failed_checks"],
+            json!(["review"]),
+            "{stalled}"
+        );
+        match action {
+            "check_again" => {
+                let task = common::pending_task(&wf, id);
+                common::respond(&wf, &task, "request_revision", json!({}));
+            }
+            "address_review" => {
+                let result = wf.orc_project_chat_from(
+                    json!({"text": stalled["completion_check"]["next_step"]["label"], "project_id": "shop"}),
+                    "local:test", None, true).unwrap();
+                assert_eq!(result["workflow_id"], id, "{result}");
+            }
+            _ => {
+                wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+                    .unwrap();
+            }
+        }
+        let after = common::status(&wf, id);
+        let calls = h.implementer.calls();
+        let repair = calls.last().unwrap().diagnosis.as_ref().unwrap();
+        assert!(
+            repair["issues"].as_array().unwrap().iter().any(|issue| {
+                issue["id"] == "n-1" && issue["description"] == "Optional polish."
+            }),
+            "{repair}"
+        );
+        assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
+    }
+}
+
+/// Wraps another completion chat's JSON the way models often answer: in a fenced block,
+/// optionally after a sentence of prose.
+#[derive(Debug)]
+struct FencedChat {
+    inner: Arc<CompletionChat>,
+    preamble: &'static str,
+}
+
+impl ChatModel for FencedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = self.inner.reply(req)?;
+        reply.text = format!("{}```json\n{}\n```", self.preamble, reply.text);
+        Ok(reply)
+    }
+}
+
+/// Answers like another completion chat but leaves out its `tasks` (`None`) or sends them as
+/// `null`.
+#[derive(Debug)]
+struct NoTasksChat {
+    inner: Arc<CompletionChat>,
+    tasks: Option<Value>,
+}
+
+impl ChatModel for NoTasksChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = self.inner.reply(req)?;
+        let mut v: Value = serde_json::from_str(&reply.text).unwrap();
+        match &self.tasks {
+            Some(t) => v["tasks"] = t.clone(),
+            None => {
+                v.as_object_mut().unwrap().remove("tasks");
+            }
+        }
+        reply.text = v.to_string();
+        Ok(reply)
+    }
+}
+
+fn check_reason(check: &Value, id: &str) -> String {
+    check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} check: {check}"))["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// v0.1.42 gridcalc-sort: the work landed, every check passed and Tamma's reply said every
+/// item and plan task was done, but the reply came in a ```json fence and the run never
+/// finished.
+#[test]
+fn a_landed_run_whose_completion_reply_is_fenced_reaches_finished() {
+    for preamble in ["", "Here is the completion check:\n"] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(FencedChat {
+            inner: CompletionChat::all_done(),
+            preamble,
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[
+                ("src/lib.rs", "pub fn ok() {}\n"),
+                (
+                    "tests/pagination.rs",
+                    "#[test]\nfn pagination_regression() {\n    assert_eq!(1 + 1, 2);\n}\n",
+                ),
+            ],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pagination and add a test.");
+        let check = &status["completion_check"];
+        assert_eq!(check["verdict"], "all_done", "{check}");
+        assert_eq!(status["status"], "completed", "{status}");
+        assert!(check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["ok"] == true));
+    }
+}
+
+#[test]
+fn a_fenced_reply_also_completes_a_read_only_run() {
+    let h = Harness::new();
+    let chat = Arc::new(FencedChat {
+        inner: CompletionChat::all_done(),
+        preamble: "",
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "shop", "brief": "Plan pagination fix."}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    assert_eq!(status["status"], "completed", "{status}");
+}
+
+/// A completion reply that leaves out its `tasks`, or sends them as `null`, reports no tasks:
+/// the ask is still judged, and the plan judges the tasks, so a run with a plan is held on its
+/// tasks alone, never on a reply that could not be read.
+#[test]
+fn a_completion_reply_without_tasks_reports_none_and_the_plan_judges_them() {
+    for tasks in [None, Some(Value::Null)] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(NoTasksChat {
+            inner: CompletionChat::all_done(),
+            tasks: tasks.clone(),
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        let check = &status["completion_check"];
+        assert_eq!(
+            status["escalation"]["failed_checks"],
+            json!(["tasks"]),
+            "{tasks:?} {status}"
+        );
+        let reason = check_reason(check, "tasks");
+        assert!(
+            reason.starts_with("Tamma's completion check answered for 0 of 2 plan tasks."),
+            "{tasks:?} {reason}"
+        );
+        let ask = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "ask_completed")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(ask["ok"], true, "{tasks:?} {check}");
+    }
+}
+
+/// A failing completion check names what it could not verify, in the check and on the card.
+#[test]
+fn a_failing_completion_check_names_each_unverified_task_and_request() {
+    // An unfinished plan task is named, not "one or more".
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CompletionChat {
+        landing_goal: "local_merge".into(),
+        missing_item: None,
+        fail_task_index: Some(1),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let check = &status["completion_check"];
+    assert_eq!(
+        check_reason(check, "tasks"),
+        "Plan tasks not finished: P2 Backoff."
+    );
+    assert_eq!(check["summary"], "Plan tasks not finished: P2 Backoff.");
+    let card = common::pending_task(&wf, status["workflow_id"].as_str().unwrap());
+    assert!(
+        card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("tasks: Plan tasks not finished: P2 Backoff."),
+        "{card}"
+    );
+    // The card lists the open task by name, from the task inbox; the event leaves it out.
+    assert_eq!(
+        card["subject"]["open"],
+        json!({"tasks": ["P2 Backoff"]}),
+        "{card}"
+    );
+    let published = h.events_of("LAWH.DECISION.PUBLISHED");
+    let event = published
+        .iter()
+        .find(|e| e["decisionId"] == card["task_id"])
+        .unwrap();
+    assert_eq!(
+        event["subject"]["failed_checks"],
+        json!(["tasks"]),
+        "{event}"
+    );
+    assert!(event["subject"].get("open").is_none(), "{event}");
+
+    // A reply Tamma could not read, or no reply, names every task and request it left
+    // unverified, and why.
+    for (reply, why) in [
+        (
+            Ok("Looks good to me!".to_owned()),
+            "Tamma's completion check reply could not be read.",
+        ),
+        (
+            Err("provider offline".to_owned()),
+            "Tamma's completion check did not reply (provider offline).",
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_local_forge(&h, None, Some(Arc::new(RawChat { reply })));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.\nKeep the RangeError.");
+        let check = &status["completion_check"];
+        assert_eq!(
+            check_reason(check, "tasks"),
+            format!("{why} Not verified: P1 Mutex; P2 Backoff."),
+            "{check}"
+        );
+        assert_eq!(
+            check_reason(check, "ask_completed"),
+            format!("{why} Not verified: \"Fix pageCount.\"."),
+            "{check}"
+        );
+        let card = common::pending_task(&wf, status["workflow_id"].as_str().unwrap());
+        let summary = card["summary"].as_str().unwrap();
+        assert!(summary.contains("P1 Mutex; P2 Backoff"), "{summary}");
+        assert!(summary.contains("\"Fix pageCount.\""), "{summary}");
+    }
+}
+
+/// Tamma's chat model that says plan task P2 is unfinished, whatever the change does.
+#[derive(Debug)]
+struct NeverFinished;
+
+impl ChatModel for NeverFinished {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        CompletionChat {
+            landing_goal: "local_merge".into(),
+            missing_item: None,
+            fail_task_index: Some(1),
+        }
+        .reply(req)
+    }
+}
+
+/// A repair round that ended with the same work open is not started again on "Check again":
+/// the person hears the same work is still open, the check runs again
+/// on the landed work, and only their own direction starts another round.
+#[test]
+fn a_repair_round_that_left_the_same_work_open_is_not_started_again() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/backoff.rs", "pub fn backoff() {}\n")],
+    );
+    h.runner.outcomes(&[true; 40]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tasks"]),
+        "{first}"
+    );
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+    let fixes = |h: &Harness| {
+        h.implementer
+            .calls()
+            .iter()
+            .filter(|c| c.phase == ImplementPhase::Fix)
+            .count()
+    };
+    let card = common::pending_task(&wf, &id);
+    assert!(
+        !card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("still open after"),
+        "{card}"
+    );
+
+    // The first "Check again" starts a repair round; it lands but the check fails the same way.
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let after_repair = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1);
+    assert_eq!(fixes(&h), 1);
+    assert_eq!(after_repair["status"], "escalated", "{after_repair}");
+    assert_eq!(
+        after_repair["escalation"]["message"],
+        "Not done: tasks (the same work is still open after the last repair round)"
+    );
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("The last repair round left the same tasks, requests or criteria open"),
+        "{summary}"
+    );
+    assert!(summary.contains("P2 Backoff"), "{summary}");
+
+    // "Check again" now re-checks the landed work only: no new round, no new change.
+    let generation = after_repair["generation"].clone();
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let rechecked = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1, "a repair round was started again");
+    assert_eq!(fixes(&h), 1);
+    assert_eq!(rechecked["generation"], generation);
+    assert_eq!(rechecked["status"], "escalated", "{rechecked}");
+    let card = common::pending_task(&wf, &id);
+    assert!(
+        card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("The last repair round left the same tasks, requests or criteria open"),
+        "{card}"
+    );
+
+    // The person's own direction is new: it starts another round.
+    common::respond(
+        &wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Add jitter to the backoff."}),
+    );
+    assert_eq!(fixing(&h), 2);
+    assert_eq!(fixes(&h), 2);
+}
+
+/// A test command that fails the same way after a repair round says nothing about which work
+/// is still open (the round may have fixed one test and broken another): the run is not held
+/// as unchanged, and "Check again" starts another round.
+#[test]
+fn a_test_failing_the_same_way_after_a_repair_round_is_not_held_as_unchanged() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/backoff.rs", "pub fn backoff() {}\n")],
+    );
+    // Red fails, green and the check before merge pass, the landed test fails; the repair
+    // round's own test and check before merge pass, and the landed test fails again.
+    h.runner
+        .outcomes(&[false, true, true, false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"]),
+        "{first}"
+    );
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+
+    common::respond(
+        &wf,
+        &common::pending_task(&wf, &id),
+        "request_revision",
+        json!({}),
+    );
+    let after = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["message"], "Not done: tests_on_base");
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(!summary.contains("still open"), "{summary}");
+
+    common::respond(&wf, &card, "request_revision", json!({}));
+    assert_eq!(fixing(&h), 2, "no second repair round");
+}
+
+/// No plan on record (a local run that lost its accepted plan): the tasks cannot be verified,
+/// the card says how to go on, and "Check again" re-runs the check without a repair round that
+/// could not make a plan.
+#[test]
+fn a_run_with_no_plan_on_record_names_the_way_on_and_starts_no_repair_round() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // The landed test fails first, so the run is held before its plan record goes missing.
+    h.runner.outcomes(&[false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"])
+    );
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET accepted = json_remove(accepted, '$.plan') WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    // The Orchestrator checks again (no repair round): the tests pass now, the plan is gone.
+    wf.workflow_resume(json!({"workflow_id": id}), "orc:shop:1")
+        .unwrap();
+    let held = common::status(&wf, &id);
+    assert_eq!(
+        held["escalation"]["failed_checks"],
+        json!(["tasks"]),
+        "{held}"
+    );
+    let no_plan = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+    assert_eq!(check_reason(&held["completion_check"], "tasks"), no_plan);
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Check again re-runs the check; it cannot make a plan."),
+        "{summary}"
+    );
+    assert!(summary.contains(no_plan), "{summary}");
+
+    // Neither "Check again" nor written direction starts a repair round.
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let card = common::pending_task(&wf, &id);
+    common::respond(
+        &wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Finish the tasks."}),
+    );
+    assert_eq!(fixing(&h), 0);
+    let after = common::status(&wf, &id);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["failed_checks"], json!(["tasks"]));
+}
+
+/// The v0.1.42 gridcalc-sort run's shape: approved requirements with an acceptance criterion,
+/// a test named for it, a plan of two tasks, and every completion reply in a ```json fence.
+/// The landed run is verified and finishes.
+#[test]
+fn a_landed_run_with_evidenced_criteria_and_fenced_replies_reaches_completed() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(FencedChat {
+        inner: CompletionChat::all_done(),
+        preamble: "Here is the completion check:\n",
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/sort.rs",
+            "#[test]\nfn ac1_sort_labels() { assert_eq!(true, true); }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Add sort controls.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, max_rounds,
+            started_at_ms, updated_at_ms)
+         VALUES ('req-sort', 'adl.requirements', 'local', 'shop', 'orc:shop', 't', 'chat',
+            'completed', 'done', 'approve', 'none', 3, 0, 0);
+         INSERT INTO requirements_data (run_id, request, document)
+         VALUES ('req-sort', 'sort', '## Acceptance criteria
+
+         - AC-1: The Sort A to Z button has data-testid=sort-a-to-z.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, json!({"state": "accepted", "run_id": "req-sort", "engine": "local"}).to_string()],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for _ in 0..8 {
+        let task = common::pending_task(&wf, id);
+        if task.is_null() || task["subject"]["kind"] == "not_done" {
+            break;
+        }
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let after = common::status(&wf, id);
+    let check = &after["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(after["status"], "completed", "{after}");
+    for id in ["tasks", "ask_completed", "acceptance"] {
+        let c = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("no {id} check: {check}"));
+        assert_eq!(c["ok"], true, "{c}");
+    }
+    let evidence = &after["outputs"]["done_evidence"];
+    assert_eq!(evidence["criteria"][0]["id"], "AC-1", "{evidence}");
+    assert_eq!(evidence["criteria"][0]["evidence"], "test", "{evidence}");
+}
+
+/// Tamma's all-done reply with one part changed.
+#[derive(Debug)]
+struct EditedChat(fn(&mut Value));
+
+impl ChatModel for EditedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = CompletionChat::all_done().reply(req)?;
+        let mut body: Value = serde_json::from_str(&reply.text).unwrap();
+        (self.0)(&mut body);
+        reply.text = body.to_string();
+        Ok(reply)
+    }
+}
+
+/// Changes an all-done completion reply before the engine reads it.
+type ReplyEdit = fn(&mut Value);
+
+#[test]
+fn a_reply_short_of_tasks_or_requests_names_what_it_left_out() {
+    let cases: [(ReplyEdit, &str, &str); 3] = [
+        (
+            |b| {
+                b["tasks"].as_array_mut().unwrap().pop();
+            },
+            "tasks",
+            "Tamma's completion check answered for 1 of 2 plan tasks. Not verified: P1 Mutex; P2 Backoff.",
+        ),
+        (
+            |b| b["sources"][0] = json!([]),
+            "ask_completed",
+            "Tamma's completion check gave an empty or blank item list for 1 of 1 requests. Not verified: \"Fix pageCount.\".",
+        ),
+        (
+            |b| {
+                b["sources"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!([{"text": "Extra", "done": true}]));
+            },
+            "ask_completed",
+            "Tamma's completion check answered 2 item lists for 1 request. Not verified: \"Fix pageCount.\".",
+        ),
+    ];
+    for (edit, id, reason) in cases {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_local_forge(&h, None, Some(Arc::new(EditedChat(edit))));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        let check = &status["completion_check"];
+        assert_eq!(check["verdict"], "not_finished", "{check}");
+        assert_eq!(check_reason(check, id), reason, "{check}");
+    }
+}
+
+#[test]
+fn an_unreadable_reply_on_a_read_only_run_names_the_request() {
+    let h = Harness::new();
+    let chat = Arc::new(RawChat {
+        reply: Ok("Plan looks right.".into()),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "shop", "brief": "Plan pagination fix."}),
+            "local:test",
+        )
+        .unwrap();
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(
+        check_reason(check, "ask_completed"),
+        "Tamma's completion check reply could not be read. Not verified: \"Plan pagination fix.\"."
+    );
 }

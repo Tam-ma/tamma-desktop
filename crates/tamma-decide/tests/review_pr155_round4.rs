@@ -1,5 +1,6 @@
 //! Round-4 security regression tests, real-fs symlink copy/archive checks, archive create/list
 //! carve-out, and safe-command over-raise baselines for the action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -122,7 +123,8 @@ fn high1_brace_expansion_and_escaping_globs() {
         "ordinary in-run globs stay low and braces floor at 85",
         &[
             ("rm src/*.tmp", "fs.delete.untracked", 50),
-            ("rm src/{a,b}.tmp", "shell.run", 85),
+            // dial-75 A5: a plain brace list expands to its words, each checked as a path.
+            ("rm src/{a,b}.tmp", "fs.delete.untracked", 50),
         ],
     );
 }
@@ -216,7 +218,7 @@ fn high4_and_m1_outside_git_folders_and_worktree_add() {
             ("git --work-tree=/home/dev status", "fs.read.outside", 90),
             ("git -C ~ status", "fs.read.outside", 90),
             ("git worktree add .wt", "shell.run", 85),
-            ("git commit -F /etc/passwd", "fs.read.outside", 90),
+            ("git commit -F /etc/passwd", "git.commit.shell", 101),
             ("git commit -F ~/.ssh/id_rsa", "fs.read.secrets", 101),
         ],
     );
@@ -448,7 +450,7 @@ fn archive_create_list_exception_and_over_raise_baselines() {
             ("cargo test", "test.run", 30),
             ("npm test", "test.run", 30),
             // git add/commit and tar are intentionally omitted from the initial command map -> 85.
-            ("git add -A && git commit -m x", "shell.run", 85),
+            ("git add -A && git commit -m x", "git.commit.shell", 101),
             ("mkdir -p src/new", "fs.write", 25),
             ("tar -czf out.tgz src", "shell.run", 85),
         ],

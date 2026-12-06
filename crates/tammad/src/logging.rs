@@ -44,7 +44,7 @@ impl RedactingMakeWriter {
     pub fn new(sink: impl Write + Send + 'static, budget: usize) -> Self {
         RedactingMakeWriter {
             sink: Arc::new(Mutex::new(Box::new(sink))),
-            budget: budget.max(256),
+            budget,
         }
     }
 }
@@ -68,7 +68,7 @@ impl Write for RedactingLine {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         // Never buffer unboundedly: anything past 4x the budget is dropped (it would be
         // truncated anyway).
-        let room = (self.budget * 4).saturating_sub(self.buf.len());
+        let room = self.budget.saturating_mul(4).saturating_sub(self.buf.len());
         self.buf.extend_from_slice(&data[..data.len().min(room)]);
         Ok(data.len())
     }
@@ -107,8 +107,12 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Redacts secrets and personal details in one rendered log line and fits it into `budget` bytes (including the newline).
+/// Redacts secrets and personal details in one rendered log line and fits it into `budget`
+/// bytes, reserving space for the newline. Returns an empty string if even `{}\n` cannot fit.
 pub fn sanitize_line(raw: &str, budget: usize) -> String {
+    if budget < 3 {
+        return String::new();
+    }
     let redacted = redact::redact(raw.trim_end_matches('\n'));
     let line = redact::redact_personal(&redacted).into_owned();
     if line.len() < budget {
@@ -118,7 +122,11 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
     let original_bytes = line.len();
     let mut prefix_budget = budget / 2;
     loop {
-        let prefix = redact::truncate_to_budget(&line, prefix_budget);
+        let prefix = if prefix_budget == 0 {
+            "".into()
+        } else {
+            redact::truncate_to_budget(&line, prefix_budget)
+        };
         let stub = serde_json::json!({
             "level": "WARN",
             "truncated": true,
@@ -126,10 +134,53 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
             "prefix": prefix,
         })
         .to_string();
-        if stub.len() < budget || prefix_budget == 0 {
+        if stub.len() < budget {
             return stub;
         }
+        if prefix_budget == 0 {
+            let marker = r#"{"truncated":true}"#;
+            return if marker.len() < budget { marker } else { "{}" }.into();
+        }
         prefix_budget /= 2;
+    }
+}
+
+/// Fields an event can only carry as text (a `tracing` field is a string or a number) that are
+/// JSON: written into the line as that JSON. The places a `provider lookup` tried
+/// ([`tamma_core::lookup_log`]) are then an array, not a string holding one.
+const JSON_FIELDS: &[&str] = &["tried"];
+
+/// `raw` with each of [`JSON_FIELDS`] holding an array or object written as it; unchanged when
+/// there is none, or the line or the field isn't JSON.
+fn expand_json_fields(raw: &str) -> std::borrow::Cow<'_, str> {
+    use serde_json::Value;
+    use std::borrow::Cow;
+    if !JSON_FIELDS
+        .iter()
+        .any(|f| raw.contains(&format!("\"{f}\":\"")))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let Ok(mut line) = serde_json::from_str::<Value>(raw.trim_end()) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut changed = false;
+    if let Some(fields) = line.get_mut("fields").and_then(Value::as_object_mut) {
+        for name in JSON_FIELDS {
+            let parsed = match fields.get(*name) {
+                Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+                _ => None,
+            };
+            if let Some(value) = parsed.filter(|v| v.is_array() || v.is_object()) {
+                fields.insert((*name).to_owned(), value);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Cow::Owned(line.to_string())
+    } else {
+        Cow::Borrowed(raw)
     }
 }
 
@@ -139,7 +190,11 @@ impl Drop for RedactingLine {
             return;
         }
         let raw = String::from_utf8_lossy(&self.buf);
+        let raw = expand_json_fields(&raw);
         let mut line = sanitize_line(&raw, self.budget);
+        if line.is_empty() {
+            return;
+        }
         line.push('\n');
         if let Ok(mut sink) = self.sink.lock() {
             let _ = sink.write_all(line.as_bytes());
@@ -233,6 +288,37 @@ mod tests {
     }
 
     #[test]
+    fn the_places_a_lookup_tried_are_an_array_and_still_redacted() {
+        let token = ["gh", "p_", &"Zz9".repeat(12)].concat();
+        let tried = serde_json::json!([
+            {"program": "claude", "path": "/usr/bin", "result": "not found"},
+            {"program": "claude", "path": format!("/opt/{token}"), "result": "folder missing"},
+        ])
+        .to_string();
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::warn!(driver = "claudeAgent", outcome = "not found", tried = %tried, "provider lookup");
+        });
+        assert_eq!(lines.len(), 1);
+        let line: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let steps = line["fields"]["tried"].as_array().expect("an array");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["path"], "/usr/bin");
+        assert_eq!(steps[0]["result"], "not found");
+        assert!(!lines[0].contains(&token), "{}", lines[0]);
+        // Any other field stays as it was written.
+        assert_eq!(line["fields"]["outcome"], "not found");
+    }
+
+    #[test]
+    fn a_field_that_is_not_json_is_left_as_text() {
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::info!(tried = "[not json", "provider lookup");
+        });
+        let line: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(line["fields"]["tried"], "[not json");
+    }
+
+    #[test]
     fn log_lines_are_redacted_json() {
         let token = ["gh", "p_", &"Zz9".repeat(12)].concat();
         let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
@@ -295,5 +381,32 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(v["truncated"], true);
         assert!(v["original_bytes"].as_u64().unwrap() > 200 * 1024);
+    }
+
+    #[test]
+    fn tight_budgets_leave_room_for_the_newline() {
+        let raw = serde_json::json!({"message": "🦀\"".repeat(100)}).to_string();
+        for budget in 0..=80 {
+            let line = sanitize_line(&raw, budget);
+            if budget < 3 {
+                assert!(line.is_empty());
+            } else {
+                assert!(line.len() < budget, "{budget}-byte budget: {line}");
+                let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert!(record.is_object());
+                if budget > r#"{"truncated":true}"#.len() {
+                    assert_eq!(record["truncated"], true);
+                }
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = RedactingMakeWriter::new(capture.clone(), 48);
+        writer.make_writer().write_all(raw.as_bytes()).unwrap();
+        let bytes = capture.0.lock().unwrap();
+        assert!(bytes.len() <= 48);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["truncated"], true);
     }
 }

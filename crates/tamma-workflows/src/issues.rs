@@ -107,6 +107,16 @@ impl IssueRef {
             return Err(bad());
         }
         let lower = s.to_ascii_lowercase();
+        // A run started without an issue gets `local-<uuid>` as its own id. It names no
+        // issue in any tracker, so there is nothing to read or update.
+        if lower
+            .strip_prefix("local-")
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        {
+            return Err(WorkflowError::invalid(
+                "That is a run's own id, not an issue: the run has no tracker issue to read or update.",
+            ));
+        }
         if let Some(n) = lower.strip_prefix("local#") {
             let number = parse_number(n.trim()).ok_or_else(bad)?;
             return Ok(IssueRef::local(number));
@@ -1393,6 +1403,21 @@ impl IssueTracker for RecordingIssues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Benchmark v0.1.39 roombook n=198: the Orchestrator passed a run's own id
+    /// (`local-<uuid>`, made when a run starts without an issue) to `issue.update`, got the
+    /// generic "Name the issue as #123…" error, and asked the person for a `local#N` that
+    /// does not exist. The error now says there is no issue to update.
+    #[test]
+    fn a_runs_own_placeholder_id_is_named_as_no_issue() {
+        let err = IssueRef::parse("local-01a24487-60e8-7439-a95b-713a9fefd897").unwrap_err();
+        assert!(err.message.contains("no tracker issue"), "{}", err.message);
+        assert!(!err.message.contains("local#12"), "{}", err.message);
+        // Anything else that is not a reference keeps the usual hint.
+        let other = IssueRef::parse("local-thing").unwrap_err();
+        assert!(other.message.contains("local#12"), "{}", other.message);
+        assert_eq!(IssueRef::parse("local#12").unwrap(), IssueRef::local(12));
+    }
 
     #[test]
     fn references_parse_in_every_common_form() {

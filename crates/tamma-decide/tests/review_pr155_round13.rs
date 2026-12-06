@@ -13,6 +13,7 @@
 //! - L4: `.git/config` cached per classification and capped at 1 MiB / 10k entries -> fail closed
 //!   to 85 quickly.
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -346,7 +347,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         home.join(".gitconfig"),
         format!(
             "[url \"{}/\"]\n\tinsteadOf = git@gitlab.com:x/\n",
-            outside.display()
+            slashed(&outside)
         ),
     )
     .unwrap();
@@ -355,7 +356,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         home.join(".config/git/config"),
         format!(
             "[url \"{}/\"]\n\tpushInsteadOf = https://push-only.example.com/\n",
-            outside.display()
+            slashed(&outside)
         ),
     )
     .unwrap();
@@ -397,7 +398,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         "L3 unaffected origin stays low",
         &[
             ("git fetch origin", "git.fetch", 3),
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
         ],
     );
 
@@ -464,4 +465,10 @@ fn l4_oversized_git_config_fails_closed_fast() {
         elapsed_ms < 500,
         "L4 oversized config check took {elapsed_ms}ms, expected < 500ms"
     );
+}
+
+/// A path as a gitconfig value or subsection may hold it: `\` starts an escape there, so a
+/// Windows path is written with `/` (the same path to git). Unchanged on Unix.
+fn slashed(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }

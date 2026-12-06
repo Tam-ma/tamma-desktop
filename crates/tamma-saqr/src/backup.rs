@@ -89,13 +89,8 @@ impl KdfParams {
 
 fn derive(passphrase: &str, salt: &[u8], params: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
     params.validate()?;
-    let p =
-        Params::new(params.memory_kib, params.passes, params.lanes, Some(32)).map_err(|_| {
-            SaqrError::invalid(
-                codes::BACKUP_PARAMS,
-                "key-derivation parameters are invalid",
-            )
-        })?;
+    let p = Params::new(params.memory_kib, params.passes, params.lanes, Some(32))
+        .expect("invariant: KdfParams::validate enforces valid Argon2 parameters");
     let mut out = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, p)
         .hash_password_into(passphrase.as_bytes(), salt, out.as_mut_slice())
@@ -281,7 +276,7 @@ pub fn export(
         registry,
     };
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(&wire).map_err(|_| SaqrError::internal("bundle encoding failed"))?,
+        serde_json::to_vec(&wire).expect("invariant: BundleWire JSON serialization is infallible"),
     );
     let salt = random_bytes::<SALT_LEN>();
     let nonce = random_bytes::<NONCE_LEN>();
@@ -465,6 +460,34 @@ mod tests {
         assert_eq!(
             snap.verify(&HostIdentity::generate()).map_err(|e| e.code),
             Err(codes::BACKUP_REGISTRY)
+        );
+    }
+
+    #[test]
+    fn authenticated_unreadable_bundle_is_reported_as_an_unlock_failure() {
+        let pass = phrase();
+        let p = KdfParams::MIN;
+        assert_eq!(
+            derive(&pass, &random_bytes::<7>(), p).unwrap_err().message,
+            "key derivation failed"
+        );
+        let mut container = export(&HostIdentity::generate(), None, &pass, p, 0).unwrap();
+        container.truncate(HEADER_LEN);
+        container[33..57].copy_from_slice(&random_bytes::<NONCE_LEN>());
+        let key = derive(&pass, &container[17..33], p).unwrap();
+        let ciphertext = XChaCha20Poly1305::new(key.as_slice().into())
+            .encrypt(
+                XNonce::from_slice(&container[33..57]),
+                Payload {
+                    aad: &container,
+                    msg: b"invalid bundle",
+                },
+            )
+            .unwrap();
+        container.extend(ciphertext);
+        assert_eq!(
+            open(&container, &pass).err().unwrap().code,
+            codes::BACKUP_UNLOCK
         );
     }
 

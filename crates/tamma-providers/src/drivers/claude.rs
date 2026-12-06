@@ -19,9 +19,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -79,6 +80,10 @@ pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
@@ -130,6 +135,10 @@ impl Peer {
         self.stdin.is_some()
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.process.pid()
+    }
+
     fn take_stderr(&mut self) -> String {
         self.stderr
             .take()
@@ -138,21 +147,30 @@ impl Peer {
     }
 }
 
-struct ChildProcess(
-    Child,
-    #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
-);
+struct ChildProcess {
+    child: Child,
+    #[allow(dead_code)]
+    pid_guard: tamma_core::agent_pids::AgentPidGuard,
+    on_kill: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl PeerProcess for ChildProcess {
     fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(cb) = &self.on_kill {
+            cb();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.0.try_wait() {
+            match self.child.try_wait() {
                 Ok(Some(_)) | Err(_) => return true,
                 Ok(None) if Instant::now() >= deadline => return false,
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -223,8 +241,30 @@ fn spawn_peer(
     args: &[String],
     ctx: &DriverContext,
     extra_env: &[(&str, &str)],
+    on_kill: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Peer, ProviderError> {
-    let mut cmd = Command::new(program);
+    let env: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let not_started = |e: std::io::Error| {
+        crate::detect::refused_launch(&e).unwrap_or_else(|| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                format!("`{program}` is not installed on the isolated PATH")
+            } else {
+                format!("could not start the Claude peer: {}", e.kind())
+            };
+            ProviderError::new(ErrorKind::Unavailable, msg)
+        })
+    };
+    // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
+    let (resolved, args) =
+        crate::detect::launch_target(program, args, &env, cfg!(windows)).map_err(not_started)?;
+    let mut cmd = Cmd::new(resolved);
+    // The agent CLI for a turn.
+    cmd.act_as("model.turn");
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -235,14 +275,7 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = cmd.spawn().map_err(|e| {
-        let msg = if e.kind() == std::io::ErrorKind::NotFound {
-            format!("`{program}` is not installed on the isolated PATH")
-        } else {
-            format!("could not start the Claude peer: {}", e.kind())
-        };
-        ProviderError::new(ErrorKind::Unavailable, msg)
-    })?;
+    let mut child = cmd.spawn_retrying().map_err(not_started)?;
     let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -257,7 +290,11 @@ fn spawn_peer(
     Ok(Peer::from_parts(
         Box::new(stdin),
         spawn_line_reader(stdout),
-        Box::new(ChildProcess(child, pid_guard)),
+        Box::new(ChildProcess {
+            child,
+            pid_guard,
+            on_kill,
+        }),
         Some(spawn_stderr_reader(stderr)),
     ))
 }
@@ -320,6 +357,49 @@ pub(crate) trait Wire: Send + Sync {
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+/// What Claude Code's `system`/`init` message reports loaded: `mcp_servers` (`{name, status}`),
+/// `plugins` (`{name, path}`: the path is left out), `skills`, `slash_commands`, `agents` and
+/// `tools`. Each list may hold names or objects with a `name`.
+fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
+    let names = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().or_else(|| str_at(x, "name")).map(str::to_owned))
+            .collect()
+    };
+    crate::driver::SessionInventory {
+        mcp_servers: v
+            .get("mcp_servers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some((
+                    str_at(s, "name")?.to_owned(),
+                    str_at(s, "status").unwrap_or("unknown").to_owned(),
+                ))
+            })
+            .collect(),
+        plugins: names("plugins"),
+        skills: names("skills"),
+        slash_commands: names("slash_commands"),
+        agents: names("agents"),
+        tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+    }
+}
+
+/// The status a failed Claude `Bash` result starts with (`Exit code 2`).
+fn exit_code_line(text: &str) -> Option<i32> {
+    text.trim_start()
+        .strip_prefix("Exit code ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
@@ -414,6 +494,24 @@ fn rate_limit_window(kind: &str) -> String {
     }
 }
 
+/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
+/// (`net.listen.local`) runs with the ticket in front of it; any other request is unchanged.
+/// A refused request's ticket is destroyed.
+fn with_ticket(
+    req: &ApprovalRequest,
+    exec: &TurnExecutionContext,
+    allowed: bool,
+) -> ApprovalRequest {
+    let mut req = req.clone();
+    if let Some(ticketed) = exec
+        .sandbox_controller()
+        .take_local_server_ticket(&req.request_id, allowed)
+    {
+        req.input["command"] = Value::String(ticketed);
+    }
+    req
+}
+
 /// Claude Code's native bidirectional `stream-json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
@@ -429,10 +527,13 @@ impl Wire for StreamJsonWire {
     }
 
     fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value {
+        // Tamma never turns the sandbox off for one command: an allowed request runs without
+        // the flag that asked for it (`shell.run.unsandboxed`).
+        let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
-            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": req.input}),
+            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
             ApprovalDecision::AllowSession => {
-                let mut r = json!({"behavior": "allow", "updatedInput": req.input});
+                let mut r = json!({"behavior": "allow", "updatedInput": input});
                 if let Some(s) = &req.suggestions {
                     r["updatedPermissions"] = s.clone();
                 }
@@ -474,7 +575,14 @@ impl Wire for StreamJsonWire {
             return out;
         };
         match kind.as_str() {
-            "system" => st.note_session(&v, &mut out),
+            "system" => {
+                st.note_session(&v, &mut out);
+                if str_at(&v, "subtype") == Some("init") {
+                    out.push(Inbound::Event(TurnEvent::SessionInventory(
+                        claude_inventory(&v),
+                    )));
+                }
+            }
             "stream_event" => {
                 st.note_session(&v, &mut out);
                 let ev = v.get("event").unwrap_or(&Value::Null);
@@ -527,6 +635,7 @@ impl Wire for StreamJsonWire {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
                                     input: b.get("input").cloned().unwrap_or(Value::Null),
+                                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
                         }
@@ -548,10 +657,12 @@ impl Wire for StreamJsonWire {
                     let id = str_at(&b, "tool_use_id").unwrap_or_default().to_owned();
                     if st.completed_tools.insert(id.clone()) {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
+                        let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
+                            exit_code: is_error.then(|| exit_code_line(&text)).flatten(),
                             output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
-                            is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            is_error,
                         }));
                     }
                 }
@@ -582,6 +693,7 @@ impl Wire for StreamJsonWire {
                         input: req.get("input").cloned().unwrap_or(Value::Null),
                         tool_use_id: str_at(req, "tool_use_id").map(str::to_owned),
                         suggestions: req.get("permission_suggestions").cloned(),
+                        tool_set: Some(crate::tool_actions::ToolSet::Claude),
                     };
                     push_approval(approval, &mut out);
                 } else {
@@ -594,8 +706,58 @@ impl Wire for StreamJsonWire {
     }
 }
 
+/// Claude Code's own tools, by the names `can_use_tool` asks with (an MCP tool is
+/// `mcp__<server>__<tool>`). Each maps to an action ([`crate::tool_actions`]); a test holds
+/// every one to that.
+#[cfg(test)]
+pub(crate) const CLAUDE_TOOLS: &[&str] = &[
+    "Agent",
+    "AskUserQuestion",
+    "Bash",
+    "BashOutput",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "Edit",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "Glob",
+    "Grep",
+    "KillBash",
+    "KillShell",
+    "LS",
+    "LSP",
+    "ListMcpResourcesTool",
+    "Monitor",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookRead",
+    "Read",
+    "ReadMcpResourceTool",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+    "SendMessage",
+    "Skill",
+    "SlashCommand",
+    "Task",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskOutput",
+    "TaskStop",
+    "TaskUpdate",
+    "TodoWrite",
+    "ToolSearch",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+];
+
 /// `AskUserQuestion` is surfaced as a question first; the answer still flows through approval.
 fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
+    crate::tool_actions::log_if_unknown("claudeAgent", &approval);
     if approval.tool_name == "AskUserQuestion" {
         out.push(Inbound::Event(TurnEvent::UserQuestionRequested(
             UserQuestionRequest {
@@ -639,6 +801,14 @@ impl Wire for BridgeWire {
                 f["message"] = json!(reason);
             }
         }
+        // The bridge runs an allowed tool with the input it asked with, unless told otherwise:
+        // a request to turn the sandbox off runs without that flag (`shell.run.unsandboxed`).
+        if decision.is_allow() {
+            let input = crate::approvals::without_sandbox_escape(&req.input);
+            if input != req.input {
+                f["updatedInput"] = input;
+            }
+        }
         f
     }
 
@@ -663,6 +833,7 @@ impl Wire for BridgeWire {
                     input: v.get("input").cloned().unwrap_or(Value::Null),
                     tool_use_id: str_at(&v, "toolUseId").map(str::to_owned),
                     suggestions: v.get("suggestions").cloned().filter(|s| !s.is_null()),
+                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                 };
                 let mut out = Vec::new();
                 push_approval(approval, &mut out);
@@ -734,10 +905,9 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
                 next.usage.cache_write_input_tokens,
             ),
         },
-        reported_cost_micros: match (prev.reported_cost_micros, next.reported_cost_micros) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (a, b) => a.or(b),
-        },
+        // Each result carries its own usage, but the cost is the running session total.
+        // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
+        reported_cost_micros: next.reported_cost_micros,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
         model: next.model.or(prev.model),
@@ -747,6 +917,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         },
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: prev.tool_activity || next.tool_activity,
     }
 }
 
@@ -772,9 +943,17 @@ pub(crate) fn drive_session_restricted(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
-    match &result {
-        Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
+    let saw_tools = exec.saw_tool_activity();
+    match &mut result {
+        Ok(o) => {
+            o.tool_activity |= saw_tools;
+            // The returned outcome carries the session total for the hub to settle.
+            exec.sink.on_event(TurnEvent::TurnCompleted(TurnOutcome {
+                reported_cost_micros: None,
+                ..o.clone()
+            }));
+        }
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
     }
     result
@@ -808,6 +987,9 @@ fn drive_inner(
     let mut session_allowed: HashSet<String> = HashSet::new();
     let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
     let mut legacy: Option<Value> = None;
+    // Every result's tokens so far, failed ones included: reported as a running total, as
+    // every driver reports usage, so a turn that fails after a result still has them all.
+    let mut spent = crate::driver::TokenUsage::default();
     let mut interrupted_at: Option<Instant> = None;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
@@ -862,14 +1044,23 @@ fn drive_inner(
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
-                    } else if session_allowed.contains(&req.tool_name) {
+                    } else if crate::approvals::session_grant_key(&req)
+                        .is_some_and(|k| session_allowed.contains(&k))
+                        && exec.session_grant_applies(&req)
+                    {
                         ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
                     if decision == ApprovalDecision::AllowSession {
-                        session_allowed.insert(req.tool_name.clone());
+                        // Item 6: the exact command (or the tool, for other tools), never
+                        // Claude's own wider rule suggestions for a shell request.
+                        if let Some(k) = crate::approvals::session_grant_key(&req) {
+                            session_allowed.insert(k);
+                        }
                     }
+                    let decision = crate::approvals::narrow_session_grant(&req, decision);
+                    let req = with_ticket(&req, exec, decision.is_allow());
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -882,11 +1073,13 @@ fn drive_inner(
                         claude_result_after(&v, rejection.is_some()),
                         rejection.as_ref(),
                     );
-                    if let Ok(o) = &parsed {
-                        exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
-                    } else if let Some(usage) = v.get("usage") {
-                        exec.sink
-                            .on_event(TurnEvent::UsageUpdated(claude_usage(usage)));
+                    let used = match &parsed {
+                        Ok(o) => Some(o.usage),
+                        Err(_) => v.get("usage").map(claude_usage),
+                    };
+                    if let Some(used) = used {
+                        spent = super::codex::add_usage(spent, used);
+                        exec.sink.on_event(TurnEvent::UsageUpdated(spent));
                     }
                     outcome = Some(match (outcome.take(), parsed) {
                         (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),
@@ -1005,10 +1198,20 @@ impl ClaudeDriver {
     /// Validates identifiers and builds the transport-specific launch. Untrusted text never
     /// reaches an option parser: identifiers must be plain tokens and the prompt travels as a
     /// JSON frame on stdin.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         ctx: &DriverContext,
         req: &TurnRequest,
+    ) -> Result<Launch, ProviderError> {
+        self.prepare_with_sandbox(ctx, req, None)
+    }
+
+    fn prepare_with_sandbox(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        tamma_bypass_token: Option<&str>,
     ) -> Result<Launch, ProviderError> {
         let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
         let model = super::harness::optional_model(&req.model)?;
@@ -1115,7 +1318,14 @@ impl ClaudeDriver {
                 let mcp_file = if servers.is_empty() {
                     None
                 } else {
-                    let f = McpConfigFile::write(&ctx.profile_root, &servers)?;
+                    let internal_env: Vec<(&str, &str)> = tamma_bypass_token
+                        .map(|tok| vec![(crate::sandbox::MCP_BYPASS_TOKEN_ENV, tok)])
+                        .unwrap_or_default();
+                    let f = McpConfigFile::write_with_internal_tamma_env(
+                        &ctx.profile_root,
+                        &servers,
+                        &internal_env,
+                    )?;
                     args.push(format!("--mcp-config={}", f.path().to_string_lossy()));
                     Some(f)
                 };
@@ -1357,9 +1567,11 @@ impl ProviderDriver for ClaudeDriver {
         c.enforces_tool_allowlist = true;
         c.enforces_max_turns = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
-            Ok(ClaudeTransport::StreamJson) => c
-                .notes
-                .push("transport: claude stream-json (pure Rust)".into()),
+            Ok(ClaudeTransport::StreamJson) => {
+                c.supports_command_sandbox = true;
+                c.notes
+                    .push("transport: claude stream-json (pure Rust)".into());
+            }
             Ok(ClaudeTransport::AgentSdk) => c
                 .notes
                 .push("transport: @tamma/claude-sdk-bridge (official Agent SDK)".into()),
@@ -1368,6 +1580,7 @@ impl ProviderDriver for ClaudeDriver {
                 c.streaming = false;
                 c.enforces_tool_allowlist = false;
                 c.enforces_max_turns = false;
+                c.supports_command_sandbox = false;
                 c.notes.push(e.message);
             }
         }
@@ -1438,7 +1651,7 @@ impl ProviderDriver for ClaudeDriver {
             ("CLAUDE_CODE_AUTO_CONNECT_IDE", "0"),
             ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
         ];
-        let mut peer = spawn_peer(&program, &args, ctx, &probe_env)?;
+        let mut peer = spawn_peer(&program, &args, ctx, &probe_env, None)?;
         let result = read_usage(&mut peer);
         peer.close_stdin();
         peer.process.kill();
@@ -1451,7 +1664,14 @@ impl ProviderDriver for ClaudeDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -1470,14 +1690,114 @@ impl ProviderDriver for ClaudeDriver {
                 "turn cancelled before dispatch",
             ));
         }
-        let launch = match self.prepare(ctx, req) {
+        let transport = match ClaudeTransport::from_config(&ctx.instance.config) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let mut tamma_bypass_token: Option<String> = None;
+        let mut launcher_guard: Option<crate::sandbox::LauncherGuard> = None;
+        let mut verified_receipt: Option<tamma_sandbox::Confined> = None;
+        if transport == ClaudeTransport::StreamJson {
+            if let Some(prepared) = exec.sandbox_controller().take_prepared() {
+                let mut mcp_bypass = None;
+                let req_overrides_tamma = req.mcp_servers.iter().any(|s| s.name == "tamma");
+                if !req_overrides_tamma {
+                    if let Some(spec) = ctx.mcp_servers.iter().find(|s| {
+                        s.name == "tamma"
+                            && s.args.len() >= 2
+                            && s.args[s.args.len() - 2..] == ["--no-bootstrap", "mcp"]
+                    }) {
+                        match crate::sandbox::McpBypass::new(
+                            spec.command.clone(),
+                            spec.args.clone(),
+                        ) {
+                            Ok(b) => {
+                                mcp_bypass = Some(b);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = e.code(),
+                                    "could not mint sandbox MCP bypass token"
+                                );
+                            }
+                        }
+                    }
+                }
+                match prepared.sandbox.prepare_launcher(
+                    &prepared.policy,
+                    &prepared.read_only,
+                    mcp_bypass.clone(),
+                    prepared.local_server,
+                ) {
+                    Ok(guard) => {
+                        if let Some(bypass) = mcp_bypass {
+                            tamma_bypass_token = Some(bypass.token);
+                        }
+                        launcher_guard = Some(guard);
+                        verified_receipt = Some(prepared.receipt);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            code = e.code(),
+                            "could not prepare Claude sandbox launcher; staying unverified"
+                        );
+                    }
+                }
+            }
+        }
+        let launch = match self.prepare_with_sandbox(ctx, req, tamma_bypass_token.as_deref()) {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let peer = match spawn_peer(&launch.program, &launch.args, ctx, &[]) {
+        let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
+        if let Some(g) = launcher_guard.as_ref() {
+            if let Some(script) = g.script_path().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, script.to_owned()));
+            }
+            // Claude Code writes `<tmpdir>/claude-*-cwd` after every Bash call; inside the
+            // sandbox only the turn's scratch folder is writable. Claude Code also keeps its
+            // per-session temp files there, so confined commands can write next to them: Claude
+            // Code (not Tamma's sandbox) is then responsible for not trusting planted files.
+            if let Some(tmpdir) = g.scratch().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_TMPDIR_ENV, tmpdir.to_owned()));
+            }
+        }
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let on_kill = launcher_guard
+            .as_ref()
+            .map(crate::sandbox::LauncherGuard::pgid_cleanup_handle);
+        let peer = match spawn_peer(&launch.program, &launch.args, ctx, &extra_env, on_kill) {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
+        if let Some(pid) = peer.pid() {
+            exec.record_agent_pid(pid);
+        }
+        // Arm `TurnSandboxController` after the wrapper is mounted and Claude has spawned with
+        // `CLAUDE_CODE_SHELL_PREFIX`. `sandbox_verified` stays `false` until the live wrapper
+        // writes `seen_marker` with `seen_nonce` on its first confined command, proving the
+        // configured Claude binary actually honors `CLAUDE_CODE_SHELL_PREFIX`. Guard drops before
+        // `launcher_guard` so any failure marker written during the turn is observed before cleanup.
+        let _active_sandbox = match (verified_receipt, launcher_guard.as_ref()) {
+            (Some(receipt), Some(guard)) => Some(exec.sandbox_controller().activate(
+                receipt,
+                guard.failure_marker().to_path_buf(),
+                Some(guard.failure_marker_id()),
+                guard.seen_marker().to_path_buf(),
+                Some(guard.seen_marker_id()),
+                guard.seen_nonce().to_owned(),
+            )),
+            _ => None,
+        };
+        if let (Some(_), Some(files)) = (
+            _active_sandbox.as_ref(),
+            launcher_guard.as_ref().and_then(|g| g.local_server()),
+        ) {
+            exec.sandbox_controller().arm_local_server(files.clone());
+        }
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),
@@ -1486,6 +1806,11 @@ impl ProviderDriver for ClaudeDriver {
             self.limits,
             req.allowed_tools.as_deref(),
         );
+        if let Some(guard) = &launcher_guard {
+            guard.terminate_active_pgids();
+        }
+        drop(_active_sandbox);
+        drop(launcher_guard);
         // The per-session MCP config lives exactly as long as the session.
         drop(launch.mcp_file);
         result

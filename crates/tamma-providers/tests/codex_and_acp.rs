@@ -2,6 +2,7 @@
 //!
 //! Every peer is an in-process scripted mock behind the public [`RpcLauncher`] seam, so the
 //! suite is deterministic on macOS, Linux and Windows and never spawns a vendor binary.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;
@@ -30,6 +31,7 @@ use tamma_providers::handoff::{ContextHandoff, HandoffStatus, HandoffStrategy};
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::DriverKind;
 
@@ -293,6 +295,7 @@ fn limits() -> RpcLimits {
         request_timeout: Duration::from_secs(5),
         exit_grace: Duration::from_secs(5),
         idle_ttl: Duration::from_secs(60),
+        catalog_grace: Duration::from_millis(300),
     }
 }
 
@@ -359,6 +362,7 @@ fn handoff() -> ContextHandoff {
         through_ordinal: 1,
         checkpoint_id: None,
         summary: "earlier: renamed the module".into(),
+        supplied_context: None,
         generator: "local".into(),
         status: HandoffStatus::Pending,
         created_at_ms: 1,
@@ -478,11 +482,13 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         text: "thinking".into()
     }));
     assert!(events.iter().any(|e| matches!(e,
-        TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "c1" && name == "shell")));
+        TurnEvent::ToolCallStarted { call_id, name, tool_set, .. }
+            if call_id == "c1" && name == "shell" && *tool_set == Some(ToolSet::Codex))));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "c1".into(),
         output: "a.rs\n".into(),
-        is_error: false
+        is_error: false,
+        exit_code: Some(0),
     }));
     assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
 
@@ -1152,11 +1158,12 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     );
     let events = sink.events();
     assert!(events.contains(&TurnEvent::ThinkingDelta { text: "hmm".into() }));
-    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "t1" && name == "Read file")));
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, tool_set, .. } if call_id == "t1" && name == "read: Read file" && *tool_set == Some(ToolSet::Acp))));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "fn main() {}".into(),
-        is_error: false
+        is_error: false,
+        exit_code: None,
     }));
     assert!(events.contains(&TurnEvent::RateLimitObserved {
         status: "allowed_warning".into(),
@@ -1395,9 +1402,11 @@ fn acp_permission_requests_preserve_native_option_ids_and_fail_closed() {
         selected(run(with(ApprovalDecision::AllowOnce))),
         "proceed-once-7"
     );
+    // A shell request is never remembered for the session: "Approve and remember" keeps only
+    // that exact command in Tamma, so the harness is answered with its allow-once option.
     assert_eq!(
         selected(run(with(ApprovalDecision::AllowSession))),
-        "proceed-always-7"
+        "proceed-once-7"
     );
     assert_eq!(
         selected(run(with(ApprovalDecision::deny("no")))),
@@ -2735,3 +2744,6 @@ fn a_separate_antigravity_sign_in_fails_closed() {
     let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
     assert!(!home.join("login-env").exists(), "agy was never started");
 }
+
+#[path = "codex_and_acp/acp_models.rs"]
+mod acp_models;

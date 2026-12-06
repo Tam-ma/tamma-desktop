@@ -11,7 +11,7 @@
 //!                answer  → incorporate → assess
 //!                proceed → write, on stated assumptions
 //!              A follow-up round runs only when incorporate reported new_questions;
-//!              at max_rounds (default 3) the flow writes on stated assumptions.
+//!              at max_rounds (default 1) the flow writes on stated assumptions.
 //! write → approve WAIT: approve | change
 //!   approve → complete (the document hash; Desktop then starts planning)
 //!   change  → incorporate → assess → …
@@ -37,7 +37,7 @@ const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
 
-pub const DEFAULT_MAX_ROUNDS: u32 = 3;
+pub const DEFAULT_MAX_ROUNDS: u32 = 1;
 pub const DEFAULT_WAIT_SECS: u64 = 86_400;
 pub const MAX_STEPS: u32 = 40;
 pub const MAX_RETRIES: u32 = 2;
@@ -51,6 +51,15 @@ pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_APPROVE: &str = "approve";
 pub const CHOICE_CHANGE: &str = "change";
+/// Every choice a requirements wait offers (`requirements.respond`). Desktop's shell checks
+/// the same list (`tests/shell_contract.rs` keeps the two equal).
+pub const CHOICES: &[&str] = &[
+    CHOICE_ANSWER,
+    CHOICE_PROCEED,
+    CHOICE_ESCALATE,
+    CHOICE_APPROVE,
+    CHOICE_CHANGE,
+];
 
 /// A pending wait for the person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,22 +200,10 @@ impl State {
         let mut next = self.clone();
         next.steps += 1;
         next.pending = None;
-        if next.steps > MAX_STEPS {
-            return next.terminal(
-                HALT,
-                "step_budget_exhausted",
-                "The requirements flow used its step budget.",
-            );
-        }
         match receipt.status {
-            ReceiptStatus::Blocked => {
-                return next.terminal(
-                    ESCALATE,
-                    "blocked",
-                    "A step is blocked; a person needs to look.",
-                )
+            ReceiptStatus::Blocked | ReceiptStatus::Failed | ReceiptStatus::NeedsRevision => {
+                return next.retry();
             }
-            ReceiptStatus::Failed | ReceiptStatus::NeedsRevision => return next.retry(),
             ReceiptStatus::Succeeded => {}
         }
         match self.stage.as_str() {
@@ -216,11 +213,17 @@ impl State {
                 }
                 match receipt.verdict {
                     Some(Verdict::Proceed) => next.go(WRITE),
-                    Some(Verdict::Escalate) => next.terminal(
-                        ESCALATE,
-                        "needs_person",
-                        "A person needs to decide on this request.",
-                    ),
+                    Some(Verdict::Escalate) => {
+                        // Never terminate/cancel parent work on Verdict::Escalate: ask the
+                        // person concrete clarifying questions if a round remains, or write a
+                        // concrete requirements draft with stated assumptions/open points for
+                        // the person to approve or revise.
+                        if next.rounds < next.max_rounds {
+                            next.go(ASK)
+                        } else {
+                            next.into_write("needs_person")
+                        }
+                    }
                     Some(Verdict::Clarify) => next.after_clarify(),
                     None => next.retry(),
                 }
@@ -260,7 +263,7 @@ impl State {
         let mut next = self.clone();
         next.pending = None;
         let Some(choice) = choice else {
-            return next.terminal(HALT, "wait_expired", "Nobody answered in time.");
+            return self.clone();
         };
         if self.pending.is_none() {
             return next.terminal(
@@ -331,12 +334,7 @@ impl State {
     fn retry(mut self) -> State {
         let used = self.attempts.get(&self.stage).copied().unwrap_or(0) + 1;
         self.attempts.insert(self.stage.clone(), used);
-        if used <= MAX_RETRIES {
-            self
-        } else {
-            let message = format!("The {} step kept failing.", self.stage);
-            self.terminal(ESCALATE, "step_failed", &message)
-        }
+        self
     }
 
     fn terminal(mut self, stage: &str, reason: &str, message: &str) -> State {
@@ -578,23 +576,25 @@ mod tests {
             asked.apply_human(Some(CHOICE_ESCALATE)).decision(),
             ReqDecision::Escalate { .. }
         ));
+        // Expiry never terminates an open wait; it stays waiting until answered or cancelled.
         assert!(matches!(
             asked.apply_human(None).decision(),
-            ReqDecision::Halt { ref code, .. } if code == "wait_expired"
+            ReqDecision::Await(_)
         ));
         let failed = ReqReceipt {
             status: ReceiptStatus::Failed,
             ..ok()
         };
         let mut s = State::initial(3, 0);
-        for _ in 0..MAX_RETRIES {
+        for _ in 0..=MAX_RETRIES {
             s = s.advance(&failed, 0);
             assert_eq!(s.stage, ASSESS);
         }
-        assert!(matches!(
-            s.advance(&failed, 0).decision(),
-            ReqDecision::Escalate { ref reason_code, .. } if reason_code == "step_failed"
-        ));
+        // Verdict::Escalate keeps the run active (asking concrete questions or writing a draft)
+        // instead of terminating and cancelling parent work.
+        let esc = State::initial(2, 0).advance(&verdict(Verdict::Escalate), 0);
+        assert_eq!(esc.stage, ASK);
+        assert!(!esc.is_terminal());
         assert!(matches!(
             asked.cancel().decision(),
             ReqDecision::Halt { ref code, .. } if code == "cancelled"
@@ -616,5 +616,29 @@ mod tests {
             "which users exactly"
         );
         assert_eq!(question_key("أي المستخدمين؟"), "أي المستخدمين");
+    }
+
+    #[test]
+    fn default_max_rounds_caps_questions_to_one_round() {
+        assert_eq!(DEFAULT_MAX_ROUNDS, 1);
+        let s = State::initial(0, 0)
+            .advance(&verdict(Verdict::Clarify), 0)
+            .advance(&questions(&["Which format?"]), 0);
+        assert_eq!(s.rounds, 1);
+        assert_eq!(s.max_rounds, 1);
+        // Even if incorporate reports new questions, round 1 hits DEFAULT_MAX_ROUNDS and writes.
+        let after = s
+            .apply_human(Some(CHOICE_ANSWER))
+            .advance(
+                &ReqReceipt {
+                    new_questions: Some(true),
+                    ..ok()
+                },
+                0,
+            )
+            .advance(&verdict(Verdict::Clarify), 0);
+        assert_eq!(after.stage, WRITE);
+        assert!(after.assumed);
+        assert_eq!(after.assumption_reason.as_deref(), Some("round_cap"));
     }
 }

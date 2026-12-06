@@ -110,18 +110,22 @@ pub fn computer_name() -> Option<String> {
     NAME.get_or_init(read_computer_name).clone()
 }
 
+fn clean_computer_name(s: String) -> Option<String> {
+    let t = s.trim().trim_end_matches(".local").trim().to_owned();
+    (!t.is_empty() && t.len() <= 255 && !t.contains('\0')).then_some(t)
+}
+
 fn read_computer_name() -> Option<String> {
-    let clean = |s: String| {
-        let t = s.trim().trim_end_matches(".local").trim().to_owned();
-        (!t.is_empty() && t.len() <= 255 && !t.contains('\0')).then_some(t)
-    };
     if cfg!(windows) {
-        if let Some(n) = std::env::var("COMPUTERNAME").ok().and_then(clean) {
+        if let Some(n) = std::env::var("COMPUTERNAME")
+            .ok()
+            .and_then(clean_computer_name)
+        {
             return Some(n);
         }
     }
     if cfg!(target_os = "macos") {
-        if let Some(n) = std::process::Command::new("/usr/sbin/scutil")
+        if let Some(n) = tamma_core::process::Cmd::new("/usr/sbin/scutil")
             .args(["--get", "ComputerName"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -129,21 +133,26 @@ fn read_computer_name() -> Option<String> {
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(clean)
+            .and_then(clean_computer_name)
         {
             return Some(n);
         }
     }
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .and_then(clean)
-        .or_else(|| std::env::var("HOSTNAME").ok().and_then(clean))
+    fallback_computer_name(std::fs::read_to_string("/etc/hostname").ok(), "HOSTNAME")
+}
+
+fn fallback_computer_name(file: Option<String>, env_name: &str) -> Option<String> {
+    file.and_then(clean_computer_name)
+        .or_else(|| std::env::var(env_name).ok().and_then(clean_computer_name))
 }
 
 #[cfg(test)]
 mod computer_name_tests {
     #[test]
     fn computer_name_is_trimmed_and_cached() {
+        let name = super::fallback_computer_name(Some("fixture.local".into()), "");
+        assert_eq!(name.as_deref(), Some("fixture"));
+        assert_eq!(super::fallback_computer_name(None, ""), None);
         let a = super::computer_name();
         assert_eq!(a, super::computer_name());
         if let Some(n) = a {

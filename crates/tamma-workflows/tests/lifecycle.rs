@@ -1,4 +1,5 @@
 //! D4-2 lifecycle engine + bookmarks, D4-5 Task View CAS.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -111,6 +112,30 @@ fn repair_review_revise_and_human_accept() {
         "WORKFLOW.RUN.NOT_DONE"
     };
     assert!(types.iter().any(|t| t == end), "missing {end}");
+    // Every run event, lifecycle and completion ones too, says what started the run.
+    let events = h.events.lock().unwrap();
+    let run_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            [
+                "WORKFLOW.RUN.",
+                "WORKFLOW.LIFECYCLE.",
+                "WORKFLOW.ACCEPTANCE.",
+                "WORKFLOW.COMPLETION.",
+            ]
+            .iter()
+            .any(|p| e.event_type.starts_with(p))
+        })
+        .collect();
+    assert!(run_events.len() > 3, "{run_events:?}");
+    for e in run_events {
+        assert_eq!(
+            e.payload["origin"], "direct",
+            "{} {}",
+            e.event_type, e.payload
+        );
+    }
+    drop(events);
     // Self-accepted findings / ambiguity were routed by the orc without a task.
     let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
     assert!(routed
@@ -125,49 +150,44 @@ fn typed_escalations_and_human_recovery() {
     for _ in 0..3 {
         h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
     }
+    // The initial output and both repair turns are invalid.
     let s = start(&wf, "adl.triage");
-    assert_eq!(s["status"], "waiting");
     let id = s["workflow_id"].as_str().unwrap();
     let task = pending_task(&wf, id);
-    assert_eq!(task["kind"], "escalation");
-    assert_eq!(task["reason"], "ValidationExhausted");
-    // An escalated subject cannot be accepted, only revised or rejected.
-    let err = wf
-        .task_respond(json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "c-x", "response": "accept"}), "local:test")
-        .unwrap_err();
-    assert_eq!(err.code, tamma_core::ErrorCode::InvalidParams);
-    let r = respond(
-        &wf,
-        &task,
-        "request_revision",
-        json!({"feedback": "Use the contract exactly."}),
-    );
-    common::assert_ended(&common::status(
-        &wf,
-        r["workflow"]["workflow_id"].as_str().unwrap(),
-    ));
+    assert_eq!(task["reason"], "ValidationExhausted", "{task}");
+    assert!(task["subject"]["evidence"]["violations"].is_array());
     let triage_calls: Vec<_> = h
         .agent
         .calls()
         .into_iter()
         .filter(|c| c.document_type == K::TriageDecision)
         .collect();
-    assert_eq!(triage_calls.len(), 4);
-    assert_eq!(
-        triage_calls[3].review_notes,
-        vec!["Use the contract exactly.".to_owned()]
+    assert_eq!(triage_calls.len(), 3);
+    assert_eq!(h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED").len(), 2);
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Try again."}),
     );
+    common::assert_ended(&status(&wf, id));
 
-    // Ambiguity above threshold → typed escalation; reject ends the workflow.
+    // Ambiguity above threshold with concrete ambiguities routes through clarification so the
+    // person sees the exact questions (and explicit person rejection still ends the workflow).
     h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.9, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "scope", "description": "Which endpoints?", "impact": "high"}], "recommendation": "escalate"}));
     let s = start(&wf, "adl.plan");
     let id = s["workflow_id"].as_str().unwrap();
     let task = pending_task(&wf, id);
-    assert_eq!(task["reason"], "AmbiguityAboveThreshold");
+    assert_eq!(task["kind"], "clarification");
+    assert!(task["subject"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["question"] == "Which endpoints?"));
     let r = respond(&wf, &task, "reject", json!({"reason": "out of scope"}));
     assert_eq!(r["workflow"]["status"], "rejected");
 
-    // Panel disagreement (approve vs reject) is undecidable, never a hidden tie-break.
+    // Reviewer returning `reject` triggers a revision instead of killing the workflow.
     h.agent.push(
         K::Review,
         Scripted::Review {
@@ -176,13 +196,7 @@ fn typed_escalations_and_human_recovery() {
         },
     );
     let s = start(&wf, "adl.plan");
-    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    // Single reviewer rejecting → document rejected, workflow rejected.
-    assert!(task.is_null() || task["kind"] != "acceptance");
-    assert_eq!(
-        status(&wf, s["workflow_id"].as_str().unwrap())["status"],
-        "rejected"
-    );
+    common::assert_ended(&status(&wf, s["workflow_id"].as_str().unwrap()));
 }
 
 #[test]
@@ -726,7 +740,6 @@ fn acceptance_card_titles_use_plain_review_numbering() {
     respond(&wf, &plan2, "accept", json!({}));
 
     let mut review_titles = Vec::new();
-    let mut requested_rev_on_second = false;
     for _ in 0..10 {
         let st = status(&wf, id);
         if st["status"] != "waiting" {
@@ -737,8 +750,8 @@ fn acceptance_card_titles_use_plain_review_numbering() {
         if action_key == "document-type:review" {
             let title = task["title"].as_str().unwrap_or_default().to_owned();
             review_titles.push(title);
-            if review_titles.len() == 2 && !requested_rev_on_second {
-                requested_rev_on_second = true;
+            if review_titles.len() == 1 {
+                // Review 1 requested changes and went straight to implementation.
                 respond(
                     &wf,
                     &task,
@@ -753,11 +766,7 @@ fn acceptance_card_titles_use_plain_review_numbering() {
 
     assert_eq!(
         review_titles,
-        vec![
-            "Review 1 of the change",
-            "Review 2 of the change",
-            "Review 3 of the change",
-        ]
+        vec!["Review 2 of the change", "Review 3 of the change",]
     );
 }
 

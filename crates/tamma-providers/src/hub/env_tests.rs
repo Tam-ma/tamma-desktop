@@ -467,14 +467,12 @@ fn a_value_missing_from_the_keychain_stops_the_launch_plainly() {
 /// A stand-in CLI that writes the environment it was given to `out`, then answers.
 #[cfg(unix)]
 fn env_dumping_cli(dir: &std::path::Path, out: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = dir.join("dump-env-cli");
-    std::fs::write(
+    tamma_core::spawn_retry::write_executable(
         &script,
         format!("#!/bin/sh\nenv >> '{}'\necho 2.1.0\n", out.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     script
 }
 
@@ -507,17 +505,17 @@ fn detection_runs_a_named_program_without_any_secret_and_never_reads_the_keychai
 #[cfg(unix)]
 #[test]
 fn a_signed_out_cli_with_a_saved_api_key_says_it_uses_the_key_without_reading_it() {
-    use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new();
     f.add("work", "claude");
-    let cli = f.dir.path().join("signed-out-claude");
-    std::fs::write(
+    // Outside Tamma's folder: a program there is never run.
+    let tools = tempfile::tempdir().unwrap();
+    let cli = tools.path().join("signed-out-claude");
+    tamma_core::spawn_retry::write_executable(
         &cli,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.3.4 (Claude Code)\"; exit 0; fi\n\
          if [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":false}'; exit 1; fi\nexit 1\n",
     )
     .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     f.hub
         .update(
             serde_json::from_value(
@@ -559,7 +557,8 @@ fn the_sign_in_terminal_never_gets_a_secret_and_works_with_a_locked_keychain() {
     let mut f = Fixture::new();
     f.add("work", "claude");
     f.set("work", "MY_SERVICE_TOKEN", KEY, true).unwrap();
-    let cli = env_dumping_cli(f.dir.path(), &f.dir.path().join("unused"));
+    let tools = tempfile::tempdir().unwrap();
+    let cli = env_dumping_cli(tools.path(), &f.dir.path().join("unused"));
     f.hub
         .update(
             serde_json::from_value(

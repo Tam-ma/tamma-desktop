@@ -153,7 +153,9 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
                         let lan = cfg.lan.clone();
                         tasks.spawn(async move {
                             loop {
-                                if let Err(e) = listen(lan_host.clone(), svc.clone(), &lan).await {
+                                if let Err(e) =
+                                    listen(lan_host.clone(), svc.clone(), &lan, announce).await
+                                {
                                     tracing::warn!(error=%e,"LAN gateway unavailable");
                                 }
                                 sleep(SECOND).await;
@@ -200,21 +202,18 @@ fn announce(addr: SocketAddr, host: &str) -> Result<Discovery, Error> {
     daemon.0.register(info)?;
     Ok(daemon)
 }
-async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
+async fn listen(
+    host: Arc<SaqrHost>,
+    svc: Arc<Saqr>,
+    lan: &Lan,
+    announce: impl FnOnce(SocketAddr, &str) -> Result<Discovery, Error>,
+) -> Result<(), Error> {
     let listener = TcpListener::bind(SocketAddr::new(lan.bind, lan.port)).await?;
     let mut addr = listener.local_addr()?;
+    let _tamma_port = tamma_decide::matrix::risky_services::register_tamma_port(addr.port());
     if addr.ip().is_unspecified() {
-        let candidates: Vec<IpAddr> = if_addrs::get_if_addrs()?
-            .into_iter()
-            .map(|i| i.ip())
-            .filter(|ip| {
-                ip.is_ipv4() == addr.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()
-            })
-            .collect();
-        // Advertise a local-network address: those are the peers the gateway serves. Never a
-        // public one, which the gateway itself would refuse.
-        let ip = lan_peers::pick_advertised(&candidates).ok_or("no LAN address")?;
-        addr.set_ip(ip);
+        let interfaces = if_addrs::get_if_addrs()?;
+        addr = wildcard_route(addr, interfaces.iter().map(if_addrs::Interface::ip))?;
     }
     let _mdns = announce(addr, &svc.host_id()?)
         .inspect_err(|e| tracing::warn!(error=%e,"mDNS unavailable"))
@@ -225,6 +224,18 @@ async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Er
         serve(stream, host.clone(), svc.clone())
     })
     .await
+}
+
+/// Choose an address peers can reach on the socket's address family and bound port.
+fn wildcard_route(
+    mut bound: SocketAddr,
+    interfaces: impl Iterator<Item = IpAddr>,
+) -> Result<SocketAddr, Error> {
+    let candidates: Vec<_> = interfaces
+        .filter(|ip| ip.is_ipv4() == bound.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+        .collect();
+    bound.set_ip(lan_peers::pick_advertised(&candidates).ok_or("no LAN address")?);
+    Ok(bound)
 }
 
 /// Accepts connections until the listener fails. A peer `allow` refuses is closed before any
@@ -505,6 +516,66 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn a_wildcard_listener_publishes_the_bound_port_on_a_reachable_interface() {
+        let interfaces = ["::", "127.0.0.1", "100.64.0.1", "fd00::2", "10.0.1.3"]
+            .map(|ip| ip.parse::<std::net::IpAddr>().unwrap());
+        for (bound, expected) in [
+            ("0.0.0.0:8096", "10.0.1.3:8096"),
+            ("[::]:9112", "[fd00::2]:9112"),
+        ] {
+            let route =
+                super::wildcard_route(bound.parse().unwrap(), interfaces.into_iter()).unwrap();
+            assert_eq!(route.to_string(), expected);
+        }
+        let missing = super::wildcard_route(
+            "[::]:9112".parse().unwrap(),
+            ["127.0.0.1", "::", "::1", "192.168.1.4"]
+                .map(|ip| ip.parse().unwrap())
+                .into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(missing.to_string(), "no LAN address");
+    }
+
+    #[tokio::test]
+    async fn a_failed_discovery_announcement_leaves_the_bound_lan_route_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(temp.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let host = Arc::new(super::SaqrHost::new(
+            crate::DaemonConfig::new(root).saqr,
+            store,
+        ));
+        let service = host.runtime().unwrap();
+        let (bound, address) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let lan = super::Lan {
+                enabled: true,
+                bind: std::net::Ipv4Addr::LOCALHOST.into(),
+                port: 0,
+            };
+            super::listen(host, service, &lan, move |addr, _| {
+                bound.send(addr).unwrap();
+                Err("discovery service offline".into())
+            })
+            .await
+        });
+        let addr = address.await.unwrap();
+        // The bound WebSocket still serves the host's public pairing bundle.
+        let result =
+            super::gateway_rpc_ws(&format!("ws://{addr}/saqr"), 1, &[], Duration::from_secs(5))
+                .await
+                .unwrap();
+        let super::PeerWireOutcome::Receipt(bytes) = result else {
+            panic!("bundle request refused")
+        };
+        let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(bundle["hostId"].as_str().is_some_and(|id| !id.is_empty()));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     const UPGRADE: &[u8] = b"GET /saqr HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 

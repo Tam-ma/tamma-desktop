@@ -2,6 +2,7 @@
 //!
 //! No paid accounts, binaries or network: every provider is a [`ScriptedFactory`] account and
 //! the ambient environment is a fixed canary set.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -399,6 +400,21 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
         .unwrap();
     assert_eq!(p["recovered"], true);
     assert_eq!(p["usage"]["status"], "active");
+
+    let retried = c
+        .call(
+            "provider.limits.try_again",
+            json!({"instance_id":"claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried["status"], "back");
+    assert_eq!(retried["method"], "usage_read");
+    let totals = c.call("provider.usage.totals", json!({})).await.unwrap();
+    assert_eq!(
+        totals["price_table_version"],
+        tamma_providers::pricing::Pricing::shipped().version()
+    );
 
     // The resumed native thread receives only the missed runs.
     let r = c.call("provider.turn.run", turn("step 5")).await.unwrap();

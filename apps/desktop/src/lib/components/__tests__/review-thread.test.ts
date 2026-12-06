@@ -4,6 +4,7 @@ import { daemon } from "../../stores/daemon.svelte";
 import SubThreadView from "../dock/SubThreadView.svelte";
 import OrcRow from "../canvas/OrcRow.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
+import ReviewThread from "../review/ReviewThread.svelte";
 
 const issue = {id:"boundary", severity:"major", description:"Cover the boundary."};
 const first = {kind:"plan", document_id:"review-1", subject_id:"plan-1", verdict:"request_changes", summary:"One test is missing.", issues:[issue], reviewers:[], responses:[{issueId:"boundary",response:"Added the boundary test."}], changes:[]};
@@ -26,4 +27,22 @@ it.each(["dock", "conversation", "decision"])("shows the ordered review in the %
   if (!details.open) summary.click();
   expect(details).toHaveTextContent(/major · Cover the boundary.*Planner response.*Comment 1 · Added the boundary test.*Codex \(Team account\) · Approve/);
   expect(document.body.textContent).not.toContain('{"verdict"');
+});
+
+it("shows the accepted settlement while retaining the original reviewer findings", async () => {
+  vi.spyOn(daemon, "call").mockResolvedValue({
+    review_history: [{
+      ...first,
+      kind: "diff",
+      settled: "accept",
+      settled_reason: "The remaining improvement can follow separately.",
+    }],
+  });
+  render(ReviewThread, { props: { workflowId: "w", kind: "diff", expanded: true } });
+  const toggle = await screen.findByTestId("review-thread-toggle");
+  expect(toggle).toHaveTextContent("Review · Changes · Accepted (settled) · 1 comment");
+  const round = screen.getByRole("region", { name: "Review round 1" });
+  expect(round).toHaveTextContent("This review was accepted through settlement.");
+  expect(round).toHaveTextContent("The remaining improvement can follow separately.");
+  expect(round).toHaveTextContent("Cover the boundary.");
 });

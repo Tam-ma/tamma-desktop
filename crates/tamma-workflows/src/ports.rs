@@ -14,9 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -131,6 +132,9 @@ impl Subject {
 /// One produce/review turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
+    /// The active graph stage, shared by its producer, review rounds and diagnosis turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     #[serde(default)]
@@ -170,6 +174,9 @@ pub struct AgentRequest {
     /// reviewers cannot: an unreadable review already goes to the person as undecidable.
     #[serde(default)]
     pub may_ask_person: bool,
+    /// Matrix-derived factual environment note for this turn's finalized `approval_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -216,7 +223,8 @@ pub fn needs_person(body: &Value) -> Option<String> {
 }
 
 impl AgentRequest {
-    /// The bounded prompt sent to a model (contract + brief + pinned inputs + repair context).
+    /// The prompt sent to a model: contract, brief, pinned inputs and repair context. Which
+    /// inputs are given whole and which are capped is said where they are added.
     pub fn render_prompt(&self) -> String {
         const MAX_INPUT: usize = 16 * 1024;
         let mut out = prompt_contract(self.document_type);
@@ -228,6 +236,10 @@ impl AgentRequest {
             "Issue: {}\nBrief: {}\n",
             self.issue_id, self.brief
         ));
+        if let Some(note) = &self.env_facts {
+            out.push_str(note);
+            out.push('\n');
+        }
         if let Some(s) = &self.subject {
             out.push_str(&format!("Review subject: {}\n", s.key()));
         }
@@ -241,18 +253,22 @@ impl AgentRequest {
                 out.push('\n');
                 continue;
             }
-            // A text input (the approved requirements) is given whole, as written: an approved
-            // criterion cut off here would be planned and reviewed without. Its writer bounds
-            // its size (`requirements::stages::MAX_DOCUMENT_BYTES`). The document under review
-            // is given whole too: a reviewer that cannot see the end of a plan cannot check the
-            // answers there.
-            let is_subject = self
+            // Whole: text inputs (the approved requirements), the document under review, the plan
+            // and the test spec. Everything else is capped at `MAX_INPUT`. A cut would hide an
+            // acceptance criterion, a planned task or a test case from the stage that must cover
+            // each one. Each whole input is bounded where it is accepted:
+            // `requirements::stages::MAX_DOCUMENT_BYTES` and
+            // `documents::MAX_PROMPT_DOCUMENT_BYTES`.
+            let whole = matches!(
+                input.document_type,
+                DocumentTypeKey::Plan | DocumentTypeKey::TestSpec
+            ) || self
                 .subject
                 .as_ref()
                 .is_some_and(|s| s.id == input.document_id);
             let (mut body, max) = match &input.body {
                 Value::String(text) => (format!("\n{text}"), usize::MAX),
-                b if is_subject => (b.to_string(), usize::MAX),
+                b if whole => (b.to_string(), usize::MAX),
                 b => (b.to_string(), MAX_INPUT),
             };
             if body.len() > max {
@@ -333,6 +349,10 @@ pub struct AgentOutput {
     /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
     #[serde(default)]
     pub reviewer_independence: Option<String>,
+    /// For a review: whether the reviewer ran a model Tamma suggests. `Some(false)`: no
+    /// suggested model could review, and the review says so.
+    #[serde(default)]
+    pub reviewer_model_listed: Option<bool>,
 }
 
 /// Produces or reviews typed documents.
@@ -381,41 +401,60 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
-    /// A turn that ends (or is refused) while the daemon stops was stopped by the shutdown:
-    /// its error says [`DAEMON_STOPPING`], so the step stays as it is for the restart.
     fn run_owned(
         &self,
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
-        let stopping = |e: PortError| {
-            if self.turns.is_stopping() {
-                PortError {
-                    reason: Some(DAEMON_STOPPING.into()),
-                    retryable: false,
-                    ..e
-                }
-            } else {
-                e
-            }
-        };
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, Some(sub_thread_id), None)
-            .map_err(|e| PortError {
-                reason: e
-                    .data
-                    .as_ref()
-                    .and_then(|data| data["reason"].as_str())
-                    .map(str::to_owned),
-                ..PortError::retryable(e.message)
-            })
-            .map_err(stopping)?;
-        if v["status"] != "completed" {
-            return Err(stopping(crate::engine::provider_failure(&v)));
-        }
-        Ok(v)
+        run_provider_turn(&self.hub, &self.turns, spec, Some(sub_thread_id))
     }
+}
+
+/// A workflow step's turn. Its prompt carries every input the step needs (the request, the
+/// person's answers, the approved requirements and the accepted documents), so it starts a
+/// fresh session: resuming the run's session piled every earlier step's prompt into one
+/// context until the agent compacted it and lost the inputs it was just given.
+fn step_turn_spec(fields: Value) -> tamma_providers::hub::TurnSpec {
+    let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(fields)
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
+    spec.fresh_session = true;
+    spec
+}
+
+/// Report shutdown consistently so stage drivers can park an interrupted turn.
+fn run_provider_turn(
+    hub: &tamma_providers::ProviderHub,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    spec: tamma_providers::hub::TurnSpec,
+    sub_thread_id: Option<&str>,
+) -> Result<Value, PortError> {
+    let stopping = |e: PortError| {
+        if turns.is_stopping() {
+            PortError {
+                reason: Some(DAEMON_STOPPING.into()),
+                retryable: false,
+                ..e
+            }
+        } else {
+            e
+        }
+    };
+    let v = turns
+        .run_owned(hub, spec, sub_thread_id, None)
+        .map_err(|e| PortError {
+            reason: e
+                .data
+                .as_ref()
+                .and_then(|data| data["reason"].as_str())
+                .map(str::to_owned),
+            ..PortError::retryable(e.message)
+        })
+        .map_err(stopping)?;
+    if v["status"] != "completed" {
+        return Err(stopping(crate::engine::provider_failure(&v)));
+    }
+    Ok(v)
 }
 
 impl Agent for HubAgent {
@@ -458,7 +497,7 @@ impl Agent for HubAgent {
                 "Cannot select an independent reviewer because the author account is unknown.",
             ));
         }
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": req.workflow_id,
             "input": req.render_prompt(),
             "project_id": req.project_id,
@@ -471,8 +510,12 @@ impl Agent for HubAgent {
             "max_output_tokens": 8192,
             // A workflow step is long work: avoid an account that is nearly used up.
             "long_task": true,
-        }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        }));
+        spec.stage_id = req.stage_id.clone().or_else(|| {
+            req.sub_thread_id
+                .strip_prefix(&format!("{}:", req.workflow_id))
+                .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
+        });
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
@@ -496,6 +539,7 @@ impl Agent for HubAgent {
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
             reviewer_independence: v["reviewer_independence"].as_str().map(str::to_owned),
+            reviewer_model_listed: v["reviewer_model_listed"].as_bool(),
         })
     }
 }
@@ -522,7 +566,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         &self,
         turn: &crate::requirements::stages::RequirementsTurn,
     ) -> Result<String, PortError> {
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": turn.workflow_id,
             "input": turn.prompt,
             "project_id": turn.project_id,
@@ -531,23 +575,9 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "phase": turn.action,
             "task": format!("requirements: {}", turn.action),
             "max_output_tokens": 4096,
-        }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        }));
         spec.cwd = turn.cwd.clone();
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, None, None)
-            .map_err(|e| PortError {
-                reason: e
-                    .data
-                    .as_ref()
-                    .and_then(|data| data["reason"].as_str())
-                    .map(str::to_owned),
-                ..PortError::retryable(e.message)
-            })?;
-        if v["status"] != "completed" {
-            return Err(crate::engine::provider_failure(&v));
-        }
+        let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
     }
 }
@@ -565,11 +595,26 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
     }
 
+    fn watch_approvals(&self, listener: crate::devruns::stages::ApprovalsListener) {
+        self.turns.set_approvals_listener(listener);
+    }
+
+    fn pending_approvals(&self, workflow_id: &str) -> usize {
+        self.turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["workflow_id"] == workflow_id && t["status"] == "running")
+            .filter_map(|t| t["pending_approvals"].as_u64())
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    }
+
     fn turn(
         &self,
         turn: &crate::devruns::stages::DevTurn,
     ) -> Result<crate::devruns::stages::DevReply, PortError> {
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": turn.workflow_id,
             "input": turn.prompt,
             "project_id": turn.project_id,
@@ -578,8 +623,8 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "task": format!("{}: {}", turn.kind.as_str(), turn.stage),
             "max_output_tokens": 8192,
             "long_task": true,
-        }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        }));
+        spec.stage_id.clone_from(&turn.work_stage);
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -592,6 +637,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
                 .or(v["selected"]["model"].as_str())
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
+            shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
         })
     }
 }
@@ -629,9 +675,13 @@ pub enum Scripted {
 /// case to each planned task).
 #[derive(Debug, Default)]
 pub struct ScriptedAgent {
+    /// The account and model each document type's turns run on (default `scripted` /
+    /// `scripted-model`).
+    routes: Mutex<HashMap<DocumentTypeKey, (String, String)>>,
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
+    reviewer_model_listed: Mutex<Option<bool>>,
     not_ready: Mutex<Option<crate::WorkflowError>>,
 }
 
@@ -649,6 +699,11 @@ impl ScriptedAgent {
         lock(&self.queues).entry(key).or_default().push_back(s);
     }
 
+    /// Runs `key`'s turns on `instance_id` and `model`.
+    pub fn set_route(&self, key: DocumentTypeKey, instance_id: &str, model: &str) {
+        lock(&self.routes).insert(key, (instance_id.to_owned(), model.to_owned()));
+    }
+
     pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
         self.push(key, Scripted::Body(body));
     }
@@ -661,6 +716,11 @@ impl ScriptedAgent {
     /// What reviews report as the reviewer's independence (as the provider hub would).
     pub fn set_reviewer_independence(&self, independence: Option<&str>) {
         *lock(&self.reviewer_independence) = independence.map(str::to_owned);
+    }
+
+    /// Whether reviews report the reviewer's model as one Tamma suggests (as the hub would).
+    pub fn set_reviewer_model_listed(&self, listed: Option<bool>) {
+        *lock(&self.reviewer_model_listed) = listed;
     }
 
     /// Default contract-valid body for a request.
@@ -748,6 +808,10 @@ impl Agent for ScriptedAgent {
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
+        let route = lock(&self.routes)
+            .get(&req.document_type)
+            .cloned()
+            .unwrap_or_else(|| ("scripted".into(), "scripted-model".into()));
         let next = lock(&self.queues)
             .get_mut(&req.document_type)
             .and_then(VecDeque::pop_front);
@@ -780,14 +844,19 @@ impl Agent for ScriptedAgent {
             provider: None,
             body,
             raw,
-            provider_instance_id: Some("scripted".into()),
+            provider_instance_id: Some(route.0),
             native_thread_id: Some(format!("scripted-{}", req.op_id)),
             output_tokens: 16,
-            model: Some("scripted-model".into()),
+            model: Some(route.1),
             reviewer_independence: if req.review_authors.is_empty() {
                 None
             } else {
                 lock(&self.reviewer_independence).clone()
+            },
+            reviewer_model_listed: if req.review_authors.is_empty() {
+                None
+            } else {
+                *lock(&self.reviewer_model_listed)
             },
         })
     }
@@ -807,6 +876,9 @@ pub enum ImplementPhase {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
+    /// The implementation stage from the workflow graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub project_id: String,
@@ -837,6 +909,10 @@ pub struct ImplementRequest {
     /// diagnosis slot: its issues are still open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_review: Option<Value>,
+    /// Matrix-derived factual environment note for this turn's effective dial, sandbox state,
+    /// and policy overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// Key of the person's escalation feedback inside a review handed to a fix round.
@@ -884,12 +960,17 @@ impl ImplementRequest {
             prompt.push_str(r);
             prompt.push('\n');
         }
-        const MAX: usize = 64 * 1024;
+        // The diagnosis and the open review keep their tail within 32 KiB, which bounds the
+        // implementer's largest prompt (see `documents::MAX_PROMPT_DOCUMENT_BYTES`).
+        const MAX: usize = 32 * 1024;
         let fence = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), MAX);
+        // The plan and the test spec are given whole, like every other stage gets them; they are
+        // bounded where they are accepted (`documents::MAX_PROMPT_DOCUMENT_BYTES`).
+        let whole = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), usize::MAX);
         prompt.push_str(&format!(
             "Plan (given as data):\n{}\nTest specification (given as data):\n{}\nDiagnosis (given as data):\n{}",
-            fence("tamma-plan", &self.plan),
-            fence("tamma-test-spec", &json!(self.test_spec)),
+            whole("tamma-plan", &self.plan),
+            whole("tamma-test-spec", &json!(self.test_spec)),
             fence("tamma-diagnosis", &json!(diagnosis))
         ));
         if let Some(review) = &self.open_review {
@@ -935,6 +1016,14 @@ impl ImplementRequest {
             prompt.push('\n');
             prompt.push_str(&note);
         }
+        if let Some(note) = crate::evidence::temp_dir_note(&self.approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
+        if let Some(note) = &self.env_facts {
+            prompt.push('\n');
+            prompt.push_str(note);
+        }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
 }
@@ -962,15 +1051,16 @@ pub trait Implementer: Send + Sync + Debug {
 impl Implementer for HubAgent {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         let instruction = req.instruction();
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": req.workflow_id, "project_id": req.project_id,
             "role": "implementer", "phase": req.phase, "task": instruction,
             "input": req.render_prompt(), "long_task": true,
-        }))
-        .map_err(|e| PortError::fatal(e.to_string()))?;
+        }));
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
-        let sub = format!("{}:implement", req.workflow_id);
+        let stage = req.stage_id.as_deref().unwrap_or("implement");
+        spec.stage_id = Some(stage.to_owned());
+        let sub = format!("{}:{stage}", req.workflow_id);
         spec.approval_policy.worktree_edits = true;
         let result = self.run_owned(spec.clone(), &sub)?;
         let parse = |r: &Value| -> Option<ImplementReport> {
@@ -980,6 +1070,8 @@ impl Implementer for HubAgent {
             Some(report) => report,
             None => {
                 spec.input = r#"Return ONLY the JSON report for your preceding edits: {"changed_files":["relative/path"],"summary":"short description"}. Do not edit files."#.into();
+                // The report is about the edits just made: it resumes their session.
+                spec.fresh_session = false;
                 spec.required_session = result["selected"]["instance_id"]
                     .as_str()
                     .zip(result["native_thread_id"].as_str())
@@ -1036,11 +1128,18 @@ pub type ScriptedFiles = Vec<(String, String)>;
 pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
+    route: Mutex<Option<(String, Option<String>)>>,
+    failures: Mutex<VecDeque<PortError>>,
 }
 
 impl ScriptedImplementer {
     pub fn new() -> Arc<Self> {
         Arc::new(ScriptedImplementer::default())
+    }
+
+    /// The next implement turn fails with `error`, whatever its phase.
+    pub fn fail_next(&self, error: PortError) {
+        lock(&self.failures).push_back(error);
     }
 
     pub fn on(&self, phase: ImplementPhase, files: &[(&str, &str)]) {
@@ -1050,6 +1149,16 @@ impl ScriptedImplementer {
                 .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
                 .collect(),
         );
+    }
+
+    /// Runs implementer turns on `instance_id` and `model`.
+    pub fn set_route(&self, instance_id: &str, model: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), Some(model.to_owned())));
+    }
+
+    /// Runs implementer turns on `instance_id` with no recorded model.
+    pub fn set_route_without_model(&self, instance_id: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), None));
     }
 
     pub fn calls(&self) -> Vec<ImplementRequest> {
@@ -1072,6 +1181,15 @@ pub fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
 impl Implementer for ScriptedImplementer {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         lock(&self.calls).push(req.clone());
+        if let Some(error) = lock(&self.failures).pop_front() {
+            return Err(error);
+        }
+        let (instance_id, model) = lock(&self.route).clone().unwrap_or_else(|| {
+            (
+                "scripted-implementer".into(),
+                Some("scripted-implementer-model".into()),
+            )
+        });
         let files = lock(&self.queues)
             .get_mut(&req.phase)
             .and_then(VecDeque::pop_front)
@@ -1089,8 +1207,8 @@ impl Implementer for ScriptedImplementer {
         Ok(ImplementReport {
             derived: false,
             provider: Some("Scripted implementer".into()),
-            provider_instance_id: Some("scripted-implementer".into()),
-            model: None,
+            provider_instance_id: Some(instance_id),
+            model,
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })
@@ -1104,11 +1222,21 @@ pub struct CommandOutcome {
     pub timed_out: bool,
     /// Last bytes of combined stdout/stderr (bounded).
     pub output_tail: String,
+    /// Full combined stdout/stderr captured in memory (up to a generous cap) when the output
+    /// exceeded [`TAIL_BYTES`], used locally for failure parsing and full-output files; never
+    /// serialized into workflow state or events.
+    #[serde(skip)]
+    pub full_output: Option<String>,
 }
 
 impl CommandOutcome {
     pub fn passed(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out
+    }
+
+    /// The fullest captured stdout/stderr text available for this command.
+    pub fn full_text(&self) -> &str {
+        self.full_output.as_deref().unwrap_or(&self.output_tail)
     }
 }
 
@@ -1136,14 +1264,168 @@ impl ProcessRunner {
     }
 }
 
-/// The end of a command's output kept for reading: enough for a runner's per-test lines and
-/// its summary, so failing tests can be named. Prompts cut their own, shorter tails.
+/// The end of a command's output kept in `output_tail` for serialized state: enough for a
+/// runner's summary. Full output is captured separately up to [`MAX_CAPTURE_STREAM_BYTES`]
+/// per stream so local failure summaries and full-output files never lose early failures.
 const TAIL_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
+/// Maximum bytes retained per stream (stdout or stderr) before switching to head + tail retention.
+const MAX_CAPTURE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const CAPTURE_HEAD_BYTES: usize = 512 * 1024;
+const CAPTURE_TAIL_BYTES: usize = MAX_CAPTURE_STREAM_BYTES - CAPTURE_HEAD_BYTES;
+
+/// Advances past any leading UTF-8 continuation bytes (`10xxxxxx`) left behind by a raw byte cut,
+/// so decoding the tail never begins with stray U+FFFD replacement characters.
+fn skip_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && (bytes[i] & 0b1100_0000) == 0b1000_0000 {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+/// Trims an incomplete trailing UTF-8 sequence left behind by a raw byte cut at the end of `buf`,
+/// so decoding the head never ends with a stray U+FFFD replacement character.
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    // Walk back past up to 3 continuation bytes to find the lead byte of the final character.
+    let mut start = len - 1;
+    let floor = len.saturating_sub(4);
+    while start > floor && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let lead = buf[start];
+    let expected = if lead & 0b1000_0000 == 0 {
+        1
+    } else if lead & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if lead & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if lead & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        // Stray continuation byte with no lead byte in the last 4 bytes.
+        return;
+    };
+    if len - start < expected {
+        buf.truncate(start);
+    }
+}
+
+/// Fixed-capacity circular byte buffer for O(1)-amortized tail retention without shifting.
+struct TailRing {
+    buf: Vec<u8>,
+    pos: usize,
+    full: bool,
+}
+
+impl TailRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0; cap],
+            pos: 0,
+            full: false,
+        }
+    }
+
+    fn push_slice(&mut self, mut slice: &[u8]) {
+        let cap = self.buf.len();
+        if cap == 0 || slice.is_empty() {
+            return;
+        }
+        if slice.len() >= cap {
+            slice = &slice[slice.len() - cap..];
+            self.buf.copy_from_slice(slice);
+            self.pos = 0;
+            self.full = true;
+            return;
+        }
+        let first = (cap - self.pos).min(slice.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&slice[..first]);
+        let rem = slice.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&slice[first..]);
+            self.pos = rem;
+            self.full = true;
+        } else {
+            self.pos += first;
+            if self.pos == cap {
+                self.pos = 0;
+                self.full = true;
+            }
+        }
+    }
+
+    fn append_aligned_to(&self, out: &mut Vec<u8>) {
+        if !self.full {
+            out.extend_from_slice(skip_leading_utf8_continuations(&self.buf[..self.pos]));
+            return;
+        }
+        let (first, second) = (&self.buf[self.pos..], &self.buf[..self.pos]);
+        // Skip up to 3 leading continuation bytes across the wrap boundary.
+        let mut skip = 0usize;
+        let total = self.buf.len();
+        while skip < 3 && skip < total {
+            let b = if skip < first.len() {
+                first[skip]
+            } else {
+                second[skip - first.len()]
+            };
+            if (b & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+            } else {
+                break;
+            }
+        }
+        if skip < first.len() {
+            out.extend_from_slice(&first[skip..]);
+            out.extend_from_slice(second);
+        } else {
+            out.extend_from_slice(&second[skip - first.len()..]);
+        }
+    }
+}
 
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_BYTES);
-    String::from_utf8_lossy(&bytes[start..]).into_owned()
+    let slice = if start > 0 {
+        skip_leading_utf8_continuations(&bytes[start..])
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut ring: Option<TailRing> = None;
+    let mut chunk = [0; READ_CHUNK];
+    while let Ok(n) = r.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        if let Some(rb) = ring.as_mut() {
+            rb.push_slice(slice);
+        } else {
+            head.extend_from_slice(slice);
+            if head.len() > MAX_CAPTURE_STREAM_BYTES {
+                let overflow = head.split_off(CAPTURE_HEAD_BYTES);
+                trim_trailing_incomplete_utf8(&mut head);
+                let mut rb = TailRing::new(CAPTURE_TAIL_BYTES);
+                rb.push_slice(&overflow);
+                ring = Some(rb);
+            }
+        }
+    }
+    if let Some(rb) = ring {
+        head.extend_from_slice(b"\n...[middle output omitted due to capture size cap]...\n");
+        rb.append_aligned_to(&mut head);
+    }
+    head
 }
 
 impl CommandRunner for ProcessRunner {
@@ -1259,6 +1541,7 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: "empty command".into(),
+                full_output: None,
             };
         };
         // The program comes from a sanitized system path, never the project or a worktree.
@@ -1273,10 +1556,14 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: e,
+                    full_output: None,
                 }
             }
         };
-        let mut cmd = Command::new(&program);
+        let mut cmd = Cmd::new(&program);
+        // A project check (build, lint, test) the workflow runs. A run repeats the same checks
+        // in one folder, so repeats fold into a count.
+        cmd.act_as("test.run").foldable();
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()
@@ -1312,9 +1599,10 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: format!("refused: cannot close unattended setup: {e}"),
+                full_output: None,
             };
         }
-        let child = cmd.spawn();
+        let child = cmd.spawn_retrying();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -1322,6 +1610,7 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: format!("spawn failed: {e}"),
+                    full_output: None,
                 }
             }
         };
@@ -1338,20 +1627,7 @@ impl ProcessRunner {
         ]
         .into_iter()
         .flatten()
-        .map(|mut r| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut chunk = [0; READ_CHUNK];
-                while let Ok(n) = r.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    buf.drain(..buf.len().saturating_sub(TAIL_BYTES));
-                }
-                buf
-            })
-        })
+        .map(|r| std::thread::spawn(move || read_bounded_stream(r)))
         .collect();
         let deadline = Instant::now() + timeout;
         let (exit_code, mut timed_out) = loop {
@@ -1380,10 +1656,13 @@ impl ProcessRunner {
                 timed_out = true;
             }
         }
+        let full_output =
+            (combined.len() > TAIL_BYTES).then(|| String::from_utf8_lossy(&combined).into_owned());
         CommandOutcome {
             exit_code,
             timed_out,
             output_tail: tail(&combined),
+            full_output,
         }
     }
 }
@@ -1422,6 +1701,7 @@ impl CommandRunner for ScriptedRunner {
             } else {
                 "test result: FAILED. 0 passed; 1 failed".into()
             },
+            full_output: None,
         }
     }
 }
@@ -1567,6 +1847,10 @@ pub struct ChatRequest {
     /// Reasoning options for that model (the hub checks them against what it advertises).
     #[serde(default)]
     pub options: Option<tamma_providers::driver::TurnOptions>,
+    /// Run on `model` or fail: never fall back to another account or model. A settle vote
+    /// is a member's own, so it may not be answered by someone else.
+    #[serde(default)]
+    pub strict_pin: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1587,6 +1871,9 @@ pub struct ChatReply {
     pub provider_instance_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The model that answered (the hub's selected route), when known.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The orchestrator's model.
@@ -1611,10 +1898,14 @@ impl HubChat {
     }
 }
 
+pub(crate) fn chat_route(project_id: &str) -> String {
+    format!("orc-{project_id}")
+}
+
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
-            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| format!("orc-{}", req.project_id)),
+            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
             "project_id": req.project_id,
             "role": "orchestrator",
@@ -1623,7 +1914,8 @@ impl ChatModel for HubChat {
             "task": "orchestrator chat",
             "max_output_tokens": 4096,
         }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         if req.run_id.is_some() {
@@ -1631,6 +1923,7 @@ impl ChatModel for HubChat {
         }
         spec.model = req.model.clone();
         spec.options = req.options.clone();
+        spec.strict_pin = req.strict_pin;
         // The chat never moves to another account on its own when its account runs out: it
         // says why and offers the next one (automatic in an unattended folder).
         spec.quota_switch = tamma_providers::hub::QuotaSwitch::Offer;
@@ -1683,6 +1976,7 @@ impl ChatModel for HubChat {
             text = format!("{note}\n\n{text}");
         }
         Ok(ChatReply {
+            model: v["selected"]["model"].as_str().map(str::to_owned),
             text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -1699,6 +1993,7 @@ pub struct LocalChat;
 impl ChatModel for LocalChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
+            model: None,
             text: format!(
                 "No provider account is configured, so I can't reason about \"{}\" yet. I recorded it; the status, inbox and workflow tools still work.",
                 req.text.chars().take(80).collect::<String>()
@@ -1713,7 +2008,7 @@ impl ChatModel for LocalChat {
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
-    queue: Mutex<VecDeque<ChatReply>>,
+    queue: Mutex<VecDeque<Result<ChatReply, PortError>>>,
     calls: Mutex<Vec<ChatRequest>>,
 }
 
@@ -1723,7 +2018,14 @@ impl ScriptedChat {
     }
 
     pub fn push(&self, reply: ChatReply) {
-        lock(&self.queue).push_back(reply);
+        lock(&self.queue).push_back(Ok(reply));
+    }
+
+    /// The next reply in turn fails, as a provider turn that did not complete.
+    pub fn push_failure(&self) {
+        lock(&self.queue).push_back(Err(PortError::retryable(
+            "The provider did not complete the reply.",
+        )));
     }
 
     pub fn calls(&self) -> Vec<ChatRequest> {
@@ -1732,14 +2034,28 @@ impl ScriptedChat {
 }
 
 impl ChatModel for ScriptedChat {
+    /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say who
+    /// answered was answered by the pinned account and model, else by `scripted` /
+    /// `scripted-chat`.
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         lock(&self.calls).push(req.clone());
-        Ok(lock(&self.queue).pop_front().unwrap_or_else(|| ChatReply {
-            text: format!("Acknowledged: {}", req.text),
-            tool_calls: Vec::new(),
-            provider_instance_id: Some("scripted".into()),
-            output_tokens: 8,
-        }))
+        let mut reply = lock(&self.queue)
+            .pop_front()
+            .transpose()?
+            .unwrap_or_else(|| ChatReply {
+                model: None,
+                text: format!("Acknowledged: {}", req.text),
+                tool_calls: Vec::new(),
+                provider_instance_id: None,
+                output_tokens: 8,
+            });
+        let (instance, model) = req.model.as_ref().map_or_else(
+            || ("scripted".to_owned(), "scripted-chat".to_owned()),
+            |p| (p.instance_id.clone(), p.model.clone()),
+        );
+        reply.provider_instance_id.get_or_insert(instance);
+        reply.model.get_or_insert(model);
+        Ok(reply)
     }
 }
 
@@ -1788,6 +2104,7 @@ mod tests {
             body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
         };
         let request = AgentRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -1802,7 +2119,8 @@ mod tests {
             document_type: DocumentTypeKey::Review,
             brief: String::new(),
             inputs: vec![
-                input("plan-1", DocumentTypeKey::Plan, "LAST_ANSWER"),
+                // Not a plan or test spec: those are whole whatever the subject is.
+                input("design-1", DocumentTypeKey::Design, "LAST_ANSWER"),
                 input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
             ],
             previous: None,
@@ -1810,13 +2128,14 @@ mod tests {
             review_notes: Vec::new(),
             subject: Some(Subject {
                 kind: "document".into(),
-                id: "plan-1".into(),
+                id: "design-1".into(),
                 revision: "2".into(),
             }),
             attempt: 0,
             round: 1,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
@@ -1826,11 +2145,58 @@ mod tests {
         );
     }
 
+    /// The tester binds a case to every planned task, and the diff reviewer checks the change
+    /// against every task and case: a plan or test spec cut off at the cap hid its last tasks
+    /// (a benchmark tester then searched its own transcript for them).
+    #[test]
+    fn the_plan_and_the_test_spec_are_given_whole() {
+        let input = |id: &str, document_type, tail: &str| AgentInput {
+            document_id: id.into(),
+            document_type,
+            body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
+        };
+        let request = AgentRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "reviewer".into(),
+            action: "review-diff".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: vec![
+                input("plan-1", DocumentTypeKey::Plan, "LAST_TASK"),
+                input("spec-1", DocumentTypeKey::TestSpec, "LAST_CASE"),
+                input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: None,
+            attempt: 0,
+            round: 0,
+            role_prompt: None,
+            may_ask_person: false,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains("LAST_TASK"), "the plan is not cut");
+        assert!(prompt.contains("LAST_CASE"), "the test spec is not cut");
+        assert!(!prompt.contains("FINDINGS_END"), "findings keep their cap");
+    }
+
     #[test]
     fn a_text_input_is_given_whole_and_a_json_input_is_capped() {
         let tail = "AC-99: the last criterion.";
         let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
         let request = AgentRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -1864,6 +2230,7 @@ mod tests {
             round: 0,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains(tail), "the requirements are never cut");
@@ -1874,6 +2241,54 @@ mod tests {
         );
     }
 
+    /// The implementer gets the plan and the test spec whole too: a fence that kept only the
+    /// tail sent a long plan without its first tasks. Both documents here are longer than the
+    /// fence the diagnosis keeps and within the accepted bound.
+    #[test]
+    fn the_implementer_gets_the_whole_plan_and_test_spec() {
+        let tasks: Vec<Value> = (1..=20)
+            .map(|n| json!({"id": format!("T{n}"), "title": format!("Planned step {n}"), "testIntent": "t".repeat(2000)}))
+            .collect();
+        let plan = json!({"summary": "A long plan.", "tasks": tasks});
+        let spec = json!({"cases": [{"id": "FIRST_CASE", "behavior": "b".repeat(40 * 1024)}, {"id": "LAST_CASE"}]});
+        for doc in [&plan, &spec] {
+            let len = doc.to_string().len();
+            assert!(
+                len > 32 * 1024 && len <= crate::documents::MAX_PROMPT_DOCUMENT_BYTES,
+                "{len}"
+            );
+        }
+        let request = ImplementRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            project_id: "proj".into(),
+            workflow_id: "wf".into(),
+            worktree_path: PathBuf::from("."),
+            phase: ImplementPhase::Green,
+            plan,
+            test_spec: Some(spec),
+            design_brief: None,
+            diagnosis: None,
+            attempt: 0,
+            role_prompt: None,
+            context: Vec::new(),
+            requirements: None,
+            checks: None,
+            open_review: None,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        for marker in [
+            "\"title\":\"Planned step 1\"",
+            "\"title\":\"Planned step 20\"",
+            "FIRST_CASE",
+            "LAST_CASE",
+        ] {
+            assert!(prompt.contains(marker), "{marker} is missing");
+        }
+        assert!(!prompt.contains("…{"), "nothing is cut from the front");
+    }
+
     #[test]
     fn person_feedback_is_fenced_capped_and_kept_out_of_the_diagnosis() {
         let closing = "</tamma-person-feedback>";
@@ -1882,6 +2297,7 @@ mod tests {
             "x".repeat(8 * 1024)
         );
         let request = ImplementRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -1901,6 +2317,7 @@ mod tests {
             requirements: None,
             checks: None,
             open_review: None,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         // One fence, opened and closed once, at the very end: the text cannot close it early.
@@ -2008,5 +2425,54 @@ mod tests {
         // Named, a program only in such a folder on the path is refused, not reported missing.
         assert!(resolve_program("tool", &other, &open.display().to_string())
             .is_err_and(|e| e.starts_with("refused") && e.contains("anyone can write")));
+    }
+
+    #[test]
+    fn bounded_stream_preserves_full_output_below_cap_and_head_plus_tail_above_cap() {
+        let medium = format!(
+            "HEAD_EARLY_FAIL\n{}TAIL_SUMMARY\n",
+            "passing line padding\n".repeat(4_000)
+        );
+        assert!(medium.len() > TAIL_BYTES);
+        let captured = read_bounded_stream(medium.as_bytes());
+        assert_eq!(captured, medium.as_bytes());
+
+        let outcome = CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: tail(&captured),
+            full_output: Some(String::from_utf8(captured).unwrap()),
+        };
+        assert!(outcome.output_tail.len() <= TAIL_BYTES);
+        assert!(!outcome.output_tail.contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("TAIL_SUMMARY"));
+        // full_output is never serialized into workflow JSON.
+        let serialized = serde_json::to_string(&outcome).unwrap();
+        assert!(!serialized.contains("full_output"));
+        assert!(!serialized.contains("HEAD_EARLY_FAIL"));
+
+        // Runaway stream above MAX_CAPTURE_STREAM_BYTES retains head + marker + tail and aligns
+        // multi-byte UTF-8 boundaries cleanly without stray U+FFFD replacement chars.
+        let mut huge = Vec::with_capacity(MAX_CAPTURE_STREAM_BYTES + 1024 * 1024);
+        huge.extend_from_slice(b"HUGE_HEAD_MARKER\n");
+        // Fill with 3-byte UTF-8 '€' characters so both the head cut and tail cut fall mid-char.
+        let euro = "€".as_bytes();
+        while huge.len() < MAX_CAPTURE_STREAM_BYTES + 512 * 1024 {
+            huge.extend_from_slice(euro);
+        }
+        huge.extend_from_slice(b"\nHUGE_TAIL_MARKER\n");
+        let capped = read_bounded_stream(huge.as_slice());
+        let text = String::from_utf8(capped).expect("head+tail capture must be valid UTF-8");
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.contains("HUGE_HEAD_MARKER"));
+        assert!(text.contains("HUGE_TAIL_MARKER"));
+        assert!(text.contains("middle output omitted"));
+        assert!(text.len() <= MAX_CAPTURE_STREAM_BYTES + 128);
+
+        // `tail()` also aligns multi-byte UTF-8 boundaries without U+FFFD.
+        let utf8_tail = tail(huge.as_slice());
+        assert!(!utf8_tail.contains('\u{FFFD}'));
+        assert!(utf8_tail.ends_with("HUGE_TAIL_MARKER\n"));
     }
 }

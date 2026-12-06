@@ -50,39 +50,34 @@ pub struct CdpClient {
 }
 
 impl CdpClient {
+    #[cfg(all(test, unix))]
+    pub(super) fn from_test_socket(
+        socket: std::os::unix::net::UnixStream,
+    ) -> std::io::Result<Self> {
+        let reader = TcpStream::from(std::os::fd::OwnedFd::from(socket));
+        Ok(Self {
+            writer: reader.try_clone()?,
+            reader,
+            next_id: 1,
+            events: VecDeque::new(),
+            read_buf: Vec::new(),
+            assembled: Vec::new(),
+        })
+    }
+
     /// Connects to a local loopback `ws://127.0.0.1:<port><path>` CDP endpoint.
     pub fn connect(ws_url: &str, timeout: Duration) -> Result<Self> {
         let (host, port, path) = parse_loopback_ws_url(ws_url)?;
         let addr = resolve_loopback(&host, port)?;
         let mut stream = TcpStream::connect_timeout(&addr, timeout)
             .map_err(|e| CuError::unavailable(format!("CDP connect failed: {e}")))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| CuError::internal(format!("set_read_timeout: {e}")))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| CuError::internal(format!("set_write_timeout: {e}")))?;
-        let mut writer = stream
-            .try_clone()
-            .map_err(|e| CuError::internal(format!("clone tcp stream: {e}")))?;
+        let mut writer = prepare_socket(
+            || stream.set_read_timeout(Some(timeout)),
+            || stream.set_write_timeout(Some(timeout)),
+            || stream.try_clone(),
+        )?;
 
-        let nonce = *uuid::Uuid::new_v4().as_bytes();
-        let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
-        let req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {host}:{port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {ws_key}\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        );
-        writer
-            .write_all(req.as_bytes())
-            .map_err(|e| CuError::unavailable(format!("CDP handshake write failed: {e}")))?;
-        writer
-            .flush()
-            .map_err(|e| CuError::unavailable(format!("CDP handshake flush failed: {e}")))?;
-
+        write_upgrade_request(&mut writer, &host, port, &path)?;
         let (header, leftover) = read_http_headers(&mut stream)?;
         let status_line = header.lines().next().unwrap_or_default();
         if !status_line.contains(" 101 ") {
@@ -124,8 +119,7 @@ impl CdpClient {
         if let Some(sid) = session_id {
             body["sessionId"] = Value::String(sid.to_owned());
         }
-        let text = serde_json::to_string(&body)
-            .map_err(|e| CuError::internal(format!("CDP encode error: {e}")))?;
+        let text = body.to_string();
         self.write_text_frame(&text)?;
 
         let deadline = Instant::now() + timeout;
@@ -292,9 +286,8 @@ impl CdpClient {
             None
         };
 
-        let total = offset
-            .checked_add(len)
-            .ok_or_else(|| CuError::internal("CDP frame size overflow"))?;
+        // `offset <= 14` and `len <= MAX_FRAME_BYTES` (32 MiB), so this sum cannot overflow `usize`.
+        let total = offset + len;
         if self.read_buf.len() < total {
             return Ok(None);
         }
@@ -383,7 +376,37 @@ fn to_event(msg: Value) -> Option<CdpEvent> {
     })
 }
 
-fn read_http_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>)> {
+fn prepare_socket<T>(
+    set_read_timeout: impl FnOnce() -> std::io::Result<()>,
+    set_write_timeout: impl FnOnce() -> std::io::Result<()>,
+    clone_stream: impl FnOnce() -> std::io::Result<T>,
+) -> Result<T> {
+    set_read_timeout().map_err(|e| CuError::internal(format!("set_read_timeout: {e}")))?;
+    set_write_timeout().map_err(|e| CuError::internal(format!("set_write_timeout: {e}")))?;
+    clone_stream().map_err(|e| CuError::internal(format!("clone tcp stream: {e}")))
+}
+
+fn write_upgrade_request(writer: &mut impl Write, host: &str, port: u16, path: &str) -> Result<()> {
+    let nonce = *uuid::Uuid::new_v4().as_bytes();
+    let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n\
+             Host: {host}:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    writer
+        .write_all(req.as_bytes())
+        .map_err(|e| CuError::unavailable(format!("CDP handshake write failed: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CuError::unavailable(format!("CDP handshake flush failed: {e}")))?;
+    Ok(())
+}
+
+fn read_http_headers(stream: &mut impl Read) -> Result<(String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 512];
     while buf.len() < 16 * 1024 {
@@ -508,3 +531,6 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+mod command_tests;

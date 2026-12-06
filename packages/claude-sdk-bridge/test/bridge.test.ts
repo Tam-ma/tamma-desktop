@@ -3,6 +3,7 @@
  * real SDK, live Anthropic credentials or network.
  */
 import { describe, expect, it, vi } from "vitest";
+import { MAX_LINE_BYTES } from "../src/protocol.js";
 import {
   AsyncQueue,
   type OutboundFrame,
@@ -16,6 +17,25 @@ import {
   parseInbound,
   runBridge,
 } from "../src/index.js";
+
+it("accepts UTF-8 frames at the byte limit and rejects larger ones", () => {
+  const empty = JSON.stringify({ type: "user", text: "" });
+  const available = MAX_LINE_BYTES - Buffer.byteLength(empty);
+  const text = "é".repeat(Math.floor(available / 2)) + "a".repeat(available % 2);
+  expect(parseInbound(JSON.stringify({ type: "user", text })).type).toBe("user");
+  expect(() => parseInbound(JSON.stringify({ type: "user", text: text + "a" }))).toThrow("frame too large");
+});
+
+it("drains undefined and the remaining items after close", async () => {
+  const queue = new AsyncQueue<string | undefined>();
+  queue.push(undefined);
+  queue.push("last");
+  queue.close();
+  const iter = queue[Symbol.asyncIterator]();
+  expect(await iter.next()).toEqual({ done: false, value: undefined });
+  expect(await iter.next()).toEqual({ done: false, value: "last" });
+  expect(await iter.next()).toEqual({ done: true, value: undefined });
+});
 
 interface QueryArgs {
   prompt: AsyncIterable<SdkUserMessage>;
@@ -99,6 +119,10 @@ describe("protocol", () => {
     expect(
       parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"session","updatedPermissions":[]}'),
     ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "session", updatedPermissions: [] });
+    // The driver may narrow what an allowed tool runs with (Tamma keeps the sandbox on).
+    expect(
+      parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"ls"}}'),
+    ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "once", updatedInput: { command: "ls" } });
   });
 
   it("rejects anything off-protocol", () => {
@@ -109,6 +133,9 @@ describe("protocol", () => {
       '{"type":"user","text":1}',
       '{"type":"user","text":"x","extra":true}',
       '{"type":"approval","requestId":"a1","behavior":"maybe"}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":"ls"}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":["ls"]}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":null}',
       startFrame({ protocol: 2 }),
       startFrame({ forkSession: true }),
       startFrame({ mcpServers: { x: { command: "" } } }),
@@ -212,6 +239,26 @@ describe("runBridge", () => {
       { behavior: "allow", updatedInput: { file: "a" }, updatedPermissions: [{ type: "addRules" }] },
       { behavior: "deny", message: "writes need review" },
     ]);
+    s.lines.close();
+  });
+
+  it("runs an allowed tool with the driver's narrowed input when it sends one", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const signal = new AbortController().signal;
+      decisions.push(
+        await args.options.canUseTool("Bash", { command: "npm run lint", dangerouslyDisableSandbox: true }, { signal }),
+      );
+      yield result("ok");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("approval_request");
+    s.lines.push(
+      '{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"npm run lint"}}',
+    );
+    expect(await s.done).toBe(0);
+    expect(decisions).toEqual([{ behavior: "allow", updatedInput: { command: "npm run lint" } }]);
     s.lines.close();
   });
 

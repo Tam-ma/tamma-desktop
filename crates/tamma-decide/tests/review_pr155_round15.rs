@@ -10,6 +10,7 @@
 //!   `cd crates && cargo test && cd .. && git status`, and default `rg foo` with gitignored `.env`
 //!   (while `grep -rn foo .` and `rg` with `.rgignore` / `--hidden` stay >= 85).
 //! - Perf bound: 12 KB / 2,000-component path fails closed in < 50 ms (was 2.5 s in debug).
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -295,8 +296,10 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
             ("git log --walk-reflogs -n 5", "git.read", 1),
             ("git config --local --no-includes -l", "git.read", 1),
             ("git config --local --no-includes --list", "git.read", 1),
+            // A confirmed command counts only in the run folder itself (#320, fourth review
+            // H5): the `cd` is still followed, back to the root.
             (
-                "cd crates && cargo test && cd .. && git status",
+                "cd crates && cd .. && cargo test && git status",
                 "test.run",
                 30,
             ),

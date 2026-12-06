@@ -1,5 +1,6 @@
 //! D11-1 broker behavior: profile continuity and isolation, ref expiry, redaction, external
 //! grants and honest capability reporting.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -347,6 +348,14 @@ fn external_grant_is_single_tab_and_scope_bound() {
     assert_eq!(e.code, codes::DEBUG_PROFILE_REFUSED);
     let g = call(&rt, "browser.external.grant", json!({"thread_id": t, "backend": "cdp_chromium", "endpoint": "http://127.0.0.1:9222", "tab_id": "T1", "origin": "https://app.test", "approved_by_human": true})).unwrap();
     let gid = g["grant_id"].as_str().unwrap();
+    assert_eq!(rt.browser.counts().active_grants, 1);
+    let unknown = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id":t,"backend":"cdp_chromium","grant_id":"unknown"}),
+    )
+    .unwrap_err();
+    assert_eq!(unknown.code, codes::GRANT_REQUIRED);
     cdp.open_tab_external_for_test("T1", "https://app.test/dashboard");
     let s = call(
         &rt,
@@ -422,6 +431,17 @@ fn external_grant_is_single_tab_and_scope_bound() {
     .unwrap_err();
     assert_eq!(e.code, codes::UNSUPPORTED);
 
+    for expected in [true, false] {
+        assert_eq!(
+            call(
+                &rt,
+                "browser.external.revoke",
+                json!({"grant_id":g4["grant_id"]})
+            )
+            .unwrap()["revoked"],
+            expected
+        );
+    }
     let pop = call(
         &rt,
         "browser.external.open",
@@ -513,4 +533,81 @@ fn generic_agent_rpc_cannot_open_headless_chromium_without_governance() {
         )
         .unwrap_err();
     assert_eq!(err.code, codes::CONSENT_REQUIRED);
+}
+
+#[path = "browser/session_artifacts.rs"]
+mod session_artifacts;
+
+#[test]
+fn filters_and_invalid_references_have_observable_broker_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeBrowserBackend::new(BackendKind::WryChild);
+    let rt = runtime(
+        dir.path(),
+        &ManualClock::new(0),
+        std::slice::from_ref(&fake),
+    );
+    let sid = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id":"t","profile":"default","url":"https://fixture.test"}),
+    )
+    .unwrap()["session_id"]
+        .clone();
+    let invoke = |method: &str, mut args: serde_json::Value| {
+        args["thread_id"] = json!("t");
+        args["session_id"] = sid.clone();
+        call(&rt, method, args)
+    };
+    let all = invoke("browser.network", json!({})).unwrap();
+    let entries = all["entries"].as_array().unwrap();
+    let kind = entries[0]["resource_type"].as_str().unwrap();
+    let status = entries[0]["status"].as_u64().unwrap();
+    let expected: Vec<_> = entries
+        .iter()
+        .filter(|e| e["resource_type"] == kind && e["status"].as_u64().unwrap() >= status)
+        .collect();
+    assert_eq!(
+        invoke(
+            "browser.network",
+            json!({"resource_type":kind.to_uppercase(),"min_status":status})
+        )
+        .unwrap()["entries"],
+        json!(expected)
+    );
+    let console = invoke("browser.console", json!({"contains":"missing-string-42"})).unwrap();
+    assert_eq!(console["entries"], json!([]));
+    for reference in ["wrong", "aria-ref=gxex"] {
+        assert!(invoke("browser.click", json!({"ref":reference})).is_err());
+    }
+    assert!(invoke("browser.viewport", json!({"preset":"no-such-preset"})).is_err());
+    assert!(rt
+        .dispatch(
+            "browser.session.open",
+            &json!({"thread_id":2}),
+            &CallContext::human("fixture")
+        )
+        .unwrap_err()
+        .message
+        .contains("thread_id"));
+}
+
+#[test]
+fn unknown_sessions_grants_and_reader_ids_are_reported_by_their_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &ManualClock::new(0), &[]);
+    for err in [
+        rt.browser.snapshot("t", "absent").unwrap_err(),
+        rt.browser.session("t", "absent").unwrap_err(),
+        rt.browser.close_session("t", "absent").unwrap_err(),
+        rt.browser.revoke_grant("absent", "fixture").unwrap_err(),
+        rt.browser.reader_attempt("absent", "copy").unwrap_err(),
+        rt.devices.report("t", "absent").unwrap_err(),
+        rt.devices.close("t", "absent").unwrap_err(),
+        rt.computer.lease("absent").unwrap_err(),
+        rt.computer.resume("t", "absent", true).unwrap_err(),
+        rt.computer.release("t", "absent").unwrap_err(),
+    ] {
+        assert_eq!(err.kind, tamma_computer_use::ErrorKind::NotFound, "{err}");
+    }
 }

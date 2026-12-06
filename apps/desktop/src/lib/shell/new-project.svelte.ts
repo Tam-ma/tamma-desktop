@@ -13,8 +13,9 @@ import { i18n } from "../i18n/i18n.svelte";
 import type { ClonePhase } from "../ipc/types";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
-import type { AddProjectNotice } from "./add-project";
+import { missingToolNoticeAction, type AddProjectNotice } from "./add-project";
 import { THIS_COMPUTER, thisComputer, type AddProjectTarget } from "./add-project-target.svelte";
+import { missingToolFromError, type SystemToolId } from "../tools/install-links";
 
 export type AddProjectOption = "folder" | "new" | "host" | "url";
 export const ADD_PROJECT_OPTIONS: readonly AddProjectOption[] = ["folder", "new", "host", "url"];
@@ -83,7 +84,7 @@ export function projectNameError(raw: string): MessageKey | null {
   if (!name) return "project.new.error.empty";
   if (/[/\\]/.test(name)) return "project.new.error.separator";
   if (name === "." || name.includes("..")) return "project.new.error.dots";
-  const stem = (name.split(".")[0] ?? name).trimEnd();
+  const stem = name.replace(/\..*/s, "").trimEnd();
   if (RESERVED.test(stem)) return "project.new.error.reserved";
   // eslint-disable-next-line no-control-regex
   if ([...name].length > 100 || /^[.-]/.test(name) || name.endsWith(".") || /[<>:"|?*\u0000-\u001f\u007f]/.test(name)) {
@@ -104,7 +105,7 @@ function pathOk(path: string): boolean {
 }
 
 function nameFromPath(path: string): string | null {
-  const last = path.replace(/\/+$/, "").split(/[/:]/).pop() ?? "";
+  const last = path.replace(/\/+$/, "").replace(/^.*[/:]/s, "");
   const name = last.endsWith(".git") ? last.slice(0, -4) : last;
   return projectNameError(name) ? null : name.trim();
 }
@@ -127,9 +128,9 @@ export function checkGitUrl(raw: string): GitUrlCheck {
     if (scheme !== "https" && scheme !== "ssh") return fail("project.url.error.transport");
     // The authority as typed: ASCII only, no @ for https (a user name there is a token), at
     // most one for ssh, and the parsed host and user must be exactly the typed ones.
-    const authority = url.slice(url.indexOf("://") + 3).split("/")[0] ?? "";
+    const authority = url.slice(url.indexOf("://") + 3).replace(/\/.*/s, "");
     // eslint-disable-next-line no-control-regex
-    if (!/^[\x00-\x7f]*$/.test(authority) || !/^[\x00-\x7f]*$/.test(scheme ?? "")) return fail("project.url.error.invalid");
+    if (!/^[\x00-\x7f]*$/.test(authority)) return fail("project.url.error.invalid");
     const ats = authority.split("@").length - 1;
     if (scheme === "https" && ats > 0) return fail("project.url.error.credentials");
     if (ats > 1) return fail("project.url.error.invalid");
@@ -177,14 +178,18 @@ export function checkGitUrl(raw: string): GitUrlCheck {
 export type AddOutcome =
   | { kind: "added"; notice?: AddProjectNotice }
   | { kind: "cancelled" }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; missingTool?: SystemToolId };
 
 /** Registers the folder the target just made; a refusal says the folder is there but not added. */
 async function addMade(target: AddProjectTarget, path: string, git = false): Promise<AddOutcome> {
   const { added, projectId, notice } = await target.addFolder(path);
   if (!added) {
     const reason = notice?.message ?? i18n.t("project.add.notConnected");
-    return { kind: "error", message: i18n.t("project.add.madeNotAdded", { path, reason }) };
+    return {
+      kind: "error",
+      message: i18n.t("project.add.madeNotAdded", { path, reason }),
+      ...(notice?.missingTool ? { missingTool: notice.missingTool } : {}),
+    };
   }
   if (git && projectId) {
     // The person asked for a Git repository: `git init` in the folder just added. A refusal
@@ -194,7 +199,17 @@ async function addMade(target: AddProjectTarget, path: string, git = false): Pro
       if (warning) return { kind: "added", notice: { level: "info", message: warning } };
     } catch (error) {
       const reason = addProjectError(error);
-      return { kind: "added", notice: { level: "error", message: i18n.t("project.git.init.addedWithoutGit", { reason }) } };
+      const missingTool = missingToolFromError(error) ?? undefined;
+      const action = missingTool ? missingToolNoticeAction(missingTool) : undefined;
+      return {
+        kind: "added",
+        notice: {
+          level: "error",
+          message: i18n.t("project.git.init.addedWithoutGit", { reason }),
+          ...(missingTool ? { missingTool } : {}),
+          ...(action ? { action } : {}),
+        },
+      };
     }
   }
   return notice ? { kind: "added", notice } : { kind: "added" };
@@ -215,7 +230,8 @@ export async function createNewProject(name: string, target: AddProjectTarget = 
   try {
     ({ path } = await target.create(name));
   } catch (error) {
-    return { kind: "error", message: addProjectError(error) };
+    const missingTool = missingToolFromError(error) ?? undefined;
+    return { kind: "error", message: addProjectError(error), ...(missingTool ? { missingTool } : {}) };
   }
   return addMade(target, path, options.git === true);
 }
@@ -226,7 +242,9 @@ export async function cloneIntoProjects(url: string, requestId: string, target: 
   try {
     ({ path } = await target.clone(url, requestId));
   } catch (error) {
-    return isCancelled(error) ? { kind: "cancelled" } : { kind: "error", message: addProjectError(error) };
+    if (isCancelled(error)) return { kind: "cancelled" };
+    const missingTool = missingToolFromError(error) ?? undefined;
+    return { kind: "error", message: addProjectError(error), ...(missingTool ? { missingTool } : {}) };
   } finally {
     cloneProgress.clear(requestId);
   }

@@ -3,6 +3,7 @@
 //! coding run's hand-off to debugging, the values Desktop trusts (counted from the runner and
 //! hashed from the files, never read from the model), the evidence documents, a fix that masks
 //! the symptom, routing an unknown-cause bug to debugging, and what never reaches the events.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -15,9 +16,11 @@ use std::time::Duration;
 use common::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tamma_workflows::devruns::stages::ScriptedDevAgent;
+use tamma_workflows::devruns::stages::{DevAgent, ScriptedDevAgent};
 use tamma_workflows::devruns::{coding, debug, DevStart, Kind};
-use tamma_workflows::ports::{CommandOutcome, CommandRunner};
+use tamma_workflows::ports::{
+    ChatModel, ChatReply, ChatRequest, CommandOutcome, CommandRunner, PortError, Scripted,
+};
 use tamma_workflows::Workflows;
 
 // ---------------------------------------------------------------------------------------
@@ -25,7 +28,7 @@ use tamma_workflows::Workflows;
 
 #[derive(Debug)]
 struct TextRunner {
-    queue: Mutex<VecDeque<(i32, String)>>,
+    queue: Mutex<VecDeque<(Option<i32>, String)>>,
     calls: Mutex<Vec<Vec<String>>>,
 }
 
@@ -38,23 +41,30 @@ impl TextRunner {
     }
 
     fn push(&self, code: i32, text: &str) {
-        self.queue.lock().unwrap().push_back((code, text.into()));
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back((Some(code), text.into()));
+    }
+
+    /// The next run does not start (no exit code: the program could not be spawned).
+    fn push_unstarted(&self, text: &str) {
+        self.queue.lock().unwrap().push_back((None, text.into()));
     }
 }
 
 impl CommandRunner for TextRunner {
     fn run(&self, _cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
         self.calls.lock().unwrap().push(argv.to_vec());
-        let (code, text) = self
-            .queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or((0, "test result: ok. 6 passed; 0 failed; 0 ignored".into()));
+        let (code, text) = self.queue.lock().unwrap().pop_front().unwrap_or((
+            Some(0),
+            "test result: ok. 6 passed; 0 failed; 0 ignored".into(),
+        ));
         CommandOutcome {
-            exit_code: Some(code),
+            exit_code: code,
             timed_out: false,
             output_tail: text,
+            full_output: None,
         }
     }
 }
@@ -335,7 +345,21 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
-    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
+    // Green and refactor are told which files red froze (each step starts a fresh session).
+    for call in &f.agent.calls()[2..4] {
+        assert!(
+            call.prompt.contains("### The red tests (frozen)")
+                && call.prompt.contains("tests/greet_test.rs"),
+            "{} does not name the frozen red tests:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
+    // Design asks for notes in `document`, not written to `design.md` in the run folder.
+    assert!(!f.agent.calls()[0].prompt.contains("design.md"));
+    assert!(!f.agent.calls()[0]
+        .prompt
+        .contains("Keep the notes in the run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -377,6 +401,224 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
         "self_review",
         &["request", "plan", "design_notes", "diff", "checks"],
     );
+}
+
+/// The coding run's steps get the accepted plan and test spec whole, as every other stage does
+/// (#509): a plan over the old 32 KiB fence lost its first tasks in the failing-tests step.
+#[test]
+fn coding_steps_get_the_whole_plan_and_test_spec() {
+    let f = fx();
+    let wf = f.open();
+    let tasks: Vec<Value> = (1..=40)
+        .map(|n| {
+            json!({
+                "id": format!("P{n}"),
+                "title": format!("Planned step {n}"),
+                "files": ["src/greet.rs"],
+                "testIntent": format!("Step {n} behaves as planned. {}", "t".repeat(900)),
+                "dependsOn": [],
+            })
+        })
+        .collect();
+    let plan = json!({"summary": "A long plan.", "tasks": tasks});
+    let compact = plan.to_string().len();
+    let pretty = serde_json::to_string_pretty(&plan).unwrap().len();
+    assert!(
+        pretty > 32 * 1024 && compact <= 48 * 1024,
+        "{compact} {pretty}"
+    );
+    f.h.agent
+        .push_body(tamma_workflows::documents::DocumentTypeKey::Plan, plan);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let calls = f.agent.calls();
+    for stage in ["red", "green"] {
+        let call = calls.iter().find(|c| c.stage == stage).unwrap();
+        for marker in [
+            "\"title\":\"Planned step 1\"",
+            "\"title\":\"Planned step 40\"",
+            "\"id\":\"TC-P1\"",
+            "\"id\":\"TC-P40\"",
+        ] {
+            assert!(
+                call.prompt.contains(marker),
+                "{stage} has no {marker}:\n{}",
+                call.prompt
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AcceptAndComplete;
+
+impl ChatModel for AcceptAndComplete {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let answer = if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
+            let evidence: Value = serde_json::from_str(raw).unwrap();
+            json!({
+                "landing_goal": "local_merge",
+                "sources": vec![[json!({"text": "Sort implemented and verified", "done": true})]; evidence["sources"].as_array().unwrap().len()],
+                "tasks": vec![true; evidence["plan_tasks"].as_array().unwrap().len()],
+            })
+        } else if req.message_id.contains(":vote:") {
+            json!({"vote": "accept", "reason": "The naming improvement can follow."})
+        } else {
+            json!({"decision": "accept", "reason": "The naming improvement can follow."})
+        };
+        Ok(ChatReply {
+            text: answer.to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("settler".into()),
+            model: Some("settler-model".into()),
+            output_tokens: 16,
+        })
+    }
+}
+
+#[test]
+fn a_verified_coding_revision_and_settled_diff_can_merge_and_complete() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let mut cfg = f.h.config();
+    cfg.limits.max_rounds = 1;
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::new(AcceptAndComplete);
+    let events = f.h.events.clone();
+    let wf = open_after_tutorial(
+        cfg,
+        Arc::new(move |e| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({
+            "test_command": ["cargo", "test"],
+            "confirmed_commands": [["cargo", "test"]],
+        }))
+    }));
+    let issue = |id, severity| {
+        json!({
+            "id": id,
+            "severity": severity,
+            "category": "documentation",
+            "description": "Describe the behavior.",
+            "proposedAction": "Add a note about it.",
+        })
+    };
+    for (verdict, issues) in [
+        ("approve", vec![issue("PLAN_NOTE", "minor")]),
+        (
+            "request_changes",
+            vec![issue("DIFF_DOC", "major"), issue("DIFF_NAME", "major")],
+        ),
+        ("request_changes", vec![issue("FOLLOW_UP", "major")]),
+    ] {
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: verdict.into(),
+                issues,
+            },
+        );
+    }
+
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status": "succeeded", "document": "Document greeting behavior.",
+            "checks": ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status": "succeeded", "checks": ok_checks_coding(coding::RED),
+        }),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded", "checks": ok_checks_coding(coding::GREEN),
+        }),
+        &[("README.md", "The greeting returns hi.\n")],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({
+            "status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR),
+        }),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({
+            "status": "succeeded", "checks": ok_checks_coding(coding::VERIFY),
+        }),
+    );
+    f.agent.on(Kind::Coding, coding::SELF_REVIEW, json!({
+        "status": "succeeded", "review_approved": true,
+        "document": "Documented the greeting behavior.\nDIFF_DOC - fixed: Explained the return value in the README.",
+        "checks": ok_checks_coding(coding::SELF_REVIEW),
+    }));
+
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = status(&wf, &work);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["completion_check"]["verdict"], "all_done");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "main"]),
+        run["outputs"]["implement"]["head"]
+    );
+    let history = run["review_history"].as_array().unwrap();
+    assert_eq!(history[0]["issues"][0]["severity"], "minor");
+    assert_eq!(history[1]["revision_requested"], true);
+    assert_eq!(
+        history[1]["responses"][0],
+        json!({
+            "issueId": "DIFF_DOC", "response": "fixed: Explained the return value in the README.",
+        })
+    );
+    assert_eq!(history[1]["responses"][1]["issueId"], "DIFF_NAME");
+    assert!(history[1]["responses"][1]["response"]
+        .as_str()
+        .unwrap()
+        .contains("passed verification"));
+    let fix = &run["outputs"]["implement"]["fixes"][0];
+    assert_eq!(fix["review_id"], history[1]["document_id"]);
+    assert_eq!(fix["verification"]["test"]["exit_code"], 0);
+    assert_eq!(fix["provider_instance_id"], "scripted-dev-agent");
+    assert!(f
+        .agent
+        .calls()
+        .last()
+        .unwrap()
+        .prompt
+        .contains("<issueId> - fixed: <how>"));
+    assert_eq!(history[2]["settled"], "accept");
+    assert_eq!(history[2]["verdict"], "request_changes");
+    assert_eq!(
+        f.h.events_of("DOCUMENT.REVIEW.SETTLED")[0]["decision"],
+        "accept"
+    );
+    assert_eq!(f.h.events_of("WORKFLOW.RUN.COMPLETED").len(), 1);
 }
 
 #[test]
@@ -890,6 +1132,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     cfg.ports.requirements = Arc::new(Model);
     cfg.requirements.gate_work = true;
     let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     f.h.seed_finished_tutorial();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
@@ -1016,7 +1259,7 @@ fn cancelling_stops_the_running_turn_and_records_nothing_after_it() {
 }
 
 #[test]
-fn a_debug_fix_without_a_test_command_is_blocked_not_taken_on_the_models_word() {
+fn a_debug_fix_without_a_test_command_continues_without_running_an_unconfirmed_command() {
     let f = fx();
     let wf = f.open();
     script_debug_hunt(&f.agent, "Root cause: greet upper-cases its output.");
@@ -1025,10 +1268,8 @@ fn a_debug_fix_without_a_test_command_is_blocked_not_taken_on_the_models_word() 
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    // The fix's reply claims nothing it can prove: no test ran here, so it escalates.
-    assert_eq!(r["status"], "escalated", "{r}");
-    assert_eq!(r["outcome_code"], "blocked", "{r}");
-    assert!(f.agent.calls().iter().all(|c| c.stage != debug::VERIFY));
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(f.runner.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1918,7 +2159,7 @@ fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopp
 }
 
 #[test]
-fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turns() {
+fn a_red_turn_that_keeps_being_stopped_keeps_working_past_three_waves_until_done() {
     let f = fx();
     let wf = f.open();
     f.agent.on(
@@ -1930,14 +2171,20 @@ fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turn
     for _ in 0..3 * (cap + 1) {
         f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
     }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn that finished
     f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
 
     let run = run_of(&wf, "coding");
-    assert_eq!(run["status"], "escalated", "{run}");
-    assert_eq!(run["outcome_code"], "retries_exhausted", "{run}");
-    // Three counted attempts, each after its uncounted reruns: a bounded number of turns.
-    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1));
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1) + 1);
 }
 
 fn design_ok(agent: &ScriptedDevAgent) {
@@ -2004,6 +2251,11 @@ fn a_failed_turn_that_was_not_stopped_spends_an_attempt_at_once() {
         tamma_workflows::ports::PortError::fatal("the tool crashed"),
     );
     design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
     let id = start_coding(&f, &wf);
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2034,6 +2286,13 @@ fn stopped_turn_counts_survive_a_restart() {
         f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
     }
     design_ok(&f.agent);
+    for _ in 0..2 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::RED,
+            tamma_workflows::ports::PortError::retryable("pause at red"),
+        );
+    }
     wf.devruns_resume(json!({})).unwrap();
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2067,6 +2326,13 @@ fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() 
 
     let wf = f.open();
     design_ok(&f.agent);
+    for _ in 0..2 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::RED,
+            tamma_workflows::ports::PortError::retryable("pause at red"),
+        );
+    }
     wf.devruns_resume(json!({})).unwrap();
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2081,6 +2347,11 @@ fn no_step_starts_once_tamma_is_stopping() {
     let f = fx();
     let wf = f.open();
     design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
     let id = start_coding(&f, &wf);
     f.agent.set_stopping();
     assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
@@ -2173,4 +2444,1661 @@ fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
     assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
     assert_eq!(design_prompts(&f.agent).len(), 1);
     assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------------------
+// What a work run waits on while its coding run works: the coding run, not the person.
+
+fn wait_view(wf: &Workflows, work: &str) -> Value {
+    let s = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let listed = wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == work)
+        .cloned()
+        .unwrap();
+    // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
+    assert_eq!(listed["waiting_on"], s["waiting_on"]);
+    assert_eq!(listed["coding"], s["coding"]);
+    json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
+}
+
+#[test]
+fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_person() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The work run's status stays `waiting` (its gate is the coding run), and says what on.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["pending_tasks"], json!([]));
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let event = waiting.last().unwrap();
+    assert_eq!(event["gate"], "devrun");
+    assert_eq!(event["waiting_on"], "coding");
+    assert_eq!(event["coding"]["kind"], "coding");
+    assert!(event["coding"]["step"].is_string());
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Busy on red: running, nothing asked of the person.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str());
+    assert_eq!(v["coding"]["kind"], "coding");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], true);
+    assert_eq!(v["coding"]["waiting_for_person"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 0);
+
+    // The red turn asks a person to approve a tool call: now the run waits on the person.
+    f.agent.set_pending_approvals(1);
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "person");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 1);
+
+    // Answered: coding again; then the run finishes and nothing is reported for it.
+    f.agent.set_pending_approvals(0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["coding"], Value::Null);
+    assert_eq!(v["waiting_on"], Value::Null);
+    // The work run goes on from its coding run, and says so.
+    wf.drive(&work).unwrap();
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "devrun"));
+    assert_past_implement(&wf, &work);
+    // The events and the status carry ids, steps and counts only.
+    assert_no_leaks(&f.h, &[SECRET_TASK]);
+}
+
+#[test]
+fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    // A call failed (a backend that went away): the run stays active with its error.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let secret = "backend at /srv/private failed";
+    conn.execute(
+        "UPDATE dev_runs SET last_error = ?2 WHERE run_id = ?1",
+        [&run_id, secret],
+    )
+    .unwrap();
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "stalled");
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["stalled"], true);
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed");
+    // The error's text stays in the store.
+    let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert!(!full.to_string().contains("/srv/private"));
+    // Cleared by the next call that goes through: coding again.
+    conn.execute(
+        "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+}
+
+#[test]
+fn resuming_a_work_run_starts_its_stalled_coding_run_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // A run that is not stalled is left to its driver.
+    kicked.lock().unwrap().clear();
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(!kicked.lock().unwrap().contains(&run_id));
+    // A call failed and nothing drives the run any more: resume starts it again.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE dev_runs SET last_error = 'call failed' WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "stalled");
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(kicked.lock().unwrap().contains(&run_id));
+}
+
+#[test]
+fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_steps_it_on() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["runId"], id.as_str());
+    assert_eq!(stalled[0]["reasonCode"], "call_failed");
+    assert!(!stalled[0].to_string().contains("/srv/private"));
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
+    design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    wf.devrun_drive(&id).unwrap();
+    assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
+}
+
+#[test]
+fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() {
+    use tamma_providers::approvals::ReadPolicy;
+    use tamma_providers::driver::ApprovalRequest;
+    use tamma_workflows::devruns::test_report::MAX_REPORT_BYTES;
+
+    let f = fx();
+    let wf = f.open();
+
+    // Baseline: 500 passing tests in Node spec format.
+    let baseline = "✔ existing_suite (12.0ms)\nℹ tests 500\nℹ suites 1\nℹ pass 500\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 120.0\n";
+    // Red: 2 newly added failing tests appear near the TOP of >32 KB of output, followed by
+    // 500 passing tests that would completely push the failures out of a raw 8 KB tail.
+    let mut red_out =
+        String::from("HEAD_TABBY: node --test test/currency.test.js\n▶ currency formatting\n");
+    red_out.push_str(
+        "  ✖ ac1_formats_negative_eur (2.45ms)\n    AssertionError [ERR_ASSERTION]: Expected '-€12.34' but received '€-12.34'\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:42:10)\n",
+    );
+    red_out.push_str(
+        "  ✖ ac2_rejects_unknown_currency (0.91ms)\n    AssertionError [ERR_ASSERTION]: Missing expected rejection for code XYZ\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:68:10)\n",
+    );
+    red_out.push_str("✖ currency formatting (4.10ms)\n▶ existing suite\n");
+    for i in 0..500 {
+        red_out.push_str(&format!(
+            "  ✔ existing_currency_test_case_{i:04}_with_verbose_output_padding (0.31ms)\n"
+        ));
+    }
+    red_out.push_str(
+        "✔ existing suite (190.0ms)\nℹ tests 502\nℹ suites 2\nℹ pass 500\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 195.4\n",
+    );
+    assert!(red_out.len() > 32 * 1024);
+
+    let green_out = "ℹ tests 502\nℹ suites 2\nℹ pass 502\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 180.0\n";
+    f.runner.push(0, baseline);
+    f.runner.push(1, &red_out);
+    for _ in 0..4 {
+        f.runner.push(0, green_out);
+    }
+
+    let node_red_test = "import test from 'node:test';\n\
+        test('ac1_formats_negative_eur', () => { assert.strictEqual(fmt(-12.34, 'EUR'), '-€12.34'); });\n\
+        test('ac2_rejects_unknown_currency', () => { assert.throws(() => fmt(1, 'XYZ')); });\n";
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status": "succeeded",
+            "document": "Design: format negative EUR with leading minus and reject unknown codes.",
+            "checks": ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks_coding(coding::RED),
+        }),
+        &[("tests/currency.test.js", node_red_test)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "checks": ok_checks_coding(coding::GREEN),
+        }),
+        &[(
+            "src/currency.js",
+            "export function fmt(v, c) { return `${v} ${c}`; }\n",
+        )],
+    );
+    for stage in [coding::REFACTOR, coding::VERIFY] {
+        f.agent.on(
+            Kind::Coding,
+            stage,
+            json!({"status": "succeeded", "checks": ok_checks_coding(stage)}),
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "document": "Self-review ok.",
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+
+    let work = f.start(&wf, "Tabby currency", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    assert_eq!(run["summary"]["tests_failed"], 2);
+
+    // Inspect the red test_report document stored locally.
+    let run_id = run["run_id"].as_str().unwrap();
+    let detail = get(&wf, run_id);
+    let red_doc = detail["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "test_report" && d["stage"] == "red")
+        .expect("red test_report document");
+    let red_step_seq = red_doc["step_seq"].as_u64().unwrap() as u32;
+    let expected_rel = format!(
+        ".run-output/{}",
+        tamma_workflows::devruns::test_report::test_output_filename(run_id, "red", red_step_seq)
+    );
+    let red_body = red_doc["body"].as_str().unwrap();
+    assert!(
+        red_body.len() <= MAX_REPORT_BYTES,
+        "red report exceeded bound: {} > {}",
+        red_body.len(),
+        MAX_REPORT_BYTES
+    );
+    assert!(red_body.contains(&expected_rel), "{red_body}");
+    assert!(red_body.contains("ac1_formats_negative_eur"), "{red_body}");
+    assert!(
+        red_body.contains("Expected '-€12.34' but received '€-12.34'"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("ac2_rejects_unknown_currency"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("Missing expected rejection for code XYZ"),
+        "{red_body}"
+    );
+    assert!(red_body.contains("HEAD_TABBY: node --test"), "{red_body}");
+    assert!(red_body.contains("ℹ fail 2"), "{red_body}");
+
+    // The green stage prompt received the bounded report with both failing test names + file path.
+    let green_call = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green turn");
+    assert!(green_call.prompt.contains("ac1_formats_negative_eur"));
+    assert!(green_call.prompt.contains("ac2_rejects_unknown_currency"));
+    assert!(green_call.prompt.contains(&expected_rel));
+
+    // The full untruncated >32 KB output file exists inside the run's worktree.
+    let wt = green_call.cwd.as_deref().expect("worktree cwd");
+    let full_file = wt.join(&expected_rel);
+    assert_eq!(std::fs::read_to_string(&full_file).unwrap(), red_out);
+
+    // At dial 75, the agent is allowed to read/search/inspect the full-output file inside the
+    // worktree without hitting `governance.change` (not even when grepping for `reject`).
+    let policy_75 = ReadPolicy {
+        dial: 75,
+        ..green_call.approval_policy.clone()
+    };
+    let req = |tool: &str, input: Value| -> ApprovalRequest {
+        serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input}))
+            .unwrap()
+    };
+    for r in [
+        req("Read", json!({"file_path": &expected_rel})),
+        req("Read", json!({"file_path": full_file.to_string_lossy()})),
+        req(
+            "Grep",
+            json!({"pattern": "AssertionError", "path": &expected_rel}),
+        ),
+        req("Bash", json!({"command": format!("cat {expected_rel}")})),
+        req(
+            "Bash",
+            json!({"command": format!("grep -n reject {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("head -n 40 {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("tail -n 40 {expected_rel}")}),
+        ),
+    ] {
+        assert!(
+            policy_75.allows(Some(wt), &r),
+            "dial 75 should allow {:?}: {:?}",
+            r.tool_name,
+            r.input
+        );
+        assert!(
+            !policy_75.refused(Some(wt), &r),
+            "must not be refused as governance.change: {:?}",
+            r.input
+        );
+    }
+
+    // `.run-output` stays untracked/ignored by git and never appears in `git status` or the
+    // sealed commit diff.
+    let git = f.h.workspace.as_ref().unwrap().git();
+    let status = git
+        .cmd(wt)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+        .run()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains(".run-output"),
+        "git status must not list .run-output: {status_text:?}"
+    );
+    let st = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let changed_files = st["outputs"]["implement"]["changed_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !changed_files
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains(".run-output"))),
+        "sealed changed_files polluted with .run-output: {changed_files:?}"
+    );
+
+    // Privacy / event contract: no raw test output, local file path, or host path leaks into
+    // emitted events.
+    assert_no_leaks(
+        &f.h,
+        &[
+            "ac1_formats_negative_eur",
+            "Expected '-€12.34'",
+            "HEAD_TABBY",
+            ".run-output",
+            &wt.display().to_string(),
+        ],
+    );
+}
+
+#[test]
+fn an_uncertain_tool_turn_stays_parked_across_drives_and_restart() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+    wf.devrun_drive(&id).unwrap();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+}
+
+/// Benchmark v0.1.40 roombook n=209: a turn whose outcome is unknown parks the step (it is
+/// never replayed blindly), and the card said "Tamma will try again" for 50 minutes with only
+/// Cancel. Nothing would retry it. The person, having checked the workspace, runs the step
+/// again with `devruns.retry`; an agent cannot, and a run that is not held is refused.
+#[test]
+fn the_person_runs_a_held_step_again_after_checking_the_workspace() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    // Once the design step runs again, the run pauses at the next step.
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let held = get(&wf, &id);
+    assert_eq!(held["last_error_code"], "DEVRUN.AGENT.RECONCILE_REQUIRED");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+
+    let refused = wf
+        .devruns_retry(json!({"run_id": id}), "agent:orc-1")
+        .unwrap_err();
+    assert!(
+        refused.message.contains("Only the person"),
+        "{}",
+        refused.message
+    );
+
+    let retried = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap();
+    assert!(retried.get("last_error_code").is_none(), "{retried}");
+    // The retry drives the run: the design step ran again, and the run went on to the next.
+    assert_eq!(design_prompts(&f.agent).len(), 2, "the step ran again");
+    assert_eq!(get(&wf, &id)["stage"], coding::RED);
+    // A replayed command answers the same and runs nothing twice.
+    let replay = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(design_prompts(&f.agent).len(), 2);
+
+    // The run now waits on a different error (no account for the next step): that step is
+    // not held, so there is nothing for the person to run again.
+    let waiting = get(&wf, &id);
+    assert_eq!(waiting["status"], "active");
+    assert_eq!(waiting["last_error_code"], "DEVRUN.AGENT.UNAVAILABLE");
+    let again = wf
+        .devruns_retry(json!({"run_id": id}), "local:test")
+        .unwrap_err();
+    assert!(again.message.contains("not holding"), "{}", again.message);
+    assert_eq!(design_prompts(&f.agent).len(), 2);
+}
+
+/// A held run the person cancelled is over: running its step again is refused and starts no
+/// turn.
+#[test]
+fn a_cancelled_held_run_is_not_run_again() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+
+    let refused = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap_err();
+    assert!(
+        refused.message.contains("not holding"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(design_prompts(&f.agent).len(), 1, "no turn ran");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn absent_prefixed_dev_runs_return_no_status() {
+    let h = Harness::new();
+    let wf = h.open();
+    for id in [
+        "unrecognized".to_owned(),
+        format!("{}absent", Kind::Debug.prefix()),
+        format!("{}absent", Kind::Coding.prefix()),
+    ] {
+        assert_eq!(wf.devrun_status(&id).unwrap(), None, "{id}");
+    }
+}
+
+#[test]
+fn a_landed_coding_repair_fallback_answers_the_original_review() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    let f = fx();
+    let mut cfg = f.h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::new(AcceptAndComplete);
+    let wf = open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({"test_command": ["cargo", "test"], "confirmed_commands": [["cargo", "test"]]}))
+    }));
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.h.agent.push(Review, Scripted::Review {
+        verdict: "approve".into(),
+        issues: vec![json!({"id":"R9","severity":"major","category":"documentation",
+            "description":"Document the greeting contract.","proposedAction":"Describe it in the README."})],
+    });
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let stalled = status(&wf, &work);
+    assert_eq!(
+        stalled["escalation"]["failed_checks"],
+        json!(["review"]),
+        "{stalled}"
+    );
+    let original_review = &stalled["review_history"][1]["document_id"];
+
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status":"succeeded", "document":"Document greeting behavior.",
+            "checks":ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status":"succeeded", "checks":ok_checks_coding(coding::RED),
+        }),
+    );
+    script_coding_rest(&f.agent, 1);
+    let task = pending_task(&wf, &work);
+    common::respond(&wf, &task, "request_revision", json!({}));
+    let fixed = status(&wf, &work);
+    assert_eq!(fixed["completion_check"]["verdict"], "all_done", "{fixed}");
+    let history = &fixed["review_history"][1];
+    assert_eq!(history["document_id"], *original_review);
+    assert_eq!(history["responses"][0]["issueId"], "R9");
+    assert!(history["responses"][0]["response"]
+        .as_str()
+        .unwrap()
+        .contains("passed verification"));
+    let fixes = fixed["outputs"]["implement"]["fixes"].as_array().unwrap();
+    let reply = fixes.last().unwrap()["addressedComments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["original_issue_id"] == "R9")
+        .unwrap();
+    assert_eq!(reply["review_id"], *original_review);
+}
+
+fn seed_debug_wait_row(db: &rusqlite::Connection, id: &str, work: &str, thread: &str) {
+    let wait = json!({
+        "wait_id": "ask-debug",
+        "stage_id": "intake",
+        "kind": "question",
+        "question": "Where does it fail?",
+        "options": [{"id": "answer", "label": "Answer"}],
+        "questions": [{"id": "q", "text": "Which screen?"}]
+    });
+    db.execute(
+        "INSERT INTO dev_runs(run_id, kind, workflow_id, engine, work_workflow_id, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, wait, started_at_ms, updated_at_ms)
+         VALUES (?1, 'debug', 'adl.debug', 'local', ?2, 'shop', ?3, 'wire', 'chat', 'active', 'human', 'intake', 'human', ?4, 0, 0)",
+        rusqlite::params![id, work, thread, wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO dev_run_data(run_id, request) VALUES (?1, 'Reproduce display issue')",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn devruns_list_filters_thread_and_workflow_before_applying_limit() {
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait_row(&db, "debug-a", "work-a", "invoices");
+    seed_debug_wait_row(&db, "debug-b", "work-b", "billing");
+    db.execute(
+        "UPDATE dev_runs SET updated_at_ms = 10 WHERE run_id = 'debug-b'",
+        [],
+    )
+    .unwrap();
+    for filter in [
+        json!({"thread_id": "invoices", "limit": 1}),
+        json!({"work_workflow_id": "work-a", "limit": 1}),
+    ] {
+        let page = wf.devruns_list(filter.clone()).unwrap();
+        assert_eq!(
+            page["runs"].as_array().unwrap().len(),
+            1,
+            "{filter}: {page}"
+        );
+        assert_eq!(page["runs"][0]["run_id"], "debug-a", "{filter}: {page}");
+    }
+}
+
+#[test]
+fn devruns_respond_replay_preserves_status_phase_and_sets_replayed() {
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait_row(&db, "debug-a", "work-a", "invoices");
+    wf.set_kicker(Arc::new(|_| {}));
+    let answer = json!({
+        "run_id": "debug-a",
+        "wait_id": "ask-debug",
+        "choice": "answer",
+        "note": "Invoices",
+        "command_id": "reply-1"
+    });
+    let first = wf.devruns_respond(answer.clone(), "local:test").unwrap();
+    assert_eq!(first["phase"], "respond");
+    assert_eq!(first["status"], "active");
+    assert_eq!(first["waiting_for_you"], false);
+
+    let replay = h
+        .open()
+        .devruns_respond(answer.clone(), "local:test")
+        .unwrap();
+    for field in ["run_id", "status", "phase", "waiting_for_you"] {
+        assert_eq!(replay[field], first[field], "{field}: {replay}");
+    }
+    assert_eq!(replay["replayed"], true, "{replay}");
+
+    let mut conflicting = answer;
+    conflicting["note"] = json!("Different note");
+    assert!(h.open().devruns_respond(conflicting, "local:test").is_err());
+}
+
+// ---------------------------------------------------------------------------------------
+// Bounded loops and honest cards (the v0.1.41 benchmark run where every agent shell command
+// failed: the debug run looped on reproduce to revision 113 and a card claimed the change had
+// failed its tests three times).
+
+fn coding_spec(f: &Fx) -> DevStart {
+    start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]))
+}
+
+/// The Tamma messages the runs left in the thread.
+fn thread_notes(h: &Harness) -> Vec<String> {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "ORC.MESSAGE.APPENDED" && e.payload["kind"] == "devrun")
+        .map(|e| e.payload["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn wait_options(run: &Value) -> Vec<String> {
+    run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn red_reply() -> Value {
+    json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)})
+}
+
+fn park_debug_intake(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The change keeps failing.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Is the linter required?", "options": ["Yes", "No"]}]}),
+    );
+}
+
+#[test]
+fn a_broken_agent_shell_stops_the_run_with_its_error_instead_of_feeding_the_loop() {
+    let f = fx();
+    let wf = f.open();
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn that counts
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[("echo hi", "Exit code 1"), ("ls src", "Exit code 1")],
+    );
+    // Every command fails the same way, whatever it runs.
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "blocked", "document": "Every shell command exits 1 with no output."}),
+        &[
+            ("cargo test", "Exit code 1"),
+            ("cargo test -- --nocapture", "Exit code 1"),
+            ("echo still broken", "Exit code 1"),
+        ],
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("cannot run commands") && question.contains("Exit code 1"),
+        "{question}"
+    );
+    assert_eq!(wait_options(&r), ["retry", "abort"]);
+    // The broken turn's result fed nothing: the step did not move, Tamma ran no test after it,
+    // and nothing went to debugging.
+    assert_eq!(r["stage"], coding::RED, "{r}");
+    assert_eq!(
+        f.runner.calls.lock().unwrap().len(),
+        1,
+        "only the baseline before red ran"
+    );
+    assert!(devruns(&wf).iter().all(|r| r["kind"] != "debug"));
+    assert!(thread_notes(&f.h)
+        .iter()
+        .any(|n| n.contains("cannot run commands")));
+    // What the shell said stays on the card: never in an event.
+    assert_no_leaks(&f.h, &["Exit code 1", "echo still broken"]);
+
+    // The person fixed the shell and tries again: the same step runs again from a clean streak.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        red_reply(),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    respond(&wf, &id, "retry");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+#[test]
+fn stopping_at_a_broken_shell_ends_the_run() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "No shell."}),
+        &[
+            ("a", "sandbox: denied"),
+            ("b", "sandbox: denied"),
+            ("c", "sandbox: denied"),
+            ("d", "sandbox: denied"),
+            ("e", "sandbox: denied"),
+        ],
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["wait"]["reason_code"], "cannot_run_commands");
+    respond(&wf, &id, "abort");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+/// Verify failed three times while every test Tamma ran passed: the hand-off says what failed
+/// (verification, with its reasons) and never that the tests failed.
+#[test]
+fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    // Every later test run passes (the runner's default).
+    let green = || {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+    };
+    let failed_verify = json!({"status": "succeeded", "checks": [
+        {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+        {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+        {"id": "lint", "status": "failed", "evidence": "the linter could not be run"},
+        {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+        {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+        {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+    ]});
+    green();
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    for i in 0..3 {
+        f.agent
+            .on(Kind::Coding, coding::VERIFY, failed_verify.clone());
+        if i < 2 {
+            green();
+        }
+    }
+    park_debug_intake(&f.agent);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    assert_eq!(r["summary"]["tests_passed"], true, "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(!question.contains("against its tests"), "{question}");
+    assert!(
+        question.contains("verification") && question.contains("lint"),
+        "{question}"
+    );
+    assert!(question.contains("The tests passed"), "{question}");
+    for note in thread_notes(&f.h) {
+        assert!(!note.contains("failed its tests"), "{note}");
+    }
+}
+
+/// v0.1.44 benchmark (gridcalc-sort): the design notes scoped error handling to the new sort
+/// code and marked logging n/a because "the project has no logger", so the page's `load()`
+/// in a file the change edited kept swallowing an unreadable saved sheet. The design and
+/// self-review briefs ask about the existing code the change edits or relies on, and do not
+/// take a missing logger as a reason to report nothing.
+#[test]
+fn design_and_self_review_ask_about_the_existing_paths_the_change_touches() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+    let calls = f.agent.calls();
+    let brief = |stage: &str| {
+        calls
+            .iter()
+            .find(|c| c.stage == stage)
+            .unwrap_or_else(|| panic!("no {stage} step"))
+            .prompt
+            .clone()
+    };
+    let touched = "in the existing code the change edits or relies on";
+    let design = brief(coding::DESIGN);
+    for want in [
+        touched,
+        "name each swallowed error on those paths",
+        // Design changes no files: the fix goes into the notes, and green makes it.
+        "put its fix in these design notes for green to make",
+        "\"The project has no logger\" alone is no reason to report nothing",
+    ] {
+        assert!(
+            design.contains(want),
+            "design brief lacks {want:?}:\n{design}"
+        );
+    }
+    let review = brief(coding::SELF_REVIEW);
+    for want in [touched, "reported where a person or an operator sees it"] {
+        assert!(
+            review.contains(want),
+            "self-review brief lacks {want:?}:\n{review}"
+        );
+    }
+}
+
+/// v0.1.44 benchmark: the coding card said "Lint passes: Not configured" because its summary
+/// never said whether the run had a lint command. It names the command the run checks with,
+/// next to what Tamma measured, and `null` when there is none.
+#[test]
+fn the_coding_summary_names_the_lint_command_the_run_checked_with() {
+    for (lint, passed) in [
+        (
+            Some(vec!["npm".to_owned(), "run".into(), "lint".into()]),
+            json!(true),
+        ),
+        (None, Value::Null),
+    ] {
+        let f = fx();
+        let wf = f.open();
+        script_coding_design_red(&f.agent);
+        script_coding_rest(&f.agent, 1);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        let mut spec = coding_spec(&f);
+        spec.lint_command = lint.clone();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["summary"]["lint_command"], json!(lint), "{r}");
+        assert_eq!(r["summary"]["lint_passed"], passed, "{r}");
+        assert_eq!(r["summary"]["lint_ran"], lint.is_some(), "{r}");
+    }
+}
+
+/// Tamma's test runner could not start: the card does not say the tests passed or failed,
+/// and neither does the hand-off.
+#[test]
+fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner
+            .push_unstarted("spawn failed: operation not permitted");
+    }
+    park_debug_intake(&f.agent);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    assert_eq!(r["summary"]["tests_passed"], Value::Null, "{r}");
+    assert_eq!(r["summary"]["tests_ran"], false, "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(question.contains("could not run the tests"), "{question}");
+    assert!(!question.contains("against its tests"), "{question}");
+    for note in thread_notes(&f.h) {
+        assert!(!note.contains("failed its tests"), "{note}");
+    }
+}
+
+/// The reproduce stage getting the same result again and again asks the person instead of
+/// going on forever: with what keeps happening, a retry with their guidance, or a stop.
+#[test]
+fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "succeeded", "document": "Logs show the failing call.", "evidence": "enough", "checks": ok_checks_debug(debug::GATHER)}),
+    );
+    // The reproduction never runs: the same incomplete report, each time in new words.
+    for i in 0..3 {
+        f.agent.on(
+            Kind::Debug,
+            debug::REPRODUCE,
+            json!({"status": "succeeded", "document": format!("Revision {i}: the shell exits 1, nothing ran."),
+                "checks": [{"check": "repro", "status": "unavailable", "commands": []}]}),
+        );
+    }
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(wait_options(&r), ["more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("3 times in a row") && question.contains("repro"),
+        "{question}"
+    );
+    let reproduce_turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == debug::REPRODUCE)
+            .count()
+    };
+    assert_eq!(reproduce_turns(), 3);
+
+    // Retry with guidance: the stage runs again with the person's words, and the count starts
+    // over (it asks again only after three more of the same result).
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Debug,
+            debug::REPRODUCE,
+            json!({"status": "succeeded", "document": "Still nothing ran.",
+                "checks": [{"check": "repro", "status": "unavailable", "commands": []}]}),
+        );
+    }
+    let first_wait = r["wait"]["wait_id"].clone();
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": first_wait, "choice": "more_info",
+            "note": "Run the reproduction with node --test directly."}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(reproduce_turns(), 6);
+    let retried = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::REPRODUCE)
+        .nth(3)
+        .unwrap();
+    assert!(retried
+        .prompt
+        .contains("Run the reproduction with node --test directly."));
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_ne!(r["wait"]["wait_id"], first_wait, "{r}");
+
+    // Stop: the run ends instead of looping.
+    respond(&wf, &id, "abort");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+/// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
+const RED_BROKE_OLD: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 3 failed; 0 ignored";
+
+/// The roombook loop (v0.1.42): Tamma refused red's result 33 times and the card only showed
+/// "Failing before the change 0". Now each refusal says why on the card and in the event, the
+/// next attempt is told which tests it means, and the third identical refusal asks the person.
+#[test]
+fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    }
+    f.runner.push(0, PASS4);
+    for _ in 0..3 {
+        f.runner.push(101, RED_BROKE_OLD);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["summary"]["red_refused"], "old_test_broke", "{r}");
+    assert_eq!(r["stage_label"], "Waiting for your guidance", "{r}");
+    assert_eq!(wait_options(&r), ["more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.starts_with("The failing tests were not accepted: 1 failing test in the run is not a test the new tests declare, so Tamma counted it as an existing test that broke. Writing failing tests: the same result 3 times in a row"),
+        "{question}"
+    );
+    // Each refused attempt's step event says why, as a closed code.
+    let refused: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["redRefused"] == "old_test_broke")
+            .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    // The next attempt is told which test it means, and never that its tests already pass.
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[1].contains("`totals::existing_total`"),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts.iter().all(|p| !p.contains("already pass")));
+
+    // The person's guidance is the way forward: red runs again with it and is accepted.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(101, RED2);
+    script_coding_rest(&f.agent, 1);
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "more_info",
+            "note": "Leave totals alone; it was already flaky."}),
+        "local:test",
+    )
+    .unwrap();
+    let prompts = red_prompts(&f.agent);
+    assert!(prompts[3].contains("Leave totals alone; it was already flaky."));
+    let done = get(&wf, &id);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(done["summary"]["red_refused"].is_null(), "{done}");
+}
+
+/// The roombook red run itself, through the driver: `node --test` output, and a test file whose
+/// one loop title gives two names. Red is accepted on the first attempt with every new test
+/// counted (v0.1.42 refused it 33 times and counted 0).
+#[test]
+fn a_node_red_run_with_a_loop_title_is_accepted_through_the_driver() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Tests for moving a booking.", "checks": ok_checks_coding(coding::RED)}),
+        &[(
+            "test/move-api.test.js",
+            include_str!("fixtures/node-red-roombook/added.js"),
+        )],
+    );
+    f.runner
+        .push(0, include_str!("fixtures/node-red-roombook/before.txt"));
+    f.runner
+        .push(1, include_str!("fixtures/node-red-roombook/after.txt"));
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["node".into(), "--test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["summary"]["tests_written"], 5, "{run}");
+    assert_eq!(run["summary"]["tests_failed"], 5, "{run}");
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+}
+
+/// Red changes no file: nothing to hash, and the run shows no new tests. The card, the event
+/// and the agent's next attempt all say "no new tests" (the agent was told "the receipt does
+/// not show a real test run" while the card said `no_new_tests`).
+#[test]
+fn a_red_step_that_changes_no_file_is_told_what_the_card_says() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        );
+    }
+    for _ in 0..4 {
+        f.runner.push(0, PASS4);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["summary"]["red_refused"], "no_new_tests", "{r}");
+    assert!(
+        r["wait"]["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("The failing tests were not accepted: the test run has no new tests."),
+        "{r}"
+    );
+    let refused: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["redRefused"] == "no_new_tests")
+            .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    for p in &prompts[1..] {
+        assert!(p.contains("shows no new tests"), "{p}");
+        assert!(!p.contains("does not show a real test run"), "{p}");
+    }
+}
+
+/// A revision that adds no tests skips red's verdict and goes on to green: the "no new tests"
+/// measured at red is not left on the summary for the rest of the run.
+#[test]
+fn a_revision_that_adds_no_tests_leaves_no_red_refusal_behind() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+}
+
+fn design_turns(agent: &ScriptedDevAgent) -> usize {
+    agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::DESIGN)
+        .count()
+}
+
+/// A stage whose agent replies "failed" every time is a result like any other: after a wave
+/// of the same result the run asks the person instead of starting another wave forever.
+#[test]
+fn a_stage_that_keeps_replying_failed_stops_on_the_repeating_card() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "failed", "document": "I could not design this."}),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(wait_options(&r), ["more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("3 times in a row") && question.contains("reported it failed"),
+        "{question}"
+    );
+    assert_eq!(design_turns(&f.agent), 3);
+    respond(&wf, &id, "abort");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+/// A provider that keeps rejecting the turn (a non-retryable error) is capped the same way.
+#[test]
+fn a_stage_whose_turns_keep_erroring_stops_on_the_repeating_card() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::DESIGN,
+            tamma_workflows::ports::PortError::fatal("the provider rejected the request"),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert!(r["wait"]["question"]
+        .as_str()
+        .unwrap()
+        .contains("3 times in a row"));
+    assert_eq!(design_turns(&f.agent), 3);
+}
+
+/// Turns stopped before they finish are not results, so the same-result card never shows for
+/// them; the run still stops, at the step backstop, instead of running forever.
+#[test]
+fn turns_that_are_always_stopped_end_at_the_step_backstop() {
+    let f = fx();
+    let wf = f.open();
+    let per_step = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize + 1;
+    let steps = coding::MAX_STEPS as usize;
+    for _ in 0..per_step * steps {
+        f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(&format!("{steps} steps without finishing")),
+        "{question}"
+    );
+    assert_eq!(design_turns(&f.agent), per_step * steps);
+}
+
+/// One compile error seen through several cargo command lines is the step's own failure: the
+/// turn feeds the flow as usual and the run never says the agent cannot run commands.
+#[test]
+fn a_compile_error_seen_through_many_cargo_commands_does_not_stop_the_run() {
+    let f = fx();
+    let wf = f.open();
+    let compile_error = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:12:5\n\nerror: could not compile `greet` (lib) due to 1 previous error\nExit code 101";
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[
+            ("cargo test", compile_error),
+            ("cargo test -p greet", compile_error),
+            ("cargo build", compile_error),
+            ("cargo test greet -- --nocapture", compile_error),
+            ("cargo check --all-targets", compile_error),
+        ],
+    );
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        red_reply(),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_ne!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// The production symptom through the whole driver: every command, whatever program it runs,
+/// exits 1 with no output.
+#[test]
+fn empty_exits_across_programs_stop_the_run_as_a_broken_shell() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "Every command exits 1."}),
+        &[
+            ("git status", "Exit code 1"),
+            ("ls src", "Exit code 1"),
+            ("cd /repo && npm test", "Exit code 1"),
+            ("echo hi", "Exit code 1"),
+            ("node --version", "Exit code 1"),
+        ],
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
+}
+
+/// "Stop" at a stop wait saves the answer, then cancels the run. When the cancel never landed
+/// (it failed, or the daemon stopped in between), re-sending the same command cancels it.
+#[test]
+fn a_replayed_stop_cancels_a_run_whose_first_cancel_did_not_land() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "failed", "document": "I could not design this."}),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let before = get(&wf, &id);
+    assert_eq!(before["wait"]["reason_code"], debug::REPEATING, "{before}");
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let saved: (String, String, String, String) = db
+        .query_row(
+            "SELECT status, phase, waiting_for, wait FROM dev_runs WHERE run_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let stop = json!({"run_id": id, "wait_id": before["wait"]["wait_id"], "choice": "abort",
+        "command_id": "stop-1"});
+    wf.devruns_respond(stop.clone(), "local:test").unwrap();
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+    // The answer was saved but the cancel was lost: the run is back at the wait it answered.
+    db.execute(
+        "UPDATE dev_runs SET status = ?2, phase = ?3, waiting_for = ?4, wait = ?5,
+            outcome_code = NULL WHERE run_id = ?1",
+        rusqlite::params![id, saved.0, saved.1, saved.2, saved.3],
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let replayed = wf.devruns_respond(stop, "local:test").unwrap();
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    assert_eq!(replayed["status"], "cancelled", "{replayed}");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------------------
+// The implement sub-thread says "waiting" (Desktop: "Waiting on you") only while something is
+// asked of the person, never while its coding run works on its own.
+
+/// The latest status the events gave the work run's implement sub-thread.
+fn implement_sub_thread_status(h: &Harness, work: &str) -> Value {
+    let id = format!("{work}:implement");
+    let mut status = Value::Null;
+    for e in h.events.lock().unwrap().iter() {
+        if matches!(
+            e.event_type.as_str(),
+            "SUBTHREAD.SPAWN.RECORDED" | "SUBTHREAD.STATUS.CHANGED"
+        ) && e.payload["subThreadId"] == id.as_str()
+        {
+            status = e.payload["status"].clone();
+        }
+    }
+    status
+}
+
+#[test]
+fn a_work_run_waiting_on_its_coding_run_shows_its_sub_thread_working_not_waiting_on_you() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here: it is busy on its own.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    assert_eq!(waiting.last().unwrap()["gate"], "devrun");
+    // Nothing is asked of the person: the sub-thread works.
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+#[test]
+fn a_question_from_the_coding_run_marks_the_sub_thread_waiting_and_the_answer_clears_it() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    // The debug hand-off asks the person a question: now something waits on the person.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // Answered: the sub-thread works again (it is not left saying "waiting").
+    // (Nothing drives the debug run after the answer here: it works on its own again, with
+    // nothing asked of the person.)
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    respond(&wf, &child_id, "proceed");
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(
+        work_status(&wf, &work),
+        "waiting",
+        "still on the implement stage"
+    );
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+/// Tells `wf` each time the scripted agent's turns raise or resolve a tool approval, as the
+/// daemon wires the provider turns' approvals listener.
+fn watch_approvals(f: &Fx, wf: &Arc<Workflows>) {
+    let weak = Arc::downgrade(wf);
+    f.agent.watch_approvals(Arc::new(move |work: &str| {
+        if let Some(wf) = weak.upgrade() {
+            wf.coding_approvals_changed(work).unwrap();
+        }
+    }));
+}
+
+/// Scripts a coding run whose debug hand-off asks the person a question.
+fn script_debug_question(f: &Fx) {
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+}
+
+#[test]
+fn a_tool_approval_from_a_busy_coding_run_marks_the_sub_thread_waiting_until_it_is_resolved() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    watch_approvals(&f, &wf);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+
+    // A coding turn asks the person to approve a tool: the person is needed.
+    f.agent.raise_pending_approvals(&work, 1);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+    // It says why, so a reader that thinks the coding run busy takes "waiting" as given.
+    let changed = f.h.events_of("SUBTHREAD.STATUS.CHANGED");
+    assert_eq!(changed.last().unwrap()["waitingOn"], "person");
+
+    // Approved: the coding run works on its own again.
+    f.agent.raise_pending_approvals(&work, 0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+#[test]
+fn answering_the_coding_runs_question_keeps_the_sub_thread_waiting_while_an_approval_is_open() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    watch_approvals(&f, &wf);
+    script_debug_question(&f);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // A tool approval is still open when the question is answered: still waiting on you.
+    f.agent.set_pending_approvals(1);
+    wf.set_kicker(Arc::new(|_: String| {}));
+    respond(&wf, child["run_id"].as_str().unwrap(), "proceed");
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+}
+
+#[test]
+fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_again() {
+    let f = fx();
+    let wf = f.open();
+    script_debug_question(&f);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // The debug hand-off is cancelled: its coding run carries on alone, asking nothing.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_cancel(json!({"run_id": child["run_id"]}), "local:test")
+        .unwrap();
+    assert_ne!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
 }

@@ -130,7 +130,7 @@ pub(crate) fn run_bounded(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
+    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec)?;
     cmd.env_clear()
         .envs(ctx.env.vars())
         .env(tamma_core::AGENT_SESSION_ENV, "1")
@@ -144,7 +144,7 @@ pub(crate) fn run_bounded(
     }
     // Seal an unattended data folder before anything runs; refuse when that fails.
     ctx.agent_pids.ensure_sealed()?;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_retrying()?;
     let _pid_guard = ctx.agent_pids.register(child.id());
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
@@ -365,6 +365,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         return Err(claude_limit_notice_error(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
     let cost = v
         .get("total_cost_usd")
         .and_then(Value::as_f64)
@@ -375,6 +376,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         native_thread_id: v
             .get("session_id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         usage: claude_usage(&usage),
         reported_cost_micros: cost,
@@ -384,6 +386,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         usage_reported: Some(claude_usage_reported(&usage)),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 
@@ -463,6 +466,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 
@@ -639,18 +643,24 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        if self.spec.parser == TurnParser::None {
-            return Err(ProviderError::unsupported(format!(
-                "structured turns for `{}` are not available in this build",
-                ctx.instance.driver
-            )));
-        }
+        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result,
+            TurnParser::CodexJsonl => parse_codex_events,
+            TurnParser::None => {
+                return Err(ProviderError::unsupported(format!(
+                    "structured turns for `{}` are not available in this build",
+                    ctx.instance.driver
+                )));
+            }
+        };
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
         let args = self.turn_args(req)?;
         let captured = run_bounded(&program, &args, ctx, self.spec.turn_timeout).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if let Some(refused) = crate::detect::refused_launch(&e) {
+                refused
+            } else if e.kind() == std::io::ErrorKind::NotFound {
                 ProviderError::new(
                     ErrorKind::Unavailable,
                     format!("`{program}` is not installed"),
@@ -665,11 +675,7 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result(&captured.stdout),
-            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout),
-            TurnParser::None => unreachable_unsupported(),
-        };
+        let parsed = parse(&captured.stdout);
         match parsed {
             Err(e)
                 if !captured.success
@@ -683,10 +689,6 @@ impl ProviderDriver for HarnessDriver {
             other => other,
         }
     }
-}
-
-fn unreachable_unsupported() -> Result<TurnOutcome, ProviderError> {
-    Err(ProviderError::unsupported("no turn parser"))
 }
 
 /// Default factory: official harness adapters for every known driver.
@@ -758,11 +760,29 @@ mod tests {
     }
 
     #[test]
+    fn claude_result_ignores_an_empty_session_id() {
+        let result = claude_result_after(
+            &serde_json::json!({"session_id": "", "total_cost_usd": 0.8, "result": "done"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.native_thread_id, None);
+        assert_eq!(result.reported_cost_micros, Some(800_000));
+    }
+
+    #[test]
     fn claude_limit_notices_are_out_of_quota() {
         crate::limits::set_local_zone_name(Some("America/New_York"));
+        // Yearless reset dates resolve relative to wall-clock time; keep the fixture in the future.
+        let future = time::OffsetDateTime::now_utc() + time::Duration::days(3);
+        let month = &future.month().to_string()[..3];
+        let weekly_notice = format!(
+            "You\u{2019}ve hit your weekly limit \u{b7} resets {month} {}, 4:59am",
+            future.day()
+        );
         for text in [
             "You've hit your limit \u{b7} resets 5am (America/New_York)",
-            "You\u{2019}ve hit your weekly limit \u{b7} resets Dec 5, 4:59am",
+            weekly_notice.as_str(),
             "You're out of extra usage \u{b7} resets 3pm",
             "Claude AI usage limit reached|1890000000",
             "5-hour limit reached \u{2219} resets 3pm",

@@ -26,8 +26,10 @@ pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
 pub mod receipt;
+pub mod shell;
 pub mod stages;
 pub(crate) mod store;
+pub mod test_report;
 pub mod trusted;
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,18 @@ pub use driver::{
     MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
+
+/// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
+/// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
+pub const RESPOND_CHOICES: &[&str] = &[
+    debug::CHOICE_ANSWER,
+    debug::CHOICE_PROCEED,
+    debug::CHOICE_MORE_INFO,
+    debug::CHOICE_NO_REPRO,
+    debug::CHOICE_ESCALATE,
+    coding::CHOICE_RETRY,
+    coding::CHOICE_ABORT,
+];
 pub use store::DevRunRow;
 
 use crate::error::Result;
@@ -327,8 +341,7 @@ impl DevBackend for LocalBackend {
                 let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        let expired = w.expires_at_ms <= now_ms;
-                        Self::advance_debug(&s.apply_human((!expired).then_some(choice)))
+                        Self::advance_debug(&s.apply_human(Some(choice)))
                     }
                     _ => Self::advance_debug(&s),
                 }
@@ -337,12 +350,7 @@ impl DevBackend for LocalBackend {
                 let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        let expired = w.expires_at_ms <= now_ms;
-                        Self::advance_coding(&s.apply_human(
-                            (!expired).then_some(choice),
-                            answer,
-                            now_ms,
-                        ))
+                        Self::advance_coding(&s.apply_human(Some(choice), answer, now_ms))
                     }
                     _ => Self::advance_coding(&s),
                 }

@@ -8,6 +8,7 @@
   import type { CliInstallResult, CliInstallStatus } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import SystemToolsPanel from "./SystemToolsPanel.svelte";
 
   let status = $state<CliInstallStatus | null>(null);
   let loading = $state(true);
@@ -194,12 +195,13 @@
           {/if}
         </div>
       {/if}
-
-      {#if error}
-        <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
-          {error}
-        </p>
-      {/if}
+    {/if}
+    {#if error}
+      <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+        {error}
+      </p>
     {/if}
   </div>
+
+  <SystemToolsPanel />
 </section>

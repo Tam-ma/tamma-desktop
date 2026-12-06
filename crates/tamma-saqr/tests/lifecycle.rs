@@ -1,7 +1,7 @@
 //! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
 //! offline envelopes with durable dedup → immediate revocation → restart persistence →
 //! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -766,6 +766,15 @@ fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
         a.session(&phone).err().map(|e| e.code),
         Some(codes::DEVICE_REPAIR_REQUIRED)
     );
+    let recovered = a
+        .call(
+            "backup.restore",
+            json!({"container":container,"passphrase":pass,"confirm":true,"restoreRegistry":true}),
+        )
+        .unwrap();
+    assert_eq!(recovered["devicesRestored"], 1);
+    assert_eq!(recovered["devicesRequiringRepair"], 0);
+    assert!(a.session(&phone).is_ok());
     let dir_c = tempfile::tempdir().unwrap();
     let c = host(dir_c.path());
     c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();
@@ -932,3 +941,9 @@ fn a_device_cannot_pair_under_this_computers_own_id() {
     // Any other device still pairs.
     h.pair(&DeviceKeys::generate());
 }
+
+#[path = "lifecycle/event_updates.rs"]
+mod event_updates;
+
+#[path = "lifecycle/recovery_and_relay.rs"]
+mod recovery_and_relay;

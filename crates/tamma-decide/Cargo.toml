@@ -13,9 +13,11 @@ base64.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 shlex = "2.0"
 hex.workspace = true
 tamma-core.workspace = true
+tamma-git.workspace = true
 tamma-sensitive-paths.workspace = true
 
 tamma-connectors.workspace = true

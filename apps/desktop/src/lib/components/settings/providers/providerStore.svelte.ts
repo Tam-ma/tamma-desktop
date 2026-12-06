@@ -91,8 +91,10 @@ function sanitizeStored(raw: unknown): PersistedProvidersSettings {
       instance_id: e["instanceId"] ?? e["instance_id"],
       driver: e["driver"],
       display_name: e["displayName"] ?? e["display_name"],
-      account_home: e["accountHome"],
-      account_folder: e["accountFolder"],
+      profile_env: e["profileEnvVar"] ?? e["profile_env"],
+      account_home: e["accountHome"] ?? e["account_home"],
+      account_folder: e["accountFolder"] ?? e["account_folder"],
+      account_folder_source: e["accountFolderSource"] ?? e["account_folder_source"],
       account: e["account"],
       plan: e["plan"],
       enabled: e["enabled"],
@@ -235,14 +237,19 @@ export const providerSettingsStore = new ProviderSettingsStore();
  * Runs real CLI detection via `tammad` (`provider_detect`) when connected, or directly through
  * the Tauri native host (`detect_provider`) when probing a driver before daemon attachment.
  * Never returns fabricated/demo detection results.
+ *
+ * A probe that can't run returns null, unless `strict` is set: then it throws, so a caller that
+ * must tell "the check failed" from "not found" (detection after **Install**) can say so.
  */
 export async function probeProviderCli(options: {
   readonly instanceId?: string | undefined;
   readonly driver?: string | undefined;
   readonly binary?: string | null | undefined;
   readonly daemonOnline: boolean;
+  readonly strict?: boolean;
 }): Promise<ProviderDetection | null> {
   const binary = options.binary?.trim() || undefined;
+  let failure: unknown = null;
   if (options.daemonOnline) {
     try {
       const raw = await daemon.request("daemon_call", {
@@ -255,8 +262,10 @@ export async function probeProviderCli(options: {
       });
       const det = normalizeDetection(raw);
       if (det) return det;
-    } catch {
+      failure = new Error("Tamma's check returned an answer it couldn't read.");
+    } catch (e) {
       // Fall through to Tauri host probe if probing by driver.
+      failure = e;
     }
   }
 
@@ -266,12 +275,16 @@ export async function probeProviderCli(options: {
         driver: options.driver,
         binary: binary ?? null,
       });
-      return normalizeDetection(raw);
-    } catch {
-      return null;
+      const det = normalizeDetection(raw);
+      if (det || !options.strict) return det;
+      failure = new Error("Tamma's check returned an answer it couldn't read.");
+    } catch (e) {
+      if (!options.strict) return null;
+      failure = e;
     }
   }
 
+  if (options.strict) throw failure ?? new Error("Tamma isn't connected, so it can't check.");
   return null;
 }
 

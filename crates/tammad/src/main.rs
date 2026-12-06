@@ -18,7 +18,7 @@
 //!
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 use std::ffi::OsString;
@@ -122,6 +122,11 @@ macro_rules! eprintln_scrubbed {
 }
 
 fn main() -> ExitCode {
+    // First, before touching pipes, threads, logging, or state: host the internal OS sandbox
+    // probe (`tammad tamma-sandbox-probe ...`) and shell launcher (`tammad tamma-sandbox-exec ...`).
+    if let Some(code) = tammad::maybe_run_sandbox_subcommand() {
+        std::process::exit(code);
+    }
     // The very first thing, while this process is single-threaded: take the variable naming
     // Desktop's parent-death pipe, so no thread races its removal and no process this one starts
     // sees it. Its descriptor is adopted (or left alone) below, before any child is started.
@@ -303,14 +308,15 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
 /// that answers is published yet.
 async fn attach_published(root: &StateRoot) -> Option<ExitCode> {
     let info = lock::read_pid_info(root)?;
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(2),
-        Client::connect_and_hello(&info.endpoint, "tammad"),
-    )
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = Client::connect_and_hello(&info.endpoint, "tammad")
+            .await
+            .ok()?;
+        client.call("daemon.ping", json!({})).await.ok()?;
+        Some(())
+    })
     .await
-    .ok()?
-    .ok()?;
-    client.call("daemon.ping", json!({})).await.ok()?;
+    .ok()??;
     print_json(json!({
         "status": "already_running",
         "pid": info.pid,

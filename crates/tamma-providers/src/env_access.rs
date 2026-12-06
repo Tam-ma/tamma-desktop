@@ -8,6 +8,9 @@
 //!   Tamma's state root (but the run's own worktree and, for reads, its evidence folder), and
 //!   any shell command that names the labels file, the state root, a path under it or a folder
 //!   that holds it, is refused at every dial.
+//! - Agents never read agent session transcripts (`~/.claude*/projects`): another session's
+//!   conversation is not an input, and Tamma hands each step what it needs. Any tool aimed
+//!   there, and any shell command that names a path there, is refused at every dial.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -19,7 +22,7 @@ use crate::driver::ApprovalRequest;
 use crate::shell_reach::{self, Device, Fence, Reach};
 
 /// Tool names that run a shell command, across harnesses (compared lower case).
-const SHELL_TOOLS: &[&str] = &[
+pub(crate) const SHELL_TOOLS: &[&str] = &[
     "bash",
     "shell",
     "sh",
@@ -79,7 +82,7 @@ fn command_field(v: &Value) -> Vec<String> {
     }
 }
 
-fn is_shell(req: &ApprovalRequest) -> bool {
+pub(crate) fn is_shell(req: &ApprovalRequest) -> bool {
     let name = req.tool_name.to_ascii_lowercase();
     SHELL_TOOLS.contains(&name.as_str())
         || ["command", "cmd", "commands"].iter().any(|k| {
@@ -93,6 +96,18 @@ fn is_shell(req: &ApprovalRequest) -> bool {
 /// newlines (so none of them can pass as a single simple command). A shell tool with no
 /// command field is judged by its whole request.
 pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
+    let mut text = shell_command_text(req)?;
+    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
+    let mut cut = MAX_TEXT.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    Some(text)
+}
+
+/// Full command text for checks that must fail closed when the shell parser's limit is exceeded.
+pub(crate) fn shell_command_text(req: &ApprovalRequest) -> Option<String> {
     if !is_shell(req) {
         return None;
     }
@@ -108,9 +123,7 @@ pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
         parts.push(req.tool_name.clone());
         parts.push(req.input.to_string());
     }
-    let mut text = parts.join("\n");
-    text.truncate(MAX_TEXT.min(text.len()));
-    Some(text)
+    Some(parts.join("\n"))
 }
 
 /// Paths a write or edit request names, across harnesses.
@@ -220,8 +233,12 @@ const HOME_SPELLINGS: &[&str] = &[
 /// The words of a command that may name paths: its text split at shell punctuation, and (on
 /// POSIX shells, when it parses) each word as the shell sees it after quotes and escapes. A
 /// colon splits a word, except after a drive letter (`c:/users/…`), which is kept both ways.
-fn command_words(command: &str) -> Vec<String> {
-    let mut text = command.to_ascii_lowercase();
+fn command_words_cased(command: &str, lowercase: bool) -> Vec<String> {
+    let mut text = if lowercase {
+        command.to_ascii_lowercase()
+    } else {
+        command.to_owned()
+    };
     if cfg!(windows) {
         text = text
             .replace("$env:userprofile", "$userprofile")
@@ -236,6 +253,11 @@ fn command_words(command: &str) -> Vec<String> {
         }
     }
     words
+}
+
+#[cfg(test)]
+fn command_words(command: &str) -> Vec<String> {
+    command_words_cased(command, true)
 }
 
 fn push_words(text: &str, out: &mut Vec<String>) {
@@ -284,9 +306,10 @@ fn drive_path(word: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-/// The path a (lower-cased) command word spells out: absolute or under a spelling of the home
-/// folder. A wildcard or variable stands for the folder before it; any other word resolves
-/// to nothing here (the shell reading in [`crate::shell_reach`] resolves the rest).
+/// The path a command word spells out: absolute or under a spelling of the home folder. A
+/// wildcard or variable stands for the folder before it; any other word resolves to nothing here
+/// (the shell reading in [`crate::shell_reach`] resolves the rest). Case is preserved on Unix
+/// (Windows words arrive folded).
 fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
     // `\\?\c:\x` and `\\.\c:\x` (`//?/c:/x` here) are `c:/x` on Windows. Another device form
     // names no path here; the shell reading asks about it.
@@ -302,9 +325,10 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
         _ => None,
     };
     let word = mapped.as_deref().unwrap_or(word);
+    let lower = word.to_ascii_lowercase();
     let spelling = HOME_SPELLINGS
         .iter()
-        .find(|s| word == **s || word.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
+        .find(|s| lower == **s || lower.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
     let path = if let Some(s) = spelling {
         let rest = literal_part(&word[s.len()..]);
         home?.join(rest.trim_start_matches('/'))
@@ -318,8 +342,10 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
 
 /// True when any word of the command text, wherever it sits (a heredoc body, a comment, a
 /// quoted script), spells out the state root or a path under it other than the run's own
-/// folders. Paths are folded; `..` parts are resolved lexically, and only whole components
-/// count, so `run-10` is not inside `run-1`.
+/// folders. `roots` is matched folded (fail-closed on any case variant), while `own` is matched
+/// exact-case on Unix (folded on Windows) so a case-distinct active root (`~/.TAMMA`) never
+/// grants exceptions to an unrelated `~/.tamma`. `..` parts are resolved lexically, and only
+/// whole components count, so `run-10` is not inside `run-1`.
 fn names_state_root(
     words: &[String],
     roots: &[PathBuf],
@@ -327,9 +353,14 @@ fn names_state_root(
     home: Option<&Path>,
 ) -> bool {
     words.iter().filter_map(|w| word_path(w, home)).any(|p| {
-        roots
-            .iter()
-            .any(|r| p.starts_with(r) && !own.iter().any(|o| p.starts_with(o)))
+        let folded = fold(&p);
+        let own_target = if cfg!(windows) {
+            folded.as_path()
+        } else {
+            p.as_path()
+        };
+        roots.iter().any(|r| folded.starts_with(r))
+            && !own.iter().any(|o| own_target.starts_with(o))
     })
 }
 
@@ -344,70 +375,227 @@ fn names_state_root(
 ///
 /// A command may name `read_roots` (the run's read-only evidence folder) only when the caller
 /// already scoped it as read-only.
+///
+/// When `sandbox_verified` is `true`, the OS kernel sandbox (#316) enforces the state-root
+/// fence for shell commands, so opaque/inline shell constructs in [`crate::shell_reach`]
+/// (heredocs, `python3 -`, `node -e`, `awk`, dynamic loops) do not escalate to `Reach::Ask`
+/// while explicit state-root references (`Reach::Refuse`), explicit boundary ambiguities
+/// (`/proc`, `..` after symlink, `~user`, recursive search from a holding folder), non-shell
+/// tool path checks, and `untrusted_cwd` remain strictly enforced.
 pub(crate) fn state_root_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+) -> Reach {
+    let home_dir = home();
+    state_root_reach_with_home(
+        req,
+        place,
+        state_root,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home_dir.as_deref(),
+    )
+}
+
+fn state_root_reach_with_home(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+) -> Reach {
+    fenced_reach(
+        req,
+        place,
+        state_root,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home_real,
+        true,
+    )
+}
+
+/// What the request does with the folder `root`, fenced as [`state_root_reach`] describes.
+/// `state` says `root` is Tamma's state root: the default `~/.tamma` and the labels file are
+/// fenced with it, and naming the labels file or Tamma's home variables is refused. Any other
+/// folder (an agent's transcripts) is fenced alone.
+#[allow(clippy::too_many_arguments)]
+fn fenced_reach(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+    state: bool,
 ) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
     // matches them even when the root does not exist yet, so the floor never misses it.
-    let real_roots = [
-        lexical(state_root),
-        landing(state_root),
-        lexical(tamma_core::paths::simplified(state_root)),
-    ];
-    let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
-    // The run's own folder when it lives inside the state root (a worktree or scratch folder).
-    let own = place.project.map(landing).filter(inside);
-    // What a read may name under the root: the run's own folder and its read roots.
+    let root_spellings = |root: &Path| -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(3);
+        for p in [
+            lexical(root),
+            landing(root),
+            lexical(tamma_core::paths::simplified(root)),
+        ] {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let mut active_roots = root_spellings(state_root);
+    let active_canonical = landing(state_root);
+    // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
+    // elsewhere (e.g. isolated runs or benchmarks). Group by canonical identity:
+    // - When `~/.tamma` resolves to the active state root (including via a symlink `~/.tamma ->
+    //   state_root`), merge its spellings into `active_roots` so reads through that alias work.
+    // - Otherwise (including case-distinct `~/.TAMMA` vs `~/.tamma` on a case-sensitive FS),
+    //   keep `~/.tamma` in `default_roots` (refused) without inheriting active-root exceptions.
+    let mut default_roots = Vec::new();
+    if let Some(h) = home_real.filter(|_| state) {
+        let default_path = h.join(".tamma");
+        let default_canonical = landing(&default_path);
+        let same_root = default_canonical == active_canonical
+            || (cfg!(windows) && fold(&default_canonical) == fold(&active_canonical));
+        if same_root {
+            for p in root_spellings(&default_path) {
+                if !active_roots.contains(&p) {
+                    active_roots.push(p);
+                }
+            }
+        } else {
+            default_roots = root_spellings(&default_path);
+        }
+    }
+    let inside_active = |p: &PathBuf| active_roots.iter().any(|r| p.starts_with(r) && p != r);
+    // The run's own writable folders when they live inside the active state root (its worktree
+    // and its private scratch/temp folder).
+    let valid_scratch = scratch_dir
+        .filter(|d| d.is_absolute())
+        .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
+    let mut own: Vec<PathBuf> = place
+        .project
+        .map(landing)
+        .filter(inside_active)
+        .into_iter()
+        .collect();
+    if let Some(s) = valid_scratch.map(landing).filter(inside_active) {
+        if !own.contains(&s) {
+            own.push(s);
+        }
+    }
+    // What a read may name under the active root: the run's own folders and its read roots.
     let named: Vec<PathBuf> = own
         .iter()
         .cloned()
-        .chain(read_roots.iter().map(|p| landing(p)).filter(inside))
+        .chain(read_roots.iter().map(|p| landing(p)).filter(inside_active))
         .collect();
-    let roots: Vec<PathBuf> = real_roots.iter().map(|r| fold(r)).collect();
-    // Each folder under each spelling of the root, folded like the text.
+    let roots: Vec<PathBuf> = active_roots
+        .iter()
+        .chain(default_roots.iter())
+        .map(|r| fold(r))
+        .collect();
+    // Each folder under each spelling of the active state root only. Kept exact-case on Unix
+    // (folded on Windows) so a case-distinct active root (`~/.TAMMA`) never grants exceptions to
+    // an unrelated `~/.tamma` on a case-sensitive filesystem.
     let spelled = |folders: &[PathBuf]| -> Vec<PathBuf> {
         folders
             .iter()
             .flat_map(|f| {
-                real_roots
+                active_roots
                     .iter()
                     .filter_map(move |r| f.strip_prefix(r).ok())
-                    .flat_map(|rel| real_roots.iter().map(move |r| fold(&r.join(rel))))
+                    .flat_map(|rel| {
+                        active_roots.iter().map(move |r| {
+                            let p = r.join(rel);
+                            if cfg!(windows) {
+                                fold(&p)
+                            } else {
+                                p
+                            }
+                        })
+                    })
             })
             .collect()
     };
     let own_paths = spelled(&named);
-    let home_dir = home().map(|h| fold(&h));
+    let home_for_words = home_real.map(|h| {
+        if cfg!(windows) {
+            fold(h)
+        } else {
+            h.to_path_buf()
+        }
+    });
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
-        if [LABELS_FILE, "tamma_home"].iter().any(|n| text.contains(n)) {
+        if state
+            && [LABELS_FILE, "tamma_home", "tamma_state_root"]
+                .iter()
+                .any(|n| text.contains(n))
+        {
             return Reach::Refuse;
         }
         if names_state_root(
-            &command_words(&command),
+            &command_words_cased(&command, cfg!(windows)),
             &roots,
             &own_paths,
-            home_dir.as_deref(),
+            home_for_words.as_deref(),
         ) {
             return Reach::Refuse;
         }
-        let home_real = home();
-        let tmp = shell_tmp();
+        let tmp = valid_scratch.map(landing).or_else(shell_tmp);
         let fence = Fence {
             roots: &roots,
             own: &own_paths,
-            home: home_real.as_deref(),
+            home: home_real,
             tmp: tmp.as_deref(),
         };
         let cwd = place.cwd.or(place.project);
         let bash = posix_shell_tool(&req.tool_name);
-        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
+        // A heredoc that is only data (`cat > f <<'EOF'`) is read by #320's normalizer and taken
+        // out, so its body is not read as commands; the write's target is still read here. Any
+        // other heredoc, and a command the normalizer can't read, stays and asks (#353), unless
+        // contained by a verified OS sandbox (#316). A shell other than a POSIX one is read as
+        // written.
+        let text = if !cfg!(windows) || bash {
+            crate::approvals::without_data_heredocs(&command)
+        } else {
+            std::borrow::Cow::Borrowed(command.as_str())
+        };
+        reach = shell_reach::reach_for(&text, cwd, &fence, cfg!(windows), bash, sandbox_verified);
+        // This reading asks at a `( … )` subshell, a `{ …; }` group or a loop it does not
+        // follow. The command map's normalizer reads those (#320): when it splits the command
+        // into plain parts and none of them changes folder, the plain parts are read the same
+        // way. Only a clear or refused reading of them replaces the ask. A heredoc or
+        // here-string still in the text (one a program reads as code, #353) keeps the ask.
+        if reach == Reach::Ask && (!cfg!(windows) || bash) && !text.contains("<<") {
+            if let Some(flat) = tamma_decide::matrix::shell_flat_text(&text) {
+                let plain = shell_reach::reach_for(
+                    &flat,
+                    cwd,
+                    &fence,
+                    cfg!(windows),
+                    bash,
+                    sandbox_verified,
+                );
+                if plain != Reach::Ask {
+                    reach = plain;
+                }
+            }
+        }
         if reach == Reach::Refuse {
             return reach;
         }
@@ -415,14 +603,11 @@ pub(crate) fn state_root_reach(
     let name = req.tool_name.to_ascii_lowercase();
     let read = READ_TOOLS.contains(&name.as_str());
     let search = matches!(name.as_str(), "grep" | "glob" | "search");
-    let allowed = if read {
-        own_paths
-    } else {
-        spelled(own.as_slice())
-    };
+    let allowed = if read { own_paths } else { spelled(&own) };
     let base = place.cwd.or(place.project);
     let labels = roots
         .iter()
+        .filter(|_| state)
         .map(|r| r.join(LABELS_FILE))
         .collect::<Vec<_>>();
     let mut raws = paths_of(req);
@@ -471,7 +656,7 @@ pub(crate) fn state_root_reach(
         }
         let raw = literal_part(raw);
         let p = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
-            match home() {
+            match home_real {
                 Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
                 None => return true,
             }
@@ -494,18 +679,24 @@ pub(crate) fn state_root_reach(
         if odd || shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
             asks.set(true);
         }
-        let targets = [fold(&lexical(&p)), fold(&real)];
-        if targets.iter().any(|t| labels.contains(t)) {
+        let lex_p = lexical(&p);
+        let targets_folded = [fold(&lex_p), fold(&real)];
+        if targets_folded.iter().any(|t| labels.contains(t)) {
             return true;
         }
-        let under_root = targets
+        let under_root = targets_folded
             .iter()
             .any(|t| roots.iter().any(|r| t.starts_with(r)));
         let holds_root = search
-            && targets
+            && targets_folded
                 .iter()
                 .any(|t| roots.iter().any(|r| r.starts_with(t)));
-        let in_allowed = targets
+        let targets_own: [&Path; 2] = if cfg!(windows) {
+            [targets_folded[0].as_path(), targets_folded[1].as_path()]
+        } else {
+            [lex_p.as_path(), real.as_path()]
+        };
+        let in_allowed = targets_own
             .iter()
             .all(|t| allowed.iter().any(|o| t.starts_with(o)));
         holds_root || (under_root && !in_allowed)
@@ -633,27 +824,122 @@ pub(crate) fn place_paths(
     (project, cwd)
 }
 
-/// What the floor says about this request: a refusal for Tamma's own state, else the
-/// environment floor of its command, else a person for paths Tamma cannot resolve.
+/// The folder in a Claude Code configuration folder (`~/.claude`, `~/.claude-<profile>`,
+/// `~/.claude_<account>`) that holds its session transcripts.
+const TRANSCRIPTS: &str = "projects";
+
+/// Every transcripts folder under `home`: [`TRANSCRIPTS`] in each `.claude…` folder there
+/// (names compared without case).
+fn transcript_roots(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".claude")
+        })
+        .map(|e| e.path().join(TRANSCRIPTS))
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// What the request does with agent session transcripts under `home`, the strongest over
+/// every transcripts folder. Each is fenced exactly like Tamma's state root
+/// ([`state_root_reach_with_home`]): refused for a tool aimed in it, a search from a folder that
+/// holds it, and a shell command that names a path in it or whose programs open one (wildcards,
+/// `$HOME`, relative paths and links included); asked when Tamma cannot tell. The OS sandbox
+/// denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`), so a verified sandbox
+/// contains what it contains for the state root.
+fn transcripts_reach(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    home: Option<&Path>,
+    sandbox_verified: bool,
+) -> Reach {
+    let Some(home) = home else {
+        return Reach::Clear;
+    };
+    transcript_roots(home)
+        .iter()
+        .map(|root| {
+            fenced_reach(
+                req,
+                place,
+                root,
+                &[],
+                None,
+                sandbox_verified,
+                Some(home),
+                false,
+            )
+        })
+        .max()
+        .unwrap_or(Reach::Clear)
+}
+
+/// What the floor says about this request: a refusal for Tamma's own state or an agent's
+/// transcripts, else the environment floor of its command, else a person for paths Tamma
+/// cannot resolve.
 enum Verdict {
     StateRoot,
+    Transcripts,
     Floor(EnvAction, Floor),
     Unresolved,
 }
 
-fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
+/// The home folder whose `.claude…` transcripts the floor fences: the person's own.
+#[cfg(not(test))]
+fn transcripts_home() -> Option<PathBuf> {
+    home()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests name the home folder (a temporary one), so the floor never depends on the
+    /// developer's own `~/.claude*` folders. Unset: no transcripts are fenced.
+    static TRANSCRIPTS_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn transcripts_home() -> Option<PathBuf> {
+    TRANSCRIPTS_HOME.with(|h| h.borrow().clone())
+}
+
+fn verdict(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
+    let home = transcripts_home();
+    let transcripts = transcripts_reach(req, place, home.as_deref(), sandbox_verified);
+    if transcripts == Reach::Refuse {
+        return Some(Verdict::Transcripts);
+    }
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
-        .map_or(Reach::Ask, |s| state_root_reach(req, place, &s, read_roots));
+        .map_or(Reach::Ask, |s| {
+            state_root_reach(req, place, &s, read_roots, scratch_dir, sandbox_verified)
+        });
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
+    // A reach into the transcripts Tamma cannot tell apart: a person decides.
+    let reach = reach.max(transcripts);
     let floor = command_of(req).and_then(|c| env_floor::live_command_floor(&c, place));
     match (floor, reach) {
         (Some((action, floor @ Floor::Never)), _) => Some(Verdict::Floor(action, floor)),
@@ -668,10 +954,27 @@ pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots)? {
+    entry_of(verdict(
+        root,
+        req,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+    )?)
+}
+
+/// The decision entry for a verdict.
+fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
+    match verdict {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
+        ),
+        Verdict::Transcripts => Some(
+            ActionEntry::always_human("fs.read.outside", "Read an agent session's transcript")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
         ),
         Verdict::Floor(action, floor) => floor.entry(action),
@@ -685,10 +988,20 @@ pub(crate) fn floor_entry(
 }
 
 /// True when this request is refused outright (no person can allow it).
-pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
+pub(crate) fn denied(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+) -> bool {
+    verdict(root, req, read_roots, scratch_dir, false).is_some_and(|v| refuses(&v))
+}
+
+/// True for a verdict no person can overrule.
+fn refuses(verdict: &Verdict) -> bool {
     matches!(
-        verdict(root, req, read_roots),
-        Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
+        verdict,
+        Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
     )
 }
 
@@ -705,6 +1018,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
@@ -715,6 +1029,185 @@ mod tests {
         env_floor::set_state_root(&root);
         root
     });
+
+    /// A benchmark implementer grepped its own Claude transcript for the acceptance criteria
+    /// it had been given (they were compacted away). No agent reads a session transcript, by
+    /// any spelling of its path.
+    #[test]
+    fn agent_session_transcripts_are_refused_at_every_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        for d in [".claude_msd", ".claude", ".claude-work"] {
+            std::fs::create_dir_all(home.join(d).join("projects/-repo")).unwrap();
+        }
+        std::fs::create_dir_all(home.join("repo/projects")).unwrap();
+        let h = home.display();
+        let account = home.join(".claude_msd");
+        fn at<'a>(cwd: Option<&'a Path>, home: &'a Path) -> Place<'a> {
+            Place {
+                project: None,
+                cwd: cwd.or(Some(home)),
+            }
+        }
+        let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
+            transcripts_reach(r, at(cwd, &home), Some(&home), false) == Reach::Refuse
+        };
+        let named = [
+            req(
+                "Bash",
+                json!({"command": format!(r#"f={h}/.claude_msd/projects/-repo/6eaa.jsonl; grep -o '\"id\":\"AC-[0-9]*' $f | head -40"#)}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "rg AC- $HOME/.claude-work/projects"}),
+            ),
+            req("Bash", json!({"command": "cat ~/.cl*/projects/*/s.jsonl"})),
+            req("Bash", json!({"command": "grep -r AC- ~"})),
+            req(
+                "Read",
+                json!({"file_path": format!("{h}/.claude-work/projects/-repo/s.jsonl")}),
+            ),
+            req(
+                "Grep",
+                json!({"pattern": "AC-", "path": format!("{h}/.CLAUDE/projects")}),
+            ),
+            req("Grep", json!({"pattern": "AC-", "path": h.to_string()})),
+        ];
+        for r in &named {
+            assert!(refused(r, None), "{}", r.input);
+        }
+        // From inside an agent's folder, by a relative path.
+        let relative = req("Read", json!({"file_path": "projects/-repo/s.jsonl"}));
+        assert!(refused(&relative, Some(&account)));
+        // A command whose reach Tamma cannot tell, run from an agent's folder: a person decides.
+        let opaque = req(
+            "Bash",
+            json!({"command": "python3 -c 'print(open(input()).read())'"}),
+        );
+        assert_eq!(
+            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false),
+            Reach::Ask
+        );
+        // Recursive searches from an agent's folder are refused. A program that may read its
+        // way into the transcripts unseen (`rg` from there) goes to a person: the floor takes
+        // the transcripts' ask even when the state root has nothing to say about it.
+        for cmd in ["grep -r AC- .", "find . -name x"] {
+            let r = req("Bash", json!({ "command": cmd }));
+            assert!(refused(&r, Some(&account)), "{cmd}");
+        }
+        LazyLock::force(&STATE);
+        let unseen = req("Bash", json!({"command": "rg AC-"}));
+        assert!(matches!(
+            with_home(Some(&home), || verdict(
+                Some(&account),
+                &unseen,
+                &[],
+                None,
+                false
+            )),
+            Some(Verdict::Unresolved)
+        ));
+        assert!(with_home(None, || verdict(Some(&account), &unseen, &[], None, false)).is_none());
+        let other = [
+            req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
+            req("Bash", json!({"command": "ls /tmp"})),
+            req(
+                "Read",
+                json!({"file_path": format!("{h}/repo/projects/a.md")}),
+            ),
+        ];
+        for r in &other {
+            assert!(!refused(r, None), "{}", r.input);
+        }
+        assert!(
+            transcripts_reach(&named[0], at(None, &home), None, false) == Reach::Clear,
+            "no home, no rule"
+        );
+        // The floor refuses it outright: no person can allow it.
+        with_home(Some(&home), || {
+            assert!(denied(None, &named[0], &[], None));
+            let entry = floor_entry(None, &named[0], &[], None, true).expect("an entry");
+            assert!(entry.refused, "{entry:?}");
+            assert!(matches!(
+                verdict(None, &named[0], &[], None, true),
+                Some(Verdict::Transcripts)
+            ));
+            assert!(floor_entry(None, &other[0], &[], None, true).is_none());
+        });
+    }
+
+    /// Runs `f` with the floor fencing the transcripts under `home` (none: no transcripts).
+    fn with_home<T>(home: Option<&Path>, f: impl FnOnce() -> T) -> T {
+        let before = TRANSCRIPTS_HOME.with(|h| h.replace(home.map(Path::to_path_buf)));
+        let out = f();
+        TRANSCRIPTS_HOME.with(|h| *h.borrow_mut() = before);
+        out
+    }
+
+    /// The transcripts fence covers the transcripts alone. Tamma's own worktrees live under
+    /// `~/.tamma`, next to the agents' folders: the run's ordinary reads, edits, searches and
+    /// commands there are not the transcripts' concern, while the transcripts stay refused
+    /// from inside the worktree.
+    #[test]
+    fn a_worktree_under_the_default_state_root_stays_open_beside_the_transcripts() {
+        LazyLock::force(&STATE);
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects/-repo")).unwrap();
+        let worktree = home.join(".tamma/worktrees/abc/wf-1");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let file = worktree.join("src/a.rs").display().to_string();
+        let place = Place {
+            project: Some(&worktree),
+            cwd: Some(&worktree),
+        };
+        let open = [
+            req("Read", json!({ "file_path": file })),
+            req(
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+            ),
+            req("Write", json!({"file_path": file, "content": "fn b() {}"})),
+            req("Grep", json!({"pattern": "fn", "path": "src"})),
+            req("Bash", json!({ "command": format!("cat {file}") })),
+            req("Bash", json!({"command": "cat src/a.rs"})),
+            req("Bash", json!({"command": "grep -rn fn ."})),
+        ];
+        for r in &open {
+            assert_eq!(
+                transcripts_reach(r, place, Some(&home), false),
+                Reach::Clear,
+                "{}",
+                r.input
+            );
+            with_home(Some(&home), || {
+                assert!(
+                    !matches!(
+                        verdict(Some(&worktree), r, &[], None, false),
+                        Some(Verdict::Transcripts)
+                    ),
+                    "{}",
+                    r.input
+                );
+            });
+        }
+        let transcript = req(
+            "Bash",
+            json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
+        );
+        assert_eq!(
+            transcripts_reach(&transcript, place, Some(&home), false),
+            Reach::Refuse
+        );
+        with_home(Some(&home), || {
+            assert!(denied(Some(&worktree), &transcript, &[], None));
+        });
+    }
 
     #[test]
     fn reads_commands_from_every_harness() {
@@ -838,6 +1331,12 @@ mod tests {
         req("Bash", json!({ "command": c.into() }))
     }
 
+    /// A path as an agent spells it in a command: `/` between parts (the same path on
+    /// Windows, and one every shell there reads the same way).
+    fn slashed(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     fn read(p: &Path) -> ApprovalRequest {
         req("Read", json!({"file_path": p.to_string_lossy()}))
     }
@@ -867,7 +1366,8 @@ mod tests {
         let (base, head, wt) = (r.base, r.head, &r.wt);
         let policy = policy_for(&r, 75);
         let file = r.evidence.join("checks/implement-test.txt");
-        let (e, f) = (r.evidence.display(), file.display());
+        // Spelled with `/`: an unquoted Windows path is never a read in scope (#315).
+        let (e, f) = (slashed(&r.evidence), slashed(&file));
         let g = NO_PROGRAMS;
         let allowed = [
             read(&file),
@@ -1061,6 +1561,10 @@ mod tests {
             format!("git diff {g} --cached"),
             format!("git log {g} --oneline {base}..{head}"),
             format!("git diff {g} {base} {head} -- src/lib.rs x"),
+            // With no diff program configured, the flags change nothing.
+            format!("git diff {base} {head}"),
+            format!("git diff --no-ext-diff {base} {head}"),
+            format!("git diff --no-textconv {base} {head}"),
         ] {
             assert!(runs(&policy, &r.wt, &shell(&c)), "{c}");
         }
@@ -1086,10 +1590,7 @@ mod tests {
             format!("git diff {g} {base} {head} -- :/"),
             // A log names only one range of the run's commits.
             format!("git log {g} --oneline {head}"),
-            // Without both flags, or with options that run or write.
-            format!("git diff {base} {head}"),
-            format!("git diff --no-ext-diff {base} {head}"),
-            format!("git diff --no-textconv {base} {head}"),
+            // Options that run or write.
             format!("git diff {g} --ext-diff {base}"),
             format!("git diff {g} --textconv {base}"),
             format!("git diff {g} --output=x {base}"),
@@ -1463,7 +1964,10 @@ mod tests {
             cwd: Some(&r.wt),
         };
         let store = read(&missing.join("workflows.sqlite"));
-        assert_eq!(state_root_reach(&store, place, &root, &[]), Reach::Refuse);
+        assert_eq!(
+            state_root_reach(&store, place, &root, &[], None, false),
+            Reach::Refuse
+        );
     }
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,
@@ -1738,5 +2242,327 @@ mod tests {
                 json!({"file_path": workspace.join("notes.md").to_string_lossy()})
             )
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn original_checkout_read_root_symlink_into_state_root_is_refused() {
+        use crate::approvals::ReadPolicy;
+        let r = run("run-orig-state");
+        let orig_tmp = tempfile::tempdir().unwrap();
+        let orig = tamma_core::paths::canonicalize(orig_tmp.path()).unwrap();
+        std::fs::write(orig.join("README.md"), "ok\n").unwrap();
+        let link = orig.join("state-link");
+        std::os::unix::fs::symlink(&r.store, &link).unwrap();
+
+        let policy = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            read_roots: vec![r.evidence.clone(), orig.clone()],
+            ..Default::default()
+        };
+        assert!(runs(&policy, &r.wt, &read(&orig.join("README.md"))));
+        assert!(policy.refused(Some(&r.wt), &read(&link)));
+        assert!(policy.refused(Some(&r.wt), &shell(format!("cat '{}'", link.display()))));
+        assert!(!runs(&policy, &r.wt, &read(&link)));
+        assert!(!runs(
+            &policy,
+            &r.wt,
+            &shell(format!("cat '{}'", link.display()))
+        ));
+    }
+
+    #[test]
+    fn custom_state_root_does_not_project_own_run_exceptions_onto_default_home() {
+        let Some(home_dir) = home() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let custom_state = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let wt = custom_state.join("worktrees").join("proj").join("run-1");
+        let evidence = custom_state
+            .join("workflows")
+            .join("runs")
+            .join("run-1")
+            .join("evidence");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&evidence).unwrap();
+
+        let default_home_tamma = home_dir.join(".tamma");
+        if landing(&default_home_tamma) == landing(&custom_state) {
+            return;
+        }
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Active custom state root's own worktree and evidence remain allowed.
+        for verified in [false, true] {
+            assert_eq!(
+                state_root_reach(
+                    &req(
+                        "Read",
+                        json!({"file_path": wt.join("src/a.rs").to_string_lossy()}),
+                    ),
+                    place,
+                    &custom_state,
+                    &read_roots,
+                    None,
+                    verified,
+                ),
+                Reach::Clear
+            );
+            assert_eq!(
+                state_root_reach(
+                    &req(
+                        "Read",
+                        json!({"file_path": evidence.join("checks/a.txt").to_string_lossy()}),
+                    ),
+                    place,
+                    &custom_state,
+                    &read_roots,
+                    None,
+                    verified,
+                ),
+                Reach::Clear
+            );
+        }
+
+        // The exact same relative paths under unrelated `~/.tamma` MUST be refused (never inherit
+        // exceptions from `custom_state`), for both `sandbox_verified: false` and `true`.
+        let foreign_wt = default_home_tamma
+            .join("worktrees")
+            .join("proj")
+            .join("run-1")
+            .join("src/a.rs");
+        let foreign_evidence = default_home_tamma
+            .join("workflows")
+            .join("runs")
+            .join("run-1")
+            .join("evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req("Read", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Write", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req(
+                    "Read",
+                    json!({"file_path": foreign_evidence.to_string_lossy()}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_wt.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_evidence.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "cat ~/.tamma/workflows/runs/run-1/evidence/checks/a.txt"}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "python3 -c \"open('~/.tamma/worktrees/proj/run-1/src/a.rs')\""}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach(&r, place, &custom_state, &read_roots, None, verified),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_sensitive_active_root_does_not_leak_exceptions_to_default_home() {
+        // Non-existent virtual paths keep distinct canonical case even on macOS APFS, matching
+        // Linux / case-sensitive volumes where `~/.TAMMA` and `~/.tamma` are distinct directories.
+        let fake_home = Path::new("/virtual-tamma-case-test/home");
+        let active_upper = fake_home.join(".TAMMA");
+        let default_lower = fake_home.join(".tamma");
+        let wt = active_upper.join("worktrees/proj/run-1");
+        let evidence = active_upper.join("workflows/runs/run-1/evidence");
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Active `~/.TAMMA` own-run worktree and evidence work as expected.
+        for verified in [false, true] {
+            assert_eq!(
+                state_root_reach_with_home(
+                    &req(
+                        "Read",
+                        json!({"file_path": wt.join("src/a.rs").to_string_lossy()}),
+                    ),
+                    place,
+                    &active_upper,
+                    &read_roots,
+                    None,
+                    verified,
+                    Some(fake_home),
+                ),
+                Reach::Clear
+            );
+            assert_eq!(
+                state_root_reach_with_home(
+                    &req(
+                        "Bash",
+                        json!({"command": format!("cat '{}'", wt.join("src/a.rs").display())}),
+                    ),
+                    place,
+                    &active_upper,
+                    &read_roots,
+                    None,
+                    verified,
+                    Some(fake_home),
+                ),
+                Reach::Clear
+            );
+        }
+
+        // Unrelated `~/.tamma` at the same relative paths MUST be refused (no folded leak!).
+        let foreign_wt = default_lower.join("worktrees/proj/run-1/src/a.rs");
+        let foreign_ev = default_lower.join("workflows/runs/run-1/evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req("Read", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Write", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Read", json!({"file_path": foreign_ev.to_string_lossy()})),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_wt.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "cat ~/.tamma/worktrees/proj/run-1/src/a.rs"}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!(
+                        "python3 - <<'EOF'\nopen('{}')\nEOF",
+                        foreign_wt.display()
+                    )}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &active_upper,
+                        &read_roots,
+                        None,
+                        verified,
+                        Some(fake_home),
+                    ),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_default_home_preserves_alias_spellings_in_active_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = tamma_core::paths::canonicalize(dir.path())
+            .unwrap()
+            .join("home");
+        let real_state = tamma_core::paths::canonicalize(dir.path())
+            .unwrap()
+            .join("storage/tamma-data");
+        let wt = real_state.join("worktrees/proj/run-1");
+        let evidence = real_state.join("workflows/runs/run-1/evidence");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(evidence.join("checks")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(evidence.join("checks/a.txt"), "ok\n").unwrap();
+        std::fs::write(real_state.join("tamma.db"), "").unwrap();
+
+        // `~/.tamma` is a symlink pointing to the active `real_state`.
+        let home_tamma_link = real_home.join(".tamma");
+        std::os::unix::fs::symlink(&real_state, &home_tamma_link).unwrap();
+
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Legitimate reads/writes through the `~/.tamma` symlink spelling MUST be allowed.
+        let alias_wt_file = home_tamma_link.join("worktrees/proj/run-1/src/a.rs");
+        let alias_ev_file = home_tamma_link.join("workflows/runs/run-1/evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req(
+                    "Read",
+                    json!({"file_path": alias_wt_file.to_string_lossy()}),
+                ),
+                req(
+                    "Write",
+                    json!({"file_path": alias_wt_file.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": alias_ev_file.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": "~/.tamma/worktrees/proj/run-1/src/a.rs"}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", alias_wt_file.display())}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &real_state,
+                        &read_roots,
+                        None,
+                        verified,
+                        Some(&real_home),
+                    ),
+                    Reach::Clear,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+            // State files through the symlink spelling MUST still be refused.
+            for r in [
+                req(
+                    "Read",
+                    json!({"file_path": home_tamma_link.join("tamma.db").to_string_lossy()}),
+                ),
+                req("Read", json!({"file_path": "~/.tamma/tamma.db"})),
+                req("Bash", json!({"command": "cat ~/.tamma/tamma.db"})),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &real_state,
+                        &read_roots,
+                        None,
+                        verified,
+                        Some(&real_home),
+                    ),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
     }
 }
