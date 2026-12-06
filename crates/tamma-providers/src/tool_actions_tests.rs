@@ -1433,6 +1433,7 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\Users\bob\b.*", "path": "src"}),
         json!({"query": r"\Users\x\bob\b.*", "path": "src"}),
         json!({"query": r"\Users\b\bob\b.*", "path": "src"}),
+        json!({"query": r"\Users\b.*\Documents\b.*", "path": "src"}),
         // A `globPattern` the text rule passes but the gate cannot prove relative.
         json!({"globPattern": "*.[!a]x", "path": "src"}),
         json!({"globPattern": "{a", "path": "src"}),
@@ -1598,6 +1599,19 @@ fn a_deeply_nested_query_is_judged_without_overflowing() {
         !run.decide(&tool("acp", "search: Find", json!({"query": query})))
             .0
     );
+}
+
+/// A part with many wildcards is matched against the secret names in linear time, not by
+/// trying every split of the name for each `*`.
+#[test]
+fn a_part_with_many_wildcards_is_judged_quickly() {
+    for part in [
+        format!("c{}q", "*".repeat(40)),
+        format!("c{}q", "*?".repeat(40)),
+    ] {
+        let query = format!(r"\Users\{part}");
+        assert!(super::names_a_place(&query), "{query}");
+    }
 }
 
 /// A search filter's single-member brace group is followed, so `{.env}` is the secrets read it
