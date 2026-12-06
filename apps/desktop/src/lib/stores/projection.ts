@@ -1858,8 +1858,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // the tool, or else the selection, account default, catalog entry or a placeholder; see
       // `modelSource`). Older events carried it as `actualModel`.
       const model = str(p, "resolvedModel") ?? str(p, "actualModel") ?? str(p, "model") ?? "Default model";
-      // Only what the tool reported; never filled from the requested or resolved model.
-      const actualModel = str(p, "actualModel");
+      // Only what the tool reported; never filled from the requested or resolved model. Events
+      // without `modelSource` predate it and set `actualModel` from any source: unknown.
+      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({

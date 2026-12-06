@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "../i18n/i18n.svelte";
 import {
   DECISION_MODULE_POINT_ID,
   DECISION_POINT_IDS,
@@ -203,6 +204,28 @@ it("says what was selected and never claims the selected model ran when nothing 
   expect(reported).toContain("used Claude Opus");
   expect(reported).not.toContain("Haiku");
   expect(reported).not.toContain(unknown);
+});
+
+describe("in Arabic", () => {
+  afterEach(() => {
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+    localStorage.clear();
+  });
+
+  it("says what was selected and that the model that ran is unknown", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const p3 = evaluation({ pointId: "P3", chosenAction: "small", outcome: { selectedModel: "claude-haiku_4" } });
+    const unknown = "ولم يُبلَّغ عن النموذج الذي عمل فعلًا";
+    for (const mode of ["act", "observe", "recommend"] as const) {
+      const sentence = explainDecision({ ...p3, mode, chosenAction: mode === "act" ? "small" : "baseline" }).sentence;
+      expect(sentence).toContain("اختار");
+      expect(sentence).toContain("Claude Haiku");
+      expect(sentence).toContain(unknown);
+    }
+    expect(explainDecision({ ...p3, outcome: { ...p3.outcome, overridden: true } }).sentence).toContain(unknown);
+  });
 });
 
 it("uses recorded facts to distinguish refusal, local overrides, model substitutions, and low confidence", () => {
