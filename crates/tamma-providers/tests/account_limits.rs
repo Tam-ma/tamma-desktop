@@ -635,6 +635,103 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
     }
 }
 
+/// The log lines written while `f` runs on this thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// What an agent says when its list call fails (its RPC error, its stderr) can name the person,
+/// their account or a session: none of it is logged or shown, only Tamma's own reason. An
+/// empty list and an account that can't be prepared log and show Tamma's reason too. Failure
+/// messages name only the field under test, never the log or the account.
+#[test]
+fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
+    let rig = Rig::with(&[("kimi", "acpRegistry:kimi-code")]);
+    wait_for_catalog(&rig, "kimi");
+    let said = [
+        "ada.lovelace@example.org",
+        "acct-lovelace-analytical",
+        "session_1f2e3d4c-5b6a-4789-8abc-0d1e2f3a4b5c",
+    ];
+    let refresh_says = |reason: &str| {
+        let (refreshed, log) = logged(|| rig.hub.models_refresh("kimi").unwrap());
+        assert!(log.contains("model discovery failed"), "nothing logged");
+        assert!(log.contains(reason), "the log has no reason {reason:?}");
+        let account = rig.hub.list(false)["accounts"][0].clone();
+        let shown = account["discovery_error"].as_str().unwrap_or_default();
+        assert_eq!(shown, reason);
+        for (i, text) in said.iter().enumerate() {
+            assert!(!log.contains(text), "said[{i}] is in the log");
+            assert!(
+                !refreshed.to_string().contains(text),
+                "said[{i}] is in the refresh answer"
+            );
+            assert!(
+                !account.to_string().contains(text),
+                "said[{i}] is in the account"
+            );
+        }
+    };
+    for (kind, reason) in [
+        (ErrorKind::Unknown, "the list call failed"),
+        (ErrorKind::Unavailable, "the provider is unavailable"),
+        (ErrorKind::AuthExpired, "not signed in"),
+    ] {
+        rig.factory
+            .account("kimi")
+            .set_models(Err(ProviderError::new(
+                kind,
+                format!(
+                    "session {} for {} ({}) was refused",
+                    said[2], said[0], said[1]
+                ),
+            )));
+        refresh_says(reason);
+    }
+    rig.factory.account("kimi").set_models(Ok(Vec::new()));
+    refresh_says("the provider returned no models");
+
+    // An account folder that has gone away: no list call runs.
+    let folders = tempfile::tempdir().unwrap();
+    // A plain drive path on Windows (no `\\?\` prefix), as a person picks one.
+    let custom = tamma_core::paths::canonicalize(folders.path())
+        .unwrap()
+        .join("work");
+    std::fs::create_dir(&custom).unwrap();
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "kimi", "account_home": {"custom": custom}}),
+        ))
+        .unwrap();
+    std::fs::remove_dir(&custom).unwrap();
+    let discoveries = rig.factory.account("kimi").counters().discoveries;
+    refresh_says("the account could not be prepared");
+    assert_eq!(
+        rig.factory.account("kimi").counters().discoveries,
+        discoveries
+    );
+}
+
 #[test]
 fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks() {
     let rig = Rig::with(&[("api", "openaiApi"), ("fallback", "claude")]);

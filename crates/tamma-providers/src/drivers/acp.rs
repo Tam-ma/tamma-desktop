@@ -1319,10 +1319,22 @@ impl AcpDriver {
         ctx: &DriverContext,
         cancel: &crate::driver::TurnControl,
     ) -> Result<(), ProviderError> {
-        let result = conn
+        self.open_quiet_session(conn, ctx, cancel)?;
+        Self::confirm_sign_in(conn)
+    }
+
+    /// `session/new` in the account's folder with no MCP servers, nothing prompted: the
+    /// sign-in check and the model list both open one. Returns the session id and the answer.
+    fn open_quiet_session(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<(String, Value), ProviderError> {
+        let opened = conn
             .call(
                 "session/new",
-                json!({"cwd":ctx.profile_root, "mcpServers":[]}),
+                json!({"cwd": ctx.profile_root, "mcpServers": []}),
                 self.limits.request_timeout,
                 cancel,
             )
@@ -1330,12 +1342,114 @@ impl AcpDriver {
                 CallError::Rpc(r) => Self::rpc_failure(&r),
                 other => call_error("session/new", other, conn),
             })?;
-        if str_at(&result, "sessionId").is_none() {
+        let session = str_at(&opened, "sessionId")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderError::new(ErrorKind::Unknown, "The agent did not open a session.")
+            })?
+            .to_owned();
+        Ok((session, opened))
+    }
+
+    /// The models a fresh session advertises (`session/new` → `configOptions` or `models`).
+    /// An agent that names fewer than two there may settle its catalog shortly after, in a
+    /// `config_option_update`; that is awaited for [`RpcLimits::catalog_grace`]. The session
+    /// is then deleted (or closed) when the agent can; nothing is prompted. An agent that
+    /// opens the session and lists no model has no model list (`Unsupported`).
+    fn session_models(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<Vec<String>, ProviderError> {
+        let (session, opened) = self.open_quiet_session(conn, ctx, cancel)?;
+        let models = Self::confirm_sign_in(conn).map(|()| {
+            let models = crate::probers::acp_session_models(&opened);
+            if models.len() > 1 {
+                return models;
+            }
+            self.settled_models(conn, &session).unwrap_or(models)
+        });
+        conn.discard_queued(|f| {
+            matches!(f, Frame::Notification { method, params }
+                if method == "session/update" && str_at(params, "sessionId") == Some(&session))
+        });
+        // A failed sign-in proof has already stopped the process.
+        if conn.alive() {
+            self.end_session(conn, &session, cancel);
+        }
+        let models = models?;
+        if models.is_empty() {
             return Err(ProviderError::unsupported(
-                "The agent did not open a session.",
+                "the agent opened a session and listed no models",
             ));
         }
-        Self::confirm_sign_in(conn)
+        Ok(models)
+    }
+
+    /// The catalog the last `config_option_update` for `session` gave within the grace
+    /// (each replaces the whole option set); stops early at one that lists two or more. An
+    /// update that lists no model (only a mode or thinking change) leaves the catalog as it was.
+    fn settled_models(&self, conn: &mut RpcConn, session: &str) -> Option<Vec<String>> {
+        let deadline = Instant::now() + self.limits.catalog_grace;
+        let mut settled = None;
+        while let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            let Ok(Frame::Notification { method, params }) = conn.read(left) else {
+                // A timeout or a closed peer ends the wait; other frames are not ours.
+                if !conn.alive() {
+                    break;
+                }
+                continue;
+            };
+            let update = &params["update"];
+            if method != "session/update"
+                || str_at(&params, "sessionId") != Some(session)
+                || update["sessionUpdate"] != "config_option_update"
+            {
+                continue;
+            }
+            let models = crate::probers::acp_session_models(update);
+            if models.is_empty() {
+                continue;
+            }
+            let done = models.len() > 1;
+            settled = Some(models);
+            if done {
+                break;
+            }
+        }
+        settled
+    }
+
+    /// Ends a session Tamma opened only to read it: `session/delete` when the agent offers
+    /// it (so no empty session stays in its history), else `session/close`.
+    fn end_session(&self, conn: &mut RpcConn, session: &str, cancel: &crate::driver::TurnControl) {
+        let offers = |name: &str| {
+            conn.agent
+                .pointer(&format!("/agentCapabilities/sessionCapabilities/{name}"))
+                .is_some_and(|v| !v.is_null())
+        };
+        let method = if offers("delete") {
+            "session/delete"
+        } else if offers("close") {
+            "session/close"
+        } else {
+            return;
+        };
+        if conn
+            .call(
+                method,
+                json!({"sessionId": session}),
+                self.limits.request_timeout,
+                cancel,
+            )
+            .is_err()
+        {
+            tracing::debug!(method, "the agent did not end the model-list session");
+        }
     }
 
     /// Discover the vendor's terminal method only on explicit sign-in. The executable
@@ -1457,8 +1571,9 @@ impl ProviderDriver for AcpDriver {
         self.read_usage(ctx, true)
     }
 
-    /// Explicit catalog refresh from the models the agent advertises in `initialize`
-    /// (`agentCapabilities._meta.models`); no session is created to list them.
+    /// Explicit catalog refresh: the models the agent advertises in `initialize`
+    /// (`agentCapabilities._meta.models`), else those a fresh session advertises (see
+    /// [`AcpDriver::session_models`]). Nothing is prompted.
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         let launch = self.launch(ctx)?;
         // `agy models` has no way to name a folder: a separate account on 1.5.22+ lists the
@@ -1492,13 +1607,14 @@ impl ProviderDriver for AcpDriver {
             }
         }
         let cancel = crate::driver::TurnControl::new();
-        self.with_agent(ctx, &cancel, |_, init| {
-            crate::probers::acp_advertised_models(init).ok_or_else(|| {
-                ProviderError::unsupported(
-                    "this ACP agent does not advertise its model catalog without a session",
-                )
-            })
-        })
+        self.with_agent(
+            ctx,
+            &cancel,
+            |conn, init| match crate::probers::acp_advertised_models(init) {
+                Some(models) => Ok(models),
+                None => self.session_models(conn, ctx, &cancel),
+            },
+        )
     }
 
     /// ACP sign-in: the agent's own `authenticate` flow with the first advertised auth method
