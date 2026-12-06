@@ -77,6 +77,7 @@ pub(crate) async fn dispatch(
                 };
                 let mut findings = state.health.check(&inputs, p.deep)?;
                 findings.extend(records_pending(state.turns.store_pending()));
+                findings.extend(journal_unavailable(state.turns.journal_trouble()));
                 let healthy = findings.is_empty();
                 if !healthy {
                     super::record_event(
@@ -117,9 +118,30 @@ fn records_pending(waiting: usize) -> Option<crate::telemetry::Finding> {
     })
 }
 
+/// Answered approvals are not journaled (the journal could not be opened or written): they are
+/// still answered and stored, but a process kill could lose one until the journal works again.
+fn journal_unavailable(trouble: Option<String>) -> Option<crate::telemetry::Finding> {
+    trouble.map(|error| crate::telemetry::Finding {
+        code: "JOURNAL_UNAVAILABLE",
+        detail: format!(
+            "approval records are not journaled ({error}): a process kill could lose one"
+        ),
+        healable: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::records_pending;
+    use super::{journal_unavailable, records_pending};
+
+    #[test]
+    fn a_journal_that_does_not_work_is_a_finding() {
+        assert!(journal_unavailable(None).is_none());
+        let finding = journal_unavailable(Some("disk full".into())).expect("a finding");
+        assert_eq!(finding.code, "JOURNAL_UNAVAILABLE");
+        assert!(finding.detail.contains("disk full"), "{}", finding.detail);
+        assert!(!finding.healable);
+    }
 
     #[test]
     fn records_the_store_has_not_taken_are_a_finding() {

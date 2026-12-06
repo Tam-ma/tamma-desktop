@@ -111,9 +111,12 @@ fn require_ranking(
     }
 }
 
-/// Appends hub events to the store (failures are logged; the hub state is authoritative).
+/// Who the provider turns' records are appended as: the receipts of their commands.
+const APPROVALS_PRINCIPAL: &str = "tammad.approvals";
+
 /// The provider turns' store append for their writer: the store's own answer, so a failed
-/// append is retried and reported.
+/// append is retried and reported. A record with a receipt is appended as that command, so a
+/// record the journal replays after the store already took it is stored once.
 pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer::StoreAppend {
     Arc::new(
         move |r: &tamma_providers::turns::store_writer::StoreRecord| {
@@ -122,11 +125,24 @@ pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            super::workspace::try_record(&store, &r.event_type, r.payload.clone(), &tags)
+            let command = r.receipt.map(|command_id| tamma_store::CommandIdentity {
+                principal: tamma_core::PrincipalId::new(APPROVALS_PRINCIPAL)
+                    .expect("APPROVALS_PRINCIPAL is a valid principal ID"),
+                command_id,
+                digest: tamma_core::RequestDigest::compute("approval.record", &r.to_value()),
+            });
+            super::workspace::try_record_as(
+                &store,
+                command,
+                &r.event_type,
+                r.payload.clone(),
+                &tags,
+            )
         },
     )
 }
 
+/// Appends hub events to the store (failures are logged; the hub state is authoritative).
 pub(crate) fn event_sink(store: Store) -> EventSink {
     Arc::new(move |e: ProviderEvent| {
         let tags: Vec<(&str, &str)> = e.tags.iter().map(|(k, v)| (*k, v.as_str())).collect();

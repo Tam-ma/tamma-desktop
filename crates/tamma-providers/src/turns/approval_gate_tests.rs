@@ -598,6 +598,8 @@ fn a_journal_that_cannot_be_opened_leaves_the_records_in_memory() {
         .unwrap()
         .iter()
         .any(|t| t == DECISION_MADE_EVENT));
+    // The health check is told that a kill could now lose a record.
+    assert!(registry.journal_trouble().is_some());
 }
 
 /// A store that keeps refusing records: each running turn's live stream says so (the person
@@ -632,4 +634,184 @@ fn a_store_that_keeps_refusing_records_is_shown_on_the_running_turns() {
     let last = shown.last().expect("the turn shows the failure");
     assert_eq!(last["error"], "disk I/O error");
     assert!(last["waiting"].as_u64().is_some_and(|n| n >= 1), "{last}");
+}
+
+// ---- Review round 3 of #578 -------------------------------------------------------------------
+
+/// The agent's own question (AskUserQuestion): always the person's to answer.
+fn agent_question(id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "AskUserQuestion".into(),
+        input: json!({"questions": [{
+            "header": "Rate", "multiSelect": false,
+            "options": [{"description": "dollars per unit", "label": "Dollars"}]
+        }]}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+/// A registry whose record sink is the journaling point (`StoreWriter::send` journals before it
+/// returns). The sink for `wanted` records waits 300 ms and then says whether the answer had
+/// been delivered to the waiting tool call: `Some(false)` is the supervisor's order (journal
+/// first, answer second).
+fn delivered_when_journaled(
+    wanted: impl Fn(&ProviderEvent) -> bool + Send + Sync + 'static,
+) -> (
+    ActiveTurnRegistry,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<Mutex<Option<bool>>>,
+) {
+    let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(None::<bool>));
+    let (d, s) = (delivered.clone(), seen.clone());
+    let registry = ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
+        if wanted(&e) {
+            std::thread::sleep(Duration::from_millis(300));
+            s.lock().unwrap().get_or_insert(d.load(Ordering::SeqCst));
+        }
+    }));
+    (registry, delivered, seen)
+}
+
+/// Control: an answer the rules give is journaled first and delivered after (passes on 12ca80c9;
+/// it proves the method used by the person-answer test below).
+#[test]
+fn control_an_automatic_answer_is_journaled_before_it_is_delivered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let (registry, delivered, seen) =
+        delivered_when_journaled(|e| e.event_type == DECISION_MADE_EVENT);
+    let (_turn, exec, req) = editing_turn(&registry, &root, "wf-order-auto");
+    let decision = approve(&exec, &req).0;
+    delivered.store(true, Ordering::SeqCst);
+    assert!(matches!(decision, ApprovalDecision::AllowOnce));
+    assert_eq!(*seen.lock().unwrap(), Some(false));
+}
+
+/// F9. A person's answer is handed to the waiting tool call (`tx.send` in `deliver`) before its
+/// `DECISION.AUDIT.MADE` record is emitted, so before it is journaled. A kill between the two
+/// loses the record of an answer the agent already acted on: the supervisor's order (journal,
+/// then answer) holds for the automatic paths only. This is the agent_question path too.
+#[test]
+fn f9_a_persons_answer_is_journaled_before_it_is_delivered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let (registry, delivered, seen) = delivered_when_journaled(|e| {
+        e.event_type == DECISION_MADE_EVENT && e.payload["decider"] == "user"
+    });
+    let (turn, exec, _) = editing_turn(&registry, &root, "wf-order-person");
+    let req = agent_question("ask-1");
+    let (answered, answer) = std::sync::mpsc::channel();
+    let flag = delivered.clone();
+    std::thread::spawn(move || {
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(req.clone()));
+        let decision = decide_here(&exec, &req);
+        flag.store(true, Ordering::SeqCst);
+        let _ = answered.send(decision);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !turn.lock().pending.contains_key("ask-1") {
+        assert!(Instant::now() < deadline, "the card was never put");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    registry
+        .respond(&turn.turn_id, "ask-1", ApprovalChoice::AllowOnce, None)
+        .unwrap();
+    answer.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(false),
+        "the answer reached the agent before its record was journaled"
+    );
+}
+
+/// F10. A read-only call the rules allow is answered with nothing journaled: its record is a
+/// per-turn summary kept in memory until the turn finishes. A kill mid-turn loses the audit of
+/// every such answer. (The writer parks, so nothing can have been stored and the journal is
+/// the only place the record could be.)
+#[test]
+fn f10_an_automatic_read_only_answer_is_journaled_before_a_kill_can_lose_it() {
+    let mut run = PinnedRun::new();
+    let state = tempfile::tempdir().unwrap();
+    let journal = state.path().join("journal/approval-records.jsonl");
+    run.registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(|_: &store_writer::StoreRecord| loop {
+            std::thread::park();
+        }),
+        Some(&journal),
+        store_writer::Retry::default(),
+    );
+    let exec = run.verify_turn("wf-readonly-journal");
+    let req = ApprovalRequest {
+        request_id: "read-1".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "cat src/server.js | head -5", "description": "read"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let (decision, _) = approve(&exec, &req);
+    assert!(
+        matches!(decision, ApprovalDecision::AllowOnce),
+        "{decision:?}"
+    );
+    let journaled = std::fs::read_to_string(&journal).unwrap();
+    assert!(
+        journaled.contains(DECISION_MADE_EVENT),
+        "the answered read-only approval has no journal line: {journaled:?}"
+    );
+}
+
+/// A read-only answer's running summary is journaled at once (F10); when the turn finishes,
+/// the final summary is stored and the running one is settled, so a later start replays
+/// nothing and the summary is stored once.
+#[test]
+fn a_finished_turn_settles_its_running_read_only_summary() {
+    let mut run = PinnedRun::new();
+    let state = tempfile::tempdir().unwrap();
+    let journal = state.path().join("journal/approval-records.jsonl");
+    let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = stored.clone();
+    run.registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(move |r: &store_writer::StoreRecord| {
+            if r.event_type == DECISION_MADE_EVENT {
+                sink.lock().unwrap().push(r.payload.clone());
+            }
+            Ok(())
+        }),
+        Some(&journal),
+        store_writer::Retry::default(),
+    );
+    let exec = run.verify_turn("wf-readonly-settle");
+    let req = ApprovalRequest {
+        request_id: "read-1".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "cat src/server.js | head -5", "description": "read"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    assert!(matches!(
+        approve(&exec, &req).0,
+        ApprovalDecision::AllowOnce
+    ));
+    // The registry holds this one turn.
+    let turn = run.registry.lock().values().next().cloned().unwrap();
+    ActiveTurnRegistry::finish(&turn, &Ok(json!({ "status": "completed" })));
+    assert_eq!(run.registry.flush_store(), 0);
+    let summaries: Vec<Value> = stored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p["reasonCode"] == "read_only_summary")
+        .cloned()
+        .collect();
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    drop(run);
+    let (_, left) = store_writer::Journal::open(&journal).unwrap();
+    assert!(left.is_empty(), "replayed after a clean finish: {left:?}");
 }

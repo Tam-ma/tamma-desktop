@@ -1277,7 +1277,11 @@ pub struct AskedBy {
 
 /// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
 /// guard (the rules' own reason code) that made the request an ask.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Serialized with the rule twice: as `rule`, which the desktop reads, and as `kind`, the name
+/// the routing kind has in the supervisor's ruling and in #587 (`routing.kind`). Both come from
+/// the one field, so they never disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Routing {
     pub to: RouteTo,
@@ -1287,6 +1291,31 @@ pub struct Routing {
     pub answer: Option<OrchestratorAnswer>,
     #[serde(default)]
     pub asked_by: AskedBy,
+}
+
+impl Serialize for Routing {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Written<'a> {
+            to: RouteTo,
+            rule: RouteRule,
+            kind: RouteRule,
+            guard: ReasonCode,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            answer: Option<OrchestratorAnswer>,
+            asked_by: &'a AskedBy,
+        }
+        Written {
+            to: self.to,
+            rule: self.rule,
+            kind: self.rule,
+            guard: self.guard,
+            answer: self.answer,
+            asked_by: &self.asked_by,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
@@ -1583,3 +1612,34 @@ where
 #[cfg(test)]
 #[path = "../../tests/unit/audit_sink.rs"]
 mod audit_sink;
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// `routing.kind` is the rule, for every rule, and a written routing reads back the same.
+    #[test]
+    fn a_routing_is_written_with_its_kind_and_reads_back() {
+        for rule in [
+            RouteRule::ReadOnlyStep,
+            RouteRule::AboveDial,
+            RouteRule::AlwaysAsk,
+            RouteRule::Unclear,
+            RouteRule::AgentQuestion,
+        ] {
+            let routing = Routing {
+                to: RouteTo::Person,
+                rule,
+                guard: ReasonCode::AlwaysHuman,
+                answer: None,
+                asked_by: AskedBy::default(),
+            };
+            let written = serde_json::to_value(&routing).unwrap();
+            assert_eq!(written["kind"], written["rule"], "{written}");
+            assert_eq!(written["rule"], serde_json::to_value(rule).unwrap());
+            assert!(written.get("answer").is_none(), "{written}");
+            let read: Routing = serde_json::from_value(written).unwrap();
+            assert_eq!(read, routing);
+        }
+    }
+}

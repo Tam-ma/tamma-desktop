@@ -69,6 +69,18 @@ pub(crate) fn try_record(
     payload: Value,
     tags: &[(&str, &str)],
 ) -> Result<(), String> {
+    try_record_as(store, None, event_type, payload, tags)
+}
+
+/// [`try_record`] as `command`: the store keeps the command's receipt, and the same command
+/// appended again is not stored twice.
+pub(crate) fn try_record_as(
+    store: &Store,
+    command: Option<tamma_store::CommandIdentity>,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
     let Ok(ty) = EventType::parse(event_type) else {
         return Ok(());
     };
@@ -82,10 +94,9 @@ pub(crate) fn try_record(
             Err(e) => tracing::debug!(error = %e, "skipping invalid tag"),
         }
     }
-    store
-        .append(AppendRequest::events(vec![event]))
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut request = AppendRequest::events(vec![event]);
+    request.command = command;
+    store.append(request).map(|_| ()).map_err(|e| e.to_string())
 }
 
 async fn record_async(
