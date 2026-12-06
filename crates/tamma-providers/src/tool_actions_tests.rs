@@ -981,6 +981,8 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         ("Glob", json!({"pattern": "[.][.]/x", "path": "src"})),
         ("Glob", json!({"pattern": "[--0][--0]/x", "path": "src"})),
         ("Glob", json!({"pattern": "[!a][!a]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[]/.][]/.]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[/etc", "path": "src"})),
         (
             "Grep",
             json!({"pattern": "x", "glob": "{/etc,src}/*", "path": "src"}),
@@ -1009,6 +1011,7 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         "src/{a,b{c,d}}.rs",
         "*.[ch]",
         "x[0-9a-z_-]y",
+        "app/[id]/page.tsx",
     ] {
         assert_eq!(
             run.decide(&req("Glob", json!({"pattern": pattern, "path": "src"}))),
@@ -1032,4 +1035,7 @@ fn glob_alternatives_expands_braces_and_refuses_what_it_cannot_follow() {
     // Seven two-way groups make 128 forms, past the limit.
     assert_eq!(glob_alternatives(&"{a,b}".repeat(7)), None);
     assert_eq!(glob_alternatives(&"{a,b}".repeat(6)).unwrap().len(), 64);
+    // Repeated forms that collapse to one still count as work, so the expansion stops.
+    assert_eq!(glob_alternatives(&"{a,a}".repeat(30)), None);
+    assert_eq!(glob_alternatives(&"a".repeat(1025)), None);
 }

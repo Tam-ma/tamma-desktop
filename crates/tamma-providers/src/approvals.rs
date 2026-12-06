@@ -3394,14 +3394,23 @@ fn plain_relative_glob(pattern: &str) -> bool {
         && narrow_classes(pattern)
 }
 
-/// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: not negated,
-/// and each range runs within digits, lowercase or uppercase letters. A wider class could
-/// match `.`, a separator or `:` and so spell a `..`, a root or a drive.
+/// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: closed, not
+/// negated, and each range runs within digits, lowercase or uppercase letters. A wider class
+/// could match `.`, a separator or `:` and so spell a `..`, a root or a drive. A `]` right
+/// after the `[` is a member, as glob engines read it, so `[]/.]` is refused.
 fn narrow_classes(pattern: &str) -> bool {
     let mut chars = pattern.chars();
     while chars.by_ref().any(|c| c == '[') {
-        let class: Vec<char> = chars.by_ref().take_while(|&c| c != ']').collect();
-        if class.first().is_some_and(|&c| c == '!' || c == '^') {
+        let mut class: Vec<char> = Vec::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == ']' && !class.is_empty() {
+                closed = true;
+                break;
+            }
+            class.push(c);
+        }
+        if !closed || matches!(class.first(), Some('!' | '^')) {
             return false;
         }
         let mut i = 0;
@@ -3428,15 +3437,58 @@ fn narrow_classes(pattern: &str) -> bool {
 
 /// The most forms a pattern's braces may expand to before it is judged as leaving its folder.
 const MAX_GLOB_ALTERNATIVES: usize = 64;
+/// The longest pattern whose braces are followed.
+const MAX_GLOB_PATTERN_LEN: usize = 1024;
+/// The most partial forms (duplicates included) expanding one pattern may visit, so that
+/// repeated or nested groups cannot make the gate do unbounded work.
+const MAX_GLOB_EXPANSION_STEPS: usize = 4096;
 
 /// Every form a search pattern's braces expand to (`src/*.{ts,tsx}` is `src/*.ts` and
 /// `src/*.tsx`), or `None` when its braces cannot be followed: unbalanced, a `..` sequence
-/// such as `{a..z}` (a character range can spell `.` and `/`), or more than
-/// [`MAX_GLOB_ALTERNATIVES`] forms.
+/// such as `{a..z}` (a character range can spell `.` and `/`), more than
+/// [`MAX_GLOB_ALTERNATIVES`] forms, a pattern over [`MAX_GLOB_PATTERN_LEN`], or more than
+/// [`MAX_GLOB_EXPANSION_STEPS`] steps of work.
 pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > MAX_GLOB_PATTERN_LEN {
+        return None;
+    }
+    let mut work = vec![pattern.to_owned()];
+    let mut out: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+    while let Some(form) = work.pop() {
+        steps += 1;
+        if steps > MAX_GLOB_EXPANSION_STEPS {
+            return None;
+        }
+        match first_brace_group(&form)? {
+            None => {
+                if !out.contains(&form) {
+                    if out.len() == MAX_GLOB_ALTERNATIVES {
+                        return None;
+                    }
+                    out.push(form);
+                }
+            }
+            // Pushed last-first so the forms come out left to right.
+            Some((head, parts, tail)) => {
+                for part in parts.iter().rev() {
+                    if part.contains("..") {
+                        return None;
+                    }
+                    work.push(format!("{head}{part}{tail}"));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A pattern's first top-level brace group as (text before, its comma-separated parts, text
+/// after); `Some(None)` when it has no braces, `None` when they are unbalanced.
+fn first_brace_group(pattern: &str) -> Option<Option<(String, Vec<String>, String)>> {
     let b: Vec<char> = pattern.chars().collect();
     let Some(open) = b.iter().position(|&c| c == '{') else {
-        return (!pattern.contains('}')).then(|| vec![pattern.to_owned()]);
+        return (!pattern.contains('}')).then_some(None);
     };
     let mut depth = 0usize;
     let mut bounds = vec![open];
@@ -3458,24 +3510,15 @@ pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
         return None;
     }
     let close = *bounds.last()?;
-    let head: String = b[..open].iter().collect();
-    let tail: String = b[close + 1..].iter().collect();
-    let mut out: Vec<String> = Vec::new();
-    for w in bounds.windows(2) {
-        let part: String = b[w[0] + 1..w[1]].iter().collect();
-        if part.contains("..") {
-            return None;
-        }
-        for alt in glob_alternatives(&format!("{head}{part}{tail}"))? {
-            if !out.contains(&alt) {
-                if out.len() == MAX_GLOB_ALTERNATIVES {
-                    return None;
-                }
-                out.push(alt);
-            }
-        }
-    }
-    Some(out)
+    let parts = bounds
+        .windows(2)
+        .map(|w| b[w[0] + 1..w[1]].iter().collect())
+        .collect();
+    Some(Some((
+        b[..open].iter().collect(),
+        parts,
+        b[close + 1..].iter().collect(),
+    )))
 }
 
 /// True when `dir` is a real folder (not a link) holding only real folders and plain files
