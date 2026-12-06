@@ -3346,6 +3346,68 @@ fn design_verify_and_self_review_use_tammas_measured_results() {
     }
 }
 
+/// Verify #1's lint run fails and green fixes the code: verify #2 is not shown verify #1's
+/// lint failure, which no longer describes the code. Tamma runs lint again after it.
+#[test]
+fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 2);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    let greens = calls.iter().filter(|c| c.stage == coding::GREEN).count();
+    assert_eq!(greens, 2, "the lint failure sends the run back to green");
+    let verifies: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    for prompt in &verifies {
+        assert!(!prompt.contains("stale_lint_marker"), "{prompt}");
+        assert!(!prompt.contains("### Tamma's own lint run"), "{prompt}");
+    }
+    // Self-review comes after verify #2's own lint run, which passed.
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap();
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
 /// With no pinned test command Tamma measures nothing, so no step is told it does.
 #[test]
 fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {

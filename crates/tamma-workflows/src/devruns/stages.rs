@@ -662,7 +662,7 @@ pub fn prompt(
         }
     }
     if kind == Kind::Coding {
-        if let Some(note) = measured_note(stage, f) {
+        if let Some(note) = measured_note(stage, f, inp.test_output.is_some()) {
             context.push_str(&format!("\n### What Tamma measures\n{note}\n"));
         }
     }
@@ -700,20 +700,25 @@ pub fn prompt(
 
 /// What Tamma runs itself around a coding step, so the step does not run it again: the
 /// baseline before red (design), the tests and lint after verify (verify), and those results
-/// (self-review). Nothing when the project has no pinned test command.
-fn measured_note(stage: &str, f: &Facts) -> Option<String> {
-    let shown = |argv: &[String]| format!("`{}`", argv.join(" ").replace('`', "'"));
-    let test = shown(f.test_command.as_deref()?);
-    let lint = f.lint_command.as_deref().map(shown);
+/// (self-review). Nothing when the project has no pinned test command. `has_test_run` says
+/// whether Tamma's latest test run is in the prompt.
+fn measured_note(stage: &str, f: &Facts, has_test_run: bool) -> Option<String> {
+    let test = shown_command(f.test_command.as_deref()?);
+    let lint = f.lint_command.as_deref().map(shown_command);
+    let below = if has_test_run {
+        " Tamma's test run after the last code change is below."
+    } else {
+        ""
+    };
     let note = match (stage, lint) {
         (coding::DESIGN, _) => format!(
             "Before red, Tamma runs the test command {test} itself and records which tests pass and fail before the change. Do not run it in this step."
         ),
         (coding::VERIFY, Some(lint)) => format!(
-            "Right after this step, Tamma runs the test command {test} and the lint command {lint} itself and records their results as this step's tests and lint checks. Do not run either one; the latest runs Tamma has are below."
+            "Right after this step, Tamma runs the test command {test} and the lint command {lint} itself and records their results as this step's tests and lint checks. Do not run either one: this replaces the step's and the role guidance's instruction to run the full suite and the linter. Run the build and the change itself.{below}"
         ),
         (coding::VERIFY, None) => format!(
-            "Right after this step, Tamma runs the test command {test} itself and records its result as this step's tests check; do not run it. The project has no pinned lint command: run its linter yourself if it has one and report lint_passed."
+            "Right after this step, Tamma runs the test command {test} itself and records its result as this step's tests check. Do not run it: this replaces the step's and the role guidance's instruction to run the full suite. The project has no pinned lint command: run its linter yourself if it has one and report lint_passed.{below}"
         ),
         (coding::SELF_REVIEW, Some(lint)) => format!(
             "Tamma ran the test command {test} and the lint command {lint} after verify; their output is below. Do not run them again."
@@ -724,6 +729,33 @@ fn measured_note(stage: &str, f: &Facts) -> Option<String> {
         _ => return None,
     };
     Some(note)
+}
+
+/// A pinned command as one line for a prompt: each argument's whitespace collapsed, a long
+/// argument clipped, and the whole line clipped, in backticks.
+fn shown_command(argv: &[String]) -> String {
+    const MAX_ARG: usize = 60;
+    const MAX_LINE: usize = 160;
+    let clip = |text: String, max: usize| {
+        if text.chars().count() <= max {
+            text
+        } else {
+            format!("{}…", text.chars().take(max).collect::<String>())
+        }
+    };
+    let line = argv
+        .iter()
+        .map(|arg| {
+            clip(
+                arg.split_whitespace().collect::<Vec<_>>().join(" "),
+                MAX_ARG,
+            )
+        })
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "'");
+    format!("`{}`", clip(line, MAX_LINE))
 }
 
 /// A reply read into what the driver records and sends.
@@ -1063,29 +1095,39 @@ mod tests {
         let mut f = Facts::default();
         // No pinned test command: Tamma measures nothing, so no step is told it does.
         for stage in [coding::DESIGN, coding::VERIFY, coding::SELF_REVIEW] {
-            assert_eq!(measured_note(stage, &f), None, "{stage}");
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
         }
         f.test_command = argv(&["npm", "test"]);
-        let design = measured_note(coding::DESIGN, &f).unwrap();
+        let design = measured_note(coding::DESIGN, &f, false).unwrap();
         assert!(
             design.contains("`npm test`") && design.contains("Do not run it"),
             "{design}"
         );
-        let verify = measured_note(coding::VERIFY, &f).unwrap();
-        assert!(verify.contains("do not run it"), "{verify}");
+        let verify = measured_note(coding::VERIFY, &f, false).unwrap();
+        assert!(
+            verify.contains("Do not run it: this replaces the step's and the role guidance's"),
+            "{verify}"
+        );
         assert!(verify.contains("run its linter yourself"), "{verify}");
-        let review = measured_note(coding::SELF_REVIEW, &f).unwrap();
+        // Verify is told a test run is below only when one is.
+        assert!(!verify.contains("is below"), "{verify}");
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
+        assert!(
+            verify.ends_with("Tamma's test run after the last code change is below."),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
         assert!(
             review.contains("Do not run it again") && !review.contains("lint"),
             "{review}"
         );
         f.lint_command = argv(&["npm", "run", "lint"]);
-        let verify = measured_note(coding::VERIFY, &f).unwrap();
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
         assert!(
             verify.contains("`npm run lint`") && verify.contains("Do not run either one"),
             "{verify}"
         );
-        let review = measured_note(coding::SELF_REVIEW, &f).unwrap();
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
         assert!(
             review.contains("`npm run lint`") && review.contains("Do not run them again"),
             "{review}"
@@ -1097,8 +1139,46 @@ mod tests {
             coding::RED_REVIEW,
             coding::REFACTOR,
         ] {
-            assert_eq!(measured_note(stage, &f), None, "{stage}");
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
         }
+    }
+
+    #[test]
+    fn verify_without_a_pinned_test_command_keeps_the_goal_to_run_the_suite() {
+        let mut state = coding::State::initial(&[], 0);
+        state.stage = coding::VERIFY.into();
+        let p = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            &state.brief(),
+            &PromptInputs::default(),
+        );
+        assert!(
+            p.contains("Run the project's own build, full test suite and linter, then run the change itself"),
+            "{p}"
+        );
+        assert!(!p.contains("What Tamma measures"), "{p}");
+    }
+
+    #[test]
+    fn a_pinned_command_is_shown_on_one_line_and_clipped() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm  test\n&&\tnpm run lint"])),
+            "`sh -c npm test && npm run lint`"
+        );
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm test\n\t&& `lint`"])),
+            "`sh -c npm test && 'lint'`"
+        );
+        let long = "x".repeat(100);
+        let shown = shown_command(&argv(&["run", &long]));
+        assert_eq!(shown, format!("`run {}…`", "x".repeat(60)));
+        let many: Vec<String> = (0..40).map(|i| format!("arg{i}")).collect();
+        let shown = shown_command(&many);
+        assert_eq!(shown.chars().count(), 160 + 3, "{shown}");
+        assert!(shown.ends_with("…`"), "{shown}");
     }
 
     #[test]

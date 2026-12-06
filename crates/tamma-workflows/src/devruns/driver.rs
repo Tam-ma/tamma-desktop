@@ -1541,20 +1541,14 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
+        // Verify gets no lint output: the only lint run there is is the last verify's, from
+        // before green changed the code again, and Tamma runs lint itself after this verify.
+        let stale_lint = kind == Kind::Coding && stage == coding::VERIFY;
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !t.trim().is_empty());
-        if reads_checks
-            && (facts
-                .last_test_output
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-                || facts
-                    .last_lint_output
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty()))
-        {
+            .filter(|t| reads_checks && !stale_lint && !t.trim().is_empty());
+        if test_output.is_some() || lint_output.is_some() {
             available.insert(InputKind::Checks);
         }
         if test_output.is_some() || lint_output.is_some() {
