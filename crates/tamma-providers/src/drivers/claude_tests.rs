@@ -1475,6 +1475,7 @@ fn an_allowed_ticketed_request_runs_with_its_ticket_and_others_unchanged() {
         .mint_local_server_ticket("t3", "npm test"));
     assert_eq!(with_ticket(&req("t3"), &exec, false).input, req("t3").input);
     assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
+}
 
 /// Each of Claude Code's tools, asked for through the driver's own decoders (the CLI's
 /// `can_use_tool` control request and the SDK bridge's `approval_request`), reaches the gate

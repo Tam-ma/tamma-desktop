@@ -2742,9 +2742,12 @@ fn a_separate_antigravity_sign_in_fails_closed() {
 #[path = "codex_and_acp/acp_models.rs"]
 mod acp_models;
 
+/// Each request's tool, and whether it mapped to no action (`tool:unknown`).
+type SeenTools = Arc<Mutex<Vec<(String, bool)>>>;
+
 /// A gate that records each request's tool and whether it maps to no action
 /// (`tool:unknown`), then refuses it.
-fn recording_gate() -> (Arc<Mutex<Vec<(String, bool)>>>, TurnExecutionContext) {
+fn recording_gate() -> (SeenTools, TurnExecutionContext) {
     use tamma_providers::tool_actions::{resolve, Own, ToolAction};
     let seen = Arc::new(Mutex::new(Vec::new()));
     let slot = seen.clone();

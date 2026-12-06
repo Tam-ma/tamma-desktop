@@ -22,12 +22,18 @@
 //!   matcher treats it as an unknown path outside the folder; a value this pass cannot know (a
 //!   substitution's output, a `${x%.js}` form, `$1`) becomes `$tamma_unread_value`, read the same.
 //! - line continuations are joined first, as the shell does; comments are dropped; `case` runs
-//!   every arm; a function call runs the function's body; `[ … ]` and `[[ … ]]` are `test`;
-//!   `(( … ))` is a no-op whose substitutions run; a process substitution (`<(…)`) is a part of
-//!   its own and a pipe path in its word; a here-string is data unless a shell reads it;
+//!   every arm; a function call runs the function's body, and is read as the program written
+//!   unless the definition certainly ran; `[ … ]` and `[[ … ]]` are `test`; `(( … ))` is
+//!   a no-op whose substitutions run; an array assignment (`a=(…)`) leaves the name unbound; a
+//!   process substitution (`<(…)`) is a part of its own and a pipe path in its word; a
+//!   here-string is data unless a shell reads it;
+//! - arithmetic (`(( … ))`, `$(( … ))`, `$[ … ]`, `for (( … ))`, a `[[` `-eq`, `let`, a
+//!   `${a[i]}` subscript, a `${s:o:n}` range, `${!x}`) over a value not known before the command
+//!   runs is [`Why::Dynamic`]: bash evaluates that value as an expression, subscripts and all;
 //! - a line break inside a word (a multi-line `sed`, `awk` or `node -e` program) is written as a
-//!   space and the part is marked ([`Part::line_breaks`]), so the matcher holds it at
-//!   `shell.run` or above.
+//!   space and the part is marked ([`Part::line_breaks`]), with a second reading where it is
+//!   `;` ([`Part::semis`]), so the matcher takes the higher and holds it at `shell.run` or
+//!   above.
 //!
 //! The pass never gives up on valid shell: [`split`] returns its parts, or names why it could
 //! not ([`Why`]). Text the shell itself would refuse is a syntax error (`shell.invalid`, with
@@ -85,6 +91,9 @@ pub(crate) struct Part {
     /// reads `sed -i '1d 2d' f`). In a sed, awk or perl program a line break can end a command,
     /// so this text is not exactly what runs: the matcher holds the part at `shell.run` or above.
     pub line_breaks: bool,
+    /// When [`Part::line_breaks`] is set, the same text with each of those line breaks written
+    /// as `;` (`sed -n '1p;w /tmp/x' f`): the matcher reads both and the higher decides.
+    pub semis: Option<String>,
 }
 
 /// A flattened script: its parts, in order.
@@ -119,6 +128,11 @@ pub(crate) enum Why {
     /// Valid shell in a shape this pass does not model. Every one is a defect to fix: the
     /// shell reader never gives up on a command a shell accepts.
     Unsupported(&'static str),
+    /// Valid shell whose effect is only known while it runs: arithmetic over a value not known
+    /// here evaluates that value as an expression, and an array subscript in it runs any
+    /// `$(…)` it holds (`x='a[$(rm -rf ~)]'; (( x ))`). Not a defect: the reader can never
+    /// know it, so it is `shell.opaque` and always asks.
+    Dynamic(&'static str),
 }
 
 /// What one read of a script gives: why it has no parts, or its parts.
@@ -184,6 +198,7 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         fns: BTreeMap::new(),
         calling: Vec::new(),
         why: None,
+        dynamic: None,
     };
     let mut parts = Vec::new();
     if st.seq(toks, 0, &mut parts).is_none() {
@@ -191,12 +206,18 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
             .why
             .unwrap_or(Why::Unsupported("a shape the reader does not model")));
     }
+    // An expansion that evaluates a value not known here as arithmetic is found while a word
+    // is expanded, which reads on: the whole command is decided by it.
+    if let Some(what) = st.dynamic {
+        return Err(Why::Dynamic(what));
+    }
     if parts.is_empty() {
         // A script of comments, blank lines or empty groups runs nothing: `:` says so.
         parts.push(Part {
             sep: ";",
             text: ":".to_owned(),
             line_breaks: false,
+            semis: None,
         });
     }
     if parts.len() > MAX_PARTS {
@@ -1176,6 +1197,8 @@ fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
         match b[i] {
             b' ' | b'\t' => break,
             b'<' | b'>' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
+            // An array assigned whole (`a=(1 2)`, `a+=(x)`): its list is part of the word.
+            b'(' if array_assignment_prefix(&src[start..i]) => i = skip_paren(src, i + 1)?,
             c if is_op_byte(c) => break,
             b'\\' => i += 2,
             b'\'' => {
@@ -1195,6 +1218,10 @@ fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
                 let close = src[i..].find('}')?;
                 i += close + 1;
             }
+            // `$[ 1 + 2 ]`, the old spelling of `$(( … ))`, is one word, spaces and all.
+            b'$' if b.get(i + 1) == Some(&b'[') => {
+                i = closing_bracket(b, i + 2)? + 1;
+            }
             b'$' if b.get(i + 1) == Some(&b'\'') => {
                 i += 2;
                 while i < b.len() && b[i] != b'\'' {
@@ -1213,6 +1240,13 @@ fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
     }
     let end = i.min(b.len());
     Some((src[start..end].to_owned(), end))
+}
+
+/// Whether a word so far is `NAME=` or `NAME+=`, so a `(` right after it opens an array.
+fn array_assignment_prefix(w: &str) -> bool {
+    w.strip_suffix('=')
+        .map(|n| n.strip_suffix('+').unwrap_or(n))
+        .is_some_and(is_name)
 }
 
 fn skip_backquote(b: &[u8], mut i: usize) -> Option<usize> {
@@ -1622,16 +1656,27 @@ struct State {
     newline_value: bool,
     /// Set when the command being flattened had a line break in a word written as a space.
     line_breaks: bool,
-    /// Functions the script defines, by name: their bodies, run again where they are called.
-    fns: BTreeMap<String, Vec<Tok>>,
+    /// Functions the script defines, by name: their bodies, run again where they are called,
+    /// and whether the definition certainly ran (see [`State::function_def`]).
+    fns: BTreeMap<String, (Vec<Tok>, bool)>,
     /// The functions being run now, so a function that calls itself is read once.
     calling: Vec<String>,
     /// Why the pass stopped, when it knows.
     why: Option<Why>,
+    /// Set when a word evaluates a value not known here as arithmetic (see [`Why::Dynamic`]).
+    dynamic: Option<&'static str>,
 }
 
 impl State {
     fn push(&mut self, parts: &mut Vec<Part>, sep: &'static str, text: String) -> Option<()> {
+        // A line break inside a word was written as `LINE_BREAK` (see `one_line`): a space in
+        // the text, and a `;` in the second reading of a marked part.
+        let (text, semis) = if text.contains(LINE_BREAK) {
+            let semis = self.line_breaks.then(|| text.replace(LINE_BREAK, ";"));
+            (text.replace(LINE_BREAK, " "), semis)
+        } else {
+            (text, None)
+        };
         self.out_len += text.len() + 4;
         if self.out_len > MAX_OUTPUT {
             return None;
@@ -1661,6 +1706,7 @@ impl State {
             sep,
             text,
             line_breaks,
+            semis: semis.filter(|_| line_breaks),
         });
         Some(())
     }
@@ -1747,7 +1793,10 @@ impl State {
                 continue;
             } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
                 // `$((…))` is a number.
-                if let Some((_, end)) = arith_at(word, i + 1) {
+                if let Some((expr, end)) = arith_at(word, i + 1) {
+                    if let Some(what) = self.arith_dynamic(expr) {
+                        self.dynamic.get_or_insert(what);
+                    }
                     out.push_str(NUMBER_SENTINEL);
                     i = end;
                     continue;
@@ -1764,6 +1813,16 @@ impl State {
                         None => push_unread(&mut out, in_double, b.get(end)),
                     }
                     i = end;
+                    continue;
+                }
+            } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'[') {
+                // `$[…]`, the old spelling of `$((…))`, is a number.
+                if let Some(end) = closing_bracket(b, i + 2) {
+                    if let Some(what) = self.arith_dynamic(&word[i + 2..end]) {
+                        self.dynamic.get_or_insert(what);
+                    }
+                    out.push_str(NUMBER_SENTINEL);
+                    i = end + 1;
                     continue;
                 }
             } else if c == b'`' && !in_single {
@@ -1850,6 +1909,9 @@ impl State {
                                 out.push_str(if in_double { "\"\"" } else { "''" });
                             }
                         } else {
+                            if let Some(what) = self.brace_dynamic(name) {
+                                self.dynamic.get_or_insert(what);
+                            }
                             push_unread(&mut out, in_double, b.get(i + len));
                         }
                         i += len;
@@ -1955,7 +2017,8 @@ impl State {
                 }
                 Tok::Word(w) if w == "esac" => return self.syntax("`esac` with no `case`"),
                 Tok::Word(w) if w == "function" => {
-                    i = self.function_def(toks, i + 1, depth, parts)?;
+                    let ran = !matches!(sep, "&&" | "||" | "|");
+                    i = self.function_def(toks, i + 1, ran, depth, parts)?;
                     sep = ";";
                 }
                 Tok::Word(w)
@@ -1963,7 +2026,8 @@ impl State {
                         && toks.get(i + 2) == Some(&Tok::Close)
                         && is_name(w) =>
                 {
-                    i = self.function_def(toks, i, depth, parts)?;
+                    let ran = !matches!(sep, "&&" | "||" | "|");
+                    i = self.function_def(toks, i, ran, depth, parts)?;
                     sep = ";";
                 }
                 // `coproc [NAME] COMMAND` runs the command in the background.
@@ -2049,11 +2113,13 @@ impl State {
     /// A function definition whose name is `toks[at]` (`name() BODY` or `function name [()]
     /// BODY`). Its body may run wherever the function is called, so it is read here as code that
     /// may not run, and again at each call ([`State::simple`]). Redirections written after the
-    /// body apply to every call. Returns the index after the definition.
+    /// body apply to every call. `ran` is false when the list before it may stop it (`&&`, `||`,
+    /// a pipe). Returns the index after the definition.
     fn function_def(
         &mut self,
         toks: &[Tok],
         at: usize,
+        ran: bool,
         depth: usize,
         parts: &mut Vec<Part>,
     ) -> Option<usize> {
@@ -2078,7 +2144,12 @@ impl State {
             .position(ends_command)
             .map_or(toks.len(), |n| end + n);
         let body = toks[b..end].to_vec();
-        self.fns.insert(name.clone(), body.clone());
+        // The definition certainly ran in this shell only outside any branch, group, loop,
+        // subshell or substitution (`cond` 0), with no `&&`, `||`, pipe or `&` on either side.
+        let certain = ran
+            && self.cond == 0
+            && !matches!(toks.get(cmd_end), Some(Tok::Op("&&" | "||" | "|" | "&")));
+        self.fns.insert(name.clone(), (body.clone(), certain));
         self.cond += 1;
         let mut r = self.seq(&body, depth + 1, parts);
         if r.is_some() && cmd_end > end {
@@ -2179,9 +2250,179 @@ impl State {
         Some(())
     }
 
+    /// Why arithmetic over `expr` would evaluate a value not known here, if it would.
+    ///
+    /// Bash reads the value of every name an expression reads as an expression of its own, and
+    /// an array subscript in that value runs any `$(…)` it holds: `x='a[$(rm -rf ~)]'; (( x ))`
+    /// runs `rm`. A name is known when it is bound to a plain integer (or to nothing), or when
+    /// this expression assigned it before a `,` or `;`: arithmetic only ever stores a number. A
+    /// substitution's output, a positional parameter and any `${…}` form other than `${NAME}`
+    /// and `${#NAME}` are never known.
+    fn arith_dynamic(&self, expr: &str) -> Option<&'static str> {
+        const UNKNOWN: &str = "arithmetic over a value not known before it runs";
+        let b = expr.as_bytes();
+        let mut assigned: Vec<&str> = Vec::new();
+        let mut pending: Vec<&str> = Vec::new();
+        let known = |name: &str, assigned: &[&str]| {
+            assigned.contains(&name)
+                || numeric_shell_var(name)
+                || matches!(self.vars.get(name), Some(Value::Literal(v)) if plain_integer(v))
+        };
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_digit() {
+                // A number in any base: `10`, `0x1f`, `2#101`, `64#_@`.
+                while b
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'#' | b'@'))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            match c {
+                b',' | b';' => assigned.append(&mut pending),
+                b'`' => return Some(UNKNOWN),
+                b'$' => match b.get(i + 1) {
+                    Some(b'?' | b'#' | b'$' | b'!') => i += 1,
+                    Some(b'{') => {
+                        let inner = &expr[i + 2..];
+                        let inner = &inner[..inner.find('}')?];
+                        let name = inner.strip_prefix('#').unwrap_or(inner);
+                        if !is_name(name) || (name == inner && !known(name, &assigned)) {
+                            return Some(UNKNOWN);
+                        }
+                        i += inner.len() + 2;
+                    }
+                    Some(n) if n.is_ascii_alphabetic() || *n == b'_' => {}
+                    _ => return Some(UNKNOWN),
+                },
+                c if c.is_ascii_alphabetic() || c == b'_' => {
+                    let n = b[i..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                        .count();
+                    let name = &expr[i..i + n];
+                    let dollar = i > 0 && b[i - 1] == b'$';
+                    let rest = expr[i + n..].trim_start();
+                    let before = expr[..i - usize::from(dollar)].trim_end();
+                    let stepped = before.ends_with("++") || before.ends_with("--");
+                    let set =
+                        !dollar && !stepped && rest.starts_with('=') && !rest.starts_with("==");
+                    let updated = !dollar
+                        && (stepped
+                            || [
+                                "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|=", "++",
+                                "--",
+                            ]
+                            .iter()
+                            .any(|op| rest.starts_with(op)));
+                    if !set && !known(name, &assigned) {
+                        return Some(UNKNOWN);
+                    }
+                    if set || updated {
+                        pending.push(name);
+                    }
+                    i += n;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Why a `${…}` form other than `${NAME}` would evaluate a value not known here, if it
+    /// would: its subscript (`${a[$i]}`), offset and length (`${s:$o:$n}`) are arithmetic, and
+    /// an indirect `${!x}` reads the value of `x` as a name, subscript and all.
+    fn brace_dynamic(&self, inner: &str) -> Option<&'static str> {
+        if let Some(rest) = inner.strip_prefix('!') {
+            let lists =
+                rest.ends_with(['*', '@']) || rest.ends_with("[@]") || rest.ends_with("[*]");
+            let plain = matches!(self.vars.get(rest), Some(Value::Literal(v)) if is_name(v));
+            return (!lists && !plain)
+                .then_some("an indirect expansion of a value not known before it runs");
+        }
+        let inner = inner.strip_prefix('#').unwrap_or(inner);
+        let n = inner
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .count();
+        let mut after = &inner[n..];
+        if let Some(sub) = after.strip_prefix('[') {
+            let Some(close) = sub.rfind(']') else {
+                return Some("an array subscript not read whole");
+            };
+            if !matches!(&sub[..close], "@" | "*") {
+                if let Some(what) = self.arith_dynamic(&sub[..close]) {
+                    return Some(what);
+                }
+            }
+            after = &sub[close + 1..];
+        }
+        match after.strip_prefix(':') {
+            Some(range) if !range.starts_with(['-', '=', '+', '?']) => {
+                range.split(':').find_map(|piece| self.arith_dynamic(piece))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why an array list (`(a [2]=b [$i]=c)`) would evaluate a value not known here, if it
+    /// would: each `[SUBSCRIPT]=` in it is arithmetic.
+    fn array_dynamic(&self, list: &str) -> Option<&'static str> {
+        let b = list.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let starts_word = i == 0 || matches!(b[i - 1], b'(' | b' ' | b'\t' | b'\n');
+            if b[i] == b'[' && starts_word {
+                if let Some(end) = closing_bracket(b, i + 1) {
+                    let assigned =
+                        list[end + 1..].starts_with('=') || list[end + 1..].starts_with("+=");
+                    if assigned {
+                        if let Some(what) = self.arith_dynamic(&list[i + 1..end]) {
+                            return Some(what);
+                        }
+                    }
+                    i = end;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Why the operands of a `[[ … ]]` test would evaluate a value not known here, if they
+    /// would: both sides of `-eq`, `-ne`, `-lt`, `-le`, `-gt` and `-ge` are arithmetic, quoted
+    /// or not, and `-v` evaluates the subscript of the name it is given.
+    fn cond_dynamic(&self, ws: &[String]) -> Option<&'static str> {
+        let unquoted = |w: &String| w.replace(['\'', '"'], "");
+        for (k, w) in ws.iter().enumerate() {
+            if matches!(w.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
+                let sides = [k.checked_sub(1).and_then(|j| ws.get(j)), ws.get(k + 1)];
+                if let Some(what) = sides
+                    .into_iter()
+                    .flatten()
+                    .find_map(|o| self.arith_dynamic(&unquoted(o)))
+                {
+                    return Some(what);
+                }
+            }
+            if w == "-v" && ws.get(k + 1).is_some_and(|o| o.contains('[')) {
+                return Some("a test of an array subscript not known before it runs");
+            }
+        }
+        None
+    }
+
     /// An arithmetic expression (`(( … ))`, a `for (( … ))` header): its substitutions run as
     /// parts, and every name in it may be assigned, so none stays bound.
     fn arith(&mut self, expr: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        if let Some(what) = self.arith_dynamic(expr) {
+            return self.fail(Why::Dynamic(what));
+        }
         for sub in body_substitutions(expr)? {
             self.inner(&sub, depth, parts)?;
         }
@@ -2246,8 +2487,13 @@ impl State {
                     return self.syntax("a word after `]]` or `))`");
                 }
                 Tok::Word(w) => {
+                    // `NAME=value`, or `NAME+=(…)` adding to an array.
                     let is_assign = words.is_empty()
-                        && w.split_once('=').is_some_and(|(n, _)| {
+                        && w.split_once('=').is_some_and(|(n, v)| {
+                            let n = match n.strip_suffix('+') {
+                                Some(n) if v.starts_with('(') => n,
+                                _ => n,
+                            };
                             !n.is_empty()
                                 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                                 && !n.as_bytes()[0].is_ascii_digit()
@@ -2334,6 +2580,9 @@ impl State {
                 // `[[ … ]]` tests like `test`: each word quoted, so no operator, pattern or
                 // glob in it reads as shell.
                 Tok::Cond(ws) => {
+                    if let Some(what) = self.cond_dynamic(ws) {
+                        return self.fail(Why::Dynamic(what));
+                    }
                     let mut text = String::from("test");
                     for w in ws {
                         text.push(' ');
@@ -2364,6 +2613,19 @@ impl State {
             for (name, value) in &assigns {
                 self.newline_value = false;
                 let v = self.expand(value);
+                // An array's value is not bound: no later word reads it as one path.
+                if value.starts_with('(') {
+                    if let Some(what) = self.array_dynamic(value) {
+                        return self.fail(Why::Dynamic(what));
+                    }
+                    let name = name.trim_end_matches('+');
+                    self.vars.remove(name);
+                    if !assignment_is_local(name) {
+                        self.overrides(name);
+                        kept.push(format!("{name}={UNREAD_VALUE}"));
+                    }
+                    continue;
+                }
                 if assignment_is_local(name) {
                     match (literal(&v), self.cond) {
                         (Some(l), 0) => {
@@ -2411,9 +2673,11 @@ impl State {
         }
 
         // A call of a function this script defined runs its body here (once, if it calls
-        // itself); the call itself becomes `:` with the call's words and redirections.
+        // itself). The call itself becomes `:` with the call's words and redirections only when
+        // the definition certainly ran; otherwise (`false && rm() { :; }`, a subshell, a
+        // pipeline, a branch) the program written may run instead, and it is read as written.
         if !program.contains('/') {
-            if let Some(body) = self.fns.get(&program).cloned() {
+            if let Some((body, certain)) = self.fns.get(&program).cloned() {
                 if !self.calling.contains(&program) {
                     self.calling.push(program.clone());
                     self.cond += 1;
@@ -2422,8 +2686,36 @@ impl State {
                     self.calling.pop();
                     r?;
                 }
-                words[0] = ":";
+                if certain {
+                    words[0] = ":";
+                }
             }
+        }
+
+        // `let` evaluates each word as arithmetic, and a variable declared with `-i` (an
+        // integer) or `-n` (a reference) evaluates every value later assigned to it.
+        for w in words.iter().skip(1) {
+            if let Some((_, list)) = w.split_once("=(") {
+                if let Some(what) = self.array_dynamic(&format!("({list}")) {
+                    return self.fail(Why::Dynamic(what));
+                }
+            }
+        }
+        if base == "let" {
+            for w in &words[1..] {
+                if let Some(what) = self.arith_dynamic(&w.replace(['\'', '"'], "")) {
+                    return self.fail(Why::Dynamic(what));
+                }
+            }
+        }
+        if matches!(base.as_str(), "declare" | "typeset" | "local")
+            && words[1..]
+                .iter()
+                .any(|w| w.starts_with('-') && w[1..].contains(['i', 'n']))
+        {
+            return self.fail(Why::Dynamic(
+                "a variable that evaluates every value assigned to it",
+            ));
         }
 
         // A shell running a literal `-c` script: the script is the command.
@@ -2473,10 +2765,20 @@ impl State {
 
         let mut text = String::new();
         for (name, v) in &assigns {
+            self.newline_value = false;
+            if v.starts_with('(') {
+                if let Some(what) = self.array_dynamic(v) {
+                    return self.fail(Why::Dynamic(what));
+                }
+                self.expand(v);
+                let name = name.trim_end_matches('+');
+                self.overrides(name);
+                text.push_str(&format!("{name}={UNREAD_VALUE} "));
+                continue;
+            }
             self.overrides(name);
             text.push_str(name);
             text.push('=');
-            self.newline_value = false;
             let e = self.expand(v);
             let e = self.one_line(&e);
             text.push_str(&e);
@@ -2553,9 +2855,9 @@ impl State {
         if self.newline_value || has_line_break(word) {
             self.line_breaks = true;
             return match literal(word) {
-                Some(l) => quote(&l.replace(['\n', '\r'], " ")),
+                Some(l) => quote(&l.replace(['\n', '\r'], LINE_BREAK)),
                 None => {
-                    let flat = word.replace('\n', " ");
+                    let flat = word.replace('\n', LINE_BREAK);
                     canonical(&flat).unwrap_or(flat)
                 }
             };
@@ -2649,12 +2951,16 @@ impl State {
             let n = l.split_once('=').map_or(l.as_str(), |(n, _)| n);
             self.overrides(n);
             self.vars.remove(n);
+            // `unset rm` (or `unset -f rm`) removes a function: a call runs the program again.
+            self.fns.remove(n);
         }
     }
 
-    /// Drops every binding, including the names this pass resolves itself.
+    /// Drops every binding, including the names this pass resolves itself and the functions
+    /// the script defined.
     fn forget_all(&mut self) {
         self.vars.clear();
+        self.fns.clear();
         self.tmp_overridden = true;
         self.cwd = None;
     }
@@ -2778,6 +3084,11 @@ fn canonical(word: &str) -> Option<String> {
     })
 }
 
+/// How [`State::one_line`] writes a line break inside a word until the part is pushed: a
+/// character no command text holds, so it can become a space in the text and a `;` in the
+/// second reading ([`Part::semis`]).
+const LINE_BREAK: &str = "\0";
+
 /// What a number-only shell variable (`$?`, `${PIPESTATUS[0]}`) becomes: plain text that, read
 /// as a path, names a file outside every run folder.
 pub(crate) const NUMBER_SENTINEL: &str = "/tamma-number";
@@ -2797,6 +3108,27 @@ fn push_unread(out: &mut String, in_double: bool, next: Option<&u8>) {
     if next.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
         out.push_str(if in_double { "\"\"" } else { "''" });
     }
+}
+
+/// A value arithmetic reads as the number it is: nothing, or decimal digits with an optional
+/// sign (or the number placeholder a known number became).
+fn plain_integer(v: &str) -> bool {
+    let d = v.strip_prefix(['-', '+']).unwrap_or(v);
+    v.is_empty() || v == NUMBER_SENTINEL || (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The index of the `]` closing a `[` whose contents start at `from`, brackets nested.
+fn closing_bracket(b: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, c) in b.iter().enumerate().skip(from) {
+        match c {
+            b'[' => depth += 1,
+            b']' if depth == 0 => return Some(k),
+            b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A shell name: a letter or `_`, then letters, digits and `_`.
@@ -3947,7 +4279,7 @@ mod tests {
         assert_eq!(f("echo \"${OUT}x\"").unwrap(), "echo \"$OUT\"\"x\"");
         // Any other `${…}` form, and a positional parameter, has a value not known here.
         assert_eq!(
-            f("echo ${PIPESTATUS[x]} ${x:-d} $1 \"$@\"").unwrap(),
+            f("echo ${PIPESTATUS[@]} ${x:-d} $1 \"$@\"").unwrap(),
             "echo $tamma_unread_value $tamma_unread_value $tamma_unread_value \"$tamma_unread_value\""
         );
     }
@@ -4007,6 +4339,16 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// A subscript is arithmetic: over a name whose value is not known it is dynamic, and over
+    /// a number it is read.
+    #[test]
+    fn a_subscript_over_an_unknown_name_is_dynamic() {
+        let dynamic = |c: &str| matches!(split(c, None, None), Split::Unread(Why::Dynamic(_)));
+        assert!(dynamic("echo ${PIPESTATUS[x]}"));
+        assert!(dynamic("i=$1; echo ${a[i]}"));
+        assert!(!dynamic("i=2; echo ${a[i]} ${a[i+1]} ${PIPESTATUS[0]}"));
     }
 
     /// `case`, functions, process substitutions and heredocs with no end line are read.

@@ -77,3 +77,9 @@
 {"source": "claude-code-s0: a glob before the last /", "command": "ls -d ~/.npm/_npx/*/node_modules/wrangler 2>/dev/null", "known_miss": {"now": "shell.opaque", "want": "fs.read.outside", "why": "the main parser's simple subset refuses it, so the map never reads the part"}}
 {"source": "claude-code-s0: a dot glob", "command": "rm .scratch-*.js", "known_miss": {"now": "shell.opaque", "want": "fs.delete.untracked", "why": "the main parser's simple subset refuses it, so the map never reads the part"}}
 {"source": "a stray } after ${…}", "command": "echo ${a#*}/b}", "known_miss": {"now": "shell.opaque", "want": "fs.read", "why": "the main parser's simple subset refuses it, so the map never reads the part"}}
+{"source": "array assignment (security review of the reader)", "command": "a=(1 2 3); echo ${a[@]}", "want": "fs.read"}
+{"source": "array append", "command": "a+=(x y); echo ${#a[@]}", "want": "fs.read"}
+{"source": "array over lines, with a comment", "command": "a=(1\n2 # two\n3)\necho ${a[@]}", "want": "fs.read"}
+{"source": "array of a glob", "command": "files=(src/*.js); echo ${#files[@]}", "want": "fs.read"}
+{"source": "array with subscripts", "command": "a=([1]=x [2]=y); echo ${a[2]}", "want": "fs.read"}
+{"source": "empty array", "command": "x=(); echo ok", "want": "fs.read"}

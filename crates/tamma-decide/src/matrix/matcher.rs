@@ -5383,6 +5383,10 @@ fn classify_bash(
             unsupported = Some((SHELL_OPAQUE, "<unread>", format!("unread: {what}")));
             None
         }
+        super::normalize::Split::Unread(super::normalize::Why::Dynamic(what)) => {
+            unsupported = Some((SHELL_OPAQUE, "<dynamic>", format!("dynamic: {what}")));
+            None
+        }
         // The 16 KB cap is on the command text that runs: a heredoc body is data the
         // normalizer drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same
         // write through Edit.
@@ -5423,7 +5427,8 @@ fn classify_bash(
         Some(f) if f.parts.len() == 1 && literal_cd_target(&f.parts[0].text).is_none() => {
             let mut d = part_decision(matrix, &f.parts[0].text, &whole);
             if f.parts[0].line_breaks {
-                hold_line_breaks(matrix, &mut d);
+                let semis = f.parts[0].semis.as_deref();
+                hold_line_breaks(matrix, &part_ctx, map, resolver, semis, false, &mut d);
             }
             parts.push(d);
             redirect_parts(
@@ -5439,7 +5444,8 @@ fn classify_bash(
             // Each part is read on its own, from its text, whether it reads a pipe, whether it
             // held a line break, and where it runs: a part repeated in the same folder
             // (`rg foo src` 250 times) is read once.
-            type Seen<'a> = HashMap<(&'a str, bool, bool, Option<PathBuf>), Range<usize>>;
+            type Seen<'a> =
+                HashMap<(&'a str, bool, Option<Option<&'a str>>, Option<PathBuf>), Range<usize>>;
             let mut seen: Seen<'_> = HashMap::new();
             for p in &f.parts {
                 // Track `cd` so each part is placed where it runs (details only: the level
@@ -5468,7 +5474,7 @@ fn classify_bash(
                 let key = (
                     p.text.as_str(),
                     p.sep == "|",
-                    p.line_breaks,
+                    p.line_breaks.then_some(p.semis.as_deref()),
                     part_ctx.cwd.clone(),
                 );
                 if let Some(earlier) = seen.get(&key) {
@@ -5492,7 +5498,9 @@ fn classify_bash(
                 };
                 let mut d = part_decision(matrix, &p.text, &cls);
                 if p.line_breaks {
-                    hold_line_breaks(matrix, &mut d);
+                    let semis = p.semis.as_deref();
+                    let piped = p.sep == "|";
+                    hold_line_breaks(matrix, &part_ctx, map, resolver, semis, piped, &mut d);
                 }
                 parts.push(d);
                 redirect_parts(matrix, &part_ctx, &p.text, map, resolver, &mut parts);
@@ -6201,12 +6209,32 @@ fn raised_by(cls: &Classification) -> Option<String> {
         .then(|| "network".to_owned())
 }
 
-/// What one flattened part is, from its own classification.
 /// A part whose program words held line breaks (written as spaces, see
-/// `normalize::Part::line_breaks`) is held at `shell.run`'s level or above: in a sed, awk or
-/// perl program a line break can end a command (`sed -n '1p<LF>w /tmp/x'`), so the one-line text
-/// the map read is not exactly what runs.
-fn hold_line_breaks(matrix: &ActionMatrix, d: &mut PartDecision) {
+/// `normalize::Part::line_breaks`): in a sed, awk or perl program a line break can end a command
+/// (`sed -n '1p<LF>w /tmp/x'` writes `/tmp/x`), so the one-line text the map read is not exactly
+/// what runs. The part is read again with each of those line breaks written as `;` (`semis`),
+/// the higher reading decides, and it is held at `shell.run`'s level or above.
+fn hold_line_breaks(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    semis: Option<&str>,
+    piped: bool,
+    d: &mut PartDecision,
+) {
+    if let Some(text) = semis {
+        let cls = if piped {
+            classify_bash_segment(matrix, ctx, text, true, &BTreeSet::new(), map, resolver, 0)
+        } else {
+            classify_bash_depth(matrix, ctx, text, map, resolver, 0)
+        };
+        let alt = part_decision(matrix, text, &cls);
+        if alt.level > d.level {
+            *d = alt;
+            d.raised_by = Some("line_breaks".to_owned());
+        }
+    }
     if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
         if d.level < floor {
             d.level = floor;

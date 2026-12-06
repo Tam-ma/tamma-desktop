@@ -315,7 +315,11 @@ fn adversarial_lines_still_ask() {
             // Substitutions: the value is unknown.
             ("cat $(echo package.json)", "fs.read.outside", true),
             ("cat `echo package.json`", "fs.read.outside", true),
-            ("cat package.json; echo $(rm -rf x)", "shell.opaque", true),
+            (
+                "cat package.json; echo $(rm -rf x)",
+                "fs.delete.untracked",
+                true,
+            ),
             // `find` that runs or deletes.
             ("find . -name '*.js' -exec cat {} \\;", "shell.opaque", true),
             (
@@ -356,8 +360,13 @@ fn adversarial_lines_still_ask() {
             ),
             ("cat > notes.txt <<'EOF'\nhello\nEOF", "fs.write", true),
             ("cat <<EOF\n$(rm -rf x)\nEOF", "fs.delete.untracked", true),
-            // Process substitution is not read: `unknown` (101).
-            ("diff <(cat package.json) <(cat README.md)", "unknown", true),
+            // Process substitution is read: each `<(…)` is a part, and its pipe (`/dev/fd/63`) a
+            // path outside the folder, so the read asks.
+            (
+                "diff <(cat package.json) <(cat README.md)",
+                "fs.read.outside",
+                true,
+            ),
             // `printf -v` does set the loop variable.
             (
                 "for f in a b; do printf -v f '%s' /etc/passwd; cat \"$f\"; done",
@@ -372,8 +381,8 @@ fn adversarial_lines_still_ask() {
                 "fs.read.outside",
                 true,
             ),
-            // Arithmetic is not parsed: opaque.
-            ("echo $((1+2))", "shell.opaque", true),
+            // Arithmetic over numbers is a number.
+            ("echo $((1+2))", "fs.read", false),
             // A branch other than HEAD's history, and a check with extra arguments.
             ("git log --oneline -5 main", "git.read", true),
             ("npm run lint -- --fix", "shell.run.local", true),
@@ -744,26 +753,26 @@ fn a_read_chain_without_the_sandbox_still_asks() {
     assert!(asks);
 }
 
-/// A shell request decided as `unknown` keeps the part that made it so in its audit shape,
-/// so the event names what needs a map entry or a parser fix.
+/// A shell request the reader did not read keeps the part that made it so in its audit
+/// shape, so the event names what needs a parser fix: a heredoc whose end line has a carriage
+/// return is `shell.opaque` with an `<unread>` part. An `unknown` decision with parts keeps
+/// them the same way.
 #[test]
-fn an_unknown_shell_request_keeps_its_part_in_the_audit_shape() {
+fn an_unread_shell_request_keeps_its_part_in_the_audit_shape() {
     let run = &*RUN;
-    let req = bash("diff <(cat package.json) <(cat README.md)");
+    let req = bash("cat > a.txt <<'EOF'\nx\nEOF\r\nls\nEOF");
     let d = run
         .policy(CHECKS)
         .classify_decision("", "", Some(&run.worktree), &req);
-    assert_eq!(d.action.primary.action_id, "unknown");
+    assert_eq!(d.action.primary.action_id, "shell.opaque");
+    let commands = |shape: &ActionShape| -> Vec<String> {
+        shape.parts.iter().map(|p| p.command.clone()).collect()
+    };
+    let shape = ActionShape::for_action("shell.opaque", &d.action.parts).unwrap();
+    assert_eq!(commands(&shape), ["<unread>"]);
     let shape = ActionShape::for_action("unknown", &d.action.parts).unwrap();
     assert_eq!(shape.app, "unknown");
-    assert_eq!(
-        shape
-            .parts
-            .iter()
-            .map(|p| p.command.as_str())
-            .collect::<Vec<_>>(),
-        ["<unread>"]
-    );
+    assert_eq!(commands(&shape), ["<unread>"]);
     assert!(ActionShape::for_action("unknown", &[]).is_none());
 }
 

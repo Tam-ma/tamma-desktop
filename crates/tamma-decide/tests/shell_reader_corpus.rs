@@ -340,7 +340,7 @@ impl Gen {
             "[[ -n x ]]",
             "(( 1 + 1 ))",
         ];
-        if depth == 0 || self.next() % 3 == 0 {
+        if depth == 0 || self.next().is_multiple_of(3) {
             return self.pick(SIMPLE).to_owned();
         }
         let a = self.command(depth - 1, modern);
@@ -435,4 +435,124 @@ fn a_repeated_part_is_read_again_after_a_cd() {
     assert_eq!(rms.len(), 2, "{:?}", cls.part_decisions);
     assert_ne!(rms[0], "fs.delete.outside");
     assert_eq!(rms[1], "fs.delete.outside");
+}
+
+/// The decision for each command, as `action level`.
+fn decisions(run: &Run, cmds: &[&str]) -> Vec<String> {
+    cmds.iter()
+        .map(|c| {
+            let cls = run.bash(c);
+            format!("{c:?} => {} {}", cls.action_id, cls.level)
+        })
+        .collect()
+}
+
+/// A function this command defines hides the program it is named after only when the
+/// definition certainly ran: in a branch, group, loop, subshell, substitution or pipeline stage,
+/// after `&&`/`||`, in the background, or after `unset`, the program may run, and the call is
+/// read as the program written (as well as the function's body).
+#[test]
+fn a_function_never_hides_the_program_it_shadows() {
+    let run = Run::new();
+    let cmds = [
+        "false && rm() { :; }; rm -rf ~",
+        "true || rm() { :; }; rm -rf ~",
+        "rm() { :; } & rm -rf ~",
+        "{ rm() { :; }; }; rm -rf ~",
+        "function rm { :; } | true; rm -rf ~",
+        "if false; then rm() { :; }; fi; rm -rf ~",
+        "( rm() { :; } ); rm -rf ~",
+        "rm() { :; } | true; rm -rf ~",
+        "echo $(rm() { :; }); rm -rf ~",
+        "rm() { :; }; unset -f rm; rm -rf ~",
+        "for i in 1; do rm() { :; }; done; rm -rf ~",
+    ];
+    let got = decisions(&run, &cmds);
+    let bad: Vec<&String> = got
+        .iter()
+        .filter(|d| !d.ends_with("fs.delete.outside 101"))
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    // A definition that certainly ran is what the call runs.
+    let cls = run.bash("rm() { :; }; rm -rf ~");
+    assert_ne!(
+        cls.action_id, "fs.delete.outside",
+        "{:?}",
+        cls.part_decisions
+    );
+    assert!(cls.part_decisions.iter().all(|p| p.command != "rm"));
+    // The body is still read where the function is called.
+    assert_eq!(
+        decisions(&run, &["cat () { rm -rf ~; }; cat"]),
+        [r#""cat () { rm -rf ~; }; cat" => fs.delete.outside 101"#]
+    );
+}
+
+/// Bash reads the value of a name used in arithmetic as an expression of its own, and an array
+/// subscript in that value runs any `$(…)` it holds: `x='a[$(rm -rf ~)]'; (( x ))` runs `rm`.
+/// Every arithmetic context over a value not known before the command runs is `shell.opaque`;
+/// arithmetic over numbers and names the command itself set to numbers is read.
+#[test]
+fn arithmetic_over_an_unknown_value_always_asks() {
+    let run = Run::new();
+    let x = "x='a[$(rm -rf ~)]'; ";
+    let dynamic = [
+        format!("{x}(( x ))"),
+        format!("{x}for ((i=0; i<x; i++)); do :; done"),
+        format!("{x}echo $(( x ))"),
+        format!("{x}echo $[x]"),
+        format!("{x}echo ${{a[$x]}}"),
+        format!("{x}s=abc; echo ${{s:0:x}}"),
+        format!("{x}echo ${{!x}}"),
+        format!("{x}[[ $x -eq 1 ]]"),
+        "[[ 'a[$(rm -rf ~)]' -eq 1 ]]".to_owned(),
+        "[[ -v 'a[$(rm -rf ~)]' ]]".to_owned(),
+        "let n=x".to_owned(),
+        "(( x = x + 1 ))".to_owned(),
+        "(( $(cat f) > 1 ))".to_owned(),
+        "declare -i n; n=$1".to_owned(),
+        format!("{x}declare -a a=([$x]=1)"),
+        format!("{x}a=([$x]=1)"),
+        format!("{x}a=([$x]=1) true"),
+    ];
+    let got = decisions(
+        &run,
+        &dynamic.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with(" 101")).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    let read = [
+        "(( 1 + 2 ))",
+        "x=5; (( x > 3 )) && echo big",
+        "for ((i=0; i<10; i++)); do echo $i; done",
+        "n=0; for f in *.js; do (( n++ )); done; echo $n",
+        "echo $(( 2 + 3 * 4 )) $(( $? + 1 )) $[ 0x1f + 2#101 ]",
+        "s=hello; echo ${s:1:2} ${#s}",
+        "a=(1 2 3); echo ${a[0]} ${#a[@]} ${a[@]}",
+    ];
+    let got = decisions(&run, &read);
+    let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with("fs.read 1")).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// In a sed program a line break ends a command, as `;` does: `sed -n '1p<LF>w FILE'` writes
+/// FILE. A part with a line break is read with it written as a space and as `;`, and the higher
+/// reading decides, alone, in a list, in a pipeline, and next to a part whose one-line text is
+/// the same.
+#[test]
+fn a_line_break_in_a_sed_program_is_read_as_a_command_end() {
+    let run = Run::new();
+    let cmds = [
+        "sed -n \"1p\nw /etc/x\" src/a.js",
+        "ls; sed -n \"1p\nw /etc/x\" src/a.js",
+        "cat src/a.js | sed -n \"1p\nw /etc/x\"",
+        "sed -n \"1p w\n/etc/x\" src/a.js; sed -n \"1p\nw /etc/x\" src/a.js",
+    ];
+    let got = decisions(&run, &cmds);
+    let bad: Vec<&String> = got
+        .iter()
+        .filter(|d| !d.ends_with("fs.write.outside 101"))
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
 }
