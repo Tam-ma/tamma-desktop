@@ -249,6 +249,12 @@ pub enum DaemonOp {
     OrcApproveStart {
         project_id: String,
         proposal_id: String,
+        /// The test command as the person left or edited it on the start card.
+        #[serde(default)]
+        test_command: Option<String>,
+        /// The lint command as the person left or edited it on the start card (empty: declined).
+        #[serde(default)]
+        lint_command: Option<String>,
     },
     OrcDismissStart {
         project_id: String,
@@ -2061,9 +2067,19 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcApproveStart {
             project_id,
             proposal_id,
+            test_command,
+            lint_command,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            for (key, command) in [
+                ("test_command", test_command),
+                ("lint_command", lint_command),
+            ] {
+                if let Some(command) = command {
+                    m.insert(key.into(), json!(text(key, command, MAX_BODY)?));
+                }
+            }
             "orc.approve_start"
         }
         DaemonOp::OrcDismissStart {

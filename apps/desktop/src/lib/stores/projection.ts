@@ -6,6 +6,7 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
@@ -311,12 +312,20 @@ export function formatStartProposalDetails(raw: unknown): string[] {
   if (typeof raw !== "object" || raw === null) return [];
   const p = raw as Payload;
   const flowLabel = plainFlowKind(str(p, "flow_kind")) ?? plainFlowTitle(str(p, "flow_title"));
-  const details = [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
-  const testCmd = formatCommandArgv(p["test_command"]);
-  if (testCmd) details.push(`Test: ${testCmd}`);
-  const lintCmd = formatCommandArgv(p["lint_command"]);
-  if (lintCmd) details.push(`Lint: ${lintCmd}`);
-  return details;
+  return [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
+}
+
+/** A command's arguments as typed text (see `commandText`), or null when it isn't one. */
+function argvText(v: unknown): string | null {
+  if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string")) return null;
+  return commandText(v as string[]);
+}
+
+/** The test and lint commands a start proposal shows, as the person would type them. */
+export function startProposalCommands(raw: unknown): { test: string | null; lint: string | null } {
+  if (typeof raw !== "object" || raw === null) return { test: null, lint: null };
+  const p = raw as Payload;
+  return { test: argvText(p["test_command"]), lint: argvText(p["lint_command"]) };
 }
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
