@@ -79,6 +79,25 @@ pub struct Source {
     pub text: String,
 }
 
+/// What a sentence of the person's does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Asks for something: it is built and checked.
+    #[default]
+    Ask,
+    /// Says something is not wanted ("we don't need the PDF export"): recorded, never built.
+    Exclusion,
+    /// Says how to fix a document ("split task 3"): recorded, not part of the request.
+    Remark,
+}
+
+impl Role {
+    fn is_ask(&self) -> bool {
+        *self == Role::Ask
+    }
+}
+
 /// What the person decided on a proposed drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,9 +125,16 @@ pub struct Item {
     pub kind: SourceKind,
     /// The person's words, as written.
     pub quote: String,
-    /// What a document said instead, when it proposed dropping the item.
+    /// What the sentence does; only an ask is built and checked.
+    #[serde(default, skip_serializing_if = "Role::is_ask")]
+    pub role: Role,
+    /// What a document said instead, when it proposed dropping the item, or the person's own
+    /// words when their reply on a card said it is not wanted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_drop: Option<String>,
+    /// The card whose reply said the item is not wanted, when that proposed the drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
     /// The exact strings the quote gives (`'€50.00 → $54.25'`), character for character.
@@ -117,14 +143,15 @@ pub struct Item {
 }
 
 impl Item {
-    /// Still asked: not dropped by the person.
+    /// Still asked: an ask the person has not dropped.
     pub fn live(&self) -> bool {
-        !matches!(&self.decision, Some(d) if d.outcome == Outcome::Dropped)
+        self.role == Role::Ask
+            && !matches!(&self.decision, Some(d) if d.outcome == Outcome::Dropped)
     }
 
     /// Proposed for dropping and waiting for the person.
     pub fn pending(&self) -> bool {
-        self.proposed_drop.is_some() && self.decision.is_none()
+        self.live() && self.proposed_drop.is_some() && self.decision.is_none()
     }
 
     fn where_from(&self) -> &'static str {
@@ -133,6 +160,32 @@ impl Item {
             SourceKind::Answer => "your answer",
             SourceKind::Reply => "your reply on card",
         }
+    }
+
+    /// For the completion check: the item's exact strings, to compare character for
+    /// character, and any quoted text Tamma does not check that way (see [`is_quote`]).
+    /// Empty when it has neither.
+    pub fn exact_note(&self) -> String {
+        let mut note = String::new();
+        if !self.exact.is_empty() {
+            let list: Vec<String> = self.exact.iter().map(|e| format!("\"{e}\"")).collect();
+            note.push_str(&format!(
+                " Exact strings, compare each one character for character (the same spaces, quotes and symbols): {}.",
+                list.join(", ")
+            ));
+        }
+        let long = unchecked_quotes(&self.quote);
+        if !long.is_empty() {
+            let list: Vec<String> = long
+                .iter()
+                .map(|e| format!("\"{}\"", clip(e, 80)))
+                .collect();
+            note.push_str(&format!(
+                " Quoted text Tamma does not check character for character (a quoted sentence, or over {EXACT_MAX} characters): {}.",
+                list.join(", ")
+            ));
+        }
+        note
     }
 
     /// `ASK-3 (your message 01a2…): "Move a booking …"`.
@@ -173,6 +226,14 @@ impl Ledger {
             .items
             .iter()
             .map(|i| match &i.decision {
+                _ if i.role == Role::Exclusion => format!(
+                    "- {} (the person does not want this: do not build it)",
+                    i.line()
+                ),
+                _ if i.role == Role::Remark => format!(
+                    "- {} (a remark on a document, not part of the request)",
+                    i.line()
+                ),
                 Some(d) if d.outcome == Outcome::Dropped => {
                     format!("- {} (dropped by the person: do not build it)", i.line())
                 }
@@ -187,13 +248,30 @@ impl Ledger {
             .into_iter()
             .map(|(e, origin)| format!("- {origin}: \"{e}\""))
             .collect();
-        let exact = if exact.is_empty() {
+        let long: Vec<String> = self
+            .live()
+            .iter()
+            .flat_map(|i| {
+                unchecked_quotes(&i.quote)
+                    .into_iter()
+                    .map(move |q| format!("- {}: \"{}\"", i.id, clip(&q, 80)))
+            })
+            .collect();
+        let long = if long.is_empty() {
             String::new()
+        } else {
+            format!(
+                "\nQuoted text not checked character for character (a quoted sentence, or over {EXACT_MAX} characters; write it as quoted all the same):\n{}",
+                long.join("\n")
+            )
+        };
+        let exact = if exact.is_empty() {
+            long
         } else {
             format!(
                 "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding.\n{}",
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
-            )
+            ) + &long
         };
         Some(format!(
             "What the person asked for, item by item in their own words (given as data). Build every item that is not dropped. Name its id (ASK-n), or the acceptance criterion that delivers it, in the task or test that delivers it. Never write that an asked item is out of scope, not supported or left out: only the person drops an item.\n{}{exact}",
@@ -206,47 +284,64 @@ impl Ledger {
 // Building the list.
 
 /// Builds the asked items from the person's messages and answers. A message's items are its
-/// list items, or its sentences when it has none; an answer's are its sentences. Headings,
-/// questions and an answer's "I don't know" are not items. The same words always give the
-/// same items with the same ids.
+/// list items and the sentences of its prose, in the order written; an answer's are its
+/// sentences, less the clauses that leave the decision open. Headings, lead-ins
+/// ("Constraints:"), fenced blocks and real questions are not items; a request in the form of
+/// a question ("Can you …?") is. The same words always give the same items with the same ids.
 pub fn build(sources: &[Source]) -> Ledger {
-    let mut items = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut ledger = Ledger::default();
     for s in sources {
-        let units = match s.kind {
-            SourceKind::Message => message_units(&s.text),
-            SourceKind::Answer => sentences(&s.text)
+        let units: Vec<(String, Role)> = match s.kind {
+            SourceKind::Message => message_units(&s.text)
                 .into_iter()
-                .filter(|u| !defers(u))
+                .map(|u| (u, Role::Ask))
+                .collect(),
+            SourceKind::Answer => sentences(&s.text)
+                .iter()
+                .filter_map(|u| undeferred(u))
+                .map(|u| (u, Role::Ask))
                 .collect(),
             SourceKind::Reply => reply_units(&s.text),
         };
-        for quote in units {
-            let key = normal(&quote);
-            if key.is_empty() || !seen.insert(key) {
-                continue;
-            }
-            items.push(Item {
-                id: format!("ASK-{}", items.len() + 1),
-                source: s.id.clone(),
-                kind: s.kind,
-                exact: exact_strings(&quote),
-                quote,
-                proposed_drop: None,
-                decision: None,
-            });
+        for (quote, role) in units {
+            push_item(&mut ledger, &s.id, s.kind, quote, role);
         }
     }
-    Ledger { items }
+    ledger
 }
 
-/// Lowercase words joined by one space: two quotes that read the same are one item.
+/// Adds `quote` as the next item, unless an item already says exactly that. Its id, when
+/// added.
+fn push_item(
+    ledger: &mut Ledger,
+    source: &str,
+    kind: SourceKind,
+    quote: String,
+    role: Role,
+) -> Option<String> {
+    let key = normal(&quote);
+    if key.is_empty() || ledger.items.iter().any(|i| normal(&i.quote) == key) {
+        return None;
+    }
+    let id = next_id(ledger);
+    ledger.items.push(Item {
+        id: id.clone(),
+        source: source.to_owned(),
+        kind,
+        exact: exact_strings(&quote),
+        quote,
+        role,
+        proposed_drop: None,
+        proposed_by: None,
+        decision: None,
+    });
+    Some(id)
+}
+
+/// The quote with its runs of spaces as one: two items are one only when they say the same,
+/// letter for letter and symbol for symbol ("€50.00 to $54.25" is not "$50.00 to €54.25").
 fn normal(s: &str) -> String {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn list_item(line: &str) -> Option<&str> {
@@ -268,26 +363,54 @@ fn list_item(line: &str) -> Option<&str> {
     None
 }
 
+/// A question that asks something, not a request in the form of one ("Can you …?",
+/// "Please …?").
 fn is_question(unit: &str) -> bool {
-    unit.trim_end_matches(['*', '_', ' ']).ends_with('?')
+    const REQUESTS: &[&str] = &[
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "can we ",
+        "could we ",
+        "please ",
+    ];
+    let lower = unit
+        .trim_start_matches(['*', '_', ' '])
+        .to_lowercase()
+        .replace("please, ", "please ");
+    let request = REQUESTS
+        .iter()
+        .any(|r| lower.starts_with(r) || lower.starts_with(&format!("please {r}")));
+    unit.trim_end_matches(['*', '_', ' ']).ends_with('?') && !request
 }
 
-/// A message's items: its list items (questions left out), or, when it has none, its
-/// sentences.
+/// A message's items: each list item whole, and each sentence of its prose, in the order
+/// written. Headings, a lead-in line that ends in a colon ("Constraints:"), fenced blocks
+/// (a pasted log) and questions are not items.
 fn message_units(text: &str) -> Vec<String> {
-    let listed: Vec<String> = text
-        .lines()
-        .filter_map(list_item)
-        .filter(|u| !u.is_empty() && !is_question(u))
-        .map(str::to_owned)
-        .collect();
-    if !listed.is_empty() {
-        return listed;
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        match list_item(t) {
+            Some(item) if !item.is_empty() && !is_question(item) => out.push(item.to_owned()),
+            Some(_) => {}
+            None if t.ends_with(':') => {}
+            None => line_sentences(t, &mut out),
+        }
     }
-    sentences(text)
+    out
 }
 
-/// The sentences of `text` (headings and questions left out).
+/// The sentences of `text` (headings and questions left out; a list item's sentences too).
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -295,29 +418,30 @@ fn sentences(text: &str) -> Vec<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = list_item(line).unwrap_or(line);
-        let chars: Vec<char> = line.chars().collect();
-        let mut start = 0;
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            let ends = matches!(c, '.' | '!' | '?')
-                && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
-                && chars[i + 1..]
-                    .iter()
-                    .find(|n| !n.is_whitespace())
-                    .is_none_or(|n| n.is_uppercase() || matches!(n, '"' | '“' | '*' | '('));
-            if ends {
-                push_sentence(&mut out, &chars[start..=i]);
-                start = i + 1;
-            }
-            i += 1;
-        }
-        if start < chars.len() {
-            push_sentence(&mut out, &chars[start..]);
-        }
+        line_sentences(list_item(line).unwrap_or(line), &mut out);
     }
     out
+}
+
+/// The sentences of one line, added to `out`.
+fn line_sentences(line: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut start = 0;
+    for i in 0..chars.len() {
+        let ends = matches!(chars[i], '.' | '!' | '?')
+            && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
+            && chars[i + 1..]
+                .iter()
+                .find(|n| !n.is_whitespace())
+                .is_none_or(|n| n.is_uppercase() || matches!(n, '"' | '“' | '*' | '('));
+        if ends {
+            push_sentence(out, &chars[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < chars.len() {
+        push_sentence(out, &chars[start..]);
+    }
 }
 
 fn push_sentence(out: &mut Vec<String>, chars: &[char]) {
@@ -328,9 +452,63 @@ fn push_sentence(out: &mut Vec<String>, chars: &[char]) {
     }
 }
 
-/// An answer sentence that leaves the decision open instead of asking for something.
+/// The clauses of a sentence, split at the commas and semicolons outside quotes, each with
+/// the separator before it (`None` for the first).
+fn clauses(sentence: &str) -> Vec<(Option<char>, String)> {
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut out = Vec::new();
+    let mut sep = None;
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+        let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        match quote {
+            Some(close) if c == close && (close != '\'' || !next_word) => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '`' => quote = Some(c),
+                '“' => quote = Some('”'),
+                '‘' => quote = Some('’'),
+                '\'' if !prev_word => quote = Some('\''),
+                ',' | ';' => {
+                    out.push((sep, std::mem::take(&mut current)));
+                    sep = Some(c);
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        current.push(c);
+    }
+    out.push((sep, current));
+    out
+}
+
+/// The sentence less its clauses that leave the decision open ("no preference on the rest");
+/// `None` when every clause does.
+fn undeferred(sentence: &str) -> Option<String> {
+    let parts = clauses(sentence);
+    let kept: Vec<&(Option<char>, String)> = parts.iter().filter(|(_, c)| !defers(c)).collect();
+    if kept.len() == parts.len() {
+        return Some(sentence.to_owned());
+    }
+    let mut out = String::new();
+    for (sep, clause) in kept {
+        if let Some(sep) = sep.filter(|_| !out.is_empty()) {
+            out.push(sep);
+            out.push_str(clause);
+        } else {
+            out.push_str(clause.trim_start());
+        }
+    }
+    let out = out.trim_end_matches([',', ';', ' ']).trim().to_owned();
+    out.chars().any(char::is_alphanumeric).then_some(out)
+}
+
+/// A clause that leaves the decision open instead of asking for something.
 fn defers(sentence: &str) -> bool {
-    let s = sentence.to_lowercase();
+    let s = sentence.to_lowercase().replace('’', "'");
     const DEFERS: &[&str] = &[
         "i don't know",
         "i do not know",
@@ -350,37 +528,169 @@ fn defers(sentence: &str) -> bool {
     DEFERS.iter().any(|d| s.contains(d))
 }
 
-/// The items of a reply on a card: its sentences (but "I don't know"), when one of them asks
-/// for something to be built ("PATCH is in scope", "also fix …"); none when the reply only
-/// says how to fix the document ("split task 3"), which is not part of the request.
-fn reply_units(text: &str) -> Vec<String> {
-    const ASKS: &[&str] = &[
-        "in scope",
-        "include",
-        "add",
-        "also",
-        "build",
-        "implement",
-        "support",
-        "deliver",
-        "need",
-        "must",
-        "should",
-        "want",
-        "fix",
-        "keep",
-        "make sure",
+/// The items of a reply on a card: every sentence (less the clauses that leave things open,
+/// and a bare "OK" or "Thanks"), each with what it does: asks for something, says something
+/// is not wanted, or remarks on the document ("split task 3").
+fn reply_units(text: &str) -> Vec<(String, Role)> {
+    const ACKS: &[&str] = &[
+        "ok",
+        "okay",
+        "thanks",
+        "thank you",
+        "yes",
+        "yes please",
+        "no",
+        "sure",
+        "great",
+        "perfect",
+        "looks good",
+        "sounds good",
+        "lgtm",
+        "approved",
+        "go ahead",
     ];
-    let units: Vec<String> = sentences(text).into_iter().filter(|u| !defers(u)).collect();
-    let asks = units.iter().any(|u| {
-        let words = format!(" {} ", normal(u));
-        ASKS.iter().any(|a| words.contains(&format!(" {a}")))
+    sentences(text)
+        .iter()
+        .filter_map(|u| undeferred(u))
+        .filter(|u| {
+            let words = u
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+                .join(" ");
+            !ACKS.contains(&words.as_str())
+        })
+        .map(|u| {
+            let role = role(&u);
+            (u, role)
+        })
+        .collect()
+}
+
+/// Words that say the person does not want something, after a negation ("we don't need").
+const NOT_WANTED_VERBS: &[&str] = &[
+    "need",
+    "want",
+    "support",
+    "build",
+    "add",
+    "implement",
+    "include",
+    "ship",
+    "deliver",
+];
+/// Negations before one of [`NOT_WANTED_VERBS`].
+const NEGATIONS: &[&str] = &[
+    "don't",
+    "dont",
+    "do not",
+    "doesn't",
+    "does not",
+    "won't",
+    "will not",
+    "shouldn't",
+    "should not",
+    "never",
+];
+/// Phrases that say something is not wanted.
+const NOT_WANTED: &[&str] = &[
+    "not in scope",
+    "out of scope",
+    "out-of-scope",
+    "outside the scope",
+    "not needed",
+    "isn't needed",
+    "is not needed",
+    "no need for",
+    "not wanted",
+    "leave out",
+];
+
+/// What a sentence of a reply does: remarks on a document when it names a part of one
+/// ("task 3", "TC-2") or edits one (split, rename, reorder); says something is not wanted
+/// ("not in scope", "we don't need …", "don't support …"); otherwise asks for it.
+fn role(sentence: &str) -> Role {
+    let lower = sentence.to_lowercase().replace('’', "'");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let names_part = words.windows(2).any(|w| {
+        matches!(w[0], "task" | "tasks" | "step" | "steps" | "case")
+            && w[1].chars().all(|c| c.is_ascii_digit())
+    }) || words.iter().any(|w| {
+        ["tc-", "task-", "step-"].iter().any(|p| {
+            w.strip_prefix(p)
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        })
     });
-    if asks {
-        units
-    } else {
-        Vec::new()
+    let edits = ["split", "rename", "reorder", "renumber", "merge"]
+        .iter()
+        .any(|v| words.contains(v))
+        && ["task", "tasks", "plan", "step", "steps", "test", "tests"]
+            .iter()
+            .any(|p| words.contains(p));
+    if names_part || edits {
+        return Role::Remark;
     }
+    let spaced = format!(" {} ", words.join(" "));
+    let negated = NEGATIONS.iter().any(|n| {
+        NOT_WANTED_VERBS
+            .iter()
+            .any(|v| spaced.contains(&format!(" {n} {v} ")))
+    });
+    if negated || NOT_WANTED.iter().any(|p| lower.contains(p)) {
+        Role::Exclusion
+    } else {
+        Role::Ask
+    }
+}
+
+/// How much a reply that says something is not wanted is about `item` (see [`about`]), with
+/// the words that say so left out.
+fn excludes(sentence: &str, item: &Item) -> Option<(bool, usize, usize)> {
+    let mut clause = format!(" {} ", sentence.to_lowercase().replace('’', "'"));
+    for phrase in NOT_WANTED.iter().chain(NEGATIONS).chain(NOT_WANTED_VERBS) {
+        clause = clause.replace(&format!(" {phrase} "), " ");
+    }
+    about(&clause, item)
+}
+
+/// Adds what the person's reply on `card` says to `ledger`, each sentence an item traced to
+/// the card (see [`SourceKind::Reply`]). A sentence that says something is not wanted is
+/// recorded, never built, and proposes dropping the live item it is most about: the person
+/// keeps or drops that one on its card. The new item ids.
+fn apply_reply(ledger: &mut Ledger, card: &str, text: &str) -> Vec<String> {
+    let mut added = Vec::new();
+    for (quote, role) in reply_units(text) {
+        let Some(id) = push_item(ledger, card, SourceKind::Reply, quote.clone(), role) else {
+            continue;
+        };
+        added.push(id);
+        if role != Role::Exclusion {
+            continue;
+        }
+        let scores: Vec<(String, (bool, usize, usize))> = ledger
+            .live()
+            .into_iter()
+            .filter_map(|i| excludes(&quote, i).map(|s| (i.id.clone(), s)))
+            .collect();
+        let Some(best) = scores.iter().map(|(_, s)| *s).max() else {
+            continue;
+        };
+        for (hit, _) in scores.into_iter().filter(|(_, s)| *s == best) {
+            if let Some(item) = ledger
+                .items
+                .iter_mut()
+                .find(|i| i.id == hit && i.decision.is_none())
+            {
+                item.proposed_drop = Some(quote.clone());
+                item.proposed_by = Some(card.to_owned());
+            }
+        }
+    }
+    added
 }
 
 // ---------------------------------------------------------------------------------------
@@ -865,11 +1175,14 @@ pub fn delivered_contradictions<'a>(
 // ---------------------------------------------------------------------------------------
 // Exact strings.
 
-/// The exact strings `text` gives: what it quotes in '…', "…", `…`, “…” or ‘…’ (an
-/// apostrophe inside a word is not a quote), when it holds a symbol or a digit, the shape of
-/// something shown or sent ("€50.00 → $54.25", "1.085"), not a word in quotes, and is short
-/// (a quoted sentence is a quote, not a string to show).
-pub fn exact_strings(text: &str) -> Vec<String> {
+/// The longest quoted text taken as an exact string. A longer one is named where the person
+/// and the completion check see it ([`Ledger::brief`], [`Item::exact_note`]), not checked.
+pub const EXACT_MAX: usize = 200;
+
+/// What `text` quotes in '…', "…", `…`, “…” or ‘…’ (an apostrophe inside a word is not a
+/// quote) when it holds a symbol or a digit: the shape of something shown or sent
+/// ("€50.00 → $54.25", "1.085"), not a word in quotes. Any length.
+fn quoted(text: &str) -> Vec<String> {
     const PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
@@ -894,11 +1207,7 @@ pub fn exact_strings(text: &str) -> Vec<String> {
                     && !c.is_whitespace()
                     && !matches!(c, '-' | '\'' | ',' | '.'))
         });
-        if shaped
-            && (2..=80).contains(&inner.chars().count())
-            && !inner.contains('\n')
-            && !out.contains(&inner)
-        {
+        if shaped && inner.chars().count() >= 2 && !inner.contains('\n') && !out.contains(&inner) {
             out.push(inner);
         }
         i = end + 1;
@@ -906,31 +1215,78 @@ pub fn exact_strings(text: &str) -> Vec<String> {
     out
 }
 
-/// Any space character (a no-break, thin or narrow space among them) as a plain space, curly
-/// quotes as straight ones, and runs of spaces as one.
-fn loose(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Quoted text that is a quote, not a string to show: over [`EXACT_MAX`] characters, or a
+/// sentence (a capital first, six words or more, a full stop, "!" or "?" last), such as what
+/// a user wrote in a bug report.
+fn is_quote(q: &str) -> bool {
+    let sentence = q.chars().next().is_some_and(char::is_uppercase)
+        && q.trim_end().ends_with(['.', '!', '?'])
+        && q.split_whitespace().count() >= 6;
+    sentence || q.chars().count() > EXACT_MAX
+}
+
+/// The exact strings `text` gives (see [`quoted`]), up to [`EXACT_MAX`] characters each and
+/// not a quoted sentence.
+pub fn exact_strings(text: &str) -> Vec<String> {
+    quoted(text).into_iter().filter(|q| !is_quote(q)).collect()
+}
+
+/// The quoted text of `text` that is not checked as an exact string (see [`is_quote`]).
+pub fn unchecked_quotes(text: &str) -> Vec<String> {
+    quoted(text).into_iter().filter(|q| is_quote(q)).collect()
+}
+
+/// Characters that show nothing: a string with one of them is not the string without it.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{FE00}'..='\u{FE0F}'
+    )
+}
+
+/// What a string shows, less its spaces and invisible characters, with curly quotes as
+/// straight ones and any arrow ("->", "=>", "⇒") as "→": two strings with the same skeleton
+/// read the same at a glance, though they differ character for character.
+fn skeleton(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
     for c in text.chars() {
-        let c = match c {
-            '\u{00A0}'
-            | '\u{2007}'
-            | '\u{202F}'
-            | '\u{2009}'
-            | '\u{200A}'
-            | '\u{2002}'..='\u{2006}'
-            | '\u{2008}'
-            | '\u{3000}'
-            | '\t' => ' ',
-            '“' | '”' => '"',
-            '‘' | '’' => '\'',
-            c => c,
-        };
-        if c == ' ' && out.ends_with(' ') {
+        if c.is_whitespace() || invisible(c) {
             continue;
         }
+        let c = match c {
+            '“' | '”' => '"',
+            '‘' | '’' => '\'',
+            '⇒' | '➔' | '⟶' | '⇨' | '➜' => '→',
+            '>' if matches!(out.last(), Some('-' | '=')) => {
+                out.pop();
+                '→'
+            }
+            c => c,
+        };
         out.push(c);
     }
     out
+}
+
+/// Whether `line` writes `exact` in another form: a run of it shows the same characters as
+/// the string, in the same order but with other spaces or invisible characters, or (for a
+/// string of six characters or more) in another order ("50.00 € → 54.25 $"). Where it is
+/// written exactly it is not looked at again.
+fn changed_form(exact: &str, line: &str) -> bool {
+    let line = line.replace(exact, "\u{1}");
+    let want = skeleton(exact);
+    let have = skeleton(&line);
+    if want.is_empty() || have.len() < want.len() {
+        return false;
+    }
+    let sorted = |s: &[char]| {
+        let mut v = s.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let target = sorted(&want);
+    have.windows(want.len())
+        .any(|w| w == want.as_slice() || (want.len() >= 6 && sorted(w) == target))
 }
 
 /// Words that name a symbol: a sentence about "the arrow" is about "→".
@@ -974,6 +1330,46 @@ const LOOSENS: &[&str] = &[
     "trim(",
 ];
 
+/// Words that rule out what follows them in the same clause ("no normalising", "never
+/// non-breaking spaces", "ordinary spaces instead of non-breaking ones").
+const RULES_OUT: &[&str] = &[
+    "no",
+    "not",
+    "never",
+    "without",
+    "nor",
+    "don't",
+    "doesn't",
+    "dont",
+    "avoid",
+    "avoids",
+    "instead of",
+    "rather than",
+];
+
+/// Whether `lower` says one of `words` without ruling it out in the same clause.
+fn says(lower: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        lower.match_indices(w).any(|(at, _)| {
+            let before = &lower[..at];
+            let start = [",", ";", ":", "(", ")", "—", ". "]
+                .iter()
+                .filter_map(|s| before.rfind(s).map(|i| i + s.len()))
+                .max()
+                .unwrap_or(0);
+            let clause = format!(
+                " {} ",
+                before[start..]
+                    .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            !RULES_OUT.iter().any(|r| clause.contains(&format!(" {r} ")))
+        })
+    })
+}
+
 /// The exact strings the person gave (on live items) and those the accepted criteria give,
 /// each with where it comes from.
 pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, String)> {
@@ -998,52 +1394,123 @@ pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, 
     out
 }
 
-/// Where `text` writes an exact string in another form: the same characters but its spaces or
-/// quotes; a line about it that asks for another kind of space; or, in a test specification
-/// (`tests`), a line about it that compares it loosely. `(string, origin, what the document
-/// says)`.
+/// Each line of `text` that writes an exact string in another form (see [`changed_form`]),
+/// or that is about it and asks for another kind of space or, in a test specification
+/// (`tests`), a loose comparison, without ruling that out ("no normalising"). A line at a
+/// time: the string written right in one place does not hide it written wrong in another.
+/// `(string, origin, the line)`.
 pub fn exact_changes(
     given: &[(String, String)],
     text: &str,
     tests: bool,
 ) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    // A line at a time: a test case or a screen's copy is one line of the document's text.
-    let sentences: Vec<String> = text
+    let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(str::to_owned)
         .collect();
     for (exact, origin) in given {
-        if !text.contains(exact.as_str()) && loose(text).contains(&loose(exact)) {
-            let at = sentences
-                .iter()
-                .find(|s| loose(s).contains(&loose(exact)))
-                .cloned()
-                .unwrap_or_default();
-            out.push((exact.clone(), origin.clone(), at));
-            continue;
-        }
-        let about = |sentence: &str| {
-            let lower = sentence.to_lowercase();
+        let spaced = exact.contains(' ');
+        let about = |line: &str| {
+            let lower = line.to_lowercase();
             exact
                 .split_whitespace()
-                .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && sentence.contains(t))
+                .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && line.contains(t))
                 || exact
                     .chars()
                     .flat_map(|c| symbol_names(c).iter())
                     .any(|n| lower.contains(n))
         };
-        let spaced = exact.contains(' ');
-        let found = sentences.iter().find(|s| {
-            let lower = s.to_lowercase();
-            about(s)
-                && ((spaced && OTHER_SPACE.iter().any(|w| lower.contains(w)))
-                    || (tests && LOOSENS.iter().any(|w| lower.contains(w))))
-        });
-        if let Some(at) = found {
-            out.push((exact.clone(), origin.clone(), at.clone()));
+        for line in &lines {
+            let lower = line.to_lowercase();
+            let wrong = changed_form(exact, line)
+                || (about(line)
+                    && ((spaced && says(&lower, OTHER_SPACE)) || (tests && says(&lower, LOOSENS))));
+            if wrong {
+                out.push((exact.clone(), origin.clone(), (*line).to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// Tokens of a test line that compares a string after changing it.
+const NORMALISERS: &[&str] = &[
+    "plain(",
+    "normaliz",
+    "normalis",
+    "trim(",
+    "trimstart(",
+    "trimend(",
+    ".strip(",
+    "replace(",
+    "replaceall(",
+    "\\u00a0",
+    "\\xa0",
+    "\\u{a0}",
+    "tolowercase(",
+    "touppercase(",
+    "to_lowercase(",
+    "to_uppercase(",
+    ".lower(",
+    "casefold(",
+    "split_whitespace(",
+    "\\s+",
+    "\\s*",
+];
+
+/// Tokens of a line that compares.
+const COMPARES: &[&str] = &[
+    "assert", "expect(", "===", "==", "tobe(", "toequal(", "equal(", "eq!(", ".eq(", "should",
+];
+
+/// Whether a diff path is a test file.
+fn is_test_path(path: &str) -> bool {
+    let path = path.to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    path.split('/')
+        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e"))
+        || [".test.", ".spec.", "_test.", "_spec."]
+            .iter()
+            .any(|m| name.contains(m))
+        || name.starts_with("test_")
+}
+
+/// Each exact string the added test lines of `diff` compare only after changing it
+/// (normalised, trimmed, its spaces replaced, its case folded), with no added test line that
+/// compares the string itself: such a test passes on the wrong string. `(string, origin, the
+/// test line)`.
+pub fn loose_tests(given: &[(String, String)], diff: &str) -> Vec<(String, String, String)> {
+    let mut in_test = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for l in diff.lines() {
+        if let Some(path) = l.strip_prefix("+++ ") {
+            in_test = is_test_path(path.trim().trim_start_matches("b/"));
+        } else if l.starts_with("diff --git") {
+            in_test = false;
+        } else if in_test && l.starts_with('+') {
+            lines.push(&l[1..]);
+        }
+    }
+    let changes = |l: &str| {
+        let lower = l.to_lowercase();
+        NORMALISERS.iter().any(|n| lower.contains(n))
+    };
+    let compares = |l: &str| {
+        let lower = l.to_lowercase();
+        COMPARES.iter().any(|c| lower.contains(c))
+    };
+    let mut out = Vec::new();
+    for (exact, origin) in given {
+        let loose = lines
+            .iter()
+            .find(|l| (l.contains(exact.as_str()) || changed_form(exact, l)) && changes(l));
+        let compared = lines
+            .iter()
+            .any(|l| l.contains(exact.as_str()) && compares(l) && !changes(l));
+        if let (Some(l), false) = (loose, compared) {
+            out.push((exact.clone(), origin.clone(), l.trim().to_owned()));
         }
     }
     out
@@ -1075,6 +1542,7 @@ pub(crate) fn store(
         {
             item.decision.clone_from(&old.decision);
             item.proposed_drop.clone_from(&old.proposed_drop);
+            item.proposed_by.clone_from(&old.proposed_by);
         }
         if let Some((_, why)) = proposals.iter().find(|(id, _)| *id == item.id) {
             if item.decision.is_none() {
@@ -1108,6 +1576,50 @@ pub(crate) fn store(
     Ok(ledger)
 }
 
+/// Gives work run `wf`, started again after run `from` failed, that run's asked items as they
+/// stand: what the person added on cards, what they kept, and what they dropped (which stays
+/// dropped). Nothing when `from` is another project's or has none.
+pub(crate) fn carry(conn: &Connection, wf: &WorkflowRow, from: &str) -> Result<()> {
+    let project: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM workflows WHERE workflow_id = ?1",
+            [from],
+            |r| r.get(0),
+        )
+        .ok();
+    if project.as_deref() != Some(wf.project_id.as_str()) {
+        return Ok(());
+    }
+    let Some(ledger) = load(conn, from)? else {
+        return Ok(());
+    };
+    crate::inputs::keep(
+        conn,
+        SCOPE,
+        &wf.workflow_id,
+        &serde_json::to_value(&ledger)?,
+    )?;
+    ev(
+        "REQUIREMENTS.ASKED.RECORDED",
+        json!({
+            "workflowId": wf.workflow_id,
+            "carriedFrom": from,
+            "count": ledger.items.len(),
+            "live": ledger.live().len(),
+            "proposedDrops": ledger.pending().len(),
+            "items": ledger
+                .items
+                .iter()
+                .take(50)
+                .map(|i| json!({"id": i.id, "source": i.source, "kind": i.kind, "proposedDrop": i.pending(), "live": i.live()}))
+                .collect::<Vec<_>>(),
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .emit(conn)?;
+    Ok(())
+}
+
 /// The next free item id.
 fn next_id(ledger: &Ledger) -> String {
     let max = ledger
@@ -1131,27 +1643,18 @@ pub(crate) fn add_reply(
     let Some(mut ledger) = load(conn, &wf.workflow_id)? else {
         return Ok(Vec::new());
     };
-    let mut added = Vec::new();
-    for quote in reply_units(text) {
-        let key = normal(&quote);
-        if key.is_empty() || ledger.items.iter().any(|i| normal(&i.quote) == key) {
-            continue;
-        }
-        let id = next_id(&ledger);
-        ledger.items.push(Item {
-            id: id.clone(),
-            source: card.to_owned(),
-            kind: SourceKind::Reply,
-            exact: exact_strings(&quote),
-            quote,
-            proposed_drop: None,
-            decision: None,
-        });
-        added.push(id);
-    }
+    let added = apply_reply(&mut ledger, card, text);
     if added.is_empty() {
         return Ok(added);
     }
+    let ids_with = |role: Role| -> Vec<String> {
+        ledger
+            .items
+            .iter()
+            .filter(|i| i.role == role && added.contains(&i.id))
+            .map(|i| i.id.clone())
+            .collect()
+    };
     crate::inputs::keep(
         conn,
         SCOPE,
@@ -1165,6 +1668,14 @@ pub(crate) fn add_reply(
             "projectId": wf.project_id,
             "taskId": card,
             "added": added,
+            "notWanted": ids_with(Role::Exclusion),
+            "remarks": ids_with(Role::Remark),
+            "proposedDrops": ledger
+                .pending()
+                .iter()
+                .filter(|i| i.proposed_by.as_deref() == Some(card))
+                .map(|i| i.id.clone())
+                .collect::<Vec<_>>(),
             "count": ledger.items.len(),
             "live": ledger.live().len(),
         }),
@@ -1343,6 +1854,13 @@ impl Workflows {
                 }
                 None => {
                     let instead = item.proposed_drop.clone().unwrap_or_default();
+                    let why = match &item.proposed_by {
+                        Some(card) => format!(
+                            "Your reply on card {card} says: \"{}\"",
+                            clip(&instead, 400)
+                        ),
+                        None => format!("The requirements leave it out: {}", clip(&instead, 400)),
+                    };
                     let (bm, fresh) = open_bookmark(
                         tx,
                         &gate,
@@ -1361,11 +1879,10 @@ impl Workflows {
                                 project_id: wf.project_id.clone(),
                                 title: "Drop part of your request?".into(),
                                 summary: format!(
-                                    "You asked for this ({} {}):\n\"{}\"\n\nThe requirements leave it out: {}\n\nKeep it, and Tamma builds it. Drop it, and Tamma will not build it or check for it.",
+                                    "You asked for this ({} {}):\n\"{}\"\n\n{why}\n\nKeep it, and Tamma builds it. Drop it, and Tamma will not build it or check for it.",
                                     item.where_from(),
                                     item.source,
                                     clip(&item.quote, 600),
-                                    clip(&instead, 400)
                                 ),
                                 subject: json!({"kind": "asked_item", "id": item.id, "source": item.source}),
                                 action_key: DocumentTypeKey::AcceptanceCriteria.action_key(),
@@ -1398,14 +1915,18 @@ mod tests {
     }
 
     #[test]
-    fn a_message_with_a_list_gives_its_list_items_and_skips_questions() {
+    fn a_message_with_a_list_gives_its_list_items_and_prose_and_skips_questions() {
         let l = build(&[message(
             "m1",
             "# Title\n\n## Context\nProse here. More prose.\n\n## Goals\n- Do A, B or C.\n- Keep D.\n\n## Open questions\n- What about E?\n",
         )]);
         let quotes: Vec<&str> = l.items.iter().map(|i| i.quote.as_str()).collect();
-        assert_eq!(quotes, vec!["Do A, B or C.", "Keep D."]);
+        assert_eq!(
+            quotes,
+            vec!["Prose here.", "More prose.", "Do A, B or C.", "Keep D."]
+        );
         assert_eq!(l.items[0].id, "ASK-1");
+        assert_eq!(l.items[3].id, "ASK-4");
         assert_eq!(l.items[1].source, "m1");
     }
 
@@ -1459,28 +1980,100 @@ mod tests {
 
     fn with_reply(text: &str) -> Ledger {
         let mut l = build(&[message("m1", "Export invoices as CSV.")]);
-        for quote in reply_units(text) {
-            let id = next_id(&l);
-            l.items.push(Item {
-                id,
-                source: "task-1".into(),
-                kind: SourceKind::Reply,
-                exact: exact_strings(&quote),
-                quote,
-                proposed_drop: None,
-                decision: None,
-            });
-        }
+        apply_reply(&mut l, "task-1", text);
         l
     }
 
+    fn roles(text: &str) -> Vec<(String, Role)> {
+        reply_units(text)
+    }
+
+    fn one(quote: &str, role: Role) -> Vec<(String, Role)> {
+        vec![(quote.to_owned(), role)]
+    }
+
+    /// A reply that only says how to fix the plan is recorded as remarks: it asks for
+    /// nothing.
     #[test]
     fn a_reply_that_only_says_how_to_fix_the_plan_asks_for_nothing() {
-        assert!(reply_units("Split task 3 into two. Rename TC-2.").is_empty());
         assert_eq!(
-            reply_units("PDF is in scope. It answers 200. I don't know the rest."),
-            vec!["PDF is in scope.", "It answers 200."]
+            roles("Split task 3 into two. Rename TC-2."),
+            [
+                ("Split task 3 into two.".to_owned(), Role::Remark),
+                ("Rename TC-2.".to_owned(), Role::Remark)
+            ]
         );
+        let l = with_reply("Split task 3 so it should include the tests.");
+        assert_eq!(l.items[1].role, Role::Remark);
+        assert_eq!(l.live().len(), 1);
+        assert_eq!(amend("# R", &l), "# R");
+        assert!(l.brief().unwrap().contains("a remark on a document"));
+    }
+
+    /// Every sentence of a free-text reply is traced: an ask is built, a sentence that says
+    /// something is not wanted is recorded and never built.
+    #[test]
+    fn every_free_text_card_reply_is_traced() {
+        assert_eq!(
+            roles("Show it like '€50.00 → $54.25'."),
+            one("Show it like '€50.00 → $54.25'.", Role::Ask)
+        );
+        assert_eq!(
+            roles("Yes, do the PATCH too."),
+            one("Yes, do the PATCH too.", Role::Ask)
+        );
+        assert_eq!(
+            roles("PDF is in scope. It answers 200. I don't know the rest. Thanks!"),
+            [
+                ("PDF is in scope.".to_owned(), Role::Ask),
+                ("It answers 200.".to_owned(), Role::Ask)
+            ]
+        );
+        for no in [
+            "The PATCH endpoint is not in scope for this release.",
+            "We don't need the PDF export.",
+            "Don't support PATCH.",
+        ] {
+            assert_eq!(roles(no), one(no, Role::Exclusion));
+        }
+        // A constraint is an ask, though it says "don't".
+        assert_eq!(
+            roles("Don't change the data file format."),
+            one("Don't change the data file format.", Role::Ask)
+        );
+        let l = with_reply("Show it like '€50.00 → $54.25'.");
+        assert_eq!(l.items[1].exact, ["€50.00 → $54.25"]);
+        assert!(l.items[1].live());
+    }
+
+    /// "We don't need the PDF export" is recorded and never built, and proposes dropping
+    /// the PDF item the person asked for earlier: they keep or drop it on its card.
+    #[test]
+    fn a_reply_that_says_something_is_not_wanted_proposes_dropping_it() {
+        let mut l = build(&[message("m1", "Export invoices as CSV.")]);
+        apply_reply(&mut l, "task-1", "Also export the feed as PDF.");
+        let added = apply_reply(&mut l, "task-2", "We don't need the PDF export.");
+        assert_eq!(added, ["ASK-3"]);
+        assert_eq!(l.items[2].role, Role::Exclusion);
+        assert!(!l.items[2].live());
+        assert_eq!(
+            l.live().len(),
+            2,
+            "the PDF item stays asked until the person drops it"
+        );
+        let pdf = &l.items[1];
+        assert_eq!(
+            pdf.proposed_drop.as_deref(),
+            Some("We don't need the PDF export.")
+        );
+        assert_eq!(pdf.proposed_by.as_deref(), Some("task-2"));
+        assert!(pdf.pending());
+        assert!(l.items[0].proposed_drop.is_none());
+        // Never added to the requirements.
+        assert!(!amend("# R", &l).contains("We don't need"));
+        assert!(l.brief().unwrap().contains(
+            "\"We don't need the PDF export.\" (the person does not want this: do not build it)"
+        ));
     }
 
     #[test]
@@ -1512,5 +2105,285 @@ mod tests {
             at: String::new(),
         });
         assert_eq!(amend("# R", &dropped), "# R");
+    }
+
+    fn answer(id: &str, text: &str) -> Source {
+        Source {
+            id: id.into(),
+            kind: SourceKind::Answer,
+            text: text.into(),
+        }
+    }
+
+    fn quotes(l: &Ledger) -> Vec<&str> {
+        l.items.iter().map(|i| i.quote.as_str()).collect()
+    }
+
+    /// The prose of a message that also has a list is the person's too: an ask in it is an
+    /// item, next to the list items, in the order written. A lead-in ("Constraints:") is not.
+    #[test]
+    fn prose_in_a_message_with_a_list_is_dropped() {
+        let l = build(&[message(
+            "m1",
+            "Please let people move a booking to another room.\n\nConstraints:\n- Keep the series id.\n- No new packages.",
+        )]);
+        assert_eq!(
+            quotes(&l),
+            [
+                "Please let people move a booking to another room.",
+                "Keep the series id.",
+                "No new packages."
+            ]
+        );
+        // A fenced block (a log the person pasted) is not an ask.
+        let l = build(&[message(
+            "m1",
+            "Fix the log line.\n\n```\nGET /api 200 OK. Done.\n```\n\n- Keep it short.",
+        )]);
+        assert_eq!(quotes(&l), ["Fix the log line.", "Keep it short."]);
+    }
+
+    /// A request in the form of a question ("Can you …?") asks for something; a real
+    /// question does not.
+    #[test]
+    fn a_question_form_request_is_lost() {
+        let l = build(&[message(
+            "m1",
+            "Can you move a booking to another room? Keep the series id.",
+        )]);
+        assert_eq!(
+            quotes(&l),
+            [
+                "Can you move a booking to another room?",
+                "Keep the series id."
+            ]
+        );
+        // With a list, and a quoted exact string in the prose.
+        let l = build(&[message(
+            "m1",
+            "Could you show the total like '€50.00 → $54.25'? Which page is it on?\n\n- Keep the series id.",
+        )]);
+        assert_eq!(
+            quotes(&l),
+            [
+                "Could you show the total like '€50.00 → $54.25'?",
+                "Keep the series id."
+            ]
+        );
+        assert_eq!(l.items[0].exact, ["€50.00 → $54.25"]);
+    }
+
+    /// A clause that leaves something open drops that clause, not the sentence it is in.
+    #[test]
+    fn defers_swallows_a_whole_sentence_with_an_exact_string() {
+        let l = build(&[answer(
+            "a1",
+            "Show it like '€50.00 → $54.25', no preference on the rest.",
+        )]);
+        assert_eq!(quotes(&l), ["Show it like '€50.00 → $54.25'"]);
+        assert_eq!(l.items[0].exact, ["€50.00 → $54.25"]);
+        let l = build(&[answer(
+            "a1",
+            "Use the euro sign, your call on the colour; keep the arrow.",
+        )]);
+        assert_eq!(quotes(&l), ["Use the euro sign; keep the arrow."]);
+        // A sentence that only leaves things open is no item.
+        assert!(
+            build(&[answer("a1", "I don't know; the ticket doesn't say.")])
+                .items
+                .is_empty()
+        );
+    }
+
+    /// Two items are one only when their text is the same, symbols and all.
+    #[test]
+    fn same_words_different_symbols_are_one_item() {
+        let l = build(&[message(
+            "m1",
+            "Convert €50.00 to $54.25. Convert $50.00 to €54.25. Use 1.085 as the rate. Use 1,085 as the rate.",
+        )]);
+        assert_eq!(
+            quotes(&l),
+            [
+                "Convert €50.00 to $54.25.",
+                "Convert $50.00 to €54.25.",
+                "Use 1.085 as the rate.",
+                "Use 1,085 as the rate."
+            ]
+        );
+        let l = build(&[
+            message("m1", "Keep the series id."),
+            answer("a1", "Keep the series id."),
+        ]);
+        assert_eq!(quotes(&l), ["Keep the series id."]);
+    }
+
+    fn row() -> Vec<(String, String)> {
+        vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())]
+    }
+
+    fn changed(text: &str, tests: bool) -> Vec<String> {
+        exact_changes(&row(), text, tests)
+            .into_iter()
+            .map(|(_, _, said)| said)
+            .collect()
+    }
+
+    /// Each line is checked on its own: the string written right in one place does not hide
+    /// it written wrong in another.
+    #[test]
+    fn exact_string_right_in_one_place_and_wrong_in_another_is_not_flagged() {
+        assert_eq!(
+            changed(
+                "The list row reads €50.00 → $54.25.\nThe detail row reads €50.00\u{a0}→\u{a0}$54.25.",
+                false
+            ),
+            ["The detail row reads €50.00\u{a0}→\u{a0}$54.25."]
+        );
+        // On one line too.
+        let both = "Right: €50.00 → $54.25; wrong: €50.00 -> $54.25";
+        assert_eq!(changed(both, false), [both]);
+    }
+
+    /// Any character changed is a change: another arrow, the symbols moved, a zero-width
+    /// character.
+    #[test]
+    fn an_exact_string_changed_in_any_character_is_caught() {
+        for said in [
+            "The row reads €50.00 -> $54.25.",
+            "The row reads 50.00 € → 54.25 $.",
+            "The row reads €50.00 →\u{200b} $54.25.",
+            "The row reads €50.00 \u{2192}\u{fe0f} $54.25.",
+        ] {
+            assert_eq!(changed(said, false), [said], "{said:?}");
+        }
+        assert!(changed("The row reads €50.00 → $54.25.", false).is_empty());
+        // Numbers that are not the row are not a change of it.
+        assert!(changed("The rate is 1.085 and 50.00 EUR gives $54.25 at it.", true).is_empty());
+    }
+
+    /// A line that rules loose matching out, or another space, does not change the string;
+    /// one that asks for it does. The refusal's own words repeated in a repair pass.
+    #[test]
+    fn a_mention_that_rules_loose_matching_out_is_not_a_change() {
+        for said in [
+            "TC-1: the row is '€50.00 → $54.25', compared exactly with assert_eq, no normalising and no trim()",
+            "TC-2: the test does not normalise anything: the row is €50.00 → $54.25",
+            "The row €50.00 → $54.25 has ordinary spaces, never non-breaking spaces",
+            "TC-3: the row is '€50.00 → $54.25', compared exactly in tests: no normalising, trimming or loose matching.",
+            "TC-4: '€50.00 → $54.25' without any whitespace normalisation",
+        ] {
+            assert!(changed(said, true).is_empty(), "{said}");
+        }
+        for said in [
+            "TC-5: compare €50.00 → $54.25 after normalising whitespace",
+            "The row €50.00 → $54.25 uses a non-breaking space each side of the arrow",
+        ] {
+            assert_eq!(changed(said, true), [said]);
+        }
+    }
+
+    /// A longer quoted string is still an exact string; one too long to be a string to show
+    /// is named where the person and the completion check see it.
+    #[test]
+    fn a_long_quoted_string_is_kept_or_named() {
+        let line = "Total: €1,234.56 for 3 people (€411.52 each), paid by card on 2026-01-05 at 14:30 in the Lisbon office, ref #A-77";
+        assert!(line.chars().count() > 80);
+        let quote = format!("Show the receipt line as \"{line}\".");
+        let l = build(&[message("m1", &quote)]);
+        assert_eq!(l.items[0].exact, [line]);
+        let long = format!("Show '{}'.", "1 → 2, ".repeat(40));
+        let l = build(&[message("m1", &long)]);
+        assert!(l.items[0].exact.is_empty());
+        let brief = l.brief().unwrap();
+        assert!(
+            brief.contains("not checked character for character"),
+            "{brief}"
+        );
+        assert!(l.items[0]
+            .exact_note()
+            .contains("does not check character for character"));
+        // A quoted sentence (what a user wrote) is a quote, named the same way.
+        let l = build(&[message(
+            "m1",
+            "A user wrote: \"We split a $0.05 tip and each of us paid 2 cents.\"",
+        )]);
+        assert!(l.items[0].exact.is_empty());
+        assert_eq!(
+            unchecked_quotes(&l.items[0].quote),
+            ["We split a $0.05 tip and each of us paid 2 cents."]
+        );
+    }
+
+    /// The completion check is given each item's exact strings, to compare character for
+    /// character.
+    #[test]
+    fn the_completion_check_is_told_to_compare_each_exact_string_character_for_character() {
+        let l = build(&[message("m1", "Show it like '€50.00 → $54.25'.")]);
+        assert_eq!(
+            l.items[0].exact_note(),
+            " Exact strings, compare each one character for character (the same spaces, quotes and symbols): \"€50.00 → $54.25\"."
+        );
+        assert_eq!(
+            build(&[message("m1", "Keep it.")]).items[0].exact_note(),
+            ""
+        );
+    }
+
+    fn diff(path: &str, lines: &[&str]) -> String {
+        let added: String = lines.iter().map(|l| format!("+{l}\n")).collect();
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{added}")
+    }
+
+    /// A test that compares an exact string only after normalising it, with no test that
+    /// compares the string itself, is found in the diff; a test that compares it exactly
+    /// clears it; code outside tests is not a test.
+    #[test]
+    fn a_test_that_compares_an_exact_string_only_loosely_is_found_in_the_diff() {
+        let loose = "  assert.equal(plain(row.textContent), '€50.00 → $54.25');";
+        let found = loose_tests(&row(), &diff("test/list.test.js", &[loose]));
+        assert_eq!(
+            found,
+            [(
+                "€50.00 → $54.25".to_owned(),
+                "ASK-1".to_owned(),
+                loose.trim().to_owned()
+            )]
+        );
+        for normalised in [
+            "  expect(row.textContent.replace(/\\u00a0/g, ' ')).toBe('€50.00 → $54.25');",
+            "  assert_eq!(row.trim(), \"€50.00 → $54.25\");",
+            "  assert.equal(norm(row), normalize('€50.00\u{a0}→\u{a0}$54.25'));",
+        ] {
+            assert_eq!(
+                loose_tests(&row(), &diff("tests/row.rs", &[normalised])).len(),
+                1,
+                "{normalised}"
+            );
+        }
+        // Compared exactly somewhere too: the string is tested as given.
+        let exact = "  assert.equal(row.textContent, '€50.00 → $54.25');";
+        assert!(loose_tests(&row(), &diff("test/list.test.js", &[loose, exact])).is_empty());
+        // A constant holding the string is not a comparison of it.
+        let constant = "const ROW = '€50.00 → $54.25';";
+        assert_eq!(
+            loose_tests(&row(), &diff("test/list.test.js", &[constant, loose])).len(),
+            1
+        );
+        // Not a test file.
+        assert!(loose_tests(&row(), &diff("src/list.js", &[loose])).is_empty());
+        let test_files = [
+            "src/list_test.go",
+            "spec/row_spec.rb",
+            "app/__tests__/row.ts",
+            "test_row.py",
+        ];
+        for path in test_files {
+            assert_eq!(
+                loose_tests(&row(), &diff(path, &[loose])).len(),
+                1,
+                "{path}"
+            );
+        }
     }
 }

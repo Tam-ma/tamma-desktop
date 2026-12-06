@@ -1099,9 +1099,10 @@ const ORC_START_FIELDS: &[&str] = &[
 /// moved to the top-level fields. Any other key is refused by name, never dropped.
 const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "lint_command"];
 
-/// The daemon's own `input` keys (the person's request, and the chat messages it is made
-/// of): taken when a model copies them from a proposal, and always replaced.
-const DAEMON_INPUT_FIELDS: &[&str] = &["original_request", "request_messages"];
+/// The daemon's own `input` keys (the person's request, the chat messages it is made of, and
+/// the failed run a restart takes the asked items of): taken when a model copies them from a
+/// proposal, and always replaced.
+const DAEMON_INPUT_FIELDS: &[&str] = &["original_request", "request_messages", "asked_from"];
 
 /// The most person messages one request gathers, and the most text kept of each.
 const REQUEST_MESSAGES_MAX: usize = 20;
@@ -1967,6 +1968,7 @@ impl Workflows {
         let StartFrom {
             cloud_enabled,
             original_request,
+            asked_from,
         } = start;
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
@@ -2098,6 +2100,12 @@ impl Workflows {
                             .iter()
                             .map(|(id, text)| json!({"id": id, "text": text}))
                             .collect::<Vec<_>>());
+                    }
+                    // A run started again after a failure takes the failed run's asked items
+                    // (what the person added on cards, and what they dropped). The model's
+                    // own `input` was taken above, so no other start names another run's.
+                    if let Some(from) = asked_from {
+                        args["input"]["asked_from"] = json!(from);
                     }
                     // A person's work request gathers its requirements before planning (a run
                     // started again after a failure keeps the request it already had).
@@ -3143,6 +3151,7 @@ impl Workflows {
                         StartFrom {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
+                            asked_from: t_wake.asked_from.as_deref(),
                         },
                         root.as_ref(),
                     )
@@ -3309,6 +3318,10 @@ impl Workflows {
                 must_ask: body["must_ask"] == true,
                 must_ask_reason: body["must_ask_reason"].as_str().map(str::to_owned),
                 original_request: body["original_request"].as_str().map(str::to_owned),
+                asked_from: body["original_request"]
+                    .is_string()
+                    .then(|| body["workflow_id"].as_str().map(str::to_owned))
+                    .flatten(),
             };
             Ok(Some((
                 orc_id,
@@ -3396,6 +3409,8 @@ struct StartFrom<'a> {
     /// The person's request behind a failed run this wake-up starts again; otherwise the
     /// chat text is the request.
     original_request: Option<&'a str>,
+    /// The failed run this wake-up starts again: the run started takes its asked items.
+    asked_from: Option<&'a str>,
 }
 
 /// What a wake-up turn may do (#255).
@@ -3408,6 +3423,8 @@ struct WakeRules {
     must_ask_reason: Option<String>,
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
+    /// The failed run, whose asked items the run started again takes.
+    asked_from: Option<String>,
 }
 /// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
 /// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).

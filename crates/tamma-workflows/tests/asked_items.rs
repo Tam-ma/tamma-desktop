@@ -833,6 +833,80 @@ fn the_roombook_wording_is_found_as_leaving_the_room_out() {
     }
 }
 
+/// An ask written as prose next to a list is an asked item, and the completion check checks
+/// it on its own.
+#[test]
+fn rev_prose_ask_next_to_a_list_reaches_the_completion_check() {
+    let run = open(Harness::new());
+    let (work, req) = run.start_messages(
+        "adl.plan",
+        None,
+        &[(
+            "m1",
+            "Please let people move a booking to another room.\n\nConstraints:\n- Keep the series id.\n- No new packages.",
+        )],
+    );
+    run.approve(&req);
+    let s = run.status(&work);
+    assert_eq!(s["status"], "completed", "{s}");
+    let sources = run.chat.last_sources();
+    assert!(
+        sources.iter().any(|s| s
+            == "Asked item ASK-1 (your message m1): \"Please let people move a booking to another room.\""),
+        "{sources:#?}"
+    );
+}
+
+/// What the person asks to change when they look at the requirements is part of the
+/// request: an asked item, traced to that change, that the completion check checks.
+#[test]
+fn rev_change_at_approval_reaches_the_completion_check() {
+    let run = open(Harness::new());
+    let asks = |ids: &[&str]| {
+        write_reply(
+            &ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            &[],
+        )
+    };
+    run.model.push("write", asks(&["ASK-1"]));
+    run.model.push("write", asks(&["ASK-1", "ASK-2"]));
+    run.model.push(
+        "incorporate",
+        json!({"clarifiedRequirement": "Show each room's bookings as a calendar feed, and export the feed as PDF.", "remainingAmbiguities": [], "resolved": true}),
+    );
+    let (work, req) = run.start_messages(
+        "adl.plan",
+        None,
+        &[("m1", "Show each room's bookings as a calendar feed.")],
+    );
+    let r = run.requirements(&req);
+    assert_eq!(r["stage"], "approve", "{r}");
+    run.wf
+        .requirements_respond(
+            json!({"run_id": req, "wait_id": r["wait"]["wait_id"], "choice": "change", "change": "Also export the feed as PDF."}),
+            "local:test",
+        )
+        .unwrap();
+    run.approve(&req);
+    let ledger = run.ledger(&work);
+    let pdf = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["quote"] == "Also export the feed as PDF.")
+        .unwrap_or_else(|| panic!("the change is an asked item: {ledger}"));
+    assert_eq!(pdf["kind"], "answer", "{pdf}");
+    let s = run.status(&work);
+    assert_eq!(s["status"], "completed", "{s}");
+    let sources = run.chat.last_sources();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s.starts_with("Asked item ") && s.contains("Also export the feed as PDF.")),
+        "{sources:#?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // tabby-currency (v0.1.46): the brief asked for a PATCH endpoint and two bug fixes; the run
 // took only the clarification reply as the request, the requirements had none of the three
@@ -1215,5 +1289,111 @@ fn a_test_spec_that_compares_an_exact_string_loosely_is_repaired_and_the_review_
     assert!(
         told.contains("report such a test as a finding") && told.contains(TABBY_ROW),
         "the review reads the exact strings and the rule"
+    );
+}
+
+/// Delivered tests that compare the row only after normalising it (tabby's `plain()`) and
+/// never as given leave the work not done, whatever the completion check's reply says; a
+/// test that compares the row exactly clears it.
+#[test]
+fn delivered_tests_that_compare_an_exact_string_only_loosely_are_not_done() {
+    for loose in [true, false] {
+        let (h, repo) = Harness::new().with_git();
+        let run = open(h);
+        let ids: Vec<String> = tabby_ledger().items.iter().map(|i| i.id.clone()).collect();
+        run.model.push("write", write_reply(&ids, &[]));
+        let test = if loose {
+            "test('row', () => {\n  assert.equal(plain(row()), '€50.00 → $54.25');\n});\n"
+        } else {
+            "test('row', () => {\n  assert.equal(row(), '€50.00 → $54.25');\n});\n"
+        };
+        run.h.implementer.on(
+            ImplementPhase::Green,
+            &[
+                ("test/row.test.js", test),
+                ("tests/row.rs", "#[test]\nfn ac1_row() { assert!(true); }\n"),
+            ],
+        );
+        run.h.runner.outcomes(&[false, true, true, true, true]);
+        let (work, req) = run.start_messages(
+            "adl.issue-to-pr",
+            Some(&repo),
+            &[("brief", TABBY_BRIEF), ("clarify", TABBY_CLARIFY)],
+        );
+        run.approve(&req);
+        let s = run.status(&work);
+        let check = &s["completion_check"];
+        assert!(check["checks"].is_array(), "{s} {:?}", run.h.event_types());
+        if loose {
+            assert_eq!(check["verdict"], "not_finished", "{check}");
+            let missing = check["missing_items"].to_string();
+            assert!(
+                missing.contains(TABBY_ROW) && missing.contains("never character for character"),
+                "{missing}"
+            );
+        } else {
+            assert_eq!(check["verdict"], "all_done", "{check}");
+        }
+        // The check was told to compare the row character for character.
+        let sources = run.chat.last_sources();
+        assert!(
+            sources.iter().any(|s| s.contains(&format!(
+                "compare each one character for character (the same spaces, quotes and symbols): \"{TABBY_ROW}\""
+            ))),
+            "{sources:#?}"
+        );
+    }
+}
+
+/// A reply on the plan's card that says something the person asked for is not wanted is
+/// recorded, never built, and the person is asked, on a card quoting that reply, whether to
+/// drop what they asked for.
+#[test]
+fn a_reply_that_says_an_item_is_not_wanted_asks_the_person_to_drop_it() {
+    let run = open(Harness::new());
+    for _ in 0..3 {
+        run.h.agent.push_body(
+            K::Plan,
+            tamma_workflows::documents::examples::valid_example(K::Plan),
+        );
+    }
+    let (work, req) = run.start_messages(
+        "adl.plan",
+        None,
+        &[(
+            "m1",
+            "Export invoices as CSV.\n\n- Also export the invoices as PDF.",
+        )],
+    );
+    run.approve(&req);
+    let task = common::pending_task(&run.wf, &work);
+    assert_eq!(task["reason"], "ValidationExhausted", "{task}");
+    common::respond(
+        &run.wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "We don't need the PDF export."}),
+    );
+    let ledger = run.ledger(&work);
+    let items = ledger["items"].as_array().unwrap();
+    assert_eq!(
+        items[2]["quote"], "We don't need the PDF export.",
+        "{ledger}"
+    );
+    assert_eq!(items[2]["role"], "exclusion", "{ledger}");
+    assert_eq!(items[1]["proposed_by"], task["task_id"], "{ledger}");
+    let added = run.h.events_of("REQUIREMENTS.ASKED.ADDED");
+    assert_eq!(added[0]["notWanted"], json!(["ASK-3"]));
+    assert_eq!(added[0]["proposedDrops"], json!(["ASK-2"]));
+    let card = common::pending_task(&run.wf, &work);
+    assert_eq!(card["kind"], asked::TASK_KIND, "{card}");
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("\"Also export the invoices as PDF.\"")
+            && summary.contains(&format!(
+                "Your reply on card {} says: \"We don't need the PDF export.\"",
+                task["task_id"].as_str().unwrap()
+            )),
+        "{summary}"
     );
 }

@@ -2151,6 +2151,10 @@ impl Workflows {
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
+            // A run started again after a failure keeps what the person asked for, item by item.
+            if let Some(from) = wf.params["input"]["asked_from"].as_str() {
+                crate::asked::carry(tx, &wf, from)?;
+            }
             if let (Some(run_id), Some(gate)) = (&requirements_run, &gate) {
                 let request = [&wf.params["input"]["original_request"], &wf.params["brief"], &wf.params["title"]]
                     .into_iter()

@@ -394,6 +394,17 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
 
 /// Where why a requirements write was sent back is kept for its next attempt.
 const RETRY_SCOPE: &str = "requirements.retry";
+/// Where every change the person asked for at approval is kept, in order (keyed by the
+/// requirements run): the document's own copy is cleared once the writer applies it, but the
+/// change stays part of the request, and its asked items.
+const CHANGES_SCOPE: &str = "requirements.changes";
+
+/// The changes the person asked for at approval of requirements run `run_id`, oldest first.
+fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
+    Ok(crate::inputs::kept(conn, CHANGES_SCOPE, run_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
 
 /// The approved document of a work run whose requirements were accepted; `None` when the
 /// work's requirements were not accepted. Accepted work without its document fails here
@@ -491,11 +502,13 @@ impl ApprovedRequirements {
 
 /// The person's own words a requirements run's asked items are built from: each message of
 /// the request (the work run's `input.request_messages`, or the request itself under its
-/// message id), then each answer to the questions and each reply to a whole round.
+/// message id), then each answer to the questions and each reply to a whole round, then each
+/// change they asked for at approval.
 fn asked_sources(
     row: &RequirementsRunRow,
     data: &store::LocalData,
     work: Option<&WorkflowRow>,
+    changes: &[String],
 ) -> Vec<crate::asked::Source> {
     use crate::asked::{Source, SourceKind};
     let mut out: Vec<Source> = work
@@ -532,6 +545,13 @@ fn asked_sources(
                 text: note.clone(),
             });
         }
+    }
+    for (n, change) in changes.iter().enumerate() {
+        out.push(Source {
+            id: format!("{}:change{}", row.run_id, n + 1),
+            kind: SourceKind::Answer,
+            text: change.clone(),
+        });
     }
     out
 }
@@ -955,7 +975,8 @@ impl Workflows {
                 .filter(|_| row.stage == WRITE),
             earlier: self.read(|c| earlier_run(c, row))?,
             asked_items: if row.stage == WRITE {
-                crate::asked::build(&asked_sources(row, &data, work.as_ref()))
+                let changes = self.read(|c| changes(c, &row.run_id))?;
+                crate::asked::build(&asked_sources(row, &data, work.as_ref(), &changes))
             } else {
                 crate::asked::Ledger::default()
             },
@@ -1640,6 +1661,11 @@ impl Workflows {
                 });
             }
             if choice == policy::CHOICE_CHANGE {
+                if let Some(text) = &change {
+                    let mut all = changes(tx, run_id)?;
+                    all.push(text.clone());
+                    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                }
                 data.change_request = change;
             }
             if let Some(message_id) = held {

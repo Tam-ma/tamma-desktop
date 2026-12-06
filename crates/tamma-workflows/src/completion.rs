@@ -290,16 +290,21 @@ fn ask_verdict(
 }
 
 /// The ask's verdict once the delivered work (a diff's added lines, or a delivered document)
-/// is read for asked items it says are not supported or out of scope: each one found is an
-/// item not done, and the ask fails naming it.
+/// is read for asked items it says are not supported or out of scope, and the diff's tests
+/// for exact strings (the person's, or an accepted criterion's) they compare only after
+/// normalising, trimming or loosening: each one found is an item not done, and the ask
+/// fails naming it.
 fn left_out_verdict(
     ledger: &crate::asked::Ledger,
+    requirements: Option<&str>,
     delivered: &str,
     items: &mut Vec<Item>,
     ask: std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let found = crate::asked::delivered_contradictions(ledger, delivered);
-    if found.is_empty() {
+    let loose =
+        crate::asked::loose_tests(&crate::asked::exact_given(ledger, requirements), delivered);
+    if found.is_empty() && loose.is_empty() {
         return ask;
     }
     let lines: Vec<String> = found
@@ -312,14 +317,33 @@ fn left_out_verdict(
             )
         })
         .collect();
-    items.extend(lines.iter().map(|text| Item {
+    let loose: Vec<String> = loose
+        .iter()
+        .map(|(exact, origin, line)| {
+            format!(
+                "{origin} gives the exact string \"{exact}\", but the tests compare it only after changing it (\"{}\") and never character for character",
+                tamma_core::redact::sanitize(line, 200)
+            )
+        })
+        .collect();
+    items.extend(lines.iter().chain(&loose).map(|text| Item {
         text: tamma_core::redact::sanitize(text, 2048),
         done: false,
     }));
-    let left_out = format!("Left out of the delivered work: {}.", lines.join("; "));
+    let mut said = Vec::new();
+    if !lines.is_empty() {
+        said.push(format!(
+            "Left out of the delivered work: {}.",
+            lines.join("; ")
+        ));
+    }
+    if !loose.is_empty() {
+        said.push(format!("Not tested exactly: {}.", loose.join("; ")));
+    }
+    let said = said.join(" ");
     Err(match ask {
-        Ok(()) => left_out,
-        Err(earlier) => format!("{earlier} {left_out}"),
+        Ok(()) => said,
+        Err(earlier) => format!("{earlier} {said}"),
     })
 }
 
@@ -919,7 +943,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
     match crate::asked::load(c, &wf.workflow_id)?.filter(|l| !l.items.is_empty()) {
         Some(ledger) => {
             for item in ledger.live() {
-                push_unique(format!("Asked item {}", item.line()));
+                push_unique(format!("Asked item {}{}", item.line(), item.exact_note()));
             }
         }
         None => {
@@ -2559,7 +2583,7 @@ impl Workflows {
                     }
                     if let Some(l) = &ledger {
                         let text = crate::asked::body_text(&doc.envelope.body);
-                        ask = left_out_verdict(l, &text, &mut items, ask);
+                        ask = left_out_verdict(l, requirements.as_deref(), &text, &mut items, ask);
                     }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
@@ -2790,7 +2814,7 @@ impl Workflows {
                 // Delivered work that says an asked item is not supported or out of scope
                 // fails, whatever the reply said.
                 if let Some(l) = &ledger {
-                    ask = left_out_verdict(l, &base.diff, &mut items, ask);
+                    ask = left_out_verdict(l, requirements.as_deref(), &base.diff, &mut items, ask);
                 }
             }
 
