@@ -339,7 +339,9 @@ impl WindowsFolders {
 ///   `%LOCALAPPDATA%\mise\shims`).
 /// - Per-user installs under `%LOCALAPPDATA%\Programs`: Node, and Codex's installer
 ///   (`OpenAI\Codex\bin\codex.exe`).
-/// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.cargo\bin`.
+/// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.kimi-code\bin` (Kimi Code's installer,
+///   `kimi.exe`; it adds the folder to the person's `PATH`, which a running Tamma doesn't see
+///   until the registry is read again), `%USERPROFILE%\.cargo\bin`.
 pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     let folders = &folders.local_only();
     let mut dirs = Vec::new();
@@ -408,6 +410,7 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     }
     if let Some(home) = home {
         dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".kimi-code").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
     }
     dirs
@@ -2634,6 +2637,7 @@ mod windows_tests {
             local.join(r"Programs\OpenAI\Codex\bin"),
             local.join("Programs"),
             home.join(r".opencode\bin"),
+            home.join(r".kimi-code\bin"),
             home.join(r".cargo\bin"),
         ];
         assert_eq!(windows_tool_dirs(&folders(&root)), want);
