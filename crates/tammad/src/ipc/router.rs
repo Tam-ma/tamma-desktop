@@ -108,6 +108,9 @@ pub struct ServerState {
     /// Native runtime (Epic D11): browser profiles, device sessions, governed computer-use
     /// and Xcode; `None` if its state failed to open.
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// Store B, the context store, opened right after store A; `None` only in embedders that
+    /// build a `ServerState` without starting a daemon.
+    pub context: Option<Arc<tamma_context::ContextHandle>>,
     /// D2-6 self-healing engine shared by the RPCs and the watchdog.
     pub health: Arc<crate::telemetry::HealthEngine>,
     /// Per-start consent-surface attestation for the native runtime (redacted `Debug`).
@@ -190,6 +193,7 @@ impl ServerState {
             lawh: None,
             saqr: None,
             native: None,
+            context: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
