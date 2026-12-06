@@ -37,15 +37,15 @@ pub(crate) enum Shape {
     /// An object of which only the named fields are copied, each by its own shape.
     Fields(&'static [(&'static str, Shape)]),
     /// An object keyed by local ids (a run's outputs by stage id): every entry is copied by
-    /// the inner shape, and an entry with nothing left after it is left out.
-    Keyed(&'static Shape),
+    /// the named fields, and an entry with none of them is left out.
+    Keyed(&'static [(&'static str, Shape)]),
     /// The first shape that matches the value's JSON kind.
     Either(&'static Shape, &'static Shape),
-    /// The inner shape, left out when nothing of the value is left after it (an empty object).
-    NonEmpty(&'static Shape),
+    /// Like [`Shape::Fields`], but an object with none of the named fields is left out.
+    NonEmptyFields(&'static [(&'static str, Shape)]),
 }
 
-use Shape::{Either, Fields, Keyed, List, NonEmpty, Prose, Scalar};
+use Shape::{Either, Fields, Keyed, List, NonEmptyFields, Prose, Scalar};
 
 /// What a context-store reference (`ctx:v1:…`) in kept text becomes.
 pub(crate) const CONTEXT_REFERENCE: &str = "[context]";
@@ -155,10 +155,24 @@ fn ends_path(c: char) -> bool {
     c.is_whitespace() || "\"'`<>|()[]{},;".contains(c)
 }
 
-/// Whether a path may start right after `prev` (the start of the text, a space, a quote or
-/// an opening bracket), so a URL's or a relative path's inner `/` is never taken for one.
+/// Whether a path may start right after `prev` (the start of the text, a space, a quote, an
+/// opening bracket, or the `:` of an scp-style `user@host:/path`), so a URL's or a relative
+/// path's inner `/` is never taken for one.
 fn may_start_path(prev: Option<char>) -> bool {
-    prev.is_none_or(|c| c.is_whitespace() || "\"'`<([{=,;".contains(c))
+    prev.is_none_or(|c| c.is_whitespace() || "\"'`<([{=,;:".contains(c))
+}
+
+/// The length in bytes of a `~name` home shorthand at the start of `rest` (another user's
+/// home, as a shell writes it), if one starts there.
+fn other_home_len(rest: &str) -> Option<usize> {
+    let name = rest.strip_prefix('~')?;
+    let len = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)))
+        .unwrap_or(name.len());
+    let after = name[len..].chars().next();
+    // A user name starts with a letter or `_`, so `~5 files` is not a home.
+    let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    (named && after.is_none_or(|c| c == '/' || c == '\\' || ends_path(c))).then_some(1 + len)
 }
 
 /// Whether `root` is a Windows path, compared without case and with either separator.
@@ -240,7 +254,7 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
 }
 
 /// `text` with every absolute path that starts where a path may start replaced by
-/// [`OUTSIDE_PROJECT`].
+/// [`OUTSIDE_PROJECT`], and every `~name` home shorthand made `~`.
 fn outside_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev = None;
@@ -254,6 +268,12 @@ fn outside_paths(text: &str) -> String {
                 prev = Some('>');
                 continue;
             }
+            if let Some(n) = other_home_len(rest) {
+                out.push('~');
+                i += n;
+                prev = Some('~');
+                continue;
+            }
         }
         let c = rest.chars().next().expect("i is below the text's length");
         out.push(c);
@@ -261,6 +281,21 @@ fn outside_paths(text: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// The named `fields` of `obj`, each copied by its own shape.
+fn named(
+    obj: &Map<String, Value>,
+    fields: &[(&str, Shape)],
+    paths: &LocalPaths,
+) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter_map(|(name, shape)| {
+            let v = project(obj.get(*name)?, shape, paths)?;
+            Some(((*name).to_owned(), v))
+        })
+        .collect()
 }
 
 /// Copies `value` by `shape`, or `None` when its JSON kind does not match the shape. Fields
@@ -275,28 +310,20 @@ pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Optio
         (List(item), Value::Array(items)) => Some(Value::Array(
             items.iter().filter_map(|v| project(v, item)).collect(),
         )),
-        (Fields(fields), Value::Object(obj)) => Some(Value::Object(
-            fields
-                .iter()
-                .filter_map(|(name, shape)| {
-                    let v = project(obj.get(*name)?, shape)?;
-                    Some(((*name).to_owned(), v))
-                })
-                .collect::<Map<_, _>>(),
-        )),
-        (Keyed(entry), Value::Object(obj)) => Some(Value::Object(
+        (Fields(fields), Value::Object(obj)) => Some(Value::Object(named(obj, fields, paths))),
+        (NonEmptyFields(fields), Value::Object(obj)) => {
+            let kept = named(obj, fields, paths);
+            (!kept.is_empty()).then_some(Value::Object(kept))
+        }
+        (Keyed(fields), Value::Object(obj)) => Some(Value::Object(
             obj.iter()
                 .filter_map(|(key, v)| {
-                    let v = project(v, entry)?;
-                    let empty = v.as_object().is_some_and(Map::is_empty);
-                    (!empty).then(|| (redact(key), v))
+                    let kept = named(v.as_object()?, fields, paths);
+                    (!kept.is_empty()).then(|| (redact(key), Value::Object(kept)))
                 })
                 .collect(),
         )),
         (Either(first, second), _) => project(value, first).or_else(|| project(value, second)),
-        (NonEmpty(inner), _) => {
-            project(value, inner).filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
-        }
         _ => None,
     }
 }
@@ -458,12 +485,12 @@ const THREAD_LIST: Shape = Fields(&[(
         ("parent_thread_id", Scalar),
         ("root_workflow_id", Scalar),
         ("project_id", Scalar),
-        ("title", Scalar),
-        ("branch", Scalar),
+        ("title", Prose),
+        ("branch", Prose),
         ("work_state", Scalar),
         ("requires_approval", Scalar),
-        ("summary", Scalar),
-        ("task", Scalar),
+        ("summary", Prose),
+        ("task", Prose),
     ])),
 )]);
 
@@ -577,7 +604,7 @@ const OUTPUT_PAYLOAD: Shape = Fields(&[
     ("verdict", Prose),
     (
         "findings",
-        List(&NonEmpty(&Fields(&[
+        List(&NonEmptyFields(&[
             ("id", Either(&Prose, &Scalar)),
             ("severity", Either(&Prose, &Scalar)),
             ("title", Prose),
@@ -585,7 +612,7 @@ const OUTPUT_PAYLOAD: Shape = Fields(&[
             ("message", Prose),
             ("file", Prose),
             ("line", Either(&Prose, &Scalar)),
-        ]))),
+        ])),
     ),
 ]);
 
@@ -602,7 +629,7 @@ const INBOX_LIST: Shape = Fields(&[
             ("kind", Scalar),
             ("workflow_id", Scalar),
             ("project_id", Scalar),
-            ("title", Scalar),
+            ("title", Prose),
             ("summary", Prose),
             ("action_key", Scalar),
             ("reason", Prose),
@@ -624,7 +651,7 @@ const INBOX_LIST: Shape = Fields(&[
                         "options",
                         List(&Fields(&[
                             ("id", Scalar),
-                            ("label", Scalar),
+                            ("label", Prose),
                             ("recommended", Scalar),
                         ])),
                     ),
@@ -652,18 +679,18 @@ const WORKFLOW_LIST: Shape = Fields(&[
     ),
     (
         "definitions",
-        List(&Fields(&[("id", Scalar), ("title", Scalar)])),
+        List(&Fields(&[("id", Scalar), ("title", Prose)])),
     ),
 ]);
 
 /// A review a run hands back: its verdict and issues, never its evidence.
 const REVIEW: Shape = Fields(&[
-    ("verdict", Scalar),
+    ("verdict", Prose),
     (
         "issues",
         List(&Fields(&[
-            ("id", Scalar),
-            ("severity", Scalar),
+            ("id", Either(&Prose, &Scalar)),
+            ("severity", Either(&Prose, &Scalar)),
             ("description", Prose),
         ])),
     ),
@@ -699,11 +726,11 @@ const WORKFLOW_READ: Shape = Fields(&[
     ),
     (
         "completion_check",
-        Fields(&[("verdict", Scalar), ("checks", CHECKS)]),
+        Fields(&[("verdict", Prose), ("checks", CHECKS)]),
     ),
     (
         "outputs",
-        Keyed(&Fields(&[
+        Keyed(&[
             ("checkpoint_id", Scalar),
             ("head", Scalar),
             ("pending_review_id", Scalar),
@@ -711,9 +738,9 @@ const WORKFLOW_READ: Shape = Fields(&[
             ("previous_review", REVIEW),
             ("target", Scalar),
             ("repair", REVIEW),
-            ("verdict", Scalar),
+            ("verdict", Prose),
             ("checks", CHECKS),
-        ])),
+        ]),
     ),
 ]);
 
@@ -724,7 +751,7 @@ const DIFF_READ: Shape = Fields(&[
     (
         "files",
         List(&Fields(&[
-            ("path", Scalar),
+            ("path", Prose),
             (
                 "hunks",
                 List(&Fields(&[
@@ -1507,5 +1534,368 @@ mod tests {
             out["outputs"][0]["payload"]["findings"],
             json!([{"line": 12, "severity": "minor"}])
         );
+    }
+
+    /// Free text an agent or a person may write in any string field: a path under this
+    /// computer's home folder and another user's Windows home. No token, so a field kept as
+    /// written by [`Shape::Scalar`] comes back unchanged.
+    fn sweep_probe() -> String {
+        let windows = ["C:", "Users", "probeuser", "a.txt"].join("\\");
+        format!("see {}/notes.txt and {windows}", home())
+    }
+
+    /// A local reply with the probe in every string leaf `shape` names.
+    fn fill(shape: &Shape) -> Value {
+        match shape {
+            Scalar | Prose => json!(sweep_probe()),
+            List(item) => json!([fill(item)]),
+            Fields(fields) | NonEmptyFields(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, s)| ((*k).to_owned(), fill(s)))
+                    .collect(),
+            ),
+            Keyed(fields) => json!({"key": fill(&Fields(fields))}),
+            Either(first, _) => fill(first),
+        }
+    }
+
+    /// The JSON pointer (list indexes as `*`) of every string in `v` still equal to the probe.
+    fn unchanged(v: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match v {
+            Value::String(s) if *s == sweep_probe() => {
+                out.insert(at.to_owned());
+            }
+            Value::Array(items) => items
+                .iter()
+                .for_each(|i| unchanged(i, &format!("{at}/*"), out)),
+            Value::Object(obj) => obj
+                .iter()
+                .for_each(|(k, v)| unchanged(v, &format!("{at}/{k}"), out)),
+            _ => {}
+        }
+    }
+
+    /// The only string leaves of any remote reply that may leave exactly as written: ids, states,
+    /// closed codes, counts, timestamps and flags, an account's own label (`quota.read`), and a
+    /// diff's code rows and hunk headers, which a rewrite would corrupt. Every other string is
+    /// [`Shape::Prose`]. A field added as a raw [`Shape::Scalar`] fails the sweep until it is
+    /// named here or made prose.
+    const RAW_LEAVES: &[(&str, &[&str])] = &[
+        ("remote.ping", &["/ok"]),
+        (
+            "events.resume",
+            &[
+                "/events/*/seq",
+                "/events/*/subject/id",
+                "/events/*/subject/kind",
+                "/events/*/type",
+                "/hasMore",
+                "/seq",
+                "/snapshot",
+                "/storeId",
+            ],
+        ),
+        (
+            "thread.list",
+            &[
+                "/threads/*/parent_thread_id",
+                "/threads/*/project_id",
+                "/threads/*/requires_approval",
+                "/threads/*/root_workflow_id",
+                "/threads/*/thread_id",
+                "/threads/*/work_state",
+            ],
+        ),
+        (
+            "thread.read",
+            &[
+                "/attempts/*/attempt_id",
+                "/attempts/*/finished_at",
+                "/attempts/*/generation",
+                "/attempts/*/model_id",
+                "/attempts/*/ordinal",
+                "/attempts/*/provider_instance_id",
+                "/attempts/*/started_at",
+                "/attempts/*/switched_from",
+                "/attempts/*/tokens",
+                "/children/*/role_id",
+                "/children/*/thread_id",
+                "/children/*/work_state",
+                "/messages/*/created_at",
+                "/messages/*/hop",
+                "/messages/*/kind",
+                "/messages/*/message_id",
+                "/messages/*/mode",
+                "/messages/*/ordinal",
+                "/messages/*/sender_attempt_id",
+                "/messages/*/sender_kind",
+                "/messages/*/sender_thread_id",
+                "/messages/*/state",
+                "/messages/*/thread_id",
+                "/outputs/*/attempt_id",
+                "/outputs/*/created_at",
+                "/outputs/*/kind",
+                "/outputs/*/output_id",
+                "/thread/autonomy_level",
+                "/thread/cancel_fenced",
+                "/thread/created_at",
+                "/thread/depth",
+                "/thread/family",
+                "/thread/fork_of",
+                "/thread/fork_point",
+                "/thread/generation",
+                "/thread/kind",
+                "/thread/model_id",
+                "/thread/panel_id",
+                "/thread/parent_thread_id",
+                "/thread/project_id",
+                "/thread/provider_instance_id",
+                "/thread/requires_approval",
+                "/thread/role_id",
+                "/thread/root_thread_id",
+                "/thread/root_workflow_id",
+                "/thread/status",
+                "/thread/target_instance_id",
+                "/thread/thread_id",
+                "/thread/tokens",
+                "/thread/turns",
+                "/thread/updated_at",
+                "/thread/work_state",
+                "/thread/workspace_mode",
+                "/thread/workspace_state",
+                "/thread/worktree_id",
+            ],
+        ),
+        (
+            "inbox.list",
+            &[
+                "/pending_count",
+                "/tasks/*/action_key",
+                "/tasks/*/age_ms",
+                "/tasks/*/created_at",
+                "/tasks/*/kind",
+                "/tasks/*/project_id",
+                "/tasks/*/resolved_by",
+                "/tasks/*/revision",
+                "/tasks/*/severity",
+                "/tasks/*/state",
+                "/tasks/*/subject/confirm_completion",
+                "/tasks/*/subject/dial",
+                "/tasks/*/subject/failed_checks/*",
+                "/tasks/*/subject/kind",
+                "/tasks/*/subject/needs_confirmation",
+                "/tasks/*/subject/options/*/id",
+                "/tasks/*/subject/options/*/recommended",
+                "/tasks/*/subject/revision",
+                "/tasks/*/task_id",
+                "/tasks/*/updated_at",
+                "/tasks/*/workflow_id",
+            ],
+        ),
+        (
+            "workflow.list",
+            &[
+                "/definitions/*/id",
+                "/workflows/*/definition_id",
+                "/workflows/*/issue_id",
+                "/workflows/*/project_id",
+                "/workflows/*/stage",
+                "/workflows/*/status",
+                "/workflows/*/workflow_id",
+            ],
+        ),
+        (
+            "workflow.read",
+            &[
+                "/completion_check/checks/*/id",
+                "/completion_check/checks/*/ok",
+                "/definition_id",
+                "/generation",
+                "/issue_id",
+                "/outputs/key/checkpoint_id",
+                "/outputs/key/checks/*/id",
+                "/outputs/key/checks/*/ok",
+                "/outputs/key/head",
+                "/outputs/key/pending_review_id",
+                "/outputs/key/target",
+                "/project_id",
+                "/stages/*/kind",
+                "/stages/*/stage_id",
+                "/stages/*/state",
+                "/status",
+                "/workflow_id",
+            ],
+        ),
+        (
+            "diff.read",
+            &[
+                "/checkpoint_id",
+                "/files/*/hunks/*/new_lines",
+                "/files/*/hunks/*/new_start",
+                "/files/*/hunks/*/old_lines",
+                "/files/*/hunks/*/old_start",
+                "/files/*/hunks/*/rows/*/kind",
+                "/files/*/hunks/*/rows/*/new_line",
+                "/files/*/hunks/*/rows/*/old_line",
+                "/files/*/hunks/*/rows/*/text",
+                "/files/*/hunks/*/section",
+                "/next_cursor/file",
+                "/next_cursor/hunk",
+                "/next_cursor/row",
+            ],
+        ),
+        (
+            "quota.read",
+            &[
+                "/accounts/*/instance_id",
+                "/accounts/*/projection/account",
+                "/accounts/*/projection/provider",
+                "/accounts/*/unavailable",
+                "/accounts/*/windows/*/kind",
+                "/accounts/*/windows/*/resets_at_ms",
+                "/accounts/*/windows/*/used_percent",
+                "/accounts/*/windows/*/window_duration_mins",
+                "/cost/totals/actual_usd/micros",
+                "/cost/totals/actual_usd/usd",
+                "/cost/totals/estimated_usd/micros",
+                "/cost/totals/estimated_usd/usd",
+                "/cost/totals/imputed_subscription_value_usd/micros",
+                "/cost/totals/imputed_subscription_value_usd/usd",
+            ],
+        ),
+        (
+            "orc.prompt",
+            &[
+                "/delivered",
+                "/message_id",
+                "/mode",
+                "/outcome",
+                "/replayed",
+                "/reply_id",
+                "/requested_mode",
+                "/state",
+                "/thread_id",
+                "/work_state",
+            ],
+        ),
+        (
+            "orc.steer",
+            &[
+                "/delivered",
+                "/message_id",
+                "/mode",
+                "/outcome",
+                "/requested_mode",
+                "/state",
+                "/thread_id",
+                "/work_state",
+            ],
+        ),
+        (
+            "orc.stop",
+            &[
+                "/delivered",
+                "/message_id",
+                "/mode",
+                "/outcome",
+                "/requested_mode",
+                "/state",
+                "/thread_id",
+                "/work_state",
+            ],
+        ),
+        (
+            "task.respond",
+            &[
+                "/resumed",
+                "/task/kind",
+                "/task/resolved_by",
+                "/task/revision",
+                "/task/state",
+                "/task/task_id",
+            ],
+        ),
+        (
+            "peer.message.deliver",
+            &[
+                "/acked",
+                "/acked_at",
+                "/duplicate",
+                "/message_id",
+                "/project_id",
+                "/replayed",
+                "/replied_at",
+                "/state",
+                "/to_project_id",
+            ],
+        ),
+        (
+            "peer.message.reply",
+            &[
+                "/acked",
+                "/acked_at",
+                "/duplicate",
+                "/message_id",
+                "/project_id",
+                "/replayed",
+                "/replied_at",
+                "/state",
+                "/to_project_id",
+            ],
+        ),
+        (
+            "peer.message.ack",
+            &[
+                "/acked",
+                "/acked_at",
+                "/duplicate",
+                "/message_id",
+                "/project_id",
+                "/replayed",
+                "/replied_at",
+                "/state",
+                "/to_project_id",
+            ],
+        ),
+    ];
+
+    #[test]
+    fn only_the_named_raw_leaves_of_any_reply_keep_a_path_as_written() {
+        let raw: BTreeSet<String> = RAW_LEAVES
+            .iter()
+            .flat_map(|(m, ps)| ps.iter().map(move |p| format!("{m}{p}")))
+            .collect();
+        let mut kept = BTreeSet::new();
+        for (method, _, shape) in REMOTE_REPLIES {
+            let mut out = BTreeSet::new();
+            unchanged(&reply(method, fill(shape)), "", &mut out);
+            kept.extend(out.into_iter().map(|p| format!("{method}{p}")));
+        }
+        let unexpected: Vec<_> = kept.difference(&raw).collect();
+        assert!(
+            unexpected.is_empty(),
+            "free text kept as written: {unexpected:#?}"
+        );
+        let stale: Vec<_> = raw.difference(&kept).collect();
+        assert!(
+            stale.is_empty(),
+            "named raw leaves that no longer exist: {stale:#?}"
+        );
+    }
+
+    #[test]
+    fn another_users_home_shorthand_and_an_scp_path_lose_the_name_and_the_path() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        assert_eq!(
+            paths.scrub("read ~probeuser/notes.txt, ~probeuser and ~/ok"),
+            "read ~/notes.txt, ~ and ~/ok"
+        );
+        assert_eq!(
+            paths.scrub("copied with scp me@host:/srv/data/a.db then 10:30"),
+            "copied with scp me@host:<outside project> then 10:30"
+        );
+        // A tilde that is not a home shorthand stays.
+        assert_eq!(paths.scrub("about ~5 files, a~b"), "about ~5 files, a~b");
     }
 }
