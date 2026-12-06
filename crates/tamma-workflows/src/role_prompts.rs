@@ -113,7 +113,8 @@ const CLOSING_FENCE: &str = "```";
 
 /// A role prompt without the reply shape it was written for. Every pinned cell Desktop
 /// composes holds at most one reply example, a ```` ```json ```` block closed by ```` ``` ````,
-/// opened by one introducing sentence ending in `:` on the line above it (supervisor ruling;
+/// opened by one introducing sentence ending in `:` on the nearest non-blank line above it
+/// (supervisor ruling;
 /// the test `every_composed_cell_has_one_exact_reply_block_or_none` fails the build on any other
 /// form). Exactly those two go: the block and that sentence. Every other sentence stays, the
 /// field rules after the block included; Desktop's contracts state the shape and say how those
@@ -137,16 +138,17 @@ fn without_reply_examples(prompt: &str) -> String {
             i += 1;
             continue;
         };
-        if let Some(intro) = out.pop() {
-            let text = intro.trim_end();
+        // The intro is the nearest non-blank line above the fence, when it ends in `:`; its
+        // last sentence goes (supervisor ruling). Otherwise only the fence goes.
+        if let Some(at) = out.iter().rposition(|l| !l.trim().is_empty()) {
+            let text = out[at].trim_end();
             if text.ends_with(':') {
-                // The introducing sentence is the last one on its line.
                 let kept = text.rfind(". ").map_or("", |cut| &text[..=cut]);
-                if !kept.trim().is_empty() {
-                    out.push(kept);
+                if kept.trim().is_empty() {
+                    out.remove(at);
+                } else {
+                    out[at] = kept;
                 }
-            } else {
-                out.push(intro);
             }
         }
         i += close + 2;
@@ -545,6 +547,18 @@ mod tests {
             without_reply_examples(inline),
             "Write the test and run it.\n`reproduced` is a boolean.\n\nIf there is no defect, write no test."
         );
+        // The intro is the nearest non-blank line above the fence; a line not ending in `:`
+        // is no intro, and only the fence goes.
+        assert_eq!(
+            without_reply_examples(
+                "Resolve it.\n\nReply with this shape:\n\n```json\n{\"a\": 1}\n```\nThen stop."
+            ),
+            "Resolve it.\n\nThen stop."
+        );
+        assert_eq!(
+            without_reply_examples("Resolve it.\n\n```json\n{\"a\": 1}\n```\nThen stop."),
+            "Resolve it.\n\nThen stop."
+        );
         // Template placeholders and tags are not JSON and stay.
         let tags = "The story:\n{{story}}\n[subject]\n[ ] a box";
         assert_eq!(without_reply_examples(tags), tags);
@@ -692,6 +706,7 @@ mod tests {
             assert!(guidance_part(&p).contains(rule), "{stage}");
             assert!(p.contains("When you find nothing, `review_approved` is true and `document` says what you checked"), "{stage}");
             assert!(p.contains("`request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false"), "{stage}");
+            assert!(p.contains("`approve` or `APPROVE` is true"), "{stage}");
         }
     }
 
@@ -744,6 +759,66 @@ mod tests {
         let contract = p.split("## Tamma step contract").nth(1).unwrap();
         assert!(contract.contains("one line per criterion id with its result (met, unmet or untested) and its evidence"), "{contract}");
         assert!(contract.contains("\"matches_root_cause\""));
+    }
+
+    /// The two pinned files outside the surveyed form, neither composed today. With the intro
+    /// as the nearest non-blank line (supervisor ruling), `resolve-conflicts.md` (a blank line
+    /// between intro and fence) fits; `analyze-assessment-response.md` (an unfenced example)
+    /// does not, and fails the check if a stage ever composes it.
+    #[test]
+    fn the_two_files_outside_the_surveyed_form() {
+        let conflicts = pinned("developer", "resolve-conflicts");
+        assert_eq!(reply_block_problem(&conflicts), None);
+        let stripped = without_reply_examples(&conflicts);
+        assert!(!stripped.contains("Write your report to `.tamma/conflicts.json`"));
+        let assessment = pinned("product_owner", "analyze-assessment-response");
+        assert!(reply_block_problem(&assessment).is_some_and(|p| p.starts_with("unfenced JSON")));
+        let composed: std::collections::BTreeSet<String> = composed_cells()
+            .into_iter()
+            .map(|(cell, _, _)| cell)
+            .collect();
+        assert!(!composed.contains("product_owner/analyze-assessment-response"));
+    }
+
+    /// write-regression-test's intro line holds an earlier sentence: only the intro sentence
+    /// goes, and the guidance before it reaches the reproduce step.
+    #[test]
+    fn write_regression_test_keeps_the_sentence_before_its_intro() {
+        let p = devrun_step(
+            Kind::Debug,
+            debug::REPRODUCE,
+            &pinned("tester", "write-regression-test"),
+        );
+        let guidance = guidance_part(&p);
+        assert!(guidance.contains("Write the test with your file-editing tools and run it."));
+        assert!(!guidance.contains("`.tamma/report.json` as JSON and nothing else"));
+        assert!(guidance.contains("`reproduced` is a boolean"));
+    }
+
+    /// Each guidance field with no member of its own is named with the member it goes to.
+    #[test]
+    fn every_mapped_field_is_named_with_its_target() {
+        let plan = document_step(
+            DocumentTypeKey::Plan,
+            Some(&pinned("architect", "plan-system-design")),
+        );
+        let spec = document_step(
+            DocumentTypeKey::TestSpec,
+            Some(&pinned("tester", "write-tests")),
+        );
+        let triage = document_step(
+            DocumentTypeKey::TriageDecision,
+            Some(&pinned("product_owner", "triage-intake")),
+        );
+        for (prompt, arrows) in [
+            (&plan, &["a task's `description` → `title`", "its `testing` → `testIntent`", "start `testIntent` with it", "the root `files` list is not given"][..]),
+            (&spec, &["`testCases` → `cases`", "`id`, `taskId` and `behavior` keep their names", "`type`, `file` and `testCode` have no member here: state each case as `given`, `when` and `expected`"]),
+            (&triage, &["`kind` → classification.type", "`priority` p0 → urgent, p1 → high, p2 → medium, p3 → low", "`complexity` trivial → trivial, simple → small", "`automation`, `split`, `splitReason` and `comment` have no member here: say them in `reasoning`"]),
+        ] {
+            for arrow in arrows {
+                assert!(prompt.contains(arrow), "{arrow}");
+            }
+        }
     }
 
     /// The assessor's composed prompt carries the full shape its parser reads.
