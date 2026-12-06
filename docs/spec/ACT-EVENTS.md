@@ -160,8 +160,8 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 - operators (`|`, `&&`, `;`) and redirections, with a redirect's file;
 - option names (`--force`, `-u`, `--title`). A cluster of short options is shown whole only
   when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
-  first letter (`-p<arg>`). A count given as an option (`head -20`, at most 4 digits) is shown
-  whole;
+  first letter (`-p<arg>`). A count given to `head` or `tail` (`head -20`, at most 4 digits) is
+  shown whole; any other option starting with a digit is `-<arg>` (it may be a PIN);
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
 - URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
   (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
@@ -179,9 +179,11 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   | `python`, `node`, `bash`, … | the script's path |
 
   An argument after an option that may have taken it as its value is not shown. A login is
-  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`, `host:<arg>`) and
-  another user's home (`~name/…` is `<arg>`). A word with more than one `@`, or with a `:` before its
-  `@` (`user:password@host`, or a path holding `@`), is `<arg>`.
+  hidden (`<arg>@host`), as is a login's scp-style path (`<arg>@github.com:<arg>`) and
+  another user's home (`~name/…` is `<arg>`). An scp-style path with no login (`host:path`), a
+  word with more than one `@`, and one with a `:` before its `@` (`user:password@host`, or a path
+  holding `@`) are `<arg>`. A word holding a backslash is never read as a URL (a URL parser takes
+  a backslash for a path separator: `https://u:1234\@h` would show `u:1234` as a host and port).
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
@@ -196,8 +198,12 @@ read only through plain content (letters, digits, blanks, `-_./=:,+@%^~*!?[]` an
 brackets, as in `$((1 + 2))`); anything else inside it (a quote, an escape, another expansion,
 a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letters) may hold a
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
-is exactly its delimiter (after leading tabs, for `<<-`). So do ANSI-C quoting holding a backslash (`$'it\'s'`) and a
-heredoc whose delimiter holds one (`<<\EOF`, `<<'E\OF'`). A
+is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
+(`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). Only a space or a tab separates words, so
+a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
+ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
+`$"EOF"`. A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git

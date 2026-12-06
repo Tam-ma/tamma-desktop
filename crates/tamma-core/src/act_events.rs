@@ -213,6 +213,8 @@ fn tokens(command: &str) -> Vec<Token> {
         want_delim: Option<bool>,
         /// Delimiters whose bodies start after the current line, and whether tabs are dropped.
         heredocs: Vec<(String, bool)>,
+        /// The word holds `$'…'` or `$"…"`, whose quotes the shell removes with the `$`.
+        dollar_quoted: bool,
     }
     impl Words {
         fn flush(&mut self) {
@@ -220,9 +222,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 let text = std::mem::take(&mut self.word);
                 if let Some(tabs) = self.want_delim.take() {
                     // A delimiter holding a backslash ends at a line the shell decides by
-                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
+                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`), and one
+                    // written `$'EOF'` at a line the word here doesn't spell: neither can be
                     // told here, so the body runs to the end of the input (fail closed).
-                    let delim = if text.contains('\\') {
+                    let delim = if text.contains('\\') || self.dollar_quoted {
                         UNMATCHED_DELIMITER.into()
                     } else {
                         text.clone()
@@ -236,6 +239,7 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             self.quoted = false;
             self.in_word = false;
+            self.dollar_quoted = false;
         }
     }
     let chars: Vec<char> = command.chars().collect();
@@ -246,6 +250,7 @@ fn tokens(command: &str) -> Vec<Token> {
         in_word: false,
         want_delim: None,
         heredocs: Vec::new(),
+        dollar_quoted: false,
     };
     let mut i = 0;
     while i < chars.len() {
@@ -266,6 +271,7 @@ fn tokens(command: &str) -> Vec<Token> {
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 w.in_word = true;
                 w.quoted = true;
+                w.dollar_quoted = true;
                 let close = chars[i + 2..]
                     .iter()
                     .position(|x| matches!(x, '\'' | '\\'))
@@ -277,6 +283,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 i = close;
             }
             '"' => {
+                w.dollar_quoted |= w.word.ends_with('$');
                 w.in_word = true;
                 w.quoted = true;
                 i += 1;
@@ -341,7 +348,9 @@ fn tokens(command: &str) -> Vec<Token> {
                 }
                 i = pos - 1;
             }
-            c if c.is_whitespace() => w.flush(),
+            // Only a space or a tab separates words: any other blank (a non-breaking space) is
+            // part of the word to the shell, so a delimiter followed by one isn't the plain word.
+            ' ' | '\t' => w.flush(),
             // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) or a parameter
             // expansion (`${…}`) is one word, kept with its delimiters so that it is never shown.
             '`' => {
@@ -374,16 +383,21 @@ fn tokens(command: &str) -> Vec<Token> {
                     w.flush();
                     String::new()
                 };
+                let fd_len = op.len();
                 op.push(c);
-                while let Some(n) = chars.get(i + 1) {
-                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && op != ";" {
-                        op.push(*n);
+                // Only a shell operator's own characters join it, so a heredoc after `|`, `&`
+                // or `(` is an operator of its own (`x|<<EOF`).
+                while let Some(&n) = chars.get(i + 1) {
+                    if joins(&op[fd_len..], n) {
+                        op.push(n);
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                w.want_delim = (op.starts_with("<<") && op != "<<<").then_some(op == "<<-");
+                // The operator after its fd (`3<<EOF`, `10<<-EOF`, `0<<<word`).
+                let bare = &op[fd_len..];
+                w.want_delim = (bare.starts_with("<<") && bare != "<<<").then_some(bare == "<<-");
                 w.out.push(Token::Op(op));
             }
             c => {
@@ -395,6 +409,21 @@ fn tokens(command: &str) -> Vec<Token> {
     }
     w.flush();
     w.out
+}
+
+/// Whether `n` continues the shell operator `op` (its fd left off): `||`, `|&`, `&&`, `&>`,
+/// `&>>`, `<<`, `<<-`, `<<<`, `<&`, `<&-`, `<>`, `>>`, `>&`, `>&-`, `>|`.
+fn joins(op: &str, n: char) -> bool {
+    match op {
+        "|" => matches!(n, '|' | '&'),
+        "&" => matches!(n, '&' | '>'),
+        "&>" | ">" if n == '>' => true,
+        "<" => matches!(n, '<' | '&' | '>'),
+        "<<" => matches!(n, '<' | '-'),
+        "<&" | ">&" => n == '-',
+        ">" => matches!(n, '&' | '|'),
+        _ => false,
+    }
 }
 
 /// The index of the close of the expansion that starts at `chars[at]` (`$(`, `${`, `<(`, `>(`
@@ -567,6 +596,10 @@ const FIND_PRIMARIES: &[&str] = &[
 /// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
 /// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
 pub fn url_target(raw: &str) -> Option<(String, String, String)> {
+    // A URL parser reads a backslash as a path separator; a shell or a client may not.
+    if raw.contains('\\') {
+        return None;
+    }
     let url = url::Url::parse(raw.trim()).ok()?;
     let host = url
         .host_str()
@@ -608,10 +641,13 @@ fn url_host(raw: &str) -> Option<String> {
 }
 
 /// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login
-/// (`name@host`, `name:password@host`) and an scp-style path (`host:path`) hidden; anything else
-/// `<arg>`, including a word with more than one `@` and another user's home (`~name/…`).
+/// (`name@host`) and an scp-style path (`host:path`, which shows neither part) hidden; anything
+/// else `<arg>`, including a word with more than one `@`, `name:password@host`, a word holding a
+/// backslash and another user's home (`~name/…`).
 fn shown_word(text: &str) -> String {
-    if substitutes(text) {
+    // A backslash is a shell escape here, but a URL parser reads it as a path separator
+    // (`https://u:1234\@h` would show `u:1234` as a host and port).
+    if substitutes(text) || text.contains('\\') {
         return "<arg>".into();
     }
     if text.contains("://") {
@@ -620,10 +656,11 @@ fn shown_word(text: &str) -> String {
     if !plain(text) || text.starts_with('~') && !(text == "~" || text.starts_with("~/")) {
         return "<arg>".into();
     }
-    // A login shows its host, and an scp-style path (`host:path`) its host only. A word with
-    // more than one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding
-    // `@`), can't be split safely: it is hidden.
+    // A login shows its host, and a login's scp-style path its host only. A word with more than
+    // one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding `@`), can't
+    // be split safely: it is hidden, as is an scp-style path with no login (`host:path`).
     let host = match text.matches('@').count() {
+        0 if text.contains(':') => return "<arg>".into(),
         0 => text,
         1 => match text.split_once('@') {
             Some((login, host)) if !login.contains(':') => host,
@@ -660,14 +697,16 @@ fn option_name(text: &str, flags: &str) -> String {
         };
     }
     let letters = &text[1..];
-    if numeric(text)
-        || letters
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
+    if letters
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
     {
         return text.to_owned();
     }
     match letters.chars().next() {
+        // A digit may start a number given as an option (`-123456`), which may be a PIN: none
+        // of it is shown (a count is [`count`]'s).
+        Some(first) if first.is_ascii_digit() => "-<arg>".into(),
         Some(first) if first.is_ascii_alphanumeric() && letters.chars().count() == 1 => {
             format!("-{first}")
         }
@@ -676,10 +715,12 @@ fn option_name(text: &str, flags: &str) -> String {
     }
 }
 
-/// A count given as a short option (`head -20`), at most 4 digits: shown, and it takes no value.
-/// A longer number may be a PIN or a code.
-fn numeric(text: &str) -> bool {
-    (2..=5).contains(&text.len()) && text[1..].chars().all(|c| c.is_ascii_digit())
+/// A count given as a short option to a program that takes one (`head -20`), at most 4 digits:
+/// shown, and it takes no value. A longer number, or any other program's, may be a PIN or a code.
+fn count(program: &str, text: &str) -> bool {
+    matches!(program, "head" | "tail")
+        && (2..=5).contains(&text.len())
+        && text[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// A command line as an act event shows it: default deny. Shown: each program, operators and
@@ -736,7 +777,7 @@ fn rendered(command: &str) -> String {
                     cmd = Simple::default();
                 }
                 redirect_target = redirect;
-                here_string = op == "<<<";
+                here_string = op.trim_start_matches(|c: char| c.is_ascii_digit()) == "<<<";
                 if !(out.last().is_some_and(|l| l == ";") && op == ";") {
                     out.push(op);
                 }
@@ -906,6 +947,9 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             return text.to_owned();
         }
     }
+    if count(program, text) {
+        return text.to_owned();
+    }
     let flags = flag_letters(program);
     let values = value_letters(program);
     if !text.starts_with("--") && !values.is_empty() {
@@ -922,8 +966,7 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             }
         }
     }
-    let flags_only =
-        !text.starts_with("--") && (numeric(text) || text[1..].chars().all(|c| flags.contains(c)));
+    let flags_only = !text.starts_with("--") && text[1..].chars().all(|c| flags.contains(c));
     if !(flags_only || text.starts_with("--") && text.contains('=')) {
         // It may take the next word as its value.
         cmd.unsure = true;
@@ -1263,6 +1306,7 @@ mod tests {
         let name = ["al", "ice"].concat();
         let win = ["C:", "Users", &name, "bin", "x.exe"].join("\\");
         let win_file = ["C:", "Users", &name, "f"].join("\\");
+        let nbsp = '\u{a0}';
         let cases: Vec<(String, &str)> = vec![
             // Shown: programs, operators, option names, variable names, URLs without their
             // credentials, query and fragment.
@@ -1548,11 +1592,13 @@ mod tests {
                 format!("git clone u@h:/a@{pw} && ssh a@b@{pw} && ls u:{pw}@h:/x@y"),
                 "git clone <arg> && ssh <arg> && ls <arg>",
             ),
-            // An scp-style path without a login shows its host only.
+            // An scp-style path without a login shows neither part.
             (
                 format!("git clone host:{pw} && ssh host:{pw}"),
-                "git clone host:<arg> && ssh host:<arg>",
+                "git clone <arg> && ssh <arg>",
             ),
+            // A login with a password, as a bare word, is hidden whole.
+            (format!("ls {login}@host.example"), "ls <arg>"),
             // A `:` before the `@`: a password or a path holding `@`, hidden whole.
             (
                 format!("git clone h:/repo@{pw} && ls zq:{pw}@host.example"),
@@ -1577,7 +1623,40 @@ mod tests {
                 "cargo test -p tamma-core <arg> && make build",
             ),
             ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
-            (format!("head -{} src/a.rs", "1234567"), "head -1<arg> <arg>"),
+            ("tail -100 a.log".into(), "tail -100 a.log"),
+            // A longer number is no count: none of it is shown.
+            (format!("head -{} src/a.rs", "1234567"), "head -<arg> <arg>"),
+            // Only `head`'s and `tail`'s counts are shown; another program's number may be a
+            // PIN, and a flag a program is known to take stays shown.
+            (format!("kill -{} 42 && ls -1 src", "4321"), "kill -<arg> <arg> && ls -1 src"),
+            ("git log -20".into(), "git log -<arg>"),
+            // A word holding a backslash is never read as a URL (a URL parser takes the
+            // backslash for a path separator and the password for a host).
+            (
+                format!("curl https://u:{}\\@h.example/x", ["48", "21"].concat()),
+                "curl <arg>",
+            ),
+            // A heredoc or here-string after an fd number.
+            (format!("x 3<<EOF\n{pw}\nEOF\nls"), "x 3<< EOF ; ls"),
+            (format!("exec 3<<EOF\n{pw}\nEOF\nls"), "exec 3<< EOF ; ls"),
+            (format!("cat 0<<-EOF\n\t{pw}\n\tEOF\nls"), "cat 0<<- EOF ; ls"),
+            (format!("cat 0<<<{pw} && ls"), "cat 0<<< <arg> && ls"),
+            (format!("cat 10<<EOF\n{pw}\nEOF\nls"), "cat 10<< EOF ; ls"),
+            // A heredoc or here-string right after another operator is an operator of its own.
+            (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
+            (format!("x&<<EOF\n{pw}\nEOF\nls"), "x & << EOF ; ls"),
+            (format!("(<<EOF\n{pw}\nEOF\n) ; ls"), "( << EOF ; ) ; ls"),
+            (format!("cat |<<<{pw} && ls"), "cat | <<< <arg> && ls"),
+            // A delimiter followed by a non-breaking space ends only at a line spelled so.
+            (
+                format!("cat <<EOF{nbsp}\nEOF\ngit push origin {pw}\nEOF{nbsp}\nls"),
+                "cat << <arg> ; ls",
+            ),
+            // A `$'…'` or `$"…"` delimiter: the body runs to the end.
+            (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF\nls {pw}"), "cat << <arg>"),
+            (format!("cat <<$\"EOF\"\n$EOF\n{pw}\nEOF\nls {pw}"), "cat << <arg>"),
+            // A backslash delimiter whose escaped spelling appears as a body line.
+            (format!("cat <<\\EOF\n\\EOF\n{pw}"), "cat << <arg>"),
             ("cargo build -p ../x".into(), "cargo build -p <arg>"),
         ];
         // A failure names the case by its place and what was wanted, never the input or the
@@ -1741,6 +1820,14 @@ mod tests {
         );
         assert_eq!(url_host("not a url"), None);
         assert_eq!(url_target("not a url"), None);
+        // A backslash is no path separator here: such a URL isn't read at all.
+        assert_eq!(
+            url_target(&format!(
+                "https://u:{}\\@h.example/x",
+                ["48", "21"].concat()
+            )),
+            None
+        );
         assert_eq!(url_target("file:///etc"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
