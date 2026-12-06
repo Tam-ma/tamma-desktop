@@ -304,7 +304,7 @@ jobs:
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -351,6 +351,14 @@ jobs:
       - run: cargo test --locked -p tamma-computer-use --test headless_pipe
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+      # Tamma's own services refuse a caller without their secret on Windows, where agent
+      # commands run without an OS sandbox: the daemon's per-launch Desktop capability (none, or
+      # a wrong one), the gateway's pairing invitations and device keys, the sign-in callback's
+      # state, and the GitHub link ticket.
+      - run: cargo test --locked -p tammad --test governance_access
+      - run: cargo test --locked -p tamma-saqr --test lifecycle
+      - run: cargo test --locked -p tamma-connectors --lib juice::oauth
+      - run: cargo test --locked -p tamma-brain-client --test github_app
 
   sandbox-macos:
     name: Command Sandbox (macOS)
