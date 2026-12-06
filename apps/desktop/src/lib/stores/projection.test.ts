@@ -598,11 +598,13 @@ it("reads an older thread that stored session, tool, usage and rate-limit chunks
     ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "turn_finished", consumed_steers: ["one"], result: { output: "Updated the plan" } } }),
     ev("SUBTHREAD.STEER.SUBMITTED", { ...stage, steerEventId: "one", text: "Include tests" }),
   ];
-  const [older, newer] = [true, false].map((old) => {
+  const run = (old: boolean) => {
     const s = live();
     applyStoredEvents(s, turn(old), false, []);
     return s;
-  });
+  };
+  const older = run(true);
+  const newer = run(false);
   expect(older.threads["p"]).toMatchObject([{ agentReply: "Updated the plan" }]);
   expect(older.threads).toEqual(newer.threads);
   expect(older.steerReceipts).toEqual(newer.steerReceipts);
