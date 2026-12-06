@@ -21,6 +21,7 @@ use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub use tamma_providers::model_kinds::{author_lists, TurnAuthor, TurnModels};
 
 use crate::documents::{examples, prompt_contract, DocumentTypeKey, Violation};
 
@@ -141,10 +142,14 @@ pub struct AgentRequest {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` used (same order). Lets a same-provider reviewer
-    /// use a different model.
+    /// The model Tamma asked each of `review_authors`' tools for (same order; their resolved
+    /// models). Lets a same-provider reviewer use a different model.
     #[serde(default)]
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported).
+    #[serde(default)]
+    pub review_author_reported_models: Vec<String>,
     #[serde(default)]
     pub sub_thread_id: String,
     /// Stable operation id: retries of the same logical turn reuse it.
@@ -372,12 +377,20 @@ pub struct AgentOutput {
     pub native_thread_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
-    /// The model that actually did the turn.
-    #[serde(default)]
-    pub model: Option<String>,
+    /// The turn's models by kind; only `models.reported` is the model that ran.
+    #[serde(flatten)]
+    pub models: TurnModels,
     /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
     #[serde(default)]
     pub reviewer_independence: Option<String>,
+    /// For a review: which kind of model the independence was judged on: `reported` (the
+    /// reviewer and every author reported), `resolved` (nobody reported) or `mixed`.
+    #[serde(default)]
+    pub reviewer_independence_basis: Option<String>,
+    /// For a review: the reported models show the reviewer ran on an author's model although
+    /// the resolved ones looked independent.
+    #[serde(default)]
+    pub reviewer_independence_failed: bool,
     /// For a review: whether the reviewer ran a model Tamma suggests. `Some(false)`: no
     /// suggested model could review, and the review says so.
     #[serde(default)]
@@ -604,6 +617,7 @@ impl Agent for HubAgent {
             "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
             "review_authors": req.review_authors,
             "review_author_models": req.review_author_models,
+            "review_author_reported_models": req.review_author_reported_models,
             "task_type": req.document_type.wire(),
             "phase": req.action,
             "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
@@ -633,12 +647,12 @@ impl Agent for HubAgent {
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
-            model: v["model_used"]
-                .as_str()
-                .or(v["selected"]["model"].as_str())
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned),
+            models: TurnModels::read(&v),
             reviewer_independence: v["reviewer_independence"].as_str().map(str::to_owned),
+            reviewer_independence_basis: v["reviewer_independence_basis"]
+                .as_str()
+                .map(str::to_owned),
+            reviewer_independence_failed: v["reviewer_independence_failed"] == true,
             reviewer_model_listed: v["reviewer_model_listed"].as_bool(),
         })
     }
@@ -732,11 +746,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         Ok(crate::devruns::stages::DevReply {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
-            model: v["model_used"]
-                .as_str()
-                .or(v["selected"]["model"].as_str())
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned),
+            models: TurnModels::read(&v),
             shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
         })
     }
@@ -781,6 +791,12 @@ pub struct ScriptedAgent {
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
+    /// What reviews report as their independence basis and failure (as the hub would).
+    review_check: Mutex<(Option<String>, bool)>,
+    /// Per-review overrides of `review_check`, taken one per review in order.
+    review_checks: Mutex<VecDeque<(Option<String>, bool)>>,
+    /// The model every turn's provider reports running; `None`: nothing reported.
+    reported_model: Mutex<Option<String>>,
     reviewer_model_listed: Mutex<Option<bool>>,
     not_ready: Mutex<Option<crate::WorkflowError>>,
 }
@@ -816,6 +832,22 @@ impl ScriptedAgent {
     /// What reviews report as the reviewer's independence (as the provider hub would).
     pub fn set_reviewer_independence(&self, independence: Option<&str>) {
         *lock(&self.reviewer_independence) = independence.map(str::to_owned);
+    }
+
+    /// What reviews report as the kind of model their independence was judged on, and whether
+    /// the reported models showed an independence failure (as the provider hub would).
+    pub fn set_review_check(&self, basis: Option<&str>, failed: bool) {
+        *lock(&self.review_check) = (basis.map(str::to_owned), failed);
+    }
+
+    /// The next review reports this basis and failure instead of [`Self::set_review_check`]'s.
+    pub fn push_review_check(&self, basis: &str, failed: bool) {
+        lock(&self.review_checks).push_back((Some(basis.to_owned()), failed));
+    }
+
+    /// The model each turn's provider reports running (`None`: nothing reported).
+    pub fn set_reported_model(&self, model: Option<&str>) {
+        *lock(&self.reported_model) = model.map(str::to_owned);
     }
 
     /// Whether reviews report the reviewer's model as one Tamma suggests (as the hub would).
@@ -939,6 +971,13 @@ impl Agent for ScriptedAgent {
                 (Some(b.clone()), b.to_string())
             }
         };
+        let review_check = if req.review_authors.is_empty() {
+            (None, false)
+        } else {
+            lock(&self.review_checks)
+                .pop_front()
+                .unwrap_or_else(|| lock(&self.review_check).clone())
+        };
         Ok(AgentOutput {
             account_label: None,
             provider: None,
@@ -947,12 +986,15 @@ impl Agent for ScriptedAgent {
             provider_instance_id: Some(route.0),
             native_thread_id: Some(format!("scripted-{}", req.op_id)),
             output_tokens: 16,
-            model: Some(route.1),
+            // The scripted hub asked for the route's model; it reports one only when told to.
+            models: TurnModels::new(None, Some(&route.1), lock(&self.reported_model).as_deref()),
             reviewer_independence: if req.review_authors.is_empty() {
                 None
             } else {
                 lock(&self.reviewer_independence).clone()
             },
+            reviewer_independence_basis: review_check.0,
+            reviewer_independence_failed: review_check.1,
             reviewer_model_listed: if req.review_authors.is_empty() {
                 None
             } else {
@@ -1136,9 +1178,9 @@ pub struct ImplementReport {
     pub provider: Option<String>,
     #[serde(default)]
     pub provider_instance_id: Option<String>,
-    /// The model that actually made the edits (reviewers compare against it).
-    #[serde(default)]
-    pub model: Option<String>,
+    /// The edit turn's models by kind (reviewers compare against them).
+    #[serde(flatten)]
+    pub models: TurnModels,
     pub changed_files: Vec<String>,
     pub summary: String,
 }
@@ -1191,7 +1233,7 @@ impl Implementer for HubAgent {
                     summary: String::new(),
                     provider: None,
                     provider_instance_id: None,
-                    model: None,
+                    models: TurnModels::default(),
                 })
             }
         };
@@ -1199,11 +1241,7 @@ impl Implementer for HubAgent {
         report.provider_instance_id = result["selected"]["instance_id"]
             .as_str()
             .map(str::to_owned);
-        report.model = result["model_used"]
-            .as_str()
-            .or(result["selected"]["model"].as_str())
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned);
+        report.models = TurnModels::read(&result);
         Ok(report)
     }
 }
@@ -1229,6 +1267,8 @@ pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
     route: Mutex<Option<(String, Option<String>)>>,
+    /// The model each implement turn's provider reports running; `None`: nothing reported.
+    reported_model: Mutex<Option<String>>,
     failures: Mutex<VecDeque<PortError>>,
 }
 
@@ -1254,6 +1294,11 @@ impl ScriptedImplementer {
     /// Runs implementer turns on `instance_id` and `model`.
     pub fn set_route(&self, instance_id: &str, model: &str) {
         *lock(&self.route) = Some((instance_id.to_owned(), Some(model.to_owned())));
+    }
+
+    /// The model each implement turn's provider reports running (`None`: nothing reported).
+    pub fn set_reported_model(&self, model: Option<&str>) {
+        *lock(&self.reported_model) = model.map(str::to_owned);
     }
 
     /// Runs implementer turns on `instance_id` with no recorded model.
@@ -1308,7 +1353,13 @@ impl Implementer for ScriptedImplementer {
             derived: false,
             provider: Some("Scripted implementer".into()),
             provider_instance_id: Some(instance_id),
-            model,
+            // The scripted implementer's route is the model asked for; it reports one only
+            // when told to.
+            models: TurnModels::new(
+                None,
+                model.as_deref(),
+                lock(&self.reported_model).as_deref(),
+            ),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })
@@ -1971,9 +2022,9 @@ pub struct ChatReply {
     pub provider_instance_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
-    /// The model that answered (the hub's selected route), when known.
-    #[serde(default)]
-    pub model: Option<String>,
+    /// The reply turn's models by kind; only `models.reported` is the model that answered.
+    #[serde(flatten)]
+    pub models: TurnModels,
 }
 
 /// The orchestrator's model.
@@ -2076,7 +2127,7 @@ impl ChatModel for HubChat {
             text = format!("{note}\n\n{text}");
         }
         Ok(ChatReply {
-            model: v["selected"]["model"].as_str().map(str::to_owned),
+            models: TurnModels::read(&v),
             text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -2093,7 +2144,7 @@ pub struct LocalChat;
 impl ChatModel for LocalChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
-            model: None,
+            models: TurnModels::default(),
             text: format!(
                 "No provider account is configured, so I can't reason about \"{}\" yet. I recorded it; the status, inbox and workflow tools still work.",
                 req.text.chars().take(80).collect::<String>()
@@ -2134,16 +2185,17 @@ impl ScriptedChat {
 }
 
 impl ChatModel for ScriptedChat {
-    /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say who
-    /// answered was answered by the pinned account and model, else by `scripted` /
-    /// `scripted-chat`.
+    /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say where
+    /// it was routed went to the pinned account and model, else to `scripted` /
+    /// `scripted-chat`: that is the model asked for (resolved). The model that ran is only what
+    /// the queued reply reports.
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         lock(&self.calls).push(req.clone());
         let mut reply = lock(&self.queue)
             .pop_front()
             .transpose()?
             .unwrap_or_else(|| ChatReply {
-                model: None,
+                models: TurnModels::default(),
                 text: format!("Acknowledged: {}", req.text),
                 tool_calls: Vec::new(),
                 provider_instance_id: None,
@@ -2154,7 +2206,7 @@ impl ChatModel for ScriptedChat {
             |p| (p.instance_id.clone(), p.model.clone()),
         );
         reply.provider_instance_id.get_or_insert(instance);
-        reply.model.get_or_insert(model);
+        reply.models.resolved.get_or_insert(model);
         Ok(reply)
     }
 }
@@ -2162,6 +2214,34 @@ impl ChatModel for ScriptedChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scripted reply that says nothing about its models went to the pinned route: that is
+    /// the model asked for, never a reported one.
+    #[test]
+    fn a_scripted_chat_reply_fills_only_the_resolved_model() {
+        let chat = ScriptedChat::default();
+        let req = ChatRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            message_id: "m".into(),
+            project_id: "p".into(),
+            prompt: String::new(),
+            text: "hi".into(),
+            allowed_tools: None,
+            workflow_id: None,
+            run_id: None,
+            model: Some(tamma_providers::hub::ModelPin {
+                instance_id: "acct".into(),
+                model: "pinned".into(),
+            }),
+            options: None,
+            strict_pin: false,
+        };
+        let reply = chat.reply(&req).unwrap();
+        assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));
+        assert_eq!(reply.models.reported, None);
+        assert_eq!(reply.provider_instance_id.as_deref(), Some("acct"));
+    }
 
     #[test]
     fn stop_replies_are_read_as_questions() {
@@ -2284,6 +2364,7 @@ mod tests {
             cwd: None,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             sub_thread_id: String::new(),
             op_id: "op".into(),
             workflow_id: "wf".into(),
@@ -2336,6 +2417,7 @@ mod tests {
             cwd: None,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             sub_thread_id: String::new(),
             op_id: "op".into(),
             workflow_id: "wf".into(),
@@ -2376,6 +2458,7 @@ mod tests {
             cwd: None,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             sub_thread_id: String::new(),
             op_id: "op".into(),
             workflow_id: "wf".into(),
