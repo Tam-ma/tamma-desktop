@@ -803,7 +803,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state each as one plain-text string (never an object), findings as a list of texts, and documents [{id?, title, content}].",
+        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state each as one plain-text string (an object work_state is read as text, its test and lint commands as the top-level ones), findings as a list of texts, and documents [{id?, title, content}].",
     ),
     (
         "workflow.resume",
@@ -1161,40 +1161,42 @@ fn normalize_start_args(args: &Value) -> Value {
 /// `{"proposed_test_command": [...], "proposed_lint_command": [...]}`), and refusing it cost a
 /// whole turn to resend the same start. The checks move to the top level, where they are
 /// validated and governed exactly as if sent there (a test command stays a suggestion the
-/// person confirms; a lint command waits for the person's approval), and the rest of the
-/// object becomes the plain text `work_state` takes, one `key: value` line each. A check that
-/// differs from one already given at the top level stays where it is, so the start is refused
-/// and names the field.
+/// person confirms; a lint command waits for the person's approval); a `null` check is no
+/// check and is dropped. The rest of the object becomes the plain text `work_state` takes, one
+/// `key: value` line each. A check that differs from one already given at the top level stays
+/// where it is, so the start is refused and names the field.
 fn lift_work_state_checks(fields: &mut serde_json::Map<String, Value>) {
-    let Some(Value::Object(state)) = fields
-        .get_mut("context")
-        .and_then(|c| c.get_mut("work_state"))
-    else {
+    const CHECKS: [(&str, [&str; 2]); 2] = [
+        ("test_command", ["test_command", "proposed_test_command"]),
+        ("lint_command", ["lint_command", "proposed_lint_command"]),
+    ];
+    let mut given = CHECKS.map(|(top, _)| fields.get(top).cloned());
+    let Some(context) = fields.get_mut("context").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(Value::Object(state)) = context.get_mut("work_state") else {
         return;
     };
     let mut state = std::mem::take(state);
-    for (top, names) in [
-        ("test_command", ["test_command", "proposed_test_command"]),
-        ("lint_command", ["lint_command", "proposed_lint_command"]),
-    ] {
+    let mut lifted = Vec::new();
+    for ((top, names), given) in CHECKS.iter().zip(&mut given) {
         for name in names {
-            let Some(cmd) = state.remove(name) else {
+            let Some(cmd) = state.remove(*name) else {
                 continue;
             };
-            match fields.get(top) {
-                Some(given) if *given != cmd => {
-                    state.insert(name.into(), cmd);
+            match given {
+                _ if cmd.is_null() => {}
+                Some(g) if *g != cmd => {
+                    state.insert((*name).into(), cmd);
                 }
                 Some(_) => {}
                 None => {
-                    fields.insert(top.into(), cmd);
+                    *given = Some(cmd.clone());
+                    lifted.push((*top, cmd));
                 }
             }
         }
     }
-    let Some(context) = fields.get_mut("context").and_then(Value::as_object_mut) else {
-        return;
-    };
     if state.is_empty() {
         context.remove("work_state");
     } else if state.keys().any(|k| k.ends_with("_command")) {
@@ -1209,6 +1211,9 @@ fn lift_work_state_checks(fields: &mut serde_json::Map<String, Value>) {
             })
             .collect();
         context.insert("work_state".into(), json!(text.join("\n")));
+    }
+    for (top, cmd) in lifted {
+        fields.insert(top.into(), cmd);
     }
 }
 
@@ -3887,6 +3892,47 @@ mod not_started_tests {
                 "؟"
             ),
             Some("refused")
+        );
+    }
+}
+
+#[cfg(test)]
+mod work_state_checks_tests {
+    use super::lift_work_state_checks;
+    use serde_json::{json, Value};
+
+    fn lifted(args: Value) -> Value {
+        let Value::Object(mut fields) = args else {
+            panic!("an object");
+        };
+        lift_work_state_checks(&mut fields);
+        Value::Object(fields)
+    }
+
+    #[test]
+    fn checks_inside_work_state_move_to_the_top_and_the_rest_becomes_text() {
+        // Text, or no context at all, is left as it is.
+        let text = json!({"context": {"work_state": "on branch main"}});
+        assert_eq!(lifted(text.clone()), text);
+        let bare = json!({"definition_id": "adl.triage"});
+        assert_eq!(lifted(bare.clone()), bare);
+        // Both names of a check: the first is lifted, the same command again is dropped.
+        let both = lifted(json!({"context": {"work_state": {
+            "test_command": ["npm", "test"], "proposed_test_command": ["npm", "test"],
+            "branch": "main", "dirty": false}}}));
+        assert_eq!(both["test_command"], json!(["npm", "test"]));
+        assert_eq!(both["context"]["work_state"], "branch: main\ndirty: false");
+        // A null check is no check: dropped, not lifted, and nothing is left to refuse.
+        let null = lifted(json!({"context": {"work_state": {"proposed_lint_command": null}}}));
+        assert!(null.get("lint_command").is_none(), "{null}");
+        assert!(null["context"].get("work_state").is_none(), "{null}");
+        // A check that differs from the top-level one stays, so the start is refused.
+        let clash = lifted(json!({"lint_command": ["make", "lint"],
+            "context": {"work_state": {"lint_command": ["npm", "run", "lint"]}}}));
+        assert_eq!(clash["lint_command"], json!(["make", "lint"]));
+        assert_eq!(
+            clash["context"]["work_state"]["lint_command"],
+            json!(["npm", "run", "lint"])
         );
     }
 }

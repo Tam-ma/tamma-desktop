@@ -410,14 +410,73 @@ fn op_output(conn: &Connection, op_id: &str) -> Result<Option<Value>> {
     })
 }
 
-fn op_dispatch(conn: &Connection, op_id: &str, run_id: &str, kind: &str, now: &str) -> Result<()> {
+/// Why a producer turn runs the stage's step again, as a closed code: `failure_retry` (the
+/// same turn again, retried once after a provider failure), `resumed` (the same turn again,
+/// after it failed, was cancelled or the daemon stopped, and the run was resumed), `repair` (a
+/// new attempt for an invalid document), `revision_requested` (a new round after a review
+/// asked for changes). `None` for a stage's first turn.
+fn rerun_reason(first: bool, retried: bool, round: u32, attempt: u32) -> Option<&'static str> {
+    if retried {
+        Some("failure_retry")
+    } else if !first {
+        Some("resumed")
+    } else if attempt > 0 {
+        Some("repair")
+    } else if round > 0 {
+        Some("revision_requested")
+    } else {
+        None
+    }
+}
+
+/// `WORKFLOW.LIFECYCLE.STEP_RERUN`: a document step runs again, why, and which attempt.
+fn step_rerun_event(
+    conn: &Connection,
+    req: &AgentRequest,
+    op_id: &str,
+    reason: &str,
+) -> Result<()> {
+    ev(
+        "WORKFLOW.LIFECYCLE.STEP_RERUN",
+        json!({
+            "workflow_id": req.workflow_id,
+            "status": "running",
+            "stage_id": req.stage_id,
+            "step_id": crate::ports::lifecycle_step(op_id, &req.workflow_id),
+            "reason": reason,
+            "round": req.round,
+            "attempt": req.attempt,
+        }),
+    )
+    .tag("workflowId", &req.workflow_id)
+    .tag("issueId", &req.issue_id)
+    .tag("projectId", &req.project_id)
+    .emit(conn)
+}
+
+/// Records a turn's dispatch; `true` the first time for this op.
+fn op_dispatch(
+    conn: &Connection,
+    op_id: &str,
+    run_id: &str,
+    kind: &str,
+    now: &str,
+) -> Result<bool> {
+    let known = conn
+        .query_row(
+            "SELECT 1 FROM lifecycle_ops WHERE op_id = ?1",
+            [op_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
     conn.execute(
         "INSERT INTO lifecycle_ops (op_id, run_id, kind, status, created_at, updated_at)
          VALUES (?1, ?2, ?3, 'dispatched', ?4, ?4)
          ON CONFLICT (op_id) DO UPDATE SET updated_at = excluded.updated_at",
         params![op_id, run_id, kind, now],
     )?;
-    Ok(())
+    Ok(!known)
 }
 
 /// The finished review's title in the sub-agent panel: who reviewed, and, when no model Tamma
@@ -1141,6 +1200,35 @@ fn lifecycle_event(
         .emit(conn)
 }
 
+/// The end of a repair round: the turn it asked for passed (`repaired`), failed validation
+/// again (`failed_again`, or `exhausted` with no rounds left), stopped with a question for the
+/// person (`needs_person`), or did not finish (`failed`, `cancelled`). Nothing for a first
+/// production, which is not a repair. Its start is the `REPAIR_REQUESTED` of the same run with
+/// `repair_attempt - 1`; `step_id` is the repair turn's.
+fn repair_ended(
+    conn: &Connection,
+    ctx: &StageCtx,
+    run: &Run,
+    op_id: &str,
+    outcome: &str,
+    status: &str,
+) -> Result<()> {
+    if run.repair_attempt == 0 {
+        return Ok(());
+    }
+    lifecycle_event(
+        conn,
+        "WORKFLOW.LIFECYCLE.REPAIR_ENDED",
+        ctx,
+        run,
+        status,
+        json!({
+            "outcome": outcome,
+            "step_id": crate::ports::lifecycle_step(op_id, &ctx.workflow_id),
+        }),
+    )
+}
+
 /// Aggregated panel verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -1366,6 +1454,7 @@ impl Workflows {
             let reserved: Option<String> = tx.query_row(
                 "SELECT response FROM receipts WHERE scope='workflow.failure.triage' AND command_id=?1",
                 [op_id], |r| r.get(0)).optional()?;
+            let retried = reserved.is_some();
             if let Some(reserved) = reserved {
                 let (digest, prior) = crate::service::receipt_lookup(tx,"workflow.failure.dispatch",op_id,&json!(op_id))?;
                 if prior.is_some() {
@@ -1374,7 +1463,12 @@ impl Workflows {
                 }
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
-            op_dispatch(tx, op_id, run_id, kind, &now)?;
+            let first = op_dispatch(tx, op_id, run_id, kind, &now)?;
+            if kind == "produce" {
+                if let Some(reason) = rerun_reason(first, retried, req.round, req.attempt) {
+                    step_rerun_event(tx, &req, op_id, reason)?;
+                }
+            }
             if let Some((set, _)) = inputs {
                 crate::inputs::record(
                     tx,
@@ -1455,6 +1549,34 @@ impl Workflows {
             reviewer_independence: None,
             reviewer_model_listed: None,
         }))
+    }
+
+    /// A producer turn. A repair turn that fails or is cancelled ends its repair round there,
+    /// so the round's span never stretches over the failure and the wait for a resume (the
+    /// resumed turn opens again with a `STEP_RERUN` of reason `resumed` or `failure_retry`).
+    /// A wait on account limits is not an end: the same turn runs again when the limits reset.
+    fn produce_turn(
+        &self,
+        ctx: &StageCtx,
+        run: &Run,
+        op_id: &str,
+        req: AgentRequest,
+        inputs: (
+            &crate::inputs::InputSet,
+            &BTreeSet<crate::inputs::InputKind>,
+        ),
+    ) -> Result<Value> {
+        let integrity = ctx.turn_integrity.as_deref();
+        let result = self.call_agent(op_id, &run.run_id, "produce", req, integrity, Some(inputs));
+        if let Err(error) = &result {
+            let (outcome, status) = match error.stable_code() {
+                Some(crate::ports::WAITING_FOR_LIMITS) => return result,
+                Some(crate::ports::TURN_CANCELLED) => ("cancelled", "repairing"),
+                _ => ("failed", "failed"),
+            };
+            self.tx(|tx| repair_ended(tx, ctx, run, op_id, outcome, status))?;
+        }
+        result
     }
 
     fn step_produce(
@@ -1538,24 +1660,10 @@ impl Workflows {
                     op_complete(tx, &op_id, &output, &now)
                 })?
             } else {
-                self.call_agent(
-                    &op_id,
-                    &run.run_id,
-                    "produce",
-                    req,
-                    ctx.turn_integrity.as_deref(),
-                    Some((&inputs, &available)),
-                )?
+                self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
             }
         } else {
-            self.call_agent(
-                &op_id,
-                &run.run_id,
-                "produce",
-                req,
-                ctx.turn_integrity.as_deref(),
-                Some((&inputs, &available)),
-            )?
+            self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
@@ -1573,6 +1681,7 @@ impl Workflows {
                 design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
             {
                 op_annotate(tx, &op_id, &[], None)?;
+                repair_ended(tx, ctx, &run, &op_id, "needs_person", "waiting")?;
                 self.escalate(
                     tx,
                     ctx,
@@ -1642,26 +1751,15 @@ impl Workflows {
             }
             // The end of a repair round: the turn it asked for (this one) passed, failed
             // again (another round follows), or failed with no rounds left.
-            if run.repair_attempt > 0 {
-                let outcome = if report.ok {
-                    "repaired"
-                } else if run.repair_attempt >= self.cfg.limits.max_repairs {
-                    "exhausted"
-                } else {
-                    "failed_again"
-                };
-                lifecycle_event(
-                    tx,
-                    "WORKFLOW.LIFECYCLE.REPAIR_ENDED",
-                    ctx,
-                    &run,
-                    if report.ok { "running" } else { "repairing" },
-                    json!({
-                        "outcome": outcome,
-                        "step_id": crate::ports::lifecycle_step(&op_id, &ctx.workflow_id),
-                    }),
-                )?;
-            }
+            let outcome = if report.ok {
+                "repaired"
+            } else if run.repair_attempt >= self.cfg.limits.max_repairs {
+                "exhausted"
+            } else {
+                "failed_again"
+            };
+            let status = if report.ok { "running" } else { "repairing" };
+            repair_ended(tx, ctx, &run, &op_id, outcome, status)?;
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 if run.repair_attempt >= self.cfg.limits.max_repairs {
@@ -3878,6 +3976,22 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_step_run_again_says_why() {
+        assert_eq!(super::rerun_reason(true, false, 0, 0), None, "a first turn");
+        assert_eq!(super::rerun_reason(true, false, 0, 1), Some("repair"));
+        assert_eq!(
+            super::rerun_reason(true, false, 1, 0),
+            Some("revision_requested")
+        );
+        assert_eq!(super::rerun_reason(true, false, 1, 2), Some("repair"));
+        assert_eq!(super::rerun_reason(false, false, 0, 0), Some("resumed"));
+        assert_eq!(
+            super::rerun_reason(false, true, 0, 1),
+            Some("failure_retry")
+        );
+    }
     use super::*;
 
     #[test]

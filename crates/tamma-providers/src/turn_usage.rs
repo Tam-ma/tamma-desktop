@@ -158,7 +158,8 @@ pub struct TurnUsageRecord {
     /// The run (workflow) this turn belongs to, when any.
     #[serde(default)]
     pub run_id: Option<String>,
-    /// `orchestrator`, `implementer`, `reviewer`, `decisions`, …
+    /// The role that did the turn: a step's own role (`product_owner`, `developer`, `tester`,
+    /// `senior_developer`, ...), or the caller's (`orchestrator`, `reviewer`, `decisions`, ...).
     pub role: String,
     /// The agent (thread, Tamma AI role or service) that took the turn.
     pub agent_id: String,

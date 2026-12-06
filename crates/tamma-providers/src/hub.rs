@@ -1435,7 +1435,6 @@ fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     }
 }
 
-/// Accounts routing passed over because of their limits, with the reason (metadata only).
 /// Why routing passed over the accounts ranked ahead of `position`: the first reason of the
 /// nearest one that could not run. `None` for the first account, or when every account ahead
 /// could run (a turn started further down the ranking on purpose).
@@ -1449,6 +1448,7 @@ fn fallback_reason(decisions: &[CandidateDecision], position: usize) -> Option<S
         .and_then(|v| v["reason"].as_str().map(str::to_owned))
 }
 
+/// Accounts routing passed over because of their limits, with the reason (metadata only).
 fn skipped_accounts(decisions: &[CandidateDecision]) -> Vec<Value> {
     decisions
         .iter()

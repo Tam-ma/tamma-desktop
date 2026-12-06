@@ -7,6 +7,7 @@ mod common;
 use common::{pending_task, respond, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::ports::{PortError, Scripted};
 
 fn start(wf: &tamma_workflows::Workflows, def: &str) -> Value {
     wf.workflow_start(
@@ -84,6 +85,14 @@ fn every_stage_starts_once_before_it_completes_and_a_repair_round_ends_with_its_
         "the repair turn's step"
     );
 
+    // The repair turn ran the step again, and says why.
+    let reruns = h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN");
+    assert_eq!(reruns.len(), 1, "{reruns:?}");
+    assert_eq!(reruns[0]["reason"], "repair");
+    assert_eq!(reruns[0]["stage_id"], "research");
+    assert_eq!(reruns[0]["attempt"], 1);
+    assert_eq!(reruns[0]["step_id"], ended[0]["step_id"]);
+
     // Who answered each card: rules accepted the findings, the person the plan.
     let consumed = h.events_of("WORKFLOW.BOOKMARK.CONSUMED");
     assert!(
@@ -112,4 +121,111 @@ fn a_repair_round_that_fails_again_and_runs_out_says_so() {
         .map(|e| e["outcome"].clone())
         .collect();
     assert_eq!(outcomes, vec![json!("failed_again"), json!("exhausted")]);
+}
+
+#[test]
+fn a_repair_turn_that_asks_the_person_fails_or_is_cancelled_ends_its_round_there() {
+    use tamma_workflows::ports::TURN_CANCELLED;
+    let cancelled = PortError {
+        reason: Some(TURN_CANCELLED.into()),
+        ..PortError::fatal("the turn was stopped")
+    };
+    let cases = [
+        (
+            Scripted::Body(json!({"needsPerson": "Which queue should this go to?"})),
+            "needs_person",
+        ),
+        (
+            Scripted::Fail(PortError::fatal("the provider exited")),
+            "failed",
+        ),
+        (Scripted::Fail(cancelled), "cancelled"),
+    ];
+    for (repair_turn, outcome) in cases {
+        let h = Harness::new();
+        let wf = h.open();
+        h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
+        h.agent.push(K::TriageDecision, repair_turn);
+        let _ = wf.workflow_start(
+            json!({"definition_id": "adl.triage", "issue_id": "ISSUE-1", "project_id": "proj", "brief": "Add rate limiting."}),
+            "local:test",
+        );
+        let requested = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
+        let ended = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_ENDED");
+        assert_eq!(requested.len(), 1, "{outcome}: {requested:?}");
+        assert_eq!(ended.len(), 1, "{outcome}: {ended:?}");
+        assert_eq!(ended[0]["outcome"], outcome);
+        assert_eq!(ended[0]["run_id"], requested[0]["run_id"]);
+        assert_eq!(ended[0]["repair_attempt"], 1);
+        let step = ended[0]["step_id"].as_str().unwrap();
+        assert!(step.ends_with(":produce:r0:a1"), "{outcome}: {step}");
+    }
+}
+
+#[test]
+fn a_plan_revised_after_review_runs_again_for_the_revision() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
+    h.agent.push(K::Review, Scripted::Review {
+        verdict: "request_changes".into(),
+        issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+    });
+    let s = start(&wf, "adl.plan");
+    assert_eq!(s["status"], "waiting", "{s}");
+    let reruns = h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN");
+    assert_eq!(reruns.len(), 1, "{reruns:?}");
+    assert_eq!(reruns[0]["reason"], "revision_requested");
+    assert_eq!(reruns[0]["stage_id"], "plan");
+    assert_eq!(reruns[0]["round"], 1);
+    assert!(reruns[0].get("attempt").is_some());
+    let revision = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Plan)
+        .nth(1)
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        reruns[0]["step_id"].as_str(),
+        revision.op_id.strip_prefix(&format!("{id}:"))
+    );
+}
+
+#[test]
+fn a_failed_stage_the_person_resumes_starts_again_and_its_turn_says_why() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::TriageDecision,
+        Scripted::Fail(PortError::fatal("the provider exited")),
+    );
+    let s = start(&wf, "adl.triage");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(common::status(&wf, &id)["status"], "failed", "{s}");
+    let starts = |stage: &str| -> Vec<Value> {
+        h.events_of("WORKFLOW.STAGE.STARTED")
+            .into_iter()
+            .filter(|e| e["stage_id"] == stage)
+            .collect()
+    };
+    let stage = h.events_of("WORKFLOW.STAGE.STARTED")[0]["stage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(starts(&stage).len(), 1);
+    assert!(starts(&stage)[0].get("attempt").is_none());
+
+    wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    let again = starts(&stage);
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert_eq!(again[1]["attempt"], 2);
+    assert_eq!(again[1]["reason"], "resumed_after_failure");
+    let reruns = h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN");
+    assert_eq!(reruns.len(), 1, "{reruns:?}");
+    assert_eq!(reruns[0]["reason"], "resumed");
+    assert_eq!(reruns[0]["stage_id"], stage.as_str());
 }

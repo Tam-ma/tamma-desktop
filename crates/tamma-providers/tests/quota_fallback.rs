@@ -185,6 +185,12 @@ fn an_agent_falls_back_to_the_next_account_and_the_move_is_recorded() {
     );
     assert_ids_only(second);
     assert!(rig.of(OFFERED).is_empty());
+    // The turn record says where in the ranking it ran and why the account ahead was passed.
+    let recorded = rig.of(tamma_providers::events::TURN_USAGE_RECORDED);
+    let rec = recorded.last().unwrap();
+    assert_eq!(rec["account_id"], "b", "{rec}");
+    assert_eq!(rec["rank_position"], 1, "{rec}");
+    assert_eq!(rec["fallback_reason"], "quota_exhausted", "{rec}");
 }
 
 #[test]

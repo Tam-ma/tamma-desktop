@@ -183,18 +183,26 @@ pub(crate) fn open_bookmark(
     Ok((require_bookmark(conn, &id)?, true))
 }
 
-/// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it: the decision module that
-/// decided for Tamma (`rules`, `jev`, as the response's `decider` says), the `orchestrator`,
-/// `tamma` itself (a card superseded or closed by Tamma's own state, such as the finished
-/// tutorial), or the `person`.
-pub(crate) fn answered_by(principal: &str, response: &Value) -> String {
-    if let Some(decider) = response["decider"].as_str().filter(|d| !d.is_empty()) {
-        return decider.to_owned();
+/// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it, from a closed set: the
+/// decision module that decided for Tamma within the autonomy dial (`rules`, `local_model`,
+/// `fast_decisions`: the response's `decider`), the `orchestrator`, `tamma` itself (a card
+/// superseded by Tamma's own state, or closed by the finished tutorial), or the `person`. Any
+/// other principal is a person's, `local` included (the default `by` of a person's answer).
+pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
+    use tamma_decide::decision::DeciderKind;
+    match serde_json::from_value::<DeciderKind>(response["decider"].clone()) {
+        Ok(DeciderKind::User) => return "person",
+        Ok(DeciderKind::Rules) => return "rules",
+        Ok(DeciderKind::LocalModel) => return "local_model",
+        Ok(DeciderKind::FastDecisions) => return "fast_decisions",
+        Err(_) => {}
     }
-    match principal {
-        "superseded" | "tutorial" | "local" => "tamma".into(),
-        p if p.starts_with("orc:") => "orchestrator".into(),
-        _ => "person".into(),
+    if response["decision"] == "superseded" || principal == "tutorial" {
+        "tamma"
+    } else if principal.starts_with("orc:") {
+        "orchestrator"
+    } else {
+        "person"
     }
 }
 
@@ -1262,12 +1270,27 @@ mod answered_by_tests {
     fn names_who_answered_each_card() {
         let none = json!({"decision": "accept"});
         assert_eq!(answered_by("local-uid:501", &none), "person");
+        // `local` is the default `by` of a person's answer, not Tamma.
+        assert_eq!(answered_by("local", &none), "person");
         assert_eq!(answered_by("orc:proj:orc-1", &none), "orchestrator");
         assert_eq!(answered_by("tutorial", &none), "tamma");
-        assert_eq!(answered_by("superseded", &none), "tamma");
-        // Tamma accepted within the dial on the Orchestrator's behalf: the decider answered.
-        let ruled = json!({"decision": "accept", "decider": "jev"});
-        assert_eq!(answered_by("orc:proj:orc-1", &ruled), "jev");
+        let superseded = json!({"decision": "superseded"});
+        assert_eq!(answered_by("superseded", &superseded), "tamma");
+        assert_eq!(answered_by("local", &superseded), "tamma");
+        // Tamma accepted within the dial on the Orchestrator's behalf: the decider answered,
+        // named by the decision module's own closed set.
+        for (decider, by) in [
+            ("rules", "rules"),
+            ("local_model", "local_model"),
+            ("fast_decisions", "fast_decisions"),
+            ("user", "person"),
+        ] {
+            let ruled = json!({"decision": "accept", "decider": decider});
+            assert_eq!(answered_by("orc:proj:orc-1", &ruled), by, "{decider}");
+        }
+        // An unknown decider is never passed through.
+        let odd = json!({"decision": "accept", "decider": "something-else"});
+        assert_eq!(answered_by("orc:proj:orc-1", &odd), "orchestrator");
     }
 }
 

@@ -841,7 +841,9 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
         "{start}"
     );
     assert!(
-        start.contains("work_state each as one plain-text string (never an object)"),
+        start.contains(
+            "work_state each as one plain-text string (an object work_state is read as text"
+        ),
         "{start}"
     );
     assert!(!prompt.contains("as argument arrays"), "{prompt}");

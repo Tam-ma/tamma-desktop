@@ -202,6 +202,9 @@ fn claude_resumes_record_deltas_and_preserve_the_watermark_across_restart() {
     );
     let budget = fx.hub.budget_status(None).unwrap();
     assert_eq!(budget["totals"]["actual_usd"]["micros"], 1_250_000);
+    // A turn that continued its session says so; the first one, a new session, does not.
+    let resumed: Vec<bool> = fx.records().iter().map(|r| r.trace.resumed).collect();
+    assert_eq!(resumed, [false, true, true]);
 }
 
 #[test]
@@ -467,6 +470,66 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
         .map(|e| e.payload.clone())
         .unwrap();
     assert_eq!(completed["actualModel"], "claude-sonnet-4-5-20250929");
+    // Nothing asked for a model, so none is named as requested.
+    assert!(rec.trace.requested_model.is_none(), "{rec:?}");
+
+    // A turn that asked for one model and ran another records both.
+    fx.factory.account("claude-work").next_turn(outcome(
+        Some("claude-sonnet-4-5-20250929"),
+        TokenUsage {
+            input_tokens: 10,
+            ..TokenUsage::default()
+        },
+        Some(UsageReported::all()),
+    ));
+    let pinned = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "role": "orc", "input": "go",
+            "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"}
+        })))
+        .unwrap();
+    assert_eq!(pinned["status"], "completed", "{pinned}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "claude-sonnet-4-5-20250929");
+    assert_eq!(
+        rec.trace.requested_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn a_turn_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{CollectingSink, PersonWaitClock, TurnExecutionContext};
+    let fx = Fixture::new();
+    let clock = Arc::new(PersonWaitClock::default());
+    let during = clock.clone();
+    fx.factory.account("claude-work").next_turn_from(move |_| {
+        let wait = during.begin();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        wait.answered();
+        outcome(
+            Some("claude-haiku-4-5"),
+            TokenUsage {
+                input_tokens: 10,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        )
+    });
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
 }
 
 fn json_source(rec: &TurnUsageRecord) -> Value {
@@ -608,4 +671,31 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     old.as_object_mut().unwrap().remove("work_role");
     let read: TurnUsageRecord = serde_json::from_value(old).unwrap();
     assert_eq!(read.trace, Default::default());
+}
+
+#[test]
+fn a_turn_run_through_the_registry_records_its_live_turn_and_sub_thread() {
+    let fx = Fixture::new();
+    let live: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+    let sink = live.clone();
+    let turns = tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(move |e| {
+        sink.lock().unwrap().push(e)
+    }));
+    let mut step: TurnSpec = spec(json!({"workflow_id": "wf-live", "role": "orc", "input": "go"}));
+    step.stage_id = Some("research".into());
+    let r = turns
+        .run_owned(&fx.hub, step, Some("wf-live:research"), None)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.trace.sub_thread_id.as_deref(), Some("wf-live:research"));
+    let live_id = rec.trace.live_turn_id.clone().expect("the live turn id");
+    // The same id the registry's own events (and #532's act events) carry as `turnId`.
+    let ids: Vec<String> = live
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.payload["turnId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ids.contains(&live_id), "{live_id} in {ids:?}");
 }
