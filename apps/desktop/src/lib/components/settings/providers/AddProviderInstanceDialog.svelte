@@ -5,6 +5,7 @@
   CLI's own login flow in an interactive terminal. Never asks for API keys.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import { chosenHome, existingSignIns, firstUnused, sameHome, signInsFor } from "./existingSignIns.svelte";
@@ -590,11 +591,10 @@
 
               <label class="mt-1 flex flex-col gap-1 text-xs">
                 <span class="text-2xs font-medium text-muted">CLI binary path (optional override)</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-8 font-mono text-xs"
                   placeholder={activeDetection?.binaryPath ?? selectedMeta.defaultBinary}
-                  spellcheck="false"
                   value={draft.binaryPath}
                   data-testid="wizard-binary-input"
                   oninput={(e) => patchDraft({ binaryPath: e.currentTarget.value })}
@@ -626,7 +626,7 @@
 
               <label class="flex min-w-48 flex-1 flex-col gap-1 text-xs">
                 <span class="text-2xs font-medium text-muted">Display name</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-8 text-xs"
                   placeholder={selectedMeta.label}
@@ -639,10 +639,9 @@
 
             <label class="flex flex-col gap-1 text-xs">
               <span class="text-2xs font-medium text-muted">Instance ID</span>
-              <input
+              <input {...plainText}
                 type="text"
                 class="field !h-8 font-mono text-xs"
-                spellcheck="false"
                 value={resolvedInstanceId}
                 data-testid="wizard-instance-id"
                 oninput={(e) => patchDraft({ instanceIdOverride: e.currentTarget.value })}

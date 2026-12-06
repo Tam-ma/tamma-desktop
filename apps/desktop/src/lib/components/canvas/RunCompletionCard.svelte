@@ -4,7 +4,8 @@
   - `all_done`: shows the golden "تمّ" stamp, summary, and the checklist of
     asked items ("You asked for: ...").
   - `not_finished` (or partly finished): never shows the stamp; shows
-    "Not finished: <reason>" and a button for `next_step.label`.
+    "Not finished: <reason>", the plan tasks still open by name, and a button
+    for `next_step.label`.
   - `ready_to_merge`: the work is on its `tamma/` branch because the base is
     checked out in the person's checkout and Tamma could not fast-forward it
     (the checkout is not clean, not on the base, or not a fast-forward; the
@@ -49,6 +50,8 @@
   // Once the run moved on, the step is gone; merge work keeps its "Check again".
   const awaitsPerson = $derived(completionAwaitsPerson(completion));
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
+  // The plan tasks still open, by name (the asked items are listed below with their state).
+  const openTasks = $derived(completion.checks.find((c) => c.id === "tasks" && !c.ok)?.open ?? []);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
   );
@@ -157,6 +160,11 @@
         {/if}
         {#if completion.summary && completion.summary !== reason}
           <p class="text-muted" data-testid="completion-summary">{completion.summary}</p>
+        {/if}
+        {#if openTasks.length > 0}
+          <p class="text-muted" data-testid="completion-open-tasks">
+            {i18n.t("completion.openTasks", { tasks: openTasks.join(" · ") })}
+          </p>
         {/if}
       {/if}
 
