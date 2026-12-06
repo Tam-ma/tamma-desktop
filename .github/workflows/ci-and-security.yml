@@ -347,7 +347,7 @@ jobs:
       # tamma-sandbox tests above), the CDP client, and the runner's real Chrome answering on
       # `--remote-debugging-io-pipes` with no DevToolsActivePort written.
       - run: cargo clippy --locked -p tamma-computer-use --all-targets -- -D warnings
-      - run: cargo test --locked -p tamma-computer-use --lib browser::
+      - run: "cargo test --locked -p tamma-computer-use --lib browser::"
       - run: cargo test --locked -p tamma-computer-use --test headless_pipe
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
