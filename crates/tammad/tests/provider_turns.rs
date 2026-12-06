@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
-use tamma_providers::driver::{ErrorKind, ProviderError};
+use tamma_providers::driver::{ErrorKind, ProviderError, TokenUsage};
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::setup::{AuthState, AuthStatus, LoginOutcome, LoginProgress};
 use tamma_providers::{AmbientEnv, HubConfig};
@@ -308,9 +308,12 @@ async fn finished_turn(daemon: &RunningDaemon, factory: &Arc<ScriptedFactory>) -
         .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
         .map(|e| &e["payload"]["event"]["type"])
         .collect();
-    for kind in ["session_started", "usage_updated", "rate_limit_observed"] {
+    for kind in ["session_started", "usage_updated"] {
         assert!(!stored_kinds.contains(&&json!(kind)), "{kind} was stored");
     }
+    // Every status a turn reports is kept, in order: the account's limits keep only a window's
+    // latest reading.
+    assert!(stored_kinds.contains(&&json!("rate_limit_observed")));
     events
 }
 
@@ -358,6 +361,79 @@ async fn the_quota_view_reads_a_turns_rate_limit_from_the_account() {
         "{snapshot}"
     );
     daemon.shutdown().await;
+}
+
+/// A turn that ends without finishing, after its tool streamed usage as running totals (as
+/// Codex's `thread/tokenUsage/updated` does): failed, or cancelled while it waits. Returns the
+/// run's usage totals.
+async fn unfinished_turn_totals(cancel: bool) -> Value {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register_claude(&mut c, "work").await;
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    factory
+        .account("work")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            wait_for_steer: cancel,
+            fail: (!cancel).then_some(ErrorKind::Unknown),
+            ..Default::default()
+        });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-spent", "run_id": "wf-spent", "project_id": "work", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    if cancel {
+        events_until(&mut c, &turn_id, &mut after, |e| {
+            e["type"] == "usage_updated"
+        })
+        .await;
+        c.call("provider.turn.cancel", json!({"turn_id": turn_id}))
+            .await
+            .unwrap();
+    }
+    let (_, page) = events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let want = if cancel { "cancelled" } else { "failed" };
+    assert_eq!(page["status"], want, "{page}");
+    let totals = c
+        .call("provider.usage.totals", json!({"run_id": "wf-spent"}))
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+    totals
+}
+
+/// A failed turn's spent tokens are recorded (its last running total, not the totals summed),
+/// so the usage display counts them.
+#[tokio::test]
+async fn a_failed_turn_records_the_tokens_it_spent() {
+    let totals = unfinished_turn_totals(false).await;
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["input"], 9, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["output"], 3, "{totals}");
+}
+
+/// A cancelled turn's spent tokens are recorded too.
+#[tokio::test]
+async fn a_cancelled_turn_records_the_tokens_it_spent() {
+    let totals = unfinished_turn_totals(true).await;
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["input"], 9, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["output"], 3, "{totals}");
 }
 
 #[tokio::test]

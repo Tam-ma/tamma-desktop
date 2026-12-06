@@ -36,6 +36,11 @@ pub struct InteractiveTurn {
     pub text_after: String,
     /// The approved tool's input (default: a fixed `echo` command).
     pub approval_input: Option<serde_json::Value>,
+    /// Usage streamed right after the session starts, as running totals (each one the turn's
+    /// tokens so far, as Codex's `thread/tokenUsage/updated` adds up to).
+    pub usage_so_far: Vec<TokenUsage>,
+    /// Fail with this error after the approval (and any steer) instead of finishing.
+    pub fail: Option<ErrorKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -633,6 +638,9 @@ impl ScriptedDriver {
         sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread.clone(),
         });
+        for usage in &script.usage_so_far {
+            sink.on_event(TurnEvent::UsageUpdated(*usage));
+        }
         let mut output = script.text_before.clone();
         if !script.text_before.is_empty() {
             sink.on_event(TurnEvent::TextDelta {
@@ -691,6 +699,9 @@ impl ScriptedDriver {
             let text = format!(" [steered: {steer}]");
             output.push_str(&text);
             sink.on_event(TurnEvent::TextDelta { text });
+        }
+        if let Some(kind) = script.fail {
+            return Err(ProviderError::new(kind, "scripted: the turn failed"));
         }
         if !script.text_after.is_empty() {
             output.push_str(&script.text_after);

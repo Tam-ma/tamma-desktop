@@ -1332,6 +1332,9 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
+    /// The turn's tokens so far: the last `UsageUpdated` (every driver reports a running total),
+    /// so a turn that fails or is cancelled still has its spent tokens recorded.
+    usage: Arc<Mutex<Option<TokenUsage>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1375,11 +1378,13 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
-/// Passes every event on and keeps a copy of rate-limit reports for the usage store.
+/// Passes every event on and keeps a copy of rate-limit reports and the turn's latest usage
+/// for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
     tool_activity: Arc<AtomicBool>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 impl TurnEventSink for RateLimitTap {
@@ -1405,6 +1410,11 @@ impl TurnEventSink for RateLimitTap {
             TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
             }
+            TurnEvent::UsageUpdated(u) => {
+                if let Ok(mut usage) = self.usage.lock() {
+                    *usage = Some(*u);
+                }
+            }
             _ => {}
         }
         self.inner.on_event(event);
@@ -1415,14 +1425,17 @@ impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
         let tool_activity = Arc::new(AtomicBool::new(false));
+        let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
             tool_activity: tool_activity.clone(),
+            usage: usage.clone(),
         });
         TurnExecutionContext {
             rate_limits,
             tool_activity,
+            usage,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1503,6 +1516,11 @@ impl TurnExecutionContext {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    /// Takes the tokens the current attempt reported so far (its last running total).
+    pub fn take_usage(&self) -> Option<TokenUsage> {
+        self.usage.lock().ok().and_then(|mut u| u.take())
     }
 
     /// Resets per-attempt tool activity tracking before a dispatch attempt starts.
