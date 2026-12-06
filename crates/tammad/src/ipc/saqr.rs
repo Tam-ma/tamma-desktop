@@ -388,9 +388,15 @@ fn without_local_task_details(reply: &mut Value) {
 
 /// A paired device's chat reply never carries a start proposal's local folder path or commands
 /// (only ids and closed codes leave this computer; full proposal details are fetched locally via
-/// `orc.start_proposal`).
+/// `orc.start_proposal`), nor what [`without_local_task_details`] leaves out of a task the
+/// Orchestrator read or answered during the turn.
 fn without_local_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        if matches!(result["tool"].as_str(), Some("task.inbox" | "task.respond")) {
+            if let Some(read) = result.get_mut("result") {
+                without_local_task_details(read);
+            }
+        }
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
         }
@@ -1551,6 +1557,32 @@ mod tests {
         }
         assert_eq!(answered["resumed"], true);
         assert!(answered.get("tasks").is_none(), "{answered}");
+    }
+
+    /// The same holds when a paired computer's prompt makes the Orchestrator read the inbox.
+    #[test]
+    fn a_paired_devices_chat_reply_carries_no_open_work_the_orchestrator_read() {
+        let mut reply = serde_json::json!({"reply": "One question waits.", "tool_results": [
+            {"tool": "task.inbox", "status": "completed", "result": {"tasks": [not_done_task()]}},
+            {"tool": "task.respond", "status": "completed", "result": {"task": not_done_task()}},
+            {"tool": "workflow.status", "status": "completed", "result": {"subject": {"open": "kept"}}},
+        ]});
+        super::without_local_proposals(&mut reply);
+        let text = reply.to_string();
+        assert!(
+            !text.contains("Admins receive") && !text.contains("Backoff"),
+            "{text}"
+        );
+        let results = &reply["tool_results"];
+        assert_eq!(
+            results[0]["result"]["tasks"][0]["subject"]["kind"],
+            "not_done"
+        );
+        assert_eq!(
+            results[1]["result"]["task"]["subject"]["failed_checks"],
+            serde_json::json!(["tasks", "acceptance"])
+        );
+        assert_eq!(results[2]["result"]["subject"]["open"], "kept");
     }
 
     #[test]
