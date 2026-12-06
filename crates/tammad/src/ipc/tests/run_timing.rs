@@ -1,0 +1,237 @@
+use serde_json::json;
+use tamma_core::NewEvent;
+use tamma_store::{AppendRequest, StoreConfig};
+
+use super::*;
+
+const WF: &str = "wf-01a24a21-66d7-713c-b818-c0ff037b3d4d";
+const GRIDCALC: &str = include_str!("../../run_timing/fixtures/gridcalc-sort.events.json");
+const ROOMBOOK: &str = include_str!("../../run_timing/fixtures/roombook-move.events.json");
+const GRIDCALC_46: &str = include_str!("../../run_timing/fixtures/gridcalc-sort-v0146.events.json");
+
+/// A store holding the gridcalc-sort fixture's events (the store stamps its own times), with
+/// another run's start after it.
+fn store_with_fixture(dir: &std::path::Path) -> Store {
+    store_with(dir, GRIDCALC, Vec::new())
+}
+
+/// A store holding a fixture's events, `noise` events interleaved after every tenth, and
+/// another run's start after them.
+fn store_with(dir: &std::path::Path, fixture: &str, noise: Vec<NewEvent>) -> Store {
+    let store = Store::open_at(
+        &dir.join("t.db"),
+        &dir.join("blobs"),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let fixture: Vec<StoredEvent> = serde_json::from_str(fixture).unwrap();
+    let mut noise = noise.into_iter();
+    let mut events: Vec<NewEvent> = fixture
+        .into_iter()
+        // The store checks document events' full payloads, which the trimmed fixture leaves
+        // out; the model only uses them as markers of Tamma's own steps.
+        .filter(|e| !e.event_type.as_str().starts_with("DOCUMENT."))
+        .map(|e| {
+            let mut n = NewEvent::new(e.event_type, e.payload);
+            n.tags = e.tags;
+            n
+        })
+        .collect::<Vec<_>>()
+        .chunks(10)
+        .flat_map(|c| {
+            let mut c = c.to_vec();
+            c.extend(noise.next());
+            c
+        })
+        .collect();
+    events.push(
+        NewEvent::new(
+            EventType::parse("WORKFLOW.RUN.STARTED").unwrap(),
+            json!({"workflow_id": "wf-other"}),
+        )
+        .with_tag("workflowId", "wf-other")
+        .unwrap(),
+    );
+    for chunk in events.chunks(64) {
+        store.append(AppendRequest::events(chunk.to_vec())).unwrap();
+    }
+    store
+}
+
+#[test]
+fn the_read_finds_the_run_s_untagged_turns_audits_and_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_fixture(dir.path());
+    let v = call(&store, WF).unwrap();
+    assert_eq!(v["workflow_id"], WF);
+    assert_eq!(v["status"], "completed");
+    // The request message comes before the run's first event and carries no run tag.
+    assert_eq!(v["start_source"], "request_message");
+    // Turn records carry the run in their payload only.
+    let turns = v["turns"].as_array().unwrap();
+    let run_turns = turns
+        .iter()
+        .filter(|t| t["agent"] != "orchestrator")
+        .count();
+    assert_eq!(run_turns, 24);
+    // Audits carry it in their payload only too.
+    assert_eq!(v["person"]["tool_approvals"], 13);
+    assert_eq!(v["person"]["cards"], 5);
+    let b = &v["buckets"];
+    let total: i64 = [
+        "agent_ms",
+        "tools_ms",
+        "person_ms",
+        "repair_ms",
+        "tamma_ms",
+        "unexplained_ms",
+    ]
+    .iter()
+    .map(|k| b[k].as_i64().unwrap())
+    .sum();
+    assert_eq!(total, v["wall_ms"].as_i64().unwrap());
+}
+
+#[test]
+fn an_unknown_run_is_not_found_and_a_bad_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_fixture(dir.path());
+    let missing = call(&store, "wf-missing").unwrap_err();
+    assert_eq!(missing.kind(), Some(ErrorCode::NotFound));
+    let empty = call(&store, " ").unwrap_err();
+    assert_eq!(empty.kind(), Some(ErrorCode::InvalidParams));
+    let long = call(&store, &"w".repeat(MAX_ID_CHARS + 1)).unwrap_err();
+    assert_eq!(long.kind(), Some(ErrorCode::InvalidParams));
+}
+
+/// Another project's chat turn, tool call and approval, inside the run's time.
+fn other_project() -> Vec<NewEvent> {
+    let ev = |ty: &str, payload: Value, tags: &[(&str, &str)]| {
+        let mut n = NewEvent::new(EventType::parse(ty).unwrap(), payload);
+        for (k, v) in tags {
+            n = n.with_tag(k, v).unwrap();
+        }
+        n
+    };
+    // Ending now: inside the run's time as the store stamps it.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let mut out = Vec::new();
+    for i in 0..20 {
+        out.push(ev(
+            "COST.TURN.RECORDED",
+            json!({"agent_id": "orc-otherproject", "turn_id": format!("x{i}"),
+                   "at_ms": now + i * 10, "duration_ms": 500}),
+            &[("projectId", "otherproject")],
+        ));
+        out.push(ev(
+            "DECISION.AUDIT.MADE",
+            json!({"runId": "wf-another", "decisionKind": "tool_approval", "actionId": "shell.run",
+                   "escalate": true}),
+            &[("projectId", "otherproject"), ("workflowId", "wf-another")],
+        ));
+    }
+    out
+}
+
+#[test]
+fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
+    for (fixture, wf) in [
+        (GRIDCALC, WF),
+        (ROOMBOOK, "wf-01a24a5a-0632-710e-8f41-5c2ed388f210"),
+        // Started by a card's click: the request is found through the card's proposal id.
+        (GRIDCALC_46, "wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), fixture, other_project());
+        // A turn still running when the run ended, recorded after the end.
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let late = NewEvent::new(
+            EventType::parse("COST.TURN.RECORDED").unwrap(),
+            json!({"agent_id": wf, "turn_id": "late", "at_ms": now, "duration_ms": 60_000,
+                   "role": "implementer", "model": "m", "model_source": "reported"}),
+        )
+        .with_tag("projectId", "default")
+        .unwrap();
+        store.append(AppendRequest::events(vec![late])).unwrap();
+        let v = call(&store, wf).unwrap();
+        // The model over every stored event gives the same turns, waits and buckets.
+        let mut every = Vec::new();
+        let mut after = Seq::ZERO;
+        loop {
+            let page = store.read_page(&EventQuery::after(after)).unwrap();
+            every.extend(page.events);
+            if !page.has_more {
+                break;
+            }
+            after = page.next_after_seq;
+        }
+        let full = serde_json::to_value(build(wf, &every).unwrap()).unwrap();
+        for key in [
+            "started_at_ms",
+            "buckets",
+            "person",
+            "turns",
+            "delays",
+            "answers",
+            "phases",
+        ] {
+            assert_eq!(v[key], full[key], "{wf} {key}");
+        }
+        assert_eq!(v["start_source"], "request_message", "{wf}");
+        let turns = v["turns"].as_array().unwrap();
+        assert!(turns.iter().any(|t| t["turn_id"] == "late"), "{wf}");
+        assert!(!turns
+            .iter()
+            .any(|t| t["turn_id"].as_str().unwrap().starts_with('x')));
+    }
+}
+
+#[test]
+fn a_card_whose_message_is_not_stored_is_read_from_before_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with(dir.path(), "[]", Vec::new());
+    let ev = |ty: &str, payload: serde_json::Value, tags: &[(&str, &str)]| {
+        let mut n = NewEvent::new(EventType::parse(ty).unwrap(), payload);
+        for (k, v) in tags {
+            n = n.with_tag(k, v).unwrap();
+        }
+        n
+    };
+    let wf = "wf-01a24adf-0000-7000-8000-000000000001";
+    let run = &[("workflowId", wf), ("projectId", "default")];
+    let events = vec![
+        ev(
+            "ORC.TOOL.APPROVAL_REQUIRED",
+            json!({"messageId": "gone", "proposalId": "p-1", "flowKind": "issue"}),
+            &[("orcId", "orc-1"), ("projectId", "default")],
+        ),
+        ev("WORKFLOW.RUN.STARTED", json!({"workflow_id": wf}), run),
+        ev(
+            "ORC.TOOL.COMPLETED",
+            json!({"tool": "workflow.start", "workflowId": wf, "proposalId": "p-1"}),
+            &[("projectId", "default")],
+        ),
+        ev(
+            "WORKFLOW.RUN.COMPLETED",
+            json!({"workflow_id": wf, "status": "completed"}),
+            run,
+        ),
+    ];
+    store.append(AppendRequest::events(events)).unwrap();
+    let v = call(&store, wf).unwrap();
+    assert_eq!(v["start_source"], "start_card");
+    let cards: Vec<&serde_json::Value> = v["delays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "card")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["cause"], "start: issue");
+}
+
+#[test]
+fn remote_devices_cannot_ask_for_a_run_s_timing() {
+    assert!(tamma_saqr::allowlist::check_live(METHOD).is_err());
+    assert!(tamma_saqr::allowlist::check_offline(METHOD).is_err());
+}
