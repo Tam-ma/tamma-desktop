@@ -535,11 +535,11 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                // Each form the pattern's braces expand to is a target of its own.
+                // Each form the pattern's braces expand to is a target of its own (in scope, the
+                // pattern passed `relative_glob`, so its braces could be followed).
                 let pats = eff_req.input[pat_key]
                     .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|p| glob_alternatives(p).unwrap_or_else(|| vec![p.to_owned()]))
+                    .and_then(glob_alternatives)
                     .unwrap_or_default();
                 for pat in &pats {
                     if let Some(ref c) = canon_from {
@@ -3376,15 +3376,26 @@ fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
 /// and no drive or home spelling, in every form its braces expand to. Glob syntax that could
-/// move the root another way (an extglob group, or a character class that can match `.`, a
-/// separator or `:`) is not followed, so such a pattern counts as leaving the folder.
+/// move the root another way (an extglob group, a character class that can match `.`, a
+/// separator or `:`, a folder part such as `.?` or `.*` that a shell or libc glob matches to
+/// `..`, or leading whitespace before a root) is not followed, so such a pattern counts as
+/// leaving the folder.
 pub(crate) fn relative_glob(pattern: &str) -> bool {
     glob_alternatives(pattern).is_some_and(|alts| alts.iter().all(|p| plain_relative_glob(p)))
 }
 
 /// One brace-free form of a search pattern stays under its folder.
 fn plain_relative_glob(pattern: &str) -> bool {
+    let parts: Vec<&str> = pattern.split(['/', '\\']).collect();
+    // A folder part (not the last, which only names what is listed) that starts with `.` and
+    // a wildcard or a second `.` can match `..`: `.?/x`, `.*/x`, `..*/x`. `**/.*` still runs.
+    let folders = &parts[..parts.len() - 1];
+    let climbs = folders
+        .iter()
+        .any(|p| matches!(p.as_bytes(), [b'.', b'?' | b'*' | b'.', ..]));
     !pattern.is_empty()
+        && !climbs
+        && !pattern.starts_with(char::is_whitespace)
         && !pattern.starts_with(['/', '\\', '~', '$', '%'])
         && !pattern.contains(':')
         && !pattern.split(['/', '\\']).any(|part| part == "..")

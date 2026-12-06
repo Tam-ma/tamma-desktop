@@ -208,6 +208,17 @@ fn policy() -> ReadPolicy {
     }
 }
 
+/// A folder outside the run with one file, and its real path as an agent sends it.
+fn small_outside_folder() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x"), "x\n").unwrap();
+    let real = tamma_core::paths::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    (dir, real)
+}
+
 /// A run folder at the default dial with a few files.
 struct Run {
     dir: tempfile::TempDir,
@@ -877,14 +888,24 @@ fn an_agent_cannot_run_a_command_by_writing_a_skill_and_calling_it() {
 #[test]
 fn an_acp_search_pattern_that_names_a_place_is_judged_as_a_path() {
     let run = Run::new();
+    // A small folder of the test's own: a pattern over a large tree such as a runner's
+    // `/etc` passes the gate's path budget and decides as `unknown` (as strict, but not
+    // the same action), so the expected action would depend on the machine.
+    let outside = small_outside_folder();
+    let out = outside.1.as_str();
     for (input, want) in [
         (json!({"query": "/etc/passwd"}), "fs.read.outside"),
         // A secrets folder is stricter than any outside read.
         (json!({"pattern": "~/.ssh/*"}), "fs.read.secrets"),
         (json!({"query": "../../secrets/*"}), "fs.read.outside"),
-        // A pattern over `/etc` can reach its secret files.
+        // A pattern in another key, beside a folder in the run, is judged as that place.
         (
-            json!({"globPattern": "/etc/**", "path": "src"}),
+            json!({"globPattern": format!("{out}/**"), "path": "src"}),
+            "fs.read.outside",
+        ),
+        // A pattern into an outside secrets folder is the stricter secrets read.
+        (
+            json!({"globPattern": format!("{out}/.ssh/*"), "path": "src"}),
             "fs.read.secrets",
         ),
         (json!({"pattern": r"C:\Windows\*"}), "fs.read.outside"),
@@ -983,6 +1004,14 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         ("Glob", json!({"pattern": "[!a][!a]/x", "path": "src"})),
         ("Glob", json!({"pattern": "[]/.][]/.]/x", "path": "src"})),
         ("Glob", json!({"pattern": "[/etc", "path": "src"})),
+        // A folder part a shell or libc glob can match to `..`.
+        ("Glob", json!({"pattern": ".?/x", "path": "src"})),
+        ("Glob", json!({"pattern": ".*/x", "path": "src"})),
+        ("Glob", json!({"pattern": "..*/x", "path": "src"})),
+        ("Glob", json!({"pattern": "a/.**/x", "path": "src"})),
+        // Whitespace before a root.
+        ("Glob", json!({"pattern": " /etc/x", "path": "src"})),
+        ("Glob", json!({"pattern": "\n/etc/x", "path": "src"})),
         (
             "Grep",
             json!({"pattern": "x", "glob": "{/etc,src}/*", "path": "src"}),
@@ -992,12 +1021,13 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         assert!(!runs, "{t} {input}");
     }
     // A brace that spells an outside folder is judged as that folder.
+    let (_keep, out) = small_outside_folder();
     assert_eq!(
         run.decide(&req(
             "Glob",
-            json!({"pattern": "{/etc,src}/**", "path": "src"})
+            json!({"pattern": format!("{{{out},src}}/**"), "path": "src"})
         )),
-        (false, "fs.read.secrets".to_owned())
+        (false, "fs.read.outside".to_owned())
     );
     let acp = tool(
         "acp",
@@ -1012,6 +1042,9 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         "*.[ch]",
         "x[0-9a-z_-]y",
         "app/[id]/page.tsx",
+        "**/.*",
+        ".github/*",
+        "src/.*rc",
     ] {
         assert_eq!(
             run.decide(&req("Glob", json!({"pattern": pattern, "path": "src"}))),
@@ -1038,4 +1071,69 @@ fn glob_alternatives_expands_braces_and_refuses_what_it_cannot_follow() {
     // Repeated forms that collapse to one still count as work, so the expansion stops.
     assert_eq!(glob_alternatives(&"{a,a}".repeat(30)), None);
     assert_eq!(glob_alternatives(&"a".repeat(1025)), None);
+}
+
+/// An ACP search's text query that is ordinary code to find runs: only a query spelled like a
+/// place outside the folder is judged as a path.
+#[test]
+fn an_ordinary_acp_text_query_runs() {
+    let run = Run::new();
+    for query in [
+        "fn main",
+        "foo:bar",
+        "TODO:",
+        "std::fs::read",
+        "e::f",
+        "https?://",
+        "localhost:3000",
+        r"\bfoo\b",
+        r"\.unwrap\(\)",
+        "{}",
+        "if (x) {",
+        "[^/]+",
+        "#[derive(",
+        "assert_eq!(",
+        "%d",
+        "$var",
+        "${x}",
+        ".*/api/",
+        "foo.*bar",
+        "a..b",
+    ] {
+        for key in ["query", "pattern", "regex"] {
+            assert_eq!(
+                run.decide(&tool(
+                    "acp",
+                    "search: Find",
+                    json!({key: query, "path": "src"})
+                )),
+                (true, "fs.read".to_owned()),
+                "{key}: {query}"
+            );
+        }
+    }
+}
+
+/// A text query spelled like a place outside the folder, in any form its braces expand to,
+/// asks; a `globPattern` is a glob and gets the gate's full test.
+#[test]
+fn an_acp_text_query_spelled_like_a_place_asks() {
+    let run = Run::new();
+    for input in [
+        json!({"query": "{/etc,src}/*", "path": "src"}),
+        json!({"query": "$HOME/.ssh/*", "path": "src"}),
+        json!({"query": "${HOME}/.ssh", "path": "src"}),
+        json!({"query": r"%USERPROFILE%\x", "path": "src"}),
+        json!({"query": r"\\server\share\x", "path": "src"}),
+        json!({"query": r"C:\x", "path": "src"}),
+        json!({"query": " /etc/passwd", "path": "src"}),
+        json!({"query": "\n/etc/passwd", "path": "src"}),
+        json!({"query": "../x", "path": "src"}),
+        json!({"query": "~/x", "path": "src"}),
+        json!({"globPattern": "[/]etc/*", "path": "src"}),
+        json!({"globPattern": ".?/x", "path": "src"}),
+    ] {
+        let (runs, _) = run.decide(&tool("acp", "search: Find", input.clone()));
+        assert!(!runs, "{input}");
+    }
 }

@@ -13,8 +13,8 @@
 //!   tool set is one of the gate's own shapes or nothing.
 //! - A tool that reads, edits, searches, deletes, moves or runs a command keeps its own
 //!   arguments: its path or command line is judged exactly as a native request's would be.
-//!   A delete or move becomes the `rm`/`mv` command line it equals, so the command map's
-//!   per-path rules decide it.
+//!   A delete becomes `rm -r -- paths` (the recursive form, as a harness's delete may remove a
+//!   folder) and a move `mv -- from to`, so the command map's per-path rules decide them.
 //! - A request whose target it does not show (no path, no command) is [`Own::Unseen`]: it
 //!   names the strictest action the tool could be and always asks.
 //! - An ACP agent's tool is mapped by the protocol's tool kind, never by its title.
@@ -504,6 +504,8 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             .flat_map(|k| strings(&input[*k]))
             .chain(strings(&input["metadata"]["pattern"])),
     );
+    // ACP's `globPattern` is a glob by name; its other pattern keys may be text to find.
+    let globs = strings(&input["globPattern"]);
     let filters = distinct(
         ["include", "glob"]
             .iter()
@@ -511,13 +513,15 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             .chain(strings(&input["metadata"]["include"])),
     );
     // A content search's pattern is text to find; a file-name search's is a path. A search
-    // that does not say which it is is judged as both: its filters, and any pattern that,
-    // read as a glob, could reach past its folder.
+    // that does not say which it is is judged both ways: its filters and its `globPattern` are
+    // paths under the folder (the gate refuses any it cannot prove relative), and a text
+    // pattern is a path too when it is spelled like a place.
     let targets = match shape {
         Shape::Glob => patterns.clone(),
         Shape::Search => distinct(
             filters
                 .iter()
+                .chain(&globs)
                 .chain(patterns.iter().filter(|p| names_a_place(p)))
                 .cloned(),
         ),
@@ -542,11 +546,44 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     request(req, tool, with_cwd(input, Value::Object(out)))
 }
 
-/// Whether a search pattern, read as a glob, could reach past its folder: the gate's own test
-/// for a search that stays in scope fails for it (an absolute or home path, a `..`, a drive,
-/// or braces, a class or an extglob group that can spell one).
+/// Whether a text pattern is spelled like a place outside its folder, in any form its braces
+/// expand to: a root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`), a
+/// variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), or a `..` part. Leading
+/// whitespace is skipped. This is narrower than the gate's glob test on purpose: ordinary
+/// searches (`TODO:`, `std::fs`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a
+/// real glob field is judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
-    !pattern.is_empty() && !crate::approvals::relative_glob(pattern)
+    let forms =
+        crate::approvals::glob_alternatives(pattern).unwrap_or_else(|| vec![pattern.to_owned()]);
+    forms.iter().any(|form| {
+        let p = form.trim_start();
+        p.starts_with(['/', '~'])
+            || p.starts_with(r"\\")
+            || matches!(p.as_bytes(), [d, b':', rest @ ..]
+                if d.is_ascii_alphabetic() && rest.first() != Some(&b':'))
+            || opens_with_variable(p)
+            || p.split(['/', '\\']).any(|part| part == "..")
+    })
+}
+
+/// `$NAME/…`, `${NAME}/…` or `%NAME%…`: a variable a shell or Windows expands to a folder.
+fn opens_with_variable(p: &str) -> bool {
+    let name_len = |s: &str| {
+        s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len())
+    };
+    if let Some(rest) = p.strip_prefix("${") {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with('}') && rest[n + 1..].starts_with(['/', '\\'])
+    } else if let Some(rest) = p.strip_prefix('$') {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with(['/', '\\'])
+    } else if let Some(rest) = p.strip_prefix('%') {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with('%')
+    } else {
+        false
+    }
 }
 
 fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
