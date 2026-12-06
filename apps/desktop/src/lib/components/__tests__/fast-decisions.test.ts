@@ -705,10 +705,40 @@ describe("D12-8: Plain-English decision explanations", () => {
     ]);
     daemon.flushNow();
 
+    // A selection is not the model that ran: the card says what was selected and that the
+    // model that ran is unknown until the tool reports it.
     expect(await screen.findByTestId("fast-decision-explanation-ev-p3-applied")).toHaveTextContent(
-      "Tamma judged this a small change (92%), so it used Claude Haiku.",
+      "Tamma judged this a small change (92%), so it selected Claude Haiku; the model that ran was not reported.",
     );
     expect(screen.getByTestId("fast-decision-badge-ev-p3-applied")).toHaveTextContent("Applied");
+
+    // The turn's completion reports the model that ran.
+    transport.emitEvents([
+      {
+        seq: "102",
+        event_id: "ev-p3-finish",
+        type: "PROVIDER_RUN.FINISH.SUCCEEDED",
+        schema_version: 1,
+        recorded_at: "2026-11-30T15:00:02Z",
+        correlation_id: "corr-p3-1",
+        causation_id: "",
+        tags: [],
+        payload: {
+          accountId: "claude:work",
+          model: "anthropic/claude-haiku-4-5",
+          actualModel: "claude-haiku-4-5-20251001",
+          resolvedModel: "claude-haiku-4-5-20251001",
+          modelSource: "reported",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    ]);
+    daemon.flushNow();
+    await waitFor(() =>
+      expect(screen.getByTestId("fast-decision-explanation-ev-p3-applied")).toHaveTextContent(
+        "Tamma judged this a small change (92%), so it used Claude Haiku.",
+      ),
+    );
 
     // 3. Shadow (observe), recommendation, blocked P4 suggestion, and fallback records.
     const extra: DecisionEvaluationRecord[] = [
