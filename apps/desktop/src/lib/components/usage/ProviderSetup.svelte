@@ -8,6 +8,7 @@
   to agy), the field is cleared at once, and it is never shown or kept.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { onDestroy, onMount } from "svelte";
   import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -216,13 +217,12 @@
             {/if}
             <form class="flex items-center gap-1.5" onsubmit={(e) => void submitCode(e)}>
               <label class="sr-only" for="login-code-{login.loginId}">{i18n.t("providerSetup.code.label")}</label>
-              <input
+              <input {...plainText}
                 id="login-code-{login.loginId}"
                 type="password"
                 class="field !h-7 min-w-0 flex-1 font-mono text-xs"
                 placeholder={i18n.t("providerSetup.code.placeholder")}
                 autocomplete="off"
-                spellcheck="false"
                 bind:value={code}
                 disabled={sendingCode}
                 data-testid="login-code-input"

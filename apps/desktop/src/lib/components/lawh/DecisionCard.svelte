@@ -14,6 +14,7 @@
   the pending-decision badge.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -24,6 +25,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
+  import { notDoneCheckLabel, openItemText, plainNotDoneTitle } from "../../workflows/not-done";
   import { resumeEscalatedRun } from "../../workflows/resume";
   import { optionLabel } from "../../lawh/decided";
   import Icon from "../primitives/Icon.svelte";
@@ -113,7 +115,7 @@
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
   const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary, decision));
-  const reason = $derived(escalation ? escalationReason(escalation) : "");
+  const reason = $derived(escalation ? plainNotDoneTitle(escalationReason(escalation)) : "");
   const question = $derived(escalation?.question ? escalationText(escalation.question) : "");
   const replying = $derived(Boolean(escalation?.question) && pendingOption === "request_revision");
   let showHygiene = $state(false);
@@ -139,7 +141,9 @@
         (escalation?.issues.length ?? 0) > 0 ||
         /\brequest a revision or reject\b/i.test(`${decision.summary} ${displaySummary}`)),
   );
-  const detailRows = $derived(decisionDetailRows(decision));
+  // A run that is not done lists its open work by name; it never shows the question's or run's ids.
+  const notDoneOpen = $derived(decision.notDone ? (decision.notDoneOpen ?? []) : []);
+  const detailRows = $derived(decision.notDone ? [] : decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
@@ -407,7 +411,7 @@
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
   {#if escalation}
     {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
-    {#if reason && reason !== displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
+    {#if reason && reason !== displaySummary && reason !== displayTitle}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
     {#if question && displaySummary !== question}
       <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
     {/if}
@@ -468,7 +472,26 @@
     </div>
   {/if}
 
-  {#if detailRows.length > 0}
+  {#if notDoneOpen.length > 0}
+    <details open class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
+      <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("decision.details")} data-testid="decision-details-toggle">{i18n.t("decision.details")}</summary>
+      <div class="mt-1.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 text-xs" data-testid="decision-not-done-open">
+        <p class="font-semibold text-fg">{i18n.t("notDone.openHeading")}</p>
+        {#each notDoneOpen as work (work.check)}
+          <div class="mt-1.5" data-testid="decision-not-done-check" data-check={work.check}>
+            <p class="text-fg">{notDoneCheckLabel(work.check)}</p>
+            {#if work.items.length > 0}
+              <ul class="mt-0.5 list-disc space-y-0.5 ps-4 text-muted">
+                {#each work.items as item, i (i)}
+                  <li class="whitespace-pre-wrap break-words select-text">{openItemText(item)}</li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    </details>
+  {:else if detailRows.length > 0}
     <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
       <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("decision.details")} data-testid="decision-details-toggle">{i18n.t("decision.details")}</summary>
       <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
@@ -620,7 +643,7 @@
             {#each questions as q (q.id)}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span class="text-xs text-fg">{q.text}</span>
-                <textarea
+                <textarea {...plainText}
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={i18n.t("decision.clarifyPlaceholder")}
@@ -662,10 +685,9 @@
                       ? i18n.t("decision.testCommandAsk")
                       : i18n.t("decision.testCommandNone")}
               </span>
-              <input
+              <input {...plainText}
                 type="text"
                 class="field w-full font-mono text-xs"
-                spellcheck="false"
                 autocomplete="off"
                 list="test-command-candidates-{decision.id}"
                 placeholder={i18n.t("decision.testCommandPlaceholder")}
@@ -686,10 +708,9 @@
             {#if lintOffered}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span class="text-xs text-fg">{i18n.t(lintOnly ? "decision.testCommandLintOnlyAsk" : "decision.testCommandLintAsk")}</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field w-full font-mono text-xs"
-                  spellcheck="false"
                   autocomplete="off"
                   value={lintValue}
                   oninput={(e) => (lintCommand = e.currentTarget.value)}
@@ -758,7 +779,7 @@
             {#if needsFeedback}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span>{i18n.t(replying ? "decision.escalation.answer" : decision.notDone ? "decision.notDoneNoteLabel" : "decision.feedbackLabel")}</span>
-                <textarea
+                <textarea {...plainText}
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={replying ? undefined : i18n.t(decision.notDone ? "decision.notDoneNotePlaceholder" : "decision.feedbackPlaceholder")}
