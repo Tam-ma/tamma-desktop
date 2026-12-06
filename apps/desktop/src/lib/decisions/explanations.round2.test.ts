@@ -176,6 +176,35 @@ it.each([
   },
 );
 
+it("says what was selected and never claims the selected model ran when nothing was reported", () => {
+  const p3 = evaluation({
+    pointId: "P3",
+    answers: { complexity: { type: "score", score: 1.5, confidence: 0.725, probabilities: {} } },
+    outcome: { selectedModel: "claude-haiku_4" },
+  });
+  const unknown = "the model that ran was not reported";
+  const sentences = [
+    explainDecision({ ...p3, chosenAction: "small" }).sentence,
+    explainDecision({ ...p3, mode: "observe" }).sentence,
+    explainDecision({ ...p3, mode: "recommend" }).sentence,
+    explainDecision({ ...p3, outcome: { ...p3.outcome, overridden: true } }).sentence,
+  ];
+  for (const sentence of sentences) {
+    expect(sentence).toContain("selected Claude Haiku");
+    expect(sentence).toContain(unknown);
+    expect(sentence).not.toContain("used Claude Haiku");
+  }
+  // A reported model is the one that ran; the selection is then not mentioned.
+  const reported = explainDecision({
+    ...p3,
+    chosenAction: "small",
+    outcome: { selectedModel: "claude-haiku_4", actualModel: "claude-opus_4" },
+  }).sentence;
+  expect(reported).toContain("used Claude Opus");
+  expect(reported).not.toContain("Haiku");
+  expect(reported).not.toContain(unknown);
+});
+
 it("uses recorded facts to distinguish refusal, local overrides, model substitutions, and low confidence", () => {
   const record = evaluation({ pointId: "P4", answers: { disposition: choice("run") } });
   expect(explainDecision({ ...record, outcome: { actualAction: "refuse" } }).sentence).toContain(

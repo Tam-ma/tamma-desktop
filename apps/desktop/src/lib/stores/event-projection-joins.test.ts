@@ -37,6 +37,13 @@ describe("stored event consumers", () => {
     });
   });
 
+  it("records a selection as the selected model, not as the model that ran", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected" });
+  });
+
   it("prices usage by the resolved model but never fills the actual model from the requested or resolved one", () => {
     const { state, append } = timeline();
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
@@ -46,14 +53,14 @@ describe("stored event consumers", () => {
     expect(state.decisionEvaluations[0]?.outcome).toEqual({ whyThisModel: "Available" });
   });
 
-  it("lets the reported model replace a selection's model on the decision outcome", () => {
+  it("keeps a selection's model apart from the model the tool reported", () => {
     const { state, append } = timeline();
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
     append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
     append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "selected", actualModel: "reported",
       resolvedModel: "reported", modelSource: "reported", usage: {} });
     expect(state.usage.at(-1)).toMatchObject({ model: "reported" });
-    expect(state.decisionEvaluations[0]?.outcome).toEqual({ actualModel: "reported" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected", actualModel: "reported" });
   });
 
   it("renders a proposed change only once and retains the valid entries in its diff", () => {

@@ -2456,7 +2456,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (match) {
         match.outcome = {
           ...match.outcome,
-          ...(model ? { actualModel: model } : {}),
+          // The selection, not the model that ran: that is only what FINISH reports.
+          ...(model ? { selectedModel: model } : {}),
           ...(why ? { whyThisModel: why } : {}),
         };
       }

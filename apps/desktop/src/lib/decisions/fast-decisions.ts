@@ -308,8 +308,11 @@ export type DecisionAnswer =
   | { type: "score"; score: number; confidence: number; probabilities: Record<string, number> };
 
 export interface DecisionOutcome {
-  /** Actual model used (e.g. from routing selection or turn completion for P3). */
+  /** The model the tool reported running (turn completion for P3). Never filled from the
+   *  selected or requested model; absent means unknown. */
   actualModel?: string | null;
+  /** The model routing selected for P3. Never shown as the model that ran. */
+  selectedModel?: string | null;
   /** Optional plain-English summary supplied by the caller (e.g. P3 `why_this_model`). */
   whyThisModel?: string | null;
   /** Actual action taken (e.g. `"ask"`, `"refuse"`, `"run"`, `"small"`, `"large"`). */
@@ -475,8 +478,16 @@ function judgmentPhrase(record: DecisionEvaluationRecord, evidence: ReturnType<t
   }
 }
 
+/** The selected model, but only when the model that ran is unknown. */
+function selectedOnly(record: DecisionEvaluationRecord): string | null {
+  return formatModelName(record.outcome?.actualModel) ? null : formatModelName(record.outcome?.selectedModel);
+}
+
+const RAN_UNKNOWN = "the model that ran was not reported";
+
 function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
   const modelName = formatModelName(record.outcome?.actualModel);
+  const selected = selectedOnly(record);
   switch (record.pointId) {
     case "P1":
       if (record.chosenAction === "propose_work") return "so it proposed the work for your approval";
@@ -487,6 +498,7 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
       return "so it asked for your guidance";
     case "P3":
       if (modelName) return `so it used ${modelName}`;
+      if (selected) return `so it selected ${selected}; ${RAN_UNKNOWN}`;
       return record.chosenAction === "small"
         ? "so it picked your smaller model"
         : "so it picked your larger model";
@@ -566,6 +578,7 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   const pctTag = pct !== null ? ` (${pct}%)` : "";
   const judged = judgmentPhrase(record, evidence);
   const actualModel = formatModelName(record.outcome?.actualModel);
+  const selected = selectedOnly(record);
 
   // Blocked P4 safety suggestion: TypeSafe Jev leaned toward running without asking,
   // but deterministic safety policy kept approval or refusal in place.
@@ -610,7 +623,11 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
 
   // Shadow / compare-only mode: TypeSafe answered, Tamma ran standard rules.
   if (record.mode === "observe") {
-    const suffix = actualModel ? `while Tamma used ${actualModel}.` : "while Tamma ran its standard path.";
+    const suffix = actualModel
+      ? `while Tamma used ${actualModel}.`
+      : selected
+        ? `while Tamma selected ${selected}; ${RAN_UNKNOWN}.`
+        : "while Tamma ran its standard path.";
     return {
       pointLabel,
       badge: "Compared",
@@ -624,7 +641,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   if (record.mode === "recommend" && record.chosenAction === "baseline") {
     const suffix = actualModel
       ? `while Tamma used ${actualModel} (suggestion only).`
-      : "while Tamma kept its standard choice.";
+      : selected
+        ? `while Tamma selected ${selected} (suggestion only); ${RAN_UNKNOWN}.`
+        : "while Tamma kept its standard choice.";
     return {
       pointLabel,
       badge: "Suggestion",
@@ -638,7 +657,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   if (record.outcome?.overridden) {
     const instead = actualModel
       ? `but Tamma used ${actualModel} instead.`
-      : "but a local rule overrode it.";
+      : selected
+        ? `but Tamma selected ${selected} instead; ${RAN_UNKNOWN}.`
+        : "but a local rule overrode it.";
     return {
       pointLabel,
       badge: "Overridden",
