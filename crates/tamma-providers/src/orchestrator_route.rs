@@ -8,19 +8,18 @@
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
 //! - **Always-ask** actions (level 101), unknown actions and programs the command map does not
 //!   know go to the person ([`RouteRule::AlwaysAsk`]).
-//! - **Above the dial**, the person answers unless a remembered decision covers it
-//!   ([`RouteRule::AboveDial`], [`RouteRule::Remembered`]).
+//! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
 //!   a revision or folder the run does not own) goes to the person
 //!   ([`RouteRule::GuardNeedsPerson`]).
 //!
-//! [`RouteMemory`] is where a remembered decision answers before the rules do; this module
-//! ships none.
+//! Remembered decisions are not consulted yet. When they are, they come after the guard rules,
+//! so a remembered decision never answers an ask a guard sends to the person.
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
 use tamma_decide::decision::{
-    AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
+    AskedBy, AuditEvent, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
 };
 
 /// One agent ask, as the rules left it: an escalation.
@@ -62,24 +61,8 @@ impl<'a> Ask<'a> {
     }
 }
 
-/// Decisions remembered for a project, keyed by the normalised shape the matcher produces.
-/// Asked before the rules; `None` lets the rules decide.
-pub trait RouteMemory: Send + Sync {
-    fn recall(&self, ask: &Ask<'_>) -> Option<OrchestratorAnswer>;
-}
-
-/// No remembered decisions.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoMemory;
-
-impl RouteMemory for NoMemory {
-    fn recall(&self, _ask: &Ask<'_>) -> Option<OrchestratorAnswer> {
-        None
-    }
-}
-
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
-pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
+pub fn route(ask: &Ask<'_>) -> Routing {
     let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
         to,
@@ -95,9 +78,6 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         );
     if always_ask {
         return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
-    }
-    if let Some(answer) = memory.recall(ask) {
-        return routing(RouteTo::Orchestrator, RouteRule::Remembered, Some(answer));
     }
     if ask.level > ask.rules.dial {
         return routing(RouteTo::Person, RouteRule::AboveDial, None);

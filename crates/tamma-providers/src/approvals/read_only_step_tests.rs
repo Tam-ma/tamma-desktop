@@ -105,3 +105,81 @@ fn with_no_temp_folder_a_local_run_is_allowed_and_any_write_is_refused() {
         Some(OrchestratorAnswer::ProjectWrite)
     );
 }
+
+/// Claude's `NotebookEdit` names its file `notebook_path`: a notebook in the temp folder is a
+/// temp folder write, one in the project a project write. (Sonnet review of 263d967b.)
+#[test]
+fn a_notebook_edit_is_judged_by_its_notebook_path() {
+    let (_t, run, scratch) = project();
+    let policy = ReadPolicy {
+        scratch_dir: Some(scratch.clone()),
+        ..Default::default()
+    };
+    let notebook = |path: PathBuf| ApprovalRequest {
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        ..request(
+            "NotebookEdit",
+            json!({"notebook_path": path, "new_source": "x = 1", "cell_id": "a"}),
+        )
+    };
+    assert_eq!(
+        policy.read_only_step_answer(Some(&run), &notebook(scratch.join("n.ipynb"))),
+        Some(OrchestratorAnswer::ScratchWrite)
+    );
+    assert_eq!(
+        policy.read_only_step_answer(Some(&run), &notebook(run.join("src/n.ipynb"))),
+        Some(OrchestratorAnswer::ProjectWrite)
+    );
+}
+
+/// A shell line whose only effect is a write into the temp folder is a temp folder write; a
+/// line that also runs something is a local run.
+#[test]
+fn a_shell_line_that_only_writes_into_the_temp_folder_is_a_temp_folder_write() {
+    let (_t, run, scratch) = project();
+    let policy = ReadPolicy {
+        scratch_dir: Some(scratch.clone()),
+        sandbox_verified: true,
+        ..Default::default()
+    };
+    let answer = |command: &str| {
+        policy.read_only_step_answer(Some(&run), &request("Bash", json!({"command": command})))
+    };
+    assert_eq!(
+        answer(r#"printf x > "$TMPDIR/n.txt""#),
+        Some(OrchestratorAnswer::ScratchWrite)
+    );
+    assert_eq!(
+        answer(&format!("mkdir -p {}/out", scratch.display())),
+        Some(OrchestratorAnswer::ScratchWrite)
+    );
+    assert_eq!(
+        answer(r#"cp package.json "$TMPDIR/p.json""#),
+        Some(OrchestratorAnswer::ScratchWrite)
+    );
+    assert_eq!(answer("npm run lint"), Some(OrchestratorAnswer::LocalRun));
+    assert_eq!(
+        answer(r#"printf x > "$TMPDIR/n.txt"; npm run lint"#),
+        Some(OrchestratorAnswer::LocalRun)
+    );
+}
+
+/// A temp folder inside the run folder is project files: a write there is a project write.
+#[test]
+fn a_temp_folder_inside_the_run_folder_is_not_the_temp_folder() {
+    let (_t, run, _scratch) = project();
+    let inside = run.join("tmp");
+    std::fs::create_dir(&inside).unwrap();
+    let policy = ReadPolicy {
+        scratch_dir: Some(inside.clone()),
+        ..Default::default()
+    };
+    let req = request(
+        "Write",
+        json!({"file_path": inside.join("a.txt"), "content": "x"}),
+    );
+    assert_eq!(
+        policy.read_only_step_answer(Some(&run), &req),
+        Some(OrchestratorAnswer::ProjectWrite)
+    );
+}

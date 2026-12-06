@@ -325,10 +325,6 @@ impl DecisionReason {
                  files. Write scratch files under $TMPDIR instead, or leave the change to the \
                  implement step",
             ),
-            OrchestratorAnswer::Remembered => (
-                ReasonCode::OrchestratorAllowed,
-                "the Orchestrator allowed it from a decision remembered for this project",
-            ),
         };
         Self {
             code,
@@ -1232,8 +1228,6 @@ pub enum OrchestratorAnswer {
     LocalRun,
     /// Refused: a read-only step tried to change project files.
     ProjectWrite,
-    /// Allowed: a decision remembered for this project covers it.
-    Remembered,
 }
 
 /// The rule that bound the Orchestrator's routing of an agent's ask.
@@ -1242,9 +1236,7 @@ pub enum OrchestratorAnswer {
 pub enum RouteRule {
     /// At or below the dial, a read-only step's guard fired: the Orchestrator answers.
     ReadOnlyStep,
-    /// A remembered decision covers it: the Orchestrator answers.
-    Remembered,
-    /// Above the dial, and nothing remembered covers it: the person answers.
+    /// Above the dial: the person answers.
     AboveDial,
     /// An always-ask action (level 101), an unknown action or a program the command map does
     /// not know: the person answers.

@@ -197,8 +197,9 @@
     {/if}
   </div>
   {#if approval.routing}
+    {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
     <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule}>
-      {i18n.t("approval.askedBy", { agent: approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent"), step: approval.routing.stage ?? i18n.t("approval.askedBy.step") })}
+      {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
       · {i18n.t(`approval.route.${approval.routing.rule}`)}
     </p>
   {/if}

@@ -6,7 +6,7 @@ decides, bound by rules, whether it answers itself or needs the person. When the
 the card is in the **main chat**, not in the agent's thread. The agent's turn waits on the
 Orchestrator either way.
 
-Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`, `RouteMemory`), called from
+Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 `LiveTurn::approval` in `crates/tamma-providers/src/turns.rs`. Types (`Routing`, `RouteRule`,
 `RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
 
@@ -17,12 +17,11 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`, `RouteMemory`
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
 | 1 | `always_ask` | level 101, or the guard is `always_human`, `unknown_action` or `action_missing` | the person |
-| 2 | `remembered` | a remembered decision for the project covers the ask (`RouteMemory::recall`) | the Orchestrator |
-| 3 | `above_dial` | the action's level is above the dial | the person |
-| 4 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 5 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the person |
+| 2 | `above_dial` | the action's level is above the dial | the person |
+| 3 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
+| 4 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the person |
 
-Rule 4 is the only rule that answers today. The Orchestrator:
+Rule 3 is the only rule that answers today. The Orchestrator:
 
 - **allows** a write inside the run's temp folder (`scratch_write`), or a command that changes
   nothing outside it (`local_run`);
@@ -30,11 +29,15 @@ Rule 4 is the only rule that answers today. The Orchestrator:
   read-only and may not change project files. Write scratch files under $TMPDIR instead, or leave
   the change to the implement step", and the turn continues.
 
-Rule 2 is a seam. This change ships `NoMemory`, which remembers nothing. Remembered decisions per
-project, keyed by the normalised shape (`shape` in the audit), plug in there. An always-ask action
-is never answered from memory.
+Its allow is checked again when the tool call is dispatched, as the rules' own allow is. If the
+answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
+the new decision recorded: a refusal, or a card to the person.
 
-Rule 5 keeps the person on the hook for guards that are not about the step being read-only. Whether
+Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
+remembered decision may answer an ask above the dial, but never an always-ask action or an ask a
+guard sends to the person (`guard_needs_person`).
+
+Rule 4 keeps the person on the hook for guards that are not about the step being read-only. Whether
 the Orchestrator should answer some of those too is an open owner decision.
 
 ## What is recorded

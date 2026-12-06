@@ -7,14 +7,16 @@
  * Before: the same "Bash wants to run" card, with Allow / Deny, showed in the main chat, in
  * the dock above the agent's view, and in the Decisions panel (v0.1.44 roombook, 09:01).
  */
-import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
+import { ui } from "../../stores/ui.svelte";
 import { normalizeTurnPage } from "../../usage/provider-setup";
 import Approvals from "../canvas/Approvals.svelte";
+import CenterCanvas from "../canvas/CenterCanvas.svelte";
 import SubThreadDock from "../dock/SubThreadDock.svelte";
 
 afterEach(() => {
@@ -24,6 +26,8 @@ afterEach(() => {
   Object.assign(daemon.state, initialDaemonState());
   i18n.setLocale("en");
   i18n.setExperimental([]);
+  ui.setDockMode("open");
+  ui.closeView();
 });
 
 /** The daemon's page for an agent's ask the Orchestrator passed to the person. */
@@ -108,6 +112,34 @@ describe("the card is in the main chat, not the agent's thread", () => {
     await userEvent.click(screen.getByTestId("agent-waiting-open-card"));
     expect(document.activeElement).toBe(within(chat).getByTestId("approval-card"));
     chat.remove();
+  });
+
+  // Sonnet review of 263d967b: the link did nothing when the chat's strip was not on screen.
+  for (const [state, enter] of [
+    ["the dock fills the canvas", () => ui.setDockMode("maximized")],
+    ["another view is open", () => ui.openView("tasks")],
+  ] as const) {
+    it(`the dock's link switches to the chat and opens the card when ${state}`, async () => {
+      seedAgentAsk();
+      Element.prototype.scrollIntoView ??= () => {};
+      enter();
+      render(CenterCanvas);
+      expect(screen.queryByTestId("approval-card")).toBeNull();
+      await userEvent.click(screen.getByTestId("agent-waiting-open-card"));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("approval-card")));
+      expect(ui.view).toBe("orc");
+      expect(ui.dockMode).toBe("open");
+    });
+  }
+
+  it("a card whose step is not known says the current step, in Arabic too", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    daemon.approvals = [
+      { ...agentAsk({ ...ABOVE, askedBy: { role: "tester" } }), projectId: "p", subThreadId: "wf:verify" },
+    ];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
   });
 
   it("an always-ask card names its rule in Arabic too", () => {

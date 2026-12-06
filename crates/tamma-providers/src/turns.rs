@@ -406,6 +406,9 @@ impl Decider for FastDecisionsTighten {
 struct ReviewSlot {
     fingerprint: [u8; 32],
     review: Arc<OnceLock<(ApprovalReview, DecisionMeta)>>,
+    /// The Orchestrator's routing when its allow no longer held at dispatch time: it replaces
+    /// the routing in `review`.
+    rechecked: Option<Routing>,
     published: bool,
     consumed: bool,
 }
@@ -648,7 +651,7 @@ impl LiveTurn {
             ask.level = level;
             ask.guard = ReasonCode::ExceedsDial;
         }
-        let routing = crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
+        let routing = crate::orchestrator_route::route(&ask);
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
             let allow = answer != OrchestratorAnswer::ProjectWrite;
             audit.decider = DeciderKind::Orchestrator;
@@ -669,11 +672,40 @@ impl LiveTurn {
         (audit, routing)
     }
 
+    /// The Orchestrator's routing of `req` again, when it allowed `req` and that allow no
+    /// longer holds: the request changed under it since (a scratch file became a link out of
+    /// the run). The new decision is recorded. `None` when the allow still holds.
+    fn recheck_orchestrator_allow(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        routing: Option<&Routing>,
+    ) -> Option<Routing> {
+        let routing = routing?;
+        if orchestrator_disposition(routing)? != Disposition::Run
+            || policy.read_only_step_answer(self.cwd.as_deref(), req) == routing.answer
+        {
+            return None;
+        }
+        let (_, audit) = policy.decide_with_audit(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            self.cwd.as_deref(),
+            req,
+        );
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
+        self.emit_decision_audit(&audit, Some(&req.request_id));
+        Some(routing)
+    }
+
     /// The Orchestrator's refusal of `req`, as the agent reads it: what it may do instead.
     fn orchestrator_refusal(&self, req: &ApprovalRequest) -> Option<String> {
         let st = self.lock();
-        let (_, meta) = st.reviews.get(&req.request_id)?.review.get()?;
-        let routing = meta.routing.as_ref()?;
+        let slot = st.reviews.get(&req.request_id)?;
+        let routing = match &slot.rechecked {
+            Some(routing) => routing,
+            None => slot.review.get()?.1.routing.as_ref()?,
+        };
         let answer = routing.answer?;
         (orchestrator_disposition(routing)? == Disposition::Refuse)
             .then(|| DecisionReason::orchestrator(answer).message().to_owned())
@@ -760,6 +792,7 @@ impl LiveTurn {
                 .or_insert_with(|| ReviewSlot {
                     fingerprint,
                     review: Arc::default(),
+                    rechecked: None,
                     published: false,
                     consumed: false,
                 });
@@ -792,7 +825,9 @@ impl LiveTurn {
         } else {
             Disposition::Ask
         };
+        let evaluated_now = std::cell::Cell::new(false);
         let (review, meta) = entry.get_or_init(|| {
+            evaluated_now.set(true);
             // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
             let mut review = ApprovalReview::evaluate(
@@ -908,7 +943,14 @@ impl LiveTurn {
 
             (review, meta)
         });
-        let orchestrator_answer = meta.routing.as_ref().and_then(orchestrator_disposition);
+        // An Orchestrator allow is checked again at dispatch, as the rules' own allow is.
+        let rechecked = if evaluated_now.get() {
+            None
+        } else {
+            self.recheck_orchestrator_allow(&policy, req, meta.routing.as_ref())
+        };
+        let routing = rechecked.as_ref().or(meta.routing.as_ref());
+        let orchestrator_answer = routing.and_then(orchestrator_disposition);
         let disposition = match orchestrator_answer {
             Some(answered) => answered,
             None if review.disposition == Disposition::Run => baseline,
@@ -964,13 +1006,20 @@ impl LiveTurn {
         let Some(slot) = state.reviews.get_mut(&req.request_id) else {
             return Disposition::Refuse;
         };
+        if rechecked.is_some() {
+            slot.rechecked = rechecked.clone();
+        }
+        // Answered by the Orchestrator: nothing for a person to answer, and nothing published,
+        // so an answer that no longer holds at dispatch can still put a card to the person.
+        if orchestrator_answer.is_some() {
+            return disposition;
+        }
         if slot.published {
             return disposition;
         }
         slot.published = true;
-        if refused || orchestrator_answer.is_some() {
-            // Refused by the environment access floor or the project's own scope, or answered
-            // by the Orchestrator: nothing for a person to answer.
+        if refused {
+            // Refused by the environment access floor or the project's own scope.
             return disposition;
         }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
@@ -989,7 +1038,7 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
-                        routing: meta.routing.clone(),
+                        routing: routing.cloned(),
                         local_server: local_server_card,
                         local_server_ticket: local.ticket_command().cloned(),
                     },

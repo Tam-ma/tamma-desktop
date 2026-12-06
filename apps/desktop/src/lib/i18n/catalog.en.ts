@@ -928,7 +928,7 @@ export const en = {
   "chat.model.picked": "Model: {label}",
   "approval.askedBy": "{agent} asked in the {step} step",
   "approval.askedBy.agent": "An agent",
-  "approval.askedBy.step": "current",
+  "approval.askedBy.currentStep": "{agent} asked in the current step",
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
   "approval.route.guard_needs_person": "a safety check needs you",

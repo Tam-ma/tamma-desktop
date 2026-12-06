@@ -411,12 +411,14 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
 fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
     let f = fx();
     let wf = f.open();
-    // Design is read-only; its local run left `x.txt` in the run's worktree.
+    // Design is read-only. Its local runs, which the Orchestrator allows, left `x.txt` in the
+    // run's worktree and emptied the tracked README.md, as an allowed
+    // `node -e "require('fs').writeFileSync('README.md','')"` does.
     f.agent.on_with_files(
         Kind::Coding,
         coding::DESIGN,
         json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
-        &[("x.txt", "left by a local run\n")],
+        &[("x.txt", "left by a local run\n"), ("README.md", "")],
     );
     f.agent.on_with_files(
         Kind::Coding,
@@ -438,8 +440,8 @@ fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_re
     );
     let e = &changed[0];
     assert_eq!(e["stage"], "design", "{e}");
-    assert_eq!(e["paths"], json!(["x.txt"]), "{e}");
-    assert_eq!(e["pathCount"], 1, "{e}");
+    assert_eq!(e["paths"], json!(["README.md", "x.txt"]), "{e}");
+    assert_eq!(e["pathCount"], 2, "{e}");
     assert_eq!(e["headMoved"], false, "{e}");
     assert_eq!(e["projectId"], "proj", "{e}");
     for stage in [coding::VERIFY, coding::SELF_REVIEW] {
@@ -452,7 +454,7 @@ fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_re
         assert!(
             call.prompt
                 .contains(tamma_workflows::read_only_watch::NOTE_HEADING)
-                && call.prompt.contains("- design: \"x.txt\""),
+                && call.prompt.contains("- design: \"README.md\"; \"x.txt\""),
             "{stage} is not told what the read-only step changed:\n{}",
             call.prompt
         );

@@ -447,20 +447,19 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
         &rules,
         AskedBy::default(),
     );
-    let no = crate::orchestrator_route::NoMemory;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::ReadOnlyStep
     );
     ask.guard = ReasonCode::AlwaysHuman;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::AlwaysAsk
     );
     ask.guard = ReasonCode::OutOfScope;
     ask.level = 80;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::AboveDial
     );
 }
@@ -530,58 +529,6 @@ fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
     assert!(run.audits().iter().all(|a| a.get("routing").is_none()));
 }
 
-/// The Orchestrator's routing is one function a remembered decision sits in front of: a
-/// memory that covers an above-dial ask answers it, but never an always-ask one.
-#[test]
-fn a_remembered_decision_answers_above_the_dial_but_never_an_always_ask_action() {
-    struct Remembers;
-    impl crate::orchestrator_route::RouteMemory for Remembers {
-        fn recall(&self, _: &crate::orchestrator_route::Ask<'_>) -> Option<OrchestratorAnswer> {
-            Some(OrchestratorAnswer::Remembered)
-        }
-    }
-    let run = Run::new();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("n.txt"), "x").unwrap();
-    let policy = crate::approvals::ReadPolicy {
-        dial: 75,
-        scratch_dir: Some(run.scratch.path().to_path_buf()),
-        ..Default::default()
-    };
-    let read = ApprovalRequest {
-        request_id: "r".into(),
-        tool_name: "Read".into(),
-        input: json!({"file_path": outside.path().join("n.txt")}),
-        tool_use_id: None,
-        suggestions: None,
-        tool_set: Some(crate::tool_actions::ToolSet::Claude),
-    };
-    let ask_person = ApprovalRequest {
-        tool_name: "AskUserQuestion".into(),
-        input: json!({"questions": []}),
-        ..read.clone()
-    };
-    let route = |req: &ApprovalRequest, memory: &dyn crate::orchestrator_route::RouteMemory| {
-        let (_, rules) = policy.decide_with_audit("p", "r", Some(run.root.path()), req);
-        crate::orchestrator_route::route(
-            &crate::orchestrator_route::Ask::from_rules(
-                &policy,
-                Some(run.root.path()),
-                req,
-                &rules,
-                AskedBy::default(),
-            ),
-            memory,
-        )
-    };
-    let no = crate::orchestrator_route::NoMemory;
-    assert_eq!(route(&read, &no).rule, RouteRule::AboveDial);
-    let remembered = route(&read, &Remembers);
-    assert_eq!(remembered.rule, RouteRule::Remembered);
-    assert_eq!(remembered.to, RouteTo::Orchestrator);
-    assert_eq!(route(&ask_person, &Remembers).rule, RouteRule::AlwaysAsk);
-}
-
 /// A guard other than the read-only step below the dial (here a changed project check would
 /// be one; a cwd outside the run is the simplest) goes to the person.
 #[test]
@@ -644,4 +591,74 @@ fn the_rules_alone_escalate_each_recorded_ask_as_the_benchmark_recorded_it() {
             req.request_id
         );
     }
+}
+
+/// The Orchestrator's allow is checked again when the tool call is dispatched, as the rules'
+/// own allow is: a scratch file swapped for a link out of the run after the answer is not
+/// written through. (Sonnet review of 263d967b.)
+#[cfg(unix)]
+#[test]
+fn an_orchestrator_allow_is_rechecked_when_the_call_is_dispatched() {
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "keep\n").unwrap();
+    let (turn, exec) = run.step("wf-recheck", "verify", false);
+    let target = run.scratch_path().join("t.txt");
+    let req = write("recheck", &target, "x\n");
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    let first = run.audits().pop().unwrap();
+    assert_eq!(first["routing"]["answer"], "scratch_write", "{first}");
+    std::os::unix::fs::symlink(&victim, &target).unwrap();
+    let decision = exec.decide(&req);
+    assert_ne!(decision, ApprovalDecision::AllowOnce);
+    assert!(carded(&turn, "recheck"));
+    let again = run.audits().pop().unwrap();
+    assert_ne!(again["routing"]["answer"], "scratch_write", "{again}");
+    assert_eq!(turn.lock().status, LiveTurnStatus::Running);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+}
+
+/// Claude's `NotebookEdit` of a notebook in the temp folder is a temp folder write the
+/// Orchestrator allows; it names its file `notebook_path`. (Sonnet review of 263d967b.)
+#[test]
+fn a_scratch_notebook_edit_is_allowed_as_a_temp_folder_write() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-notebook", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "notebook".into(),
+        tool_name: "NotebookEdit".into(),
+        input: json!({
+            "notebook_path": run.scratch_path().join("check.ipynb"),
+            "new_source": "x = 1",
+            "cell_id": "a",
+        }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "notebook"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "scratch_write", "{a}");
+}
+
+/// A local run can still write a project file the line does not name: `node -e` writing
+/// `src/cli.js` is a local run the Orchestrator allows. The sandbox lets it write inside the
+/// run's worktree until it mounts the run folder read-only; the work run records the change
+/// (`tamma_workflows::read_only_watch`).
+#[test]
+fn an_inline_node_script_in_a_read_only_step_is_a_local_run_the_orchestrator_allows() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-node-e", "verify", false);
+    let req = bash(
+        "node-e",
+        r#"node -e "require('fs').writeFileSync('src/cli.js','')""#,
+    );
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "node-e"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "local_run", "{a}");
+    assert_eq!(a["decider"], "orchestrator", "{a}");
 }
