@@ -1336,16 +1336,22 @@ impl NaRepo<'_> {
         Some(String::from_utf8_lossy(&blob.stdout).into_owned())
     }
 
-    /// A worktree file that stays inside the repository (a link out of it is not read).
+    /// The first [`MAX_NA_FILE_BYTES`] of a regular worktree file that stays inside the
+    /// repository. A link out of it, a folder, a pipe or a device is never opened.
     fn work_file(&self, path: &str) -> Option<String> {
+        use std::io::Read;
         let root = self.root.canonicalize().ok()?;
         let full = root.join(path).canonicalize().ok()?;
-        if !full.starts_with(&root) {
+        if !full.starts_with(&root) || !std::fs::metadata(&full).ok()?.is_file() {
             return None;
         }
-        std::fs::read(&full)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        let mut bytes = Vec::new();
+        std::fs::File::open(&full)
+            .ok()?
+            .take(MAX_NA_FILE_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// The first code file at the base commit that already logs or writes output.
@@ -2984,6 +2990,45 @@ mod tests {
                 ),
                 None
             );
+        }
+        // Only the first megabyte of a touched file is read.
+        let late = format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001));
+        std::fs::write(dir.path().join("late.js"), late).unwrap();
+        assert_eq!(
+            na_refusal(
+                &claim("logging", eslint.clone()),
+                Some(&diff_of("late.js", "x")),
+                Some(&r)
+            ),
+            None
+        );
+        // A touched link to a pipe is never opened (a read would wait for a writer forever).
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            std::os::unix::fs::symlink(&fifo, dir.path().join("piped.js")).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (root, eslint) = (dir.path().to_path_buf(), eslint.clone());
+            std::thread::spawn(move || {
+                let git = tamma_git::Git::system().unwrap();
+                let r = NaRepo {
+                    git: &git,
+                    root: &root,
+                    base: "HEAD",
+                };
+                let _ = tx.send(na_refusal(
+                    &claim("logging", eslint),
+                    Some(&diff_of("piped.js", "x")),
+                    Some(&r),
+                ));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(got, Ok(None), "a touched pipe was opened");
         }
         // Data rules are not about logging.
         let (dir, git) = repo(&[
