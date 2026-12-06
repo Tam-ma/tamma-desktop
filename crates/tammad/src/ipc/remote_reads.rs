@@ -147,26 +147,44 @@ impl LocalPaths {
     /// it in every decoded layer there is a separate change to `tamma_core`.
     pub(crate) fn scrub(&self, text: &str) -> String {
         // An escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
-        // `\x2f…`) is read in every decoded reading `tamma_core::homes` reads: where a reading
-        // has a path to rewrite, the last such reading, rewritten, replaces the word.
-        let decoded: String = text
-            .split_inclusive(char::is_whitespace)
-            .map(|piece| {
-                let word = piece.trim_end();
-                let mut rewritten = None;
-                tamma_core::homes::for_each_decoded(word, |plain| {
+        // `\x2f…`) is read, with the next [`RUN_ON_WORDS`] words so a name with spaces in it
+        // is read whole, in every decoded reading `tamma_core::homes` reads. Where a reading has
+        // a path to rewrite, the last such reading, rewritten, replaces that whole window, so an
+        // escape in a later word of the window is shown decoded.
+        let pieces: Vec<&str> = text.split_inclusive(char::is_whitespace).collect();
+        let mut decoded = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < pieces.len() {
+            let mut escaped = false;
+            tamma_core::homes::for_each_decoded(pieces[i].trim_end(), |_| escaped = true);
+            let end = if escaped {
+                window_end(&pieces, i)
+            } else {
+                i + 1
+            };
+            let window = pieces[i..end].concat();
+            let body = window.trim_end();
+            let mut rewritten = None;
+            if escaped {
+                tamma_core::homes::for_each_decoded(body, |plain| {
                     let scrubbed = self.scrub_plain(plain);
                     if scrubbed != plain {
                         rewritten = Some(scrubbed);
                     }
                 });
-                format!(
-                    "{}{}",
-                    rewritten.as_deref().unwrap_or(word),
-                    &piece[word.len()..]
-                )
-            })
-            .collect();
+            }
+            match rewritten {
+                Some(r) => {
+                    decoded.push_str(&r);
+                    decoded.push_str(&window[body.len()..]);
+                    i = end;
+                }
+                None => {
+                    decoded.push_str(pieces[i]);
+                    i += 1;
+                }
+            }
+        }
         self.scrub_plain(&decoded)
     }
 
@@ -191,6 +209,10 @@ const HOME_SEGMENTS: &[&str] = &["users", "home", "homes", "root"];
 /// Whether the `path` that follows `before` is a web route: `before` ends with a request method
 /// and one space, and the path starts with `/` (not a drive or a share; [`absolute_path_len`]
 /// never starts one at `//`) and has no [`HOME_SEGMENTS`] segment.
+///
+/// Any other absolute path after a method is kept by design, even one that names a disk or a
+/// client (`POST /Volumes/Big/clients/acme`): it carries no home folder or user name, and a
+/// route cannot be told from it.
 fn is_route(before: &str, path: &str) -> bool {
     let names_a_home = path
         .split(['/', '\\'])
@@ -214,14 +236,54 @@ fn is_route(before: &str, path: &str) -> bool {
 /// How many words after a path [`absolute_path_len`] reads for the rest of a folder name.
 const RUN_ON_WORDS: usize = 6;
 
+/// The end (exclusive) of the window of `pieces` from `i`: its word and the next
+/// [`RUN_ON_WORDS`] words, blanks between them included.
+fn window_end(pieces: &[&str], i: usize) -> usize {
+    let mut words = 0;
+    let mut end = i + 1;
+    while end < pieces.len() && words < RUN_ON_WORDS {
+        if !pieces[end].trim().is_empty() {
+            words += 1;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Whether `seg` is one of the [`HOME_SEGMENTS`].
+fn is_home_segment(seg: &[u8]) -> bool {
+    HOME_SEGMENTS
+        .iter()
+        .any(|h| seg.eq_ignore_ascii_case(h.as_bytes()))
+}
+
 /// Whether `word` (the rest of a folder name, then more of a path) holds a [`HOME_SEGMENTS`]
-/// folder with a name after it.
+/// folder after its first segment, with a name after it. A word that starts a relative path of
+/// its own (`see /etc/hosts and src/users/list.rs`) cannot be told from the rest of a folder
+/// name (`/Volumes/Macintosh HD/Users/<name>`), so it is taken as one: privacy wins over exact
+/// wording, and the relative path is replaced with the absolute one.
 fn enters_a_home(word: &str) -> bool {
-    let segments: Vec<&str> = word.split(['/', '\\']).collect();
-    segments.len() > 2
-        && segments[1..segments.len() - 1]
-            .iter()
-            .any(|seg| HOME_SEGMENTS.iter().any(|h| seg.eq_ignore_ascii_case(h)))
+    let mut segments = word.as_bytes().split(|b| matches!(b, b'/' | b'\\')).skip(1);
+    let mut after_home = false;
+    segments.any(|seg| {
+        let named = after_home && !seg.is_empty();
+        after_home = is_home_segment(seg);
+        named
+    })
+}
+
+/// Whether `rest`, which starts with `\`, is a rooted path into a home: a [`HOME_SEGMENTS`]
+/// folder right after the `\`, then `\` and a name. Reads a few bytes only, so trying it at
+/// every `\` of a long text stays linear.
+fn rooted_home(rest: &str) -> bool {
+    let after = &rest.as_bytes()[1..];
+    HOME_SEGMENTS.iter().any(|h| {
+        let n = h.len();
+        after.len() > n + 1
+            && is_home_segment(&after[..n])
+            && after[n] == b'\\'
+            && !ends_path(char::from(after[n + 1]))
+    })
 }
 
 /// Whether `c` ends a path in prose.
@@ -319,11 +381,7 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
         [b'\\', b'\\', c, ..] => *c != b'\\' && !ends_path(char::from(*c)),
         // A rooted Windows path with no drive (`\Users\<name>`), only into a home, so prose
         // escapes such as `\n` stay.
-        [b'\\', c, ..] => {
-            *c != b'\\'
-                && !ends_path(char::from(*c))
-                && enters_a_home(&rest[..rest.find(ends_path).unwrap_or(rest.len())])
-        }
+        [b'\\', ..] => rooted_home(rest),
         _ => false,
     };
     if !starts {
@@ -2087,7 +2145,9 @@ mod tests {
         let windows = ["C%3A", "Users", "probeuser", "a.txt"].join("%5C");
         let out = paths.scrub(&format!("opened {unix} and {windows}\tthen a%2Fb"));
         assert!(!out.contains("probeuser"), "{out}");
-        assert_eq!(out, "opened ~/notes.txt and ~\\a.txt\tthen a%2Fb");
+        // `a%2Fb` falls in the rewritten window of the first path, so it is shown decoded.
+        assert_eq!(out, "opened ~/notes.txt and ~\\a.txt\tthen a/b");
+        assert_eq!(paths.scrub("then a%2Fb"), "then a%2Fb");
         // This computer's own project, encoded, still becomes relative.
         let encoded = format!("{}/src/a.rs", repo()).replace('/', "%2F");
         assert_eq!(paths.scrub(&encoded), "src/a.rs");
@@ -2156,6 +2216,50 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_windows_home_with_a_space_in_the_name_loses_all_of_it() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let parts = ["C:", "Users", "probeuser Zork", "x"];
+        let cases = [
+            parts.join("%5C"),
+            parts.join("\\\\"),
+            parts.join("\\u005c"),
+            parts.join("\\x5c"),
+        ];
+        for case in cases {
+            let out = paths.scrub(&format!("opened {case} today"));
+            assert!(
+                !out.contains("probeuser") && !out.contains("Zork"),
+                "{case} -> {out}"
+            );
+            assert!(out.ends_with(" today"), "{out}");
+        }
+    }
+
+    #[test]
+    fn prose_full_of_path_starts_scrubs_in_linear_time() {
+        let paths = LocalPaths::new(vec![repo()], &[&home()]);
+        let units = [
+            "=\\a",
+            "=\\Users",
+            "=\\Users\\a ",
+            "/a ",
+            "/a b ",
+            "a%2F ",
+            "~a ",
+        ];
+        for unit in units {
+            let text = unit.repeat(20_000);
+            let started = std::time::Instant::now();
+            paths.scrub(&text);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(3),
+                "{unit:?}: {took:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_folder_name_with_blanks_in_it_never_hides_the_home_after_it() {
         let paths = LocalPaths::new(Vec::new(), &[]);
         let tail = ["Users", "probeuser", "x"].join("/");
@@ -2172,6 +2276,12 @@ mod tests {
             assert!(!out.contains("probeuser"), "{case} -> {out}");
             assert!(out.ends_with(&format!("{OUTSIDE_PROJECT} today")), "{out}");
         }
+        // A relative path into a `users` folder after an absolute path cannot be told from the
+        // rest of a folder name, so it goes with it (see `enters_a_home`).
+        assert_eq!(
+            paths.scrub("see /etc/hosts and src/users/list.rs now"),
+            format!("see {OUTSIDE_PROJECT} now")
+        );
         // Words that go into no home stay, after blanks or at the end.
         assert_eq!(
             paths.scrub("see /etc/hosts and then a/b  "),

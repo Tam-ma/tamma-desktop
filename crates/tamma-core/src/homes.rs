@@ -556,8 +556,9 @@ fn byte_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
     if r.get(i)?.0 != 'x' {
         return None;
     }
-    let byte = hex_at(r, i + 1)? << 4 | hex_at(r, i + 2)?;
-    Some((char::from_u32(byte)?, i + 3))
+    // Two hex digits make at most 0xFF, a byte read as Latin-1.
+    let byte = (hex_at(r, i + 1)? << 4 | hex_at(r, i + 2)?) as u8;
+    Some((char::from(byte), i + 3))
 }
 
 /// The length of the run of backslashes at `i`.
