@@ -535,13 +535,8 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                // Each form the pattern's braces expand to is a target of its own (in scope, the
-                // pattern passed `relative_glob`, so its braces could be followed).
-                let pats = eff_req.input[pat_key]
-                    .as_str()
-                    .and_then(glob_alternatives)
-                    .unwrap_or_default();
-                for pat in &pats {
+                // In scope, a pattern passed `relative_glob`, so it is not empty.
+                if let Some(pat) = eff_req.input[pat_key].as_str() {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -597,11 +592,7 @@ impl ReadPolicy {
                     };
                     let mut targets = vec![from.to_owned()];
                     if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
-                        // The pattern as written, and each form its braces expand to.
                         targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
-                        for alt in glob_alternatives(pat).unwrap_or_default() {
-                            targets.push(Path::new(from).join(alt).to_string_lossy().into_owned());
-                        }
                     }
                     targets.iter().fold(outside, |cls, path| {
                         let read = classify_call(
@@ -3401,8 +3392,9 @@ fn plain_relative_glob(pattern: &str) -> bool {
 /// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
 /// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
 /// `.[.]/x`, `.@(.)/x`), or that opens with an extglob group, whose body may hold that `.`
-/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`. Both readings of `\` are checked: a separator (Windows) and an escape
-/// (POSIX, where `.\./x` is `../x`).
+/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`.
+/// Both readings of `\` are checked: a separator (Windows) and an escape (POSIX, where
+/// `.\./x` is `../x`).
 pub(crate) fn climbs_out(pattern: &str) -> bool {
     let unescape = |part: &str| {
         let mut out = String::with_capacity(part.len());
@@ -3544,7 +3536,8 @@ fn first_brace_group(pattern: &str) -> Option<Option<(String, Vec<String>, Strin
     if depth != 0 {
         return None;
     }
-    let close = *bounds.last()?;
+    // The loop ended on the closing `}` (depth is back to 0), which it pushed last.
+    let close = bounds[bounds.len() - 1];
     let parts = bounds
         .windows(2)
         .map(|w| b[w[0] + 1..w[1]].iter().collect())

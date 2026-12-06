@@ -547,12 +547,13 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 }
 
 /// Whether a text pattern is spelled like a place outside its folder, in any form its braces
-/// expand to: a root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`), a
-/// variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the gate's
-/// [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a leading
-/// extglob group or class around a root. Leading whitespace is skipped. This is narrower than the gate's glob test on purpose: ordinary
-/// searches (`TODO:`, `std::fs`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a
-/// real glob field is judged by the gate, which refuses anything it cannot prove relative.
+/// expand to: a root (`/`, a `\\server` share, a drive letter with `:` and a separator), a
+/// home (`~`), a variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the
+/// gate's [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a
+/// leading extglob group or class around a root. Leading whitespace is skipped. This is
+/// narrower than the gate's glob test on purpose: ordinary searches (`TODO:`, `std::fs`,
+/// `T: Clone`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a real glob field is
+/// judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
     // Braces that cannot be followed (unbalanced, too many) are judged as written and piece by
     // piece, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`.
@@ -582,18 +583,19 @@ fn spelled_like_a_place(p: &str) -> bool {
         // A leading class that can match a root, a home, a dot or a drive (`[/]etc`,
         // `[.][.]/x`); a negated class such as `[^/]+` is a regex and cannot.
         || p.strip_prefix('[').is_some_and(|rest| {
-            let class = rest.split(']').next().unwrap_or("");
+            // A `]` right after `[` is a member, as glob engines read it: `[]/]etc`.
+            let body = rest.strip_prefix(']').unwrap_or(rest);
+            let class = body.find(']').map_or(body, |end| &body[..end]);
             !class.starts_with(['^', '!']) && class.contains(['/', '\\', '~', '.', ':'])
         })
 }
 
-/// A root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`), or a variable
-/// that opens a path.
+/// A root (`/`, a `\\server` share, a drive letter with `:` and a separator), a home (`~`),
+/// or a variable that opens a path.
 fn opens_at_a_root(p: &str) -> bool {
     p.starts_with(['/', '~'])
         || p.starts_with(r"\\")
-        || matches!(p.as_bytes(), [d, b':', rest @ ..]
-            if d.is_ascii_alphabetic() && rest.first() != Some(&b':'))
+        || matches!(p.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
         || opens_with_variable(p)
 }
 

@@ -1010,6 +1010,9 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         ("Glob", json!({"pattern": "..*/x", "path": "src"})),
         ("Glob", json!({"pattern": "a/.**/x", "path": "src"})),
         ("Glob", json!({"pattern": ".[a]/x", "path": "src"})),
+        // An extglob group anywhere, even where it cannot climb, is not followed.
+        ("Glob", json!({"pattern": "src/*.@(ts|js)", "path": "src"})),
+        ("Glob", json!({"pattern": "a?(b)", "path": "src"})),
         // `\.` is an escaped `.` to a POSIX glob, so this is `../x`.
         ("Glob", json!({"pattern": r".\./x", "path": "src"})),
         // Whitespace before a root.
@@ -1102,6 +1105,9 @@ fn an_ordinary_acp_text_query_runs() {
         "foo.*/api/",
         "foo.*bar",
         "a..b",
+        "T: Clone",
+        "a: i32",
+        "C:x",
     ] {
         for key in ["query", "pattern", "regex"] {
             assert_eq!(
@@ -1145,6 +1151,15 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "@(.?)/x", "path": "src"}),
         json!({"query": "a/!(x|..)/y", "path": "src"}),
         json!({"query": "{/etc,src}/*{", "path": "src"}),
+        // A leading extglob group around a home.
+        json!({"query": "@(~root)", "path": "src"}),
+        // A `]` right after `[` is a member, so this class holds `/`.
+        json!({"query": "[]/]etc/passwd", "path": "src"}),
+        // An unclosed leading class that holds `/`.
+        json!({"query": "[/etc/passwd", "path": "src"}),
+        // A `globPattern` the text rule passes but the gate cannot prove relative.
+        json!({"globPattern": "*.[!a]x", "path": "src"}),
+        json!({"globPattern": "{a", "path": "src"}),
         json!({"globPattern": "[/]etc/*", "path": "src"}),
         json!({"globPattern": ".?/x", "path": "src"}),
     ] {
