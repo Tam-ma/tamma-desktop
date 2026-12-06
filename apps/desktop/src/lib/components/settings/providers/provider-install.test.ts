@@ -10,7 +10,7 @@ import ProviderInstallTerminal from "./ProviderInstallTerminal.svelte";
 import ToolNotFound from "./ToolNotFound.svelte";
 import { argvLine, installRequest, needsConfirmation, normalizeInstallPlan } from "./providerInstall";
 import { normalizeDetection } from "./providerStatus";
-import { providerSettingsStore } from "./providerStore.svelte";
+import { probeProviderCli, providerSettingsStore } from "./providerStore.svelte";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }));
 const openExternal = vi.hoisted(() => vi.fn(async () => {}));
@@ -248,6 +248,14 @@ describe("what the person sees around the install", () => {
     expect(openExternal).toHaveBeenCalledWith("https://code.claude.com/docs/en/setup");
   });
 
+  it("without /bin/bash, a curl | bash install can't be pressed and says why", async () => {
+    fakeDaemon(plan({ platform: "linux", command: "curl -fsSL https://claude.ai/install.sh | bash", argv: [], missing: "bash" }));
+    render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled: async () => {} });
+    expect(await screen.findByTestId("provider-install-btn")).toBeDisabled();
+    expect(screen.getByTestId("provider-install-needs-bash")).toHaveTextContent("Claude's installer runs under bash, and this computer has no /bin/bash");
+    expect(screen.queryByTestId("provider-install-argv")).toBeNull();
+  });
+
   it("says which Node.js the provider needs and which one this computer has", async () => {
     fakeDaemon(plan({ driver: "pi", command: "npm install -g --ignore-scripts @earendil-works/pi-coding-agent", npm: true, missing: "node_too_old", node: { required: "22.19", found: "v20.11.1" } }));
     render(ToolNotFound, { detection: { ...missing, driver: "pi" }, toolLabel: "Pi", onInstalled: async () => {} });
@@ -313,5 +321,30 @@ describe("Add provider after Install", () => {
     expect(await screen.findByTestId("wizard-panel-signin")).toBeVisible();
     expect(fake.installs).toHaveLength(1);
     expect(fake.calls.some((c) => c.op === "provider_account_register" && c.driver === "claudeAgent")).toBe(true);
+  });
+});
+
+describe("a check that fails after Install", () => {
+  it("is an error from the strict probe, and only from it", async () => {
+    vi.spyOn(daemon, "request").mockRejectedValue(new Error("daemon unreachable"));
+    expect(await probeProviderCli({ driver: "claudeAgent", daemonOnline: true })).toBeNull();
+    await expect(probeProviderCli({ driver: "claudeAgent", daemonOnline: true, strict: true })).rejects.toThrow("daemon unreachable");
+    await expect(probeProviderCli({ driver: "claudeAgent", daemonOnline: false, strict: true })).rejects.toThrow("isn't connected");
+  });
+
+  it("shows in Add provider as a failed check, not as not found", async () => {
+    const fake = fakeDaemon(plan(), {
+      detect: (op, f) => {
+        if (f.exited) throw new Error("detection crashed");
+        return { driver: op.driver, binary_name: "claude", installed: false, auth_state: "unknown", searched: ["/x"] };
+      },
+    });
+    render(AddProviderInstanceDialog, { open: true, existingIds: new Set<string>(), onCreated: () => {} });
+    await fireEvent.click(screen.getByTestId("wizard-driver-claudeAgent"));
+    await fireEvent.click(screen.getByTestId("wizard-next-btn"));
+    await fireEvent.click(await screen.findByTestId("provider-install-btn"));
+    expect(await screen.findByTestId("provider-install-error")).toHaveTextContent(/couldn't look for .+ again: detection crashed/);
+    expect(fake.installs).toHaveLength(1);
+    expect(fake.calls.some((c) => c.op === "provider_account_register")).toBe(false);
   });
 });

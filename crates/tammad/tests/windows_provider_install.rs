@@ -175,7 +175,9 @@ async fn install_runs_the_official_command_and_the_tool_is_found_afterwards() {
         .unwrap()
         .to_owned();
 
-    // Watch the installer as the person would; answer a y/N question with its default (no).
+    // Watch the installer as the person would. A y/n question ("[y/N]" or "[Y/n]") is answered
+    // with an explicit "n": Enter would take a "[Y/n]" default, which is yes, and this test must
+    // never accept anything for the person.
     let mut cursor: Option<Value> = None;
     let mut output = String::new();
     let mut answered = 0usize;
@@ -209,7 +211,7 @@ async fn install_runs_the_official_command_and_the_tool_is_found_afterwards() {
             frame += 1;
             c.call(
                 "pty.write",
-                json!({"terminal_id": id, "fence": fence, "frame": frame, "data": "\r"}),
+                json!({"terminal_id": id, "fence": fence, "frame": frame, "data": "n\r"}),
             )
             .await
             .unwrap();

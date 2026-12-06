@@ -66,6 +66,7 @@ export const en = {
   "provider.install.elevated": "Tamma is running as an administrator, so the installer would run as one too.",
   "provider.install.allowElevation": "Run the installer as an administrator",
   "provider.install.needsNode": "Install Node.js first: {tool} installs with npm.",
+  "provider.install.needsBash": "{tool}'s installer runs under bash, and this computer has no /bin/bash. Use How to install.",
   "provider.install.running": "Installing {tool}",
   "provider.install.output": "{tool} installer output",
   "provider.install.input": "Installer input",

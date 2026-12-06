@@ -8948,7 +8948,7 @@ impl ProviderHub {
         let node = self.cli_install_node(recipe, &env);
         Ok(crate::cli_install::InstallPlan::new(
             recipe,
-            &env,
+            recipe.launch(&env),
             crate::cli_install::running_elevated(),
             node,
         ))
@@ -8982,9 +8982,7 @@ impl ProviderHub {
         let env = self.ambient_vars();
         let launch = recipe
             .launch(&env)
-            .map_err(|crate::cli_install::NpmNotFound| {
-                HubError::not_found("Install Node.js first: this provider installs with npm.")
-            })?;
+            .map_err(|e| HubError::not_found(e.message()))?;
         if let Some(short) = self.cli_install_node(recipe, &env) {
             return Err(HubError::not_found(short.message()));
         }

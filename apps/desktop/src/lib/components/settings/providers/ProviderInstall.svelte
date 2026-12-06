@@ -154,6 +154,8 @@
         <p class="text-xs text-muted" data-testid="provider-install-refused">{i18n.t("provider.install.refused")}</p>
       {:else if p.missing === "npm"}
         <p class="text-xs text-warn" data-testid="provider-install-needs-node">{i18n.t("provider.install.needsNode", { tool: toolLabel })}</p>
+      {:else if p.missing === "bash"}
+        <p class="text-xs text-warn" data-testid="provider-install-needs-bash">{i18n.t("provider.install.needsBash", { tool: toolLabel })}</p>
       {:else if p.missing === "node_too_old"}
         <p class="text-xs text-warn" data-testid="provider-install-needs-node">
           {p.node?.found

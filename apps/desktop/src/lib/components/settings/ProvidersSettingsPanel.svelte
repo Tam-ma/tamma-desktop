@@ -109,12 +109,14 @@
     return () => clearInterval(id);
   });
 
-  async function detectForInstance(inst: ProviderInstance): Promise<void> {
+  /** Detects `inst`'s tool; with `strict` (after Install) a check that fails throws. */
+  async function detectForInstance(inst: ProviderInstance, opts: { strict?: boolean } = {}): Promise<void> {
     const det = await probeProviderCli({
       instanceId: inst.instanceId,
       driver: inst.driver,
       binary: inst.binaryPath,
       daemonOnline: !daemonOffline,
+      strict: opts.strict ?? false,
     });
     if (det) {
       providerSettingsStore.setInstanceDetection(inst.instanceId, det);
@@ -506,7 +508,7 @@
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
           onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}
           onUpdateBinaryPath={(binary) => updateInstance(selectedInstance, { binary })}
-          onRefreshDetection={() => detectForInstance(selectedInstance)}
+          onRefreshDetection={(opts) => detectForInstance(selectedInstance, opts)}
           onRefreshModels={() => refreshModels(selectedInstance)}
           onModelPrefsChange={(patch) => handleModelPrefsChange(selectedInstance.instanceId, patch)}
           onRemove={() => removeInstance(selectedInstance)}

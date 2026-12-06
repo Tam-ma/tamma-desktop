@@ -201,7 +201,8 @@
     }
   }
 
-  async function probeSelected(binaryOverride?: string): Promise<void> {
+  /** Detects the selected tool; `strict` throws when the check itself fails (after Install). */
+  async function probeSelected(binaryOverride?: string, strict = false): Promise<void> {
     probingBinary = true;
     error = null;
     try {
@@ -210,6 +211,7 @@
         driver: selectedDriver,
         binary: binaryOverride ?? draft.binaryPath,
         daemonOnline: !daemonOffline,
+        strict,
       });
       if (det) {
         probeResult = det;
@@ -377,7 +379,8 @@
 
   /** After **Install**: detect the tool again and, once it's found, add the account and sign in. */
   async function afterInstall(): Promise<void> {
-    await probeSelected(draft.binaryPath);
+    // A check that fails is the Install panel's to show, apart from "not found".
+    await probeSelected(draft.binaryPath, true);
     if (step === 1 && activeDetection?.installed && !createBlocked) await createInstance();
   }
 

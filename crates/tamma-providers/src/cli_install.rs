@@ -58,7 +58,7 @@ pub enum Method {
     /// Windows PowerShell runs the documented script line (`irm <url> | iex`), with
     /// `-ExecutionPolicy ByPass` only where the provider's own command passes it.
     PowerShell { script: &'static str, bypass: bool },
-    /// `/bin/bash -c` runs the documented line (`curl -fsSL <url> | bash`) after
+    /// [`BASH`] `-c` runs the documented line (`curl -fsSL <url> | bash`) after
     /// `set -o pipefail`, so a download that fails fails the install.
     Shell(&'static str),
     /// `npm <args>` (`install -g <package>`): the provider's own npm package. Needs Node.js.
@@ -358,9 +358,37 @@ pub struct InstallLaunch {
     pub env: Vec<(String, String)>,
 }
 
-/// `npm` (Node.js) isn't found, so an npm install can't be built.
+/// The `bash` a `curl … | bash` line runs under (see [`Method::Shell`]).
+pub const BASH: &str = "/bin/bash";
+
+/// Why an install's command can't be built on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NpmNotFound;
+pub enum CantLaunch {
+    /// `npm` (Node.js) isn't found, for an npm install.
+    NpmNotFound,
+    /// [`BASH`] isn't there, for a `curl … | bash` line.
+    BashNotFound,
+}
+
+impl CantLaunch {
+    /// What the plan reports.
+    pub fn missing(self) -> Missing {
+        match self {
+            CantLaunch::NpmNotFound => Missing::Npm,
+            CantLaunch::BashNotFound => Missing::Bash,
+        }
+    }
+
+    /// The refusal `provider.cli.install` gives.
+    pub fn message(self) -> &'static str {
+        match self {
+            CantLaunch::NpmNotFound => "Install Node.js first: this provider installs with npm.",
+            CantLaunch::BashNotFound => {
+                "This provider's installer runs under bash, and this computer has no /bin/bash. Use How to install."
+            }
+        }
+    }
+}
 
 /// Why an install can't start yet: something it needs isn't on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -371,6 +399,8 @@ pub enum Missing {
     /// The Node.js `npm` runs with is older than the provider requires, or its version can't be
     /// read ([`NodeShortfall`]).
     NodeTooOld,
+    /// There is no [`BASH`] to run the provider's `curl … | bash` line under.
+    Bash,
 }
 
 /// The provider needs a newer Node.js than the one `npm` runs with.
@@ -434,9 +464,19 @@ fn windows_program(env: &[(String, String)], rel: &str) -> String {
 }
 
 impl Recipe {
-    /// Builds what to start, from `env` (the person's own environment, with the tool PATH).
+    /// Builds what to start on this computer: [`Recipe::launch_with`] with [`BASH`].
+    pub fn launch(&self, env: &[(String, String)]) -> Result<InstallLaunch, CantLaunch> {
+        self.launch_with(env, Path::new(BASH))
+    }
+
+    /// Builds what to start, from `env` (the person's own environment, with the tool PATH), with
+    /// `bash` as the shell for a `curl … | bash` line (refused when it isn't a file).
     /// Windows PowerShell and `cmd.exe` come from the Windows folder, never from `PATH`.
-    pub fn launch(&self, env: &[(String, String)]) -> Result<InstallLaunch, NpmNotFound> {
+    pub fn launch_with(
+        &self,
+        env: &[(String, String)],
+        bash: &Path,
+    ) -> Result<InstallLaunch, CantLaunch> {
         let windows = self.platform == Platform::Windows;
         let mut env = env.to_vec();
         let argv = match self.method {
@@ -449,13 +489,18 @@ impl Recipe {
                 argv.extend(["-Command".to_owned(), script.to_owned()]);
                 argv
             }
-            Method::Shell(line) => vec![
-                "/bin/bash".to_owned(),
-                "-c".to_owned(),
-                format!("set -o pipefail; {line}"),
-            ],
+            Method::Shell(line) => {
+                if !bash.is_file() {
+                    return Err(CantLaunch::BashNotFound);
+                }
+                vec![
+                    bash.display().to_string(),
+                    "-c".to_owned(),
+                    format!("set -o pipefail; {line}"),
+                ]
+            }
             Method::Npm(args) => {
-                let npm = self.npm(&env).ok_or(NpmNotFound)?;
+                let npm = self.npm(&env).ok_or(CantLaunch::NpmNotFound)?;
                 let mut argv = if windows && crate::detect::is_windows_batch_shim(&npm) {
                     let cmd = windows_program(&env, r"System32\cmd.exe");
                     env.retain(|(k, _)| !k.eq_ignore_ascii_case(NPM_SHIM_VAR));
@@ -481,13 +526,16 @@ impl Recipe {
         crate::detect::resolve_executable_in_env("npm", env, self.platform == Platform::Windows)
     }
 
-    /// The Node.js `npm` runs with: the one beside `npm` (as npm's own launcher picks), else
-    /// the first on `PATH`.
+    /// The Node.js `npm` runs with. On Windows `npm.cmd` runs the `node.exe` beside it when
+    /// there is one, else the first on `PATH`. On macOS and Linux `npm` starts with
+    /// `#!/usr/bin/env node`, so it is always the first `node` on `PATH`.
     fn node_for(&self, npm: &Path, env: &[(String, String)]) -> Option<PathBuf> {
         let windows = self.platform == Platform::Windows;
-        let beside = npm.with_file_name(if windows { "node.exe" } else { "node" });
-        if beside.is_file() {
-            return Some(beside);
+        if windows {
+            let beside = npm.with_file_name("node.exe");
+            if beside.is_file() {
+                return Some(beside);
+            }
         }
         crate::detect::resolve_executable_in_env("node", env, windows)
     }
@@ -559,7 +607,8 @@ pub struct InstallPlan {
     pub terms_url: &'static str,
     /// The install runs `npm` (its failures are npm's: Settings says so).
     pub npm: bool,
-    /// Something the install needs first (with [`Missing::Npm`], `argv` is empty).
+    /// Something the install needs first (with [`Missing::Npm`] or [`Missing::Bash`], `argv` is
+    /// empty).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing: Option<Missing>,
     /// With [`Missing::NodeTooOld`]: the Node.js needed and the one found.
@@ -572,16 +621,17 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
-    /// The plan for `recipe` in `env`; `node` is [`Recipe::node_shortfall`]'s answer.
+    /// The plan for `recipe`: `launch` is [`Recipe::launch`]'s answer and `node`
+    /// [`Recipe::node_shortfall`]'s.
     pub fn new(
         recipe: &Recipe,
-        env: &[(String, String)],
+        launch: Result<InstallLaunch, CantLaunch>,
         elevated: bool,
         node: Option<NodeShortfall>,
     ) -> Self {
-        let (argv, missing) = match recipe.launch(env) {
+        let (argv, missing) = match launch {
             Ok(l) => (l.argv, node.as_ref().map(|_| Missing::NodeTooOld)),
-            Err(NpmNotFound) => (Vec::new(), Some(Missing::Npm)),
+            Err(e) => (Vec::new(), Some(e.missing())),
         };
         let node = node.filter(|_| missing == Some(Missing::NodeTooOld));
         InstallPlan {

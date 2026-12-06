@@ -237,14 +237,19 @@ export const providerSettingsStore = new ProviderSettingsStore();
  * Runs real CLI detection via `tammad` (`provider_detect`) when connected, or directly through
  * the Tauri native host (`detect_provider`) when probing a driver before daemon attachment.
  * Never returns fabricated/demo detection results.
+ *
+ * A probe that can't run returns null, unless `strict` is set: then it throws, so a caller that
+ * must tell "the check failed" from "not found" (detection after **Install**) can say so.
  */
 export async function probeProviderCli(options: {
   readonly instanceId?: string | undefined;
   readonly driver?: string | undefined;
   readonly binary?: string | null | undefined;
   readonly daemonOnline: boolean;
+  readonly strict?: boolean;
 }): Promise<ProviderDetection | null> {
   const binary = options.binary?.trim() || undefined;
+  let failure: unknown = null;
   if (options.daemonOnline) {
     try {
       const raw = await daemon.request("daemon_call", {
@@ -257,8 +262,10 @@ export async function probeProviderCli(options: {
       });
       const det = normalizeDetection(raw);
       if (det) return det;
-    } catch {
+      failure = new Error("Tamma's check returned an answer it couldn't read.");
+    } catch (e) {
       // Fall through to Tauri host probe if probing by driver.
+      failure = e;
     }
   }
 
@@ -268,12 +275,16 @@ export async function probeProviderCli(options: {
         driver: options.driver,
         binary: binary ?? null,
       });
-      return normalizeDetection(raw);
-    } catch {
-      return null;
+      const det = normalizeDetection(raw);
+      if (det || !options.strict) return det;
+      failure = new Error("Tamma's check returned an answer it couldn't read.");
+    } catch (e) {
+      if (!options.strict) return null;
+      failure = e;
     }
   }
 
+  if (options.strict) throw failure ?? new Error("Tamma isn't connected, so it can't check.");
   return null;
 }
 

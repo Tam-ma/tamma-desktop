@@ -67,6 +67,7 @@ export const ar: Record<MessageKey, string> = {
   "provider.install.elevated": "يعمل Tamma بصلاحيات المسؤول، لذا سيعمل المثبّت بها أيضًا.",
   "provider.install.allowElevation": "شغّل المثبّت بصلاحيات المسؤول",
   "provider.install.needsNode": "ثبّت Node.js أولًا: يُثبَّت {tool} باستخدام npm.",
+  "provider.install.needsBash": "يعمل مثبّت {tool} عبر bash، ولا يوجد ‎/bin/bash‎ على هذا الكمبيوتر. استخدم «كيفية التثبيت».",
   "provider.install.running": "جارٍ تثبيت {tool}",
   "provider.install.output": "مخرجات مثبّت {tool}",
   "provider.install.input": "إدخال للمثبّت",

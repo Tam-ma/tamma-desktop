@@ -19,8 +19,8 @@ export interface InstallPlan {
   readonly termsUrl: string | null;
   /** The install runs npm: a failure is npm's, and the message says what to look for. */
   readonly npm: boolean;
-  /** Something the install needs first: `npm` (Node.js), or a newer Node.js. */
-  readonly missing: "npm" | "node_too_old" | null;
+  /** Something the install needs first: `npm` (Node.js), a newer Node.js, or `/bin/bash`. */
+  readonly missing: "npm" | "node_too_old" | "bash" | null;
   /** With `node_too_old`: the version the provider needs, and the one found (null: unreadable). */
   readonly node: { readonly required: string; readonly found: string | null } | null;
   /** Tamma runs as an administrator, so the installer would too. */
@@ -38,7 +38,7 @@ export function normalizeInstallPlan(raw: unknown): InstallPlan | null {
   const driver = typeof o["driver"] === "string" ? o["driver"] : "";
   if (!command || !driver) return null;
   const decision = obj(o["governance"])["decision"];
-  const missing = o["missing"] === "npm" || o["missing"] === "node_too_old" ? o["missing"] : null;
+  const missing = o["missing"] === "npm" || o["missing"] === "node_too_old" || o["missing"] === "bash" ? o["missing"] : null;
   return {
     driver,
     command,

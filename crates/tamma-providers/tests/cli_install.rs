@@ -7,8 +7,8 @@
 use std::path::Path;
 
 use tamma_providers::cli_install::{
-    elevated_unless_known_not, node_at_least, recipe, InstallPlan, Method, Missing, NodeShortfall,
-    NpmNotFound, Platform, Recipe, NPM_SHIM_VAR, RECIPES,
+    elevated_unless_known_not, node_at_least, recipe, CantLaunch, InstallPlan, Method, Missing,
+    NodeShortfall, Platform, Recipe, BASH, NPM_SHIM_VAR, RECIPES,
 };
 use tamma_providers::ids::DriverKind;
 
@@ -288,17 +288,24 @@ fn expected() -> Vec<Expected> {
     ]
 }
 
-/// A folder holding a fake `npm` (and `npm.cmd`) for the npm entries.
+/// Writes an executable stand-in program `name` in `dir`.
+fn program(dir: &Path, name: &str) -> std::path::PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    p
+}
+
+/// A folder holding a fake `npm` (and `npm.cmd`) for the npm entries, and a stand-in `bash`
+/// (so the table's checks don't depend on the computer running them having `/bin/bash`).
 fn npm_folder() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["npm", "npm.cmd"] {
-        let p = dir.path().join(name);
-        std::fs::write(&p, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+    for name in ["npm", "npm.cmd", "bash"] {
+        program(dir.path(), name);
     }
     dir
 }
@@ -334,7 +341,8 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
         assert_eq!(r.terms_on_install, e.terms_on_install, "{what}");
 
         let env = env_for(e.platform, bin.path());
-        let launch = r.launch(&env).unwrap();
+        let bash = bin.path().join("bash");
+        let launch = r.launch_with(&env, &bash).unwrap();
         let argv: Vec<&str> = launch.argv.iter().map(String::as_str).collect();
         match r.method {
             Method::PowerShell { .. } => {
@@ -348,7 +356,8 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
             Method::Shell(line) => {
                 // A failed download fails the install: the pipeline's status is curl's too.
                 let piped = format!("set -o pipefail; {}", e.documented);
-                assert_eq!(argv, ["/bin/bash", "-c", piped.as_str()], "{what}");
+                let bash = bash.display().to_string();
+                assert_eq!(argv, [bash.as_str(), "-c", piped.as_str()], "{what}");
                 assert_eq!(line, e.documented, "{what}");
                 assert_eq!(
                     launch.env, env,
@@ -400,7 +409,9 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
 fn no_command_accepts_terms_answers_yes_or_elevates() {
     let bin = npm_folder();
     for r in RECIPES {
-        let launch = r.launch(&env_for(r.platform, bin.path())).unwrap();
+        let launch = r
+            .launch_with(&env_for(r.platform, bin.path()), &bin.path().join("bash"))
+            .unwrap();
         let mut words: Vec<String> = launch.argv.clone();
         words.extend(r.documented.split_whitespace().map(str::to_owned));
         for w in &words {
@@ -558,8 +569,8 @@ fn npm_installs_need_node_first() {
     // Windows resolution reads only this environment, so nothing on the test computer leaks in.
     let r = recipe(&DriverKind::Gemini, Platform::Windows).unwrap();
     let env = env_for(Platform::Windows, empty.path());
-    assert_eq!(r.launch(&env), Err(NpmNotFound));
-    let plan = InstallPlan::new(r, &env, false, None);
+    assert_eq!(r.launch(&env), Err(CantLaunch::NpmNotFound));
+    let plan = InstallPlan::new(r, r.launch(&env), false, None);
     assert_eq!(plan.missing, Some(Missing::Npm));
     assert!(plan.argv.is_empty());
     assert_eq!(plan.command, "npm install -g @google/gemini-cli");
@@ -569,7 +580,8 @@ fn npm_installs_need_node_first() {
 fn the_plan_shows_the_documented_command_what_starts_and_the_terms() {
     let bin = npm_folder();
     let r = recipe(&DriverKind::Antigravity, Platform::Windows).unwrap();
-    let plan = InstallPlan::new(r, &env_for(Platform::Windows, bin.path()), true, None);
+    let env = env_for(Platform::Windows, bin.path());
+    let plan = InstallPlan::new(r, r.launch(&env), true, None);
     let v = serde_json::to_value(&plan).unwrap();
     assert_eq!(v["driver"], "antigravity");
     assert_eq!(v["platform"], "windows");
@@ -612,7 +624,7 @@ fn node_versions_compare_by_major_then_minor() {
 #[test]
 fn pi_needs_node_22_19_and_says_what_it_found() {
     let bin = npm_folder();
-    std::fs::write(bin.path().join("node"), "#!/bin/sh\n").unwrap();
+    program(bin.path(), "node");
     let env = env_for(Platform::Linux, bin.path());
     let pi = recipe(&DriverKind::Pi, Platform::Linux).unwrap();
     let short = pi
@@ -629,7 +641,7 @@ fn pi_needs_node_22_19_and_says_what_it_found() {
     assert!(short.message().contains("v20.11.1"), "{}", short.message());
 
     // The plan says so, still shows what would start, and names the npm install.
-    let plan = InstallPlan::new(pi, &env, false, Some(short));
+    let plan = InstallPlan::new(pi, pi.launch(&env), false, Some(short));
     let v = serde_json::to_value(&plan).unwrap();
     assert_eq!(v["missing"], "node_too_old");
     assert_eq!(v["node"]["required"], "22.19");
@@ -653,20 +665,84 @@ fn pi_needs_node_22_19_and_says_what_it_found() {
     let empty = tempfile::tempdir().unwrap();
     let none = env_for(Platform::Linux, empty.path());
     assert_eq!(pi.node_shortfall(&none, |_| panic!("not read")), None);
-    let plan = InstallPlan::new(pi, &none, false, None);
+    let plan = InstallPlan::new(pi, pi.launch(&none), false, None);
     assert_eq!(plan.missing, Some(Missing::Npm));
 }
 
-#[test]
-fn the_node_checked_is_the_one_beside_npm_when_there_is_one() {
-    let bin = npm_folder();
-    std::fs::write(bin.path().join("node"), "#!/bin/sh\n").unwrap();
-    let env = env_for(Platform::Macos, bin.path());
-    let pi = recipe(&DriverKind::Pi, Platform::Macos).unwrap();
+/// `PATH` with `first` before `second`, in the platform's separator.
+fn path_of(platform: Platform, first: &Path, second: &Path) -> String {
+    let sep = if platform == Platform::Windows {
+        ";"
+    } else {
+        ":"
+    };
+    format!("{}{sep}{}", first.display(), second.display())
+}
+
+/// Which `node` the check reads, for `pi` on `platform` with `env`.
+fn node_read(platform: Platform, env: &[(String, String)]) -> Option<std::path::PathBuf> {
+    let pi = recipe(&DriverKind::Pi, platform).unwrap();
     let mut asked = None;
-    pi.node_shortfall(&env, |node| {
+    pi.node_shortfall(env, |node| {
         asked = Some(node.to_path_buf());
         Some("v22.19.0".to_owned())
     });
-    assert_eq!(asked, Some(bin.path().join("node")));
+    asked
+}
+
+#[test]
+fn on_macos_and_linux_the_node_checked_is_the_first_on_path_as_npm_runs_it() {
+    // `npm` starts with `#!/usr/bin/env node`: a `node` beside it doesn't win over PATH's.
+    let first = tempfile::tempdir().unwrap();
+    let npm_dir = npm_folder();
+    let on_path = program(first.path(), "node");
+    program(npm_dir.path(), "node");
+    for platform in [Platform::Macos, Platform::Linux] {
+        let mut env = env_for(platform, npm_dir.path());
+        env[0].1 = path_of(platform, first.path(), npm_dir.path());
+        assert_eq!(
+            node_read(platform, &env),
+            Some(on_path.clone()),
+            "{platform:?}"
+        );
+    }
+}
+
+#[test]
+fn on_windows_the_node_checked_is_the_one_beside_npm_cmd_when_there_is_one() {
+    // `npm.cmd` runs `%~dp0\node.exe` when it exists, whatever PATH says; else PATH's node.
+    let first = tempfile::tempdir().unwrap();
+    let npm_dir = npm_folder();
+    let on_path = program(first.path(), "node.exe");
+    let mut env = env_for(Platform::Windows, npm_dir.path());
+    env[0].1 = path_of(Platform::Windows, first.path(), npm_dir.path());
+    assert_eq!(node_read(Platform::Windows, &env), Some(on_path));
+    let beside = program(npm_dir.path(), "node.exe");
+    assert_eq!(node_read(Platform::Windows, &env), Some(beside));
+}
+
+#[test]
+fn without_bash_a_curl_bash_line_is_unavailable_and_says_why() {
+    let bin = npm_folder();
+    let gone = bin.path().join("no-such-bash");
+    for (driver, platform) in [
+        (DriverKind::ClaudeAgent, Platform::Linux),
+        (DriverKind::Codex, Platform::Macos),
+    ] {
+        let r = recipe(&driver, platform).unwrap();
+        let env = env_for(platform, bin.path());
+        let launch = r.launch_with(&env, &gone);
+        assert_eq!(launch, Err(CantLaunch::BashNotFound), "{driver}");
+        let v = serde_json::to_value(InstallPlan::new(r, launch, false, None)).unwrap();
+        assert_eq!(v["missing"], "bash", "{driver}");
+        assert_eq!(v["argv"], serde_json::json!([]), "{driver}");
+        assert!(CantLaunch::BashNotFound.message().contains("/bin/bash"));
+    }
+    // Only the curl | bash lines need it: npm installs are unaffected.
+    let gemini = recipe(&DriverKind::Gemini, Platform::Linux).unwrap();
+    assert!(gemini
+        .launch_with(&env_for(Platform::Linux, bin.path()), &gone)
+        .is_ok());
+    // On this computer the shell is /bin/bash itself.
+    assert_eq!(BASH, "/bin/bash");
 }
