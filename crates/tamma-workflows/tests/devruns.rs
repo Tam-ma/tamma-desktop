@@ -1059,7 +1059,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
         ) -> Result<String, tamma_workflows::ports::PortError> {
             Ok(match turn.stage.as_str() {
                 "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": [], "causeUnknown": true}),
-                "write" => json!({"issueId": "local", "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Export no longer crashes."}],
+                "write" => json!({"issueId": "local", "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Export no longer crashes.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                     "summary": "Fix the export crash.", "outOfScope": [], "assumptions": []}),
                 _ => json!({}),
             }

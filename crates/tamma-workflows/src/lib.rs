@@ -16,6 +16,7 @@
 //! its DCB events in one SQLite transaction (the outbox in [`events`]); the daemon drains the
 //! outbox into `tamma-store`.
 
+pub mod asked;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;

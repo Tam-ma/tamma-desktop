@@ -366,6 +366,13 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
         ]);
     }
+    if kind == crate::asked::TASK_KIND {
+        // Keeping what the person asked is the safe choice; dropping it asks to confirm.
+        return json!([
+            {"id": "accept", "label": "Keep it", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Drop it", "votes": 0, "recommended": false},
+        ]);
+    }
     if kind == crate::test_command::KIND {
         return json!([
             {"id": "accept", "label": "Confirm", "votes": 0, "recommended": true},
@@ -826,6 +833,7 @@ impl Workflows {
             // An open point in the requirements or a worktree dependency install is the person's
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {

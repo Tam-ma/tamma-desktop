@@ -35,7 +35,7 @@ impl RequirementsModel for Model {
                 "remainingAmbiguities": [], "resolved": true})
             }
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "Admins can export."}],
+                {"id": "AC-1", "form": "checklist", "statement": "Admins can export.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "Export.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())

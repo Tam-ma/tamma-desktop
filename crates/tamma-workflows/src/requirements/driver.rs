@@ -489,6 +489,53 @@ impl ApprovedRequirements {
     }
 }
 
+/// The person's own words a requirements run's asked items are built from: each message of
+/// the request (the work run's `input.request_messages`, or the request itself under its
+/// message id), then each answer to the questions and each reply to a whole round.
+fn asked_sources(
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    work: Option<&WorkflowRow>,
+) -> Vec<crate::asked::Source> {
+    use crate::asked::{Source, SourceKind};
+    let mut out: Vec<Source> = work
+        .and_then(|w| w.params["input"]["request_messages"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some(Source {
+                id: m["id"].as_str()?.to_owned(),
+                kind: SourceKind::Message,
+                text: m["text"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    if out.is_empty() {
+        out.push(Source {
+            id: row.request_id.clone().unwrap_or_else(|| row.run_id.clone()),
+            kind: SourceKind::Message,
+            text: data.request.clone(),
+        });
+    }
+    for round in &data.answers {
+        for a in &round.answers {
+            out.push(Source {
+                id: format!("{}:{}", row.run_id, a.question_id),
+                kind: SourceKind::Answer,
+                text: a.answer.clone(),
+            });
+        }
+        if let Some(note) = &round.note {
+            out.push(Source {
+                id: format!("{}:r{}:note", row.run_id, round.round),
+                kind: SourceKind::Answer,
+                text: note.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// What the earlier run in the same thread left (see [`store::earlier_in_thread`]).
 fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<stages::Earlier>> {
     let Some(id) = store::earlier_in_thread(conn, row)? else {
@@ -902,6 +949,11 @@ impl Workflows {
                 .and_then(|v| v["note"].as_str().map(str::to_owned))
                 .filter(|_| row.stage == WRITE),
             earlier: self.read(|c| earlier_run(c, row))?,
+            asked_items: if row.stage == WRITE {
+                crate::asked::build(&asked_sources(row, &data, work.as_ref()))
+            } else {
+                crate::asked::Ledger::default()
+            },
         };
         // A round that comes from a change at approval is assessed with the change, never by
         // Jev from the first request alone.
@@ -1019,6 +1071,17 @@ impl Workflows {
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
+                // The work run keeps the asked items its requirements were checked against,
+                // with any the person must keep or drop.
+                if let Some(work_id) = row.work_workflow_id.as_deref() {
+                    crate::asked::store(
+                        tx,
+                        work_id,
+                        &row.run_id,
+                        inp.asked_items.clone(),
+                        &out.asked_proposals,
+                    )?;
+                }
             }
             // Why a write was sent back reaches the next attempt; a written document clears it.
             if row.stage == WRITE {

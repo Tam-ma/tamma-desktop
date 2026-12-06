@@ -57,7 +57,7 @@ impl RequirementsModel for Model {
             "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
                 "remainingAmbiguities": [], "resolved": true}),
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export."}],
+                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "KIWI-DOC export.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())

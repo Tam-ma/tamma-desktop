@@ -127,7 +127,7 @@ impl ScriptedReqModel {
             "write" => json!({
                 "issueId": "local",
                 "summary": "Clear summary.",
-                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Feature works."}],
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Feature works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "outOfScope": [],
                 "assumptions": [],
                 "openPoints": []
@@ -812,7 +812,7 @@ fn requirements_write_does_not_reinject_stale_earlier_open_points_when_settled()
         json!({
             "issueId": "local",
             "summary": "Multi-currency with settled rounding and audit rules.",
-            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Multi-currency works."}],
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Multi-currency works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "outOfScope": [],
             "assumptions": [],
             "openPoints": []
@@ -1389,7 +1389,7 @@ fn requirements_default_max_rounds_caps_questions_to_one_round() {
         json!({
             "issueId": "local",
             "summary": "Sort grid rows with empty cells last.",
-            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Empty cells sort last."}],
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Empty cells sort last.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "outOfScope": [],
             "assumptions": ["Use standard Unicode code-point string comparison."],
             "openPoints": []
