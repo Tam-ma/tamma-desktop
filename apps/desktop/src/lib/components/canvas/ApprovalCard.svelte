@@ -33,6 +33,7 @@
   import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
   import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
+  import { approvalAnchor } from "../../approvals/anchor";
 
   /**
    * UTF-8 bytes of a deny reason: the daemon refuses more, and the agent receives exactly this
@@ -178,7 +179,7 @@
   const localServer = $derived(approval.localServer === true);
 </script>
 
-<div class="my-1.5 rounded-lg border {sandboxOff ? 'border-danger/60' : 'border-warn/50'} bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId} data-approval-action={sandboxOff ? "shell.run.unsandboxed" : localServer ? "net.listen.local" : undefined}>
+<div class="my-1.5 rounded-lg border {sandboxOff ? 'border-danger/60' : 'border-warn/50'} bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-approval-anchor={approvalAnchor(approval)} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId} data-approval-action={sandboxOff ? "shell.run.unsandboxed" : localServer ? "net.listen.local" : undefined}>
   <div class="flex items-center gap-1.5">
     <p id={headingId} class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
       <Icon name="shield" size={13} class="shrink-0 {sandboxOff ? 'text-danger' : 'text-warn'}" />
@@ -195,6 +196,12 @@
       </button>
     {/if}
   </div>
+  {#if approval.routing}
+    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule}>
+      {i18n.t("approval.askedBy", { agent: approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent"), step: approval.routing.stage ?? i18n.t("approval.askedBy.step") })}
+      · {i18n.t(`approval.route.${approval.routing.rule}`)}
+    </p>
+  {/if}
   {#if editPreview}
     <div class="mt-1.5 overflow-hidden rounded-md border border-line bg-bg" data-testid="approval-edit-preview">
       <div class="flex items-center gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-[11px]">

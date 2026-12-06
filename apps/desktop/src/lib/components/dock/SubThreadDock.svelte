@@ -9,7 +9,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import StatusDot from "../primitives/StatusDot.svelte";
-  import Approvals from "../canvas/Approvals.svelte";
+  import WaitingOnOrchestrator from "./WaitingOnOrchestrator.svelte";
   import SubThreadView from "./SubThreadView.svelte";
   import TerminalPane from "./TerminalPane.svelte";
   import ThreadTreeInspector from "./ThreadTreeInspector.svelte";
@@ -116,7 +116,7 @@
     </div>
   </div>
 
-  <div class="max-h-[35%] overflow-auto px-3"><Approvals projectId={daemon.chatProjectId} /></div>
+  <div class="max-h-[35%] overflow-auto px-3"><WaitingOnOrchestrator projectId={daemon.chatProjectId} /></div>
   <div class="min-h-0 flex-1">
     {#if ui.dockPanel === "terminal"}
       <TerminalPane />

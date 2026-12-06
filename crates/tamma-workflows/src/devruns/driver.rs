@@ -1640,6 +1640,13 @@ impl Workflows {
         let env_note = approval_policy.environment_facts_note(Some(&root));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // Verify and self-review report what a read-only step changed in the run folder.
+        if kind == Kind::Coding && matches!(stage.as_str(), coding::VERIFY | coding::SELF_REVIEW) {
+            if let Some(note) = self.read(|c| crate::read_only_watch::brief_note(c, &work_id))? {
+                prompt.push_str("\n\n");
+                prompt.push_str(&note);
+            }
+        }
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -1667,7 +1674,31 @@ impl Workflows {
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let before = (!turn.approval_policy.worktree_edits)
+            .then(|| {
+                git.as_ref()
+                    .and_then(|g| crate::read_only_watch::Snapshot::take(g, &root))
+            })
+            .flatten();
         let reply = agent.turn(&turn);
+        if let (Some(before), Some(g)) = (&before, git.as_ref()) {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &turn.workflow_id,
+                            project_id: &turn.project_id,
+                            stage: &turn.stage,
+                            dev_run_id: Some(&row.run_id),
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
         // Cancelled during the turn: nothing is measured or recorded.
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);

@@ -127,6 +127,8 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         CompletionNeedsVerification,
         OutsideProject,
         ActionMissing,
+        OrchestratorAllowed,
+        OrchestratorRefused,
     ];
     let (_dir, store) = fixture();
     append(
@@ -190,6 +192,10 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             }
             ActionMissing => {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
+            }
+            OrchestratorAllowed => "Tamma allowed it for the agent because it fits the step",
+            OrchestratorRefused => {
+                "Tamma refused it for the agent because it does not fit the step"
             }
         };
         assert_eq!(row["decision"]["reason"], expected);

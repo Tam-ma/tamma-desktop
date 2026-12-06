@@ -163,7 +163,33 @@ function netGrant(value: unknown): NetGrantHost[] {
   });
 }
 
+/** The rule that made the Orchestrator pass an agent's ask to the person. */
+export type RouteRule = "above_dial" | "always_ask" | "guard_needs_person";
+const ROUTE_RULES: readonly RouteRule[] = ["above_dial", "always_ask", "guard_needs_person"];
+
+/** Which agent and step asked, and the rule that sent the ask to the person. */
+export interface ApprovalRouting {
+  rule: RouteRule;
+  role: string | null;
+  stage: string | null;
+}
+
+function approvalRouting(value: unknown): ApprovalRouting | null {
+  const r = obj(value);
+  if (r["to"] !== "person") return null;
+  const rule = ROUTE_RULES.find((x) => x === r["rule"]);
+  if (!rule) return null;
+  const by = obj(r["askedBy"]);
+  const word = (x: unknown) => {
+    const t = s(x).trim();
+    return t && t.length <= 64 && /^[A-Za-z0-9_.:-]+$/.test(t) ? t : null;
+  };
+  return { rule, role: word(by["role"]), stage: word(by["stageId"]) ?? word(by["phase"]) };
+}
+
 export interface PendingApproval {
+  /** The Orchestrator passed this agent's ask to the person: who asked and why. */
+  routing?: ApprovalRouting;
   hint?: { run: number; ask: number; refuse: number };
   /** Hosts the person may approve for the project with "Allow and remember" (H6). */
   netGrant?: NetGrantHost[];
@@ -336,8 +362,9 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       // The daemon marks it; the request's own flag counts too, so the card never shows
       // turning the sandbox off as an ordinary command.
       const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
+      const routing = approvalRouting(p["routing"]);
       const localServer = !sandboxOff && p["local_server"] === true;
-      return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

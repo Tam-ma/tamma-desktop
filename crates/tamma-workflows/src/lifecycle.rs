@@ -1434,7 +1434,34 @@ impl Workflows {
             }
             review_status(tx, "running", "Review", None)
         })?;
-        let output = self.cfg.ports.agent.run(&req).map_err(|e| {
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        let watched = match (&git, &req.cwd) {
+            (Some(g), Some(cwd)) if !req.approval_policy.worktree_edits => {
+                crate::read_only_watch::Snapshot::take(g, cwd).map(|before| (g, before))
+            }
+            _ => None,
+        };
+        let output = self.cfg.ports.agent.run(&req);
+        if let Some((g, before)) = watched {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                let stage = req.stage_id.as_deref().unwrap_or(&req.role);
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &req.workflow_id,
+                            project_id: &req.project_id,
+                            stage,
+                            dev_run_id: None,
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
+        let output = output.map_err(|e| {
             let code = e.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
             WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,

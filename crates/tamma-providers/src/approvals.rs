@@ -11,8 +11,8 @@ use tamma_decide::{
     decision::{
         AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent,
         AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
-        DecisionModule, DecisionReason, DecisionRequest, LocalContext, ReasonCode, RulesDecider,
-        ALWAYS_HUMAN,
+        DecisionModule, DecisionReason, DecisionRequest, LocalContext, OrchestratorAnswer,
+        ReasonCode, RulesDecider, ALWAYS_HUMAN,
     },
     matrix::{
         classify_call, classify_call_with_map, classify_step,
@@ -1227,6 +1227,105 @@ impl ReadPolicy {
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let req = &*crate::tool_actions::canonical(req);
         self.scope_kind(root, req) != ScopeKind::OutOfScope
+    }
+
+    /// The Orchestrator's answer when the read-only step is the only thing that keeps `req`
+    /// out of scope: the same request would be in scope for a step that may edit. `None` when
+    /// the step may edit, or when some other guard (a path outside the run, a changed check, a
+    /// revision the run does not own) also holds.
+    ///
+    /// A write that lands only in the run's temp folder, or a local run that writes nothing
+    /// outside it, fits a read-only step. A write to a project file does not.
+    pub fn read_only_step_answer(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<OrchestratorAnswer> {
+        if self.worktree_edits {
+            return None;
+        }
+        let req = &*crate::tool_actions::canonical(req);
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        if editing.scope_kind(root, req) != ScopeKind::Mutating {
+            return None;
+        }
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => scoped_path(&root, &root, s)?,
+            None => root.clone(),
+        };
+        let scratch = self.validated_scratch(&root);
+        let in_scratch = |p: &str| {
+            scratch.as_deref().is_some_and(|s| writable(s, &cwd, p))
+                || (self.sandbox_verified
+                    && self.private_tmp_mounted
+                    && looks_like_tmp_path(p)
+                    && !targets_known_root(p, Some(&root), scratch.as_deref(), &[])
+                    && writable_sandboxed_tmp(scratch.as_deref(), p))
+        };
+        let project_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" => {
+                !req.input["file_path"].as_str().is_some_and(in_scratch)
+            }
+            "apply_patch" => req.input["changes"].as_array().is_none_or(|changes| {
+                changes.iter().any(|change| {
+                    let outside =
+                        |v: &serde_json::Value| !v.is_null() && !v.as_str().is_some_and(in_scratch);
+                    outside(&change["path"])
+                        || ["move_path", "movePath"]
+                            .iter()
+                            .any(|key| outside(&change["kind"][*key]))
+                })
+            }),
+            // Only the shell is left: `scope_kind` is `Mutating` for nothing else.
+            _ => {
+                let command = req.input["command"].as_str()?;
+                self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
+            }
+        };
+        Some(if project_write {
+            OrchestratorAnswer::ProjectWrite
+        } else if matches!(
+            req.tool_name.as_str(),
+            "Edit" | "Write" | "MultiEdit" | "apply_patch"
+        ) {
+            OrchestratorAnswer::ScratchWrite
+        } else {
+            OrchestratorAnswer::LocalRun
+        })
+    }
+
+    /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
+    /// classified again as if the temp folder were the whole run, so a write into the checkout
+    /// lands outside it. With no temp folder, any write counts.
+    fn shell_writes_outside_scratch(
+        &self,
+        cwd: &Path,
+        scratch: Option<&Path>,
+        command: &str,
+        editing: &ReadPolicy,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+            .with_cwd(cwd)
+            .with_sandbox_verified(editing.effective_sandbox_verified(req))
+            .with_net(self.net.policy());
+        if let Some(raw) = run {
+            ctx = ctx.with_scratch_root(raw);
+        }
+        let cls = self.classify_shell(&ctx, command);
+        shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix().action_by_id(id).is_none_or(|a| {
+                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                        && (run.is_none() || *w != ActionWhere::In)
+                })
+            })
+        })
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
@@ -8434,6 +8533,8 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+#[cfg(test)]
+mod read_only_step_tests;
 
 #[cfg(test)]
 mod local_server_command_tests {
