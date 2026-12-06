@@ -126,7 +126,7 @@ fn a_role_resolves_its_first_entry_then_falls_back_down_the_list() {
     assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
     assert_eq!(out["selected"]["model"], "opus");
 
-    // Run history: role → account / model actually used, with its place in the ranking.
+    // Run history: role → account and models by kind, with its place in the ranking.
     let history: Vec<Value> = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
         .into_iter()
         .filter(|e| e["runId"] == "wf-fallback")
@@ -137,7 +137,11 @@ fn a_role_resolves_its_first_entry_then_falls_back_down_the_list() {
     assert_eq!(h["workRole"], "developer");
     assert_eq!(h["accountId"], "claude-1");
     assert_eq!(h["provider"], "claude");
-    assert_eq!(h["model"], "opus");
+    assert_eq!(h["requestedModel"], "opus");
+    assert_eq!(h["resolvedModel"], "opus");
+    // The scripted tool reported no model: the model that ran is unknown.
+    assert!(h["actualModel"].is_null(), "{h}");
+    assert!(h.get("model").is_none(), "{h}");
     assert_eq!(h["rankPosition"], 1);
     assert_eq!(h["fellBack"], true);
     assert!(h["reviewer_independence"].is_null());
@@ -312,7 +316,9 @@ fn one_provider_with_several_models_reviews_with_another_model() {
         .pop()
         .unwrap();
     assert_eq!(last["reviewer_independence"], "cross_model");
-    assert_eq!(last["model"], "sonnet");
+    assert_eq!(last["resolvedModel"], "sonnet");
+    assert_eq!(last["reviewer_independence_basis"], "resolved");
+    assert_eq!(last["reviewer_independence_failed"], false);
     assert_eq!(last["reviewer_model_listed"], true);
 }
 
@@ -1307,6 +1313,173 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
 
 #[path = "roles_routing/remove_chain.rs"]
 mod remove_chain;
+
+/// A scripted turn whose tool reports `model` as the model it ran.
+fn reports(factory: &ScriptedFactory, id: &str, model: &str) {
+    factory
+        .account(id)
+        .next_turn(tamma_providers::driver::TurnOutcome {
+            output: "done".into(),
+            native_thread_id: None,
+            usage: Default::default(),
+            reported_cost_micros: None,
+            headers: Vec::new(),
+            usage_id: None,
+            model: Some(model.to_owned()),
+            usage_reported: None,
+            usage_from_session_log: false,
+            single_request: false,
+            tool_activity: false,
+        });
+}
+
+fn reported_review(
+    hub: &ProviderHub,
+    wf: &str,
+    author: &str,
+    resolved: &str,
+    reported: &str,
+) -> Value {
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+        "input": "review it", "review_authors": [author], "review_author_models": [resolved],
+        "review_author_reported_models": [reported]
+    })))
+    .unwrap()
+}
+
+/// Both sides reported their models: the check compares those and says so.
+#[test]
+fn independence_is_judged_on_reported_models_when_both_sides_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "sonnet"}
+    ]}]})))
+    .unwrap();
+    reports(&factory, "claude-1", "claude-sonnet-4-5");
+    let out = reported_review(&hub, "wf-rep", "claude-1", "opus", "claude-opus-4-1");
+    assert_eq!(out["model_resolved"], "sonnet", "{out}");
+    assert_eq!(out["model_reported"], "claude-sonnet-4-5", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "reported", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], false, "{out}");
+    let finish = of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        finish["reviewer_independence_basis"], "reported",
+        "{finish}"
+    );
+    assert_eq!(finish["actualModel"], "claude-sonnet-4-5", "{finish}");
+    assert_eq!(finish["resolvedModel"], "sonnet", "{finish}");
+}
+
+/// A report from one side is still evidence: the author reported nothing, but the reviewer
+/// reported running the author's resolved model, so the review was not independent after all.
+#[test]
+fn a_one_sided_report_is_compared_and_a_collision_it_shows_is_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "sonnet"}
+    ]}]})))
+    .unwrap();
+    reports(&factory, "claude-1", "claude-opus-4-1");
+    let out = reported_review(&hub, "wf-res", "claude-1", "opus", "");
+    assert_eq!(out["reviewer_independence"], "fresh_session", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "mixed", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], true, "{out}");
+    // A one-sided report that shows another model keeps the independence the resolved models
+    // claimed.
+    reports(&factory, "claude-1", "claude-sonnet-4-5");
+    let out = reported_review(&hub, "wf-res-1", "claude-1", "opus", "");
+    assert_eq!(out["reviewer_independence"], "cross_model", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "mixed", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], false, "{out}");
+    // Nothing reported on either side: resolved models.
+    let out = review(&hub, "wf-res-2", "claude-1", "opus");
+    assert_eq!(out["reviewer_independence"], "cross_model", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "resolved", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], false, "{out}");
+    assert!(out["model_reported"].is_null(), "{out}");
+}
+
+/// An author stored before the kinds of model were named has no known model. It is never
+/// taken to be the account's default, so a same-provider reviewer is at best a fresh session.
+#[test]
+fn an_author_with_an_unknown_model_never_earns_more_than_a_fresh_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    hub.update(spec(
+        json!({"instance_id": "claude-1", "default_model": "opus"}),
+    ))
+    .unwrap();
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "sonnet"}
+    ]}]})))
+    .unwrap();
+    let out = review(&hub, "wf-old", "claude-1", "");
+    assert_eq!(out["reviewer_independence"], "fresh_session", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "resolved", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], false, "{out}");
+}
+
+/// The resolved models looked independent, but the reported ones show the reviewer ran on the
+/// author's model after all: recorded as a failure, not hidden behind the resolved value.
+#[test]
+fn a_reported_collision_is_surfaced_as_an_independence_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "sonnet"}
+    ]}]})))
+    .unwrap();
+    reports(&factory, "claude-1", "claude-opus-4-1");
+    let out = reported_review(&hub, "wf-hit", "claude-1", "opus", "claude-opus-4-1");
+    assert_eq!(out["model_resolved"], "sonnet", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session", "{out}");
+    assert_eq!(out["reviewer_independence_basis"], "reported", "{out}");
+    assert_eq!(out["reviewer_independence_failed"], true, "{out}");
+    let finish = of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED")
+        .pop()
+        .unwrap();
+    assert_eq!(finish["reviewer_independence"], "fresh_session", "{finish}");
+    assert_eq!(finish["reviewer_independence_failed"], true, "{finish}");
+    let history = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .pop()
+        .unwrap();
+    assert_eq!(history["reviewer_independence_failed"], true, "{history}");
+    assert_eq!(history["actualModel"], "claude-opus-4-1", "{history}");
+}
+
+/// The reviewer's account is removed while its review runs: the attempt is fenced, so no
+/// review result is recorded without the reviewer's account to judge it on.
+#[test]
+fn a_reviewer_removed_mid_turn_records_no_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "codex-1", "model": "gpt-5"}
+    ]}]})))
+    .unwrap();
+    let removing = hub.clone();
+    factory.account("codex-1").during_next_turn(move || {
+        let _ = removing.remove("codex-1", None);
+    });
+    let out = hub.run_turn(spec(json!({
+        "workflow_id": "wf-gone", "run_id": "wf-gone", "role": "reviewer", "task": "review",
+        "input": "review it", "review_authors": ["claude-1"], "review_author_models": ["opus"]
+    })));
+    assert!(out.is_err(), "{out:?}");
+    assert!(of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED").is_empty());
+}
 
 /// A workflow step's prompt carries all its inputs: on a route whose session already holds
 /// earlier steps, a turn that asks for a fresh session starts one with none of their

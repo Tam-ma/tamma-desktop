@@ -1854,12 +1854,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is priced and grouped by: the turn's resolved model (reported by
-      // the tool, or else the selection, account default, catalog entry or a placeholder; see
-      // `modelSource`). Older events carried it as `actualModel`.
-      const model = str(p, "resolvedModel") ?? str(p, "actualModel") ?? str(p, "model") ?? "Default model";
-      // Only what the tool reported; never filled from the requested or resolved model. Events
-      // without `modelSource` predate it and set `actualModel` from any source: unknown.
+      // The model a usage row is priced and grouped by: the model the tool reported, else the
+      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
+      // `modelSource` carried the priced model as `actualModel` whatever its kind.
+      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
+      // The model that ran: only what the tool reported, never the requested or resolved
+      // model. An event without `modelSource` predates that rule, so the model that ran is
+      // unknown however its `actualModel` reads.
       const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;

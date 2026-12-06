@@ -74,6 +74,24 @@ describe("stored event consumers", () => {
     expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected", actualModel: "reported" });
   });
 
+  it("prices usage by the reported model when the tool ran another model than Tamma asked for", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "sonnet", requestedModel: "sonnet",
+      resolvedModel: "claude-sonnet-4-5", resolvedModelSource: "selected", actualModel: "claude-opus-4-1",
+      modelSource: "reported", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "claude-opus-4-1" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ actualModel: "claude-opus-4-1" });
+  });
+
+  it("groups a turn with no known model under the unknown label", () => {
+    const { state, append } = timeline();
+    // Nothing reported, nothing requested and nothing resolved: no model is named.
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", resolvedModelSource: "unresolved",
+      modelSource: "unresolved", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "Default model" });
+  });
+
   it("renders a proposed change only once and retains the valid entries in its diff", () => {
     const { state, append } = timeline();
     const proposal = { proposalId: "proposal", config: DEFAULT_CONFIG, changes: [
