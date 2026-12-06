@@ -274,6 +274,9 @@ struct Inner {
     probing: std::collections::BTreeSet<String>,
     state: HubState,
     attempts: AttemptCoordinator,
+    /// One gate per account name (case-folded): held by a model refresh for as long as it
+    /// works in the account's folder, and by [`ProviderHub::remove`] until the folder is gone.
+    /// Kept after a removal, so a name's gate never changes under someone waiting for it.
     catalog_locks: BTreeMap<String, Arc<Mutex<()>>>,
     observed_cli_auth: BTreeMap<String, (u64, crate::setup::AuthState)>,
     /// Accounts last found signed in (by any check this process ran), with the credentials
@@ -3887,6 +3890,20 @@ impl ProviderHub {
     /// ([`HubState::forget_account`]), its work in flight is fenced, and a hidden past-account
     /// record keeps history attributable.
     pub fn remove(&self, id: &str, expected_generation: Option<u64>) -> Result<Value, HubError> {
+        // A model refresh works in the account's folder: its agent may have files open there
+        // (which Windows can't delete) or write there after the folder is gone. Wait for the
+        // one that is running, and keep the next one out until the account is gone, by holding
+        // the gate it runs under (the same one for this name before and after the removal).
+        let gate = ProviderInstanceId::parse(id).ok().map(|parsed| {
+            self.lock()
+                .catalog_locks
+                .entry(parsed.fold_key())
+                .or_default()
+                .clone()
+        });
+        let _no_refresh = gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
         let now = self.now();
         let mut inner = self.lock();
         let mut inst = inner.state.registry.remove(id, expected_generation)?;
@@ -3896,7 +3913,6 @@ impl ProviderHub {
         inner.observed_cli_auth.remove(&fold);
         inner.seen_signed_in.remove(&fold);
         inner.probing.remove(&fold);
-        inner.catalog_locks.remove(&fold);
         inner.state.history.record_removed(&inst, now);
         inner
             .state
@@ -9577,6 +9593,49 @@ mod account_reuse_tests {
         }
         hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
         assert_eq!(chat(&hub), ["first", "claude"]);
+    }
+
+    /// Removing an account waits for the model refresh still running in its folder. The agent
+    /// listing models works there: on Windows its open files can't be deleted, and elsewhere
+    /// it could write the folder back after the removal, where nothing would ever delete it.
+    #[test]
+    fn removal_waits_for_the_model_refresh_running_in_the_account_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, _refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let folder = hub.account_dir("claude").unwrap();
+        let (out_tx, out) = std::sync::mpsc::channel::<()>();
+        let (removed_tx, removed) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let home = folder.join("home");
+        factory.account("claude").during_next_discovery(move || {
+            // Like an agent's own session file, open for the whole call.
+            let open = std::fs::File::create(home.join("session.log")).unwrap();
+            out_tx.send(()).unwrap();
+            // A removal that doesn't wait for this call is over by now; one that waits is not.
+            let _ = removed.recv_timeout(std::time::Duration::from_secs(2));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("models.json"), "[]").unwrap();
+            drop(open);
+            done_tx.send(()).unwrap();
+        });
+        add(&hub, "claude");
+        out.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let remover = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let view = hub.remove("claude", None);
+                let _ = removed_tx.send(());
+                view
+            })
+        };
+        let view = remover.join().unwrap().unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(view["pending_cleanup"], false);
+        assert!(!folder.exists());
+        assert!(hub.lock().state.pending_purges.is_empty());
     }
 
     /// Work started for a removed account (here: a sign-in check that finishes late) never
