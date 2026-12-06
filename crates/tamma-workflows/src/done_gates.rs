@@ -1538,10 +1538,12 @@ pub(crate) fn hold(
 /// The work each failing check found still open, as the person reads it, by check id: the
 /// unfinished plan tasks by name, the items still requested in their words, and each criterion
 /// without evidence with its wording (`AC-2: Admins receive the file by mail`). The card lists
-/// them instead of ids. It stays on this computer, like the run's other evidence: this computer's
-/// task inbox carries it (Tamma Desktop, and the Orchestrator's `task.inbox` tool, which already
-/// reads the requirements these criteria come from); events do not ([`crate::tasks`]), nor a
-/// paired computer's inbox or answer (tammad's Saqr executor).
+/// them instead of ids. This computer's task inbox carries it (Tamma Desktop, and the
+/// Orchestrator's `task.inbox` tool, which already reads the requirements these criteria come
+/// from). Events do not ([`crate::tasks`]). tammad's Saqr executor strips it from a paired
+/// computer's inbox and answer, and from the raw tool results of that computer's chat; the
+/// Orchestrator's reply text may still restate it. The question's summary names the plan tasks
+/// and requests too; only the criteria's wording is in this list alone.
 fn open_work(failures: &[&Value], local: &Value) -> Value {
     let wording: BTreeMap<&str, &str> = local["criteria"]
         .as_array()

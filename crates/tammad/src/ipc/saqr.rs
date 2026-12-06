@@ -325,10 +325,11 @@ impl StoreExecutor {
                     p,
                 )
                 .map_err(|e| failed(e.message))?;
-                if matches!(method, "task.inbox" | "task.respond") {
-                    without_local_task_details(&mut out);
-                } else if method == "orc.chat" {
-                    without_local_proposals(&mut out);
+                match method {
+                    "task.inbox" | "task.respond" => without_local_task_details(&mut out),
+                    "workflow.status" => without_local_run_details(&mut out),
+                    "orc.chat" => without_local_proposals(&mut out),
+                    _ => {}
                 }
                 Ok(out)
             }
@@ -365,13 +366,15 @@ impl StoreExecutor {
 }
 
 /// What a paired computer's inbox, and the task a `task.respond` reply returns, leave out: a test
-/// command card's suggested commands (the card is answered here), and a not-done run's open work
-/// (plan task names, the requests in their words and the acceptance criteria's wording, which stay
-/// on this computer like the run's other evidence). The ids and closed codes remain.
+/// command card's suggested test and lint commands (the card is answered here), and a not-done
+/// question's `open` list (the plan tasks, the requests in their words and each acceptance
+/// criterion with its wording, which only this list names). The ids, closed codes and the
+/// question's own title and summary remain.
 fn without_local_task_details(reply: &mut Value) {
     let strip = |task: &mut Value| {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
             subject.remove("candidates");
+            subject.remove("lint_candidates");
             subject.remove("open");
         }
     };
@@ -386,16 +389,49 @@ fn without_local_task_details(reply: &mut Value) {
     }
 }
 
+/// What a paired computer's `workflow.read` of a run leaves out: the run's local evidence of done
+/// (`outputs.done_evidence`: each acceptance criterion's wording, the commands run and their
+/// output), and each completion check's `open` list (the plan tasks, requests and criteria it
+/// found open). The verdict, each check's id, result and reason remain.
+fn without_local_run_details(status: &mut Value) {
+    fn without_open(check: Option<&mut Value>) {
+        let checks = check
+            .and_then(|c| c.get_mut("checks"))
+            .and_then(Value::as_array_mut);
+        for check in checks
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            check.remove("open");
+        }
+    }
+    if let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) {
+        outputs.remove("done_evidence");
+    }
+    without_open(status.get_mut("completion_check"));
+    without_open(
+        status
+            .get_mut("outputs")
+            .and_then(|o| o.get_mut("completion_check")),
+    );
+}
+
 /// A paired device's chat reply never carries a start proposal's local folder path or commands
 /// (only ids and closed codes leave this computer; full proposal details are fetched locally via
-/// `orc.start_proposal`), nor what [`without_local_task_details`] leaves out of a task the
-/// Orchestrator read or answered during the turn.
+/// `orc.start_proposal`), nor what [`without_local_task_details`] and
+/// [`without_local_run_details`] leave out of an inbox or a run the Orchestrator read during the
+/// turn. This covers the raw tool results only: the Orchestrator's own reply text may restate
+/// what it read.
 fn without_local_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
-        if matches!(result["tool"].as_str(), Some("task.inbox" | "task.respond")) {
-            if let Some(read) = result.get_mut("result") {
-                without_local_task_details(read);
-            }
+        let strip = match result["tool"].as_str() {
+            Some("task.inbox") => without_local_task_details,
+            Some("workflow.status") => without_local_run_details,
+            _ => |_: &mut Value| {},
+        };
+        if let Some(read) = result.get_mut("result") {
+            strip(read);
         }
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
@@ -1559,13 +1595,23 @@ mod tests {
         assert!(answered.get("tasks").is_none(), "{answered}");
     }
 
-    /// The same holds when a paired computer's prompt makes the Orchestrator read the inbox.
+    /// The same holds for the raw tool results when a paired computer's prompt makes the
+    /// Orchestrator read the inbox or a run's status.
     #[test]
     fn a_paired_devices_chat_reply_carries_no_open_work_the_orchestrator_read() {
+        let check = serde_json::json!({"verdict": "not_finished", "checks": [
+            {"id": "tasks", "ok": false, "reason": "Plan tasks not finished.", "open": ["P2 Backoff"]},
+        ]});
         let mut reply = serde_json::json!({"reply": "One question waits.", "tool_results": [
             {"tool": "task.inbox", "status": "completed", "result": {"tasks": [not_done_task()]}},
-            {"tool": "task.respond", "status": "completed", "result": {"task": not_done_task()}},
-            {"tool": "workflow.status", "status": "completed", "result": {"subject": {"open": "kept"}}},
+            {"tool": "workflow.status", "status": "completed", "result": {
+                "workflow_id": "wf-1",
+                "completion_check": check,
+                "outputs": {"completion_check": check, "done_evidence": {"criteria": [
+                    {"id": "AC-2", "text": "Admins receive the file by mail"},
+                ]}},
+            }},
+            {"tool": "workflow.list", "status": "completed", "result": {"workflows": [{"open": "kept"}]}},
         ]});
         super::without_local_proposals(&mut reply);
         let text = reply.to_string();
@@ -1575,14 +1621,22 @@ mod tests {
         );
         let results = &reply["tool_results"];
         assert_eq!(
-            results[0]["result"]["tasks"][0]["subject"]["kind"],
-            "not_done"
-        );
-        assert_eq!(
-            results[1]["result"]["task"]["subject"]["failed_checks"],
+            results[0]["result"]["tasks"][0]["subject"]["failed_checks"],
             serde_json::json!(["tasks", "acceptance"])
         );
-        assert_eq!(results[2]["result"]["subject"]["open"], "kept");
+        let status = &results[1]["result"];
+        assert_eq!(status["workflow_id"], "wf-1");
+        for check in [
+            &status["completion_check"],
+            &status["outputs"]["completion_check"],
+        ] {
+            assert_eq!(check["verdict"], "not_finished");
+            assert_eq!(check["checks"][0]["id"], "tasks");
+            assert_eq!(check["checks"][0]["ok"], false);
+        }
+        assert!(status["outputs"].get("done_evidence").is_none(), "{status}");
+        // Only the tools that read open work are filtered.
+        assert_eq!(results[2]["result"]["workflows"][0]["open"], "kept");
     }
 
     #[test]

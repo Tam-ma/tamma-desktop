@@ -617,19 +617,22 @@ fn a_missing_relay_pairing_key_reaches_the_sender_as_a_repair_request() {
     );
 }
 
-/// A not-done run's open work (plan task names, the requests in their words, the acceptance
-/// criteria's wording) stays on this computer: a paired computer's `inbox.list` reads the
-/// question's ids and closed codes only.
-#[tokio::test]
-async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done() {
-    use super::super::{ServerState, StoreExecutor};
+/// A daemon with a workflows store, the Saqr executor a paired computer's commands go through,
+/// and the store's database to put a run's rows in.
+struct Paired {
+    _dir: tempfile::TempDir,
+    state: std::sync::Arc<super::super::ServerState>,
+    executor: super::super::StoreExecutor,
+    db: rusqlite::Connection,
+}
+
+fn paired() -> Paired {
     use std::sync::{Arc, OnceLock};
-    use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
     use tamma_workflows::{Workflows, WorkflowsConfig};
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(dir.path()).unwrap();
     let store = tamma_store::Store::open(&root, Default::default()).unwrap();
-    let mut state = ServerState::new(
+    let mut state = super::super::ServerState::new(
         store.clone(),
         root.clone(),
         tokio_util::sync::CancellationToken::new(),
@@ -642,6 +645,78 @@ async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done
         )
         .unwrap(),
     ));
+    let db = rusqlite::Connection::open(dir.path().join("workflows/workflows.sqlite")).unwrap();
+    let state = Arc::new(state);
+    let cell = Arc::new(OnceLock::new());
+    cell.set(Arc::downgrade(&state)).unwrap();
+    Paired {
+        _dir: dir,
+        executor: super::super::StoreExecutor(store, cell),
+        state,
+        db,
+    }
+}
+
+impl Paired {
+    /// This computer's own workflows service.
+    fn local(&self) -> &tamma_workflows::Workflows {
+        self.state.workflows.as_deref().unwrap()
+    }
+
+    /// What a paired computer's `method` returns, through the real Saqr executor.
+    fn remote(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
+        self.executor
+            .execute(&RemoteCommand {
+                device_id: "fixture-device".into(),
+                device_label: "Fixture computer".into(),
+                command_id: tamma_core::CommandId::generate().to_string(),
+                method: method.into(),
+                params,
+                origin: Origin::Held,
+                generation: 1,
+            })
+            .unwrap()
+    }
+
+    /// A pending task of `kind` on `bookmark`, whose request is `request`.
+    fn pending_task(
+        &self,
+        task: &str,
+        kind: &str,
+        subject: &serde_json::Value,
+        summary: &str,
+        request: &serde_json::Value,
+    ) {
+        self.db
+            .execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at)
+                 VALUES ('bm-' || ?1, 'wf-done', 1, 'user_escalation', ?2, 'check', 1, ?3,
+                    'fixture/v1', '2026-12-05T00:00:00Z')",
+                rusqlite::params![task, kind, request.to_string()],
+            )
+            .unwrap();
+        self.db
+            .execute(
+                "INSERT INTO tasks (task_id, bookmark_id, kind, workflow_id, issue_id, project_id,
+                    title, summary, subject, action_key, reason, severity, revision, state,
+                    created_at, updated_at)
+                 VALUES (?1, 'bm-' || ?1, ?2, 'wf-done', '', 'shop', ?3, ?3, ?4,
+                    'platform-task:workflow.control', ?3, 'always_escalate', 1, 'pending',
+                    '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+                rusqlite::params![task, kind, summary, subject.to_string()],
+            )
+            .unwrap();
+    }
+}
+
+/// A not-done run's open work stays on this computer: a paired computer's `inbox.list` reads
+/// the question's ids, closed codes and summary, never its `open` list, so the acceptance
+/// criteria's wording (which only that list names) does not leave.
+#[tokio::test]
+async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done() {
+    let paired = paired();
     let subject = json!({
         "kind": "not_done",
         "failed_checks": ["tasks", "acceptance"],
@@ -649,49 +724,16 @@ async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done
         "confirm_completion": false,
         "open": {"tasks": ["P2 Backoff"], "acceptance": ["AC-2: Admins receive the file by mail"]},
     });
-    let db = rusqlite::Connection::open(dir.path().join("workflows/workflows.sqlite")).unwrap();
-    db.execute(
-        "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
-            subject_revision, attempt, request, response_schema, opened_at)
-         VALUES ('bm-nd', 'wf-nd', 1, 'user_escalation', 'not_done', 'check', 1, '{}',
-            'not-done/v1', '2026-12-05T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO tasks (task_id, bookmark_id, kind, workflow_id, issue_id, project_id, title,
-            summary, subject, action_key, reason, severity, revision, state, created_at, updated_at)
-         VALUES ('task-nd', 'bm-nd', 'escalation', 'wf-nd', '', 'shop', 'Not done: tasks, acceptance',
-            'Not done: tasks, acceptance.', ?1, 'platform-task:workflow.control',
-            'Not done: tasks, acceptance', 'always_escalate', 1, 'pending',
-            '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
-        [subject.to_string()],
-    )
-    .unwrap();
-    let state = Arc::new(state);
-    // This computer's own inbox still names the open work.
-    let local = state
-        .workflows
-        .as_ref()
-        .unwrap()
-        .task_inbox(json!({}))
-        .unwrap();
+    let summary =
+        "Not done: tasks, acceptance. Fix the failing checks and check again, or stop the run.\n\
+        tasks: Plan tasks not finished: P2 Backoff.\n\
+        acceptance: No passing test or recorded manual check for AC-2.";
+    paired.pending_task("task-nd", "escalation", &subject, summary, &json!({}));
+    // This computer's own inbox names the open work.
+    let local = paired.local().task_inbox(json!({})).unwrap();
     assert_eq!(local["tasks"][0]["subject"]["open"], subject["open"]);
 
-    let cell = Arc::new(OnceLock::new());
-    cell.set(Arc::downgrade(&state)).unwrap();
-    let executor = StoreExecutor(store.clone(), cell);
-    let inbox = executor
-        .execute(&RemoteCommand {
-            device_id: "fixture-device".into(),
-            device_label: "Fixture computer".into(),
-            command_id: tamma_core::CommandId::generate().to_string(),
-            method: "inbox.list".into(),
-            params: json!({}),
-            origin: Origin::Held,
-            generation: 1,
-        })
-        .unwrap();
+    let inbox = paired.remote("inbox.list", json!({}));
     let task = &inbox["tasks"][0];
     assert_eq!(task["task_id"], "task-nd", "{inbox}");
     assert_eq!(
@@ -699,9 +741,110 @@ async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done
         json!(["tasks", "acceptance"])
     );
     assert!(task["subject"].get("open").is_none(), "{inbox}");
-    let text = inbox.to_string();
+    assert!(!inbox.to_string().contains("Admins receive"), "{inbox}");
+}
+
+/// A test command card's suggested commands stay on this computer, which answers the card: a
+/// paired computer's `inbox.list` gets neither the test nor the lint suggestions that
+/// `task_inbox` adds to a pending card.
+#[tokio::test]
+async fn a_paired_computers_inbox_carries_no_test_or_lint_command_suggestions() {
+    let paired = paired();
+    paired.pending_task(
+        "task-tc",
+        tamma_workflows::test_command::KIND,
+        &json!({"kind": "test_command"}),
+        "Which command runs the tests?",
+        &json!({
+            "candidates": [["npm", "run", "test-canary"]],
+            "lint_candidates": [["npm", "run", "lint-canary"]],
+        }),
+    );
+    // The real shape this computer's inbox gives the card.
+    let local = paired.local().task_inbox(json!({})).unwrap();
+    let subject = &local["tasks"][0]["subject"];
+    assert_eq!(
+        subject["candidates"],
+        json!([["npm", "run", "test-canary"]])
+    );
+    assert_eq!(
+        subject["lint_candidates"],
+        json!([["npm", "run", "lint-canary"]])
+    );
+
+    let inbox = paired.remote("inbox.list", json!({}));
+    let task = &inbox["tasks"][0];
+    assert_eq!(task["task_id"], "task-tc", "{inbox}");
+    assert_eq!(task["subject"]["kind"], "test_command");
+    assert!(!inbox.to_string().contains("canary"), "{inbox}");
+}
+
+/// A paired computer's `workflow.read` of a run that is not done gets the completion verdict and
+/// each check's id, result and reason, but not the run's local evidence of done (each acceptance
+/// criterion's wording, the commands run) nor any check's `open` list.
+#[tokio::test]
+async fn a_paired_computers_run_read_carries_no_local_evidence_or_open_work() {
+    let paired = paired();
+    let check = json!({
+        "verdict": "not_finished",
+        "checks": [
+            {"id": "tasks", "ok": false, "reason": "Plan tasks not finished: P2 Backoff.", "open": ["P2 Backoff"]},
+            {"id": "acceptance", "ok": false, "reason": "No passing test or recorded manual check for AC-2.", "open": ["AC-2"]},
+        ],
+        "asked_items": [],
+        "missing_items": [],
+        "summary": "Plan tasks not finished: P2 Backoff.",
+    });
+    let evidence = json!({
+        "criteria": [
+            {"id": "AC-1", "text": "Bookings move to the new room", "evidence": "test"},
+            {"id": "AC-2", "text": "Admins receive the file by mail", "evidence": "none"},
+        ],
+        "manual_checks": [],
+        "run_commands": [{"command": ["npm", "run", "seed-canary"], "state": "passed"}],
+    });
+    paired
+        .db
+        .execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-done', 'adl.issue-to-pr', 1, 'issue-1', 'shop', 'corr-1', 'waiting', 0, 1,
+                0, '{}', '[]', '{}', ?1, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+            [json!({"completion_check": check, "done_evidence": evidence}).to_string()],
+        )
+        .unwrap();
+    // This computer reads all of it.
+    let local = paired
+        .local()
+        .workflow_status(json!({"workflow_id": "wf-done"}))
+        .unwrap();
+    assert_eq!(local["outputs"]["done_evidence"], evidence);
+    assert_eq!(local["completion_check"], check);
+
+    let read = paired.remote("workflow.read", json!({"workflow_id": "wf-done"}));
+    assert_eq!(read["workflow_id"], "wf-done", "{read}");
+    assert!(read["outputs"].get("done_evidence").is_none(), "{read}");
+    for check in [
+        &read["completion_check"],
+        &read["outputs"]["completion_check"],
+    ] {
+        assert_eq!(check["verdict"], "not_finished", "{read}");
+        let checks = check["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|c| c.get("open").is_none()), "{read}");
+        assert_eq!(checks[1]["id"], "acceptance");
+        assert_eq!(checks[1]["ok"], false);
+        assert_eq!(
+            checks[1]["reason"],
+            "No passing test or recorded manual check for AC-2."
+        );
+    }
+    let text = read.to_string();
     assert!(
-        !text.contains("Admins receive") && !text.contains("Backoff"),
+        !text.contains("Admins receive")
+            && !text.contains("move to the new room")
+            && !text.contains("canary"),
         "{text}"
     );
 }
