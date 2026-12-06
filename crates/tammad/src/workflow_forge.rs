@@ -272,13 +272,12 @@ impl Forge for WorkflowForge {
             }
             Ok(())
         };
-        let pr_prev = req
-            .previous
-            .as_ref()
-            .filter(|_| req.action_key == "effect:forge.pr.merge");
-        let is_pr_merge =
-            pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
-        if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
+        // A merge whose previous output is a pull request merges that PR on the forge.
+        let pr_prev = req.previous.as_ref().filter(|v| {
+            req.action_key == "effect:forge.pr.merge"
+                && (v["mode"] == "github" || v["pr"]["number"].as_u64().is_some())
+        });
+        if req.action_key == "effect:forge.pr.merge" && pr_prev.is_none() {
             // The base ref moves only when nothing has it checked out. The one write in the
             // person's checkout (#217): when the merge gate allowed the merge and the
             // project root has the base checked out, clean, the root fast-forwards with
@@ -325,14 +324,13 @@ impl Forge for WorkflowForge {
                 ));
             }
         }
-        if is_pr_merge {
+        if let Some(prev) = pr_prev {
             advance_branch()?;
             let Some((svc, slug, account)) = binding else {
                 return Err(PortError::fatal(
                     "GitHub binding is required to merge a pull request",
                 ));
             };
-            let prev = pr_prev.ok_or_else(|| PortError::fatal("missing pull request output"))?;
             if let Some(prev_repo) = prev["repo"].as_str() {
                 if prev_repo != slug {
                     return Err(PortError::fatal(
@@ -475,12 +473,16 @@ mod tests {
         branch: String,
         base_oid: String,
         head_oid: String,
+        pr_reads_fail_after_merge: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[derive(Debug)]
     struct ForgeTransport {
         fake: Arc<FakeProviders>,
         advertised_base: String,
+        /// Once set, GitHub refuses every pull-request read after a merge has gone through.
+        pr_reads_fail_after_merge: Arc<std::sync::atomic::AtomicBool>,
+        merged: std::sync::atomic::AtomicBool,
     }
 
     impl HttpTransport for ForgeTransport {
@@ -496,7 +498,19 @@ mod tests {
                 !req.url.ends_with("/git-receive-pack"),
                 "blocked push sent a pack"
             );
-            self.fake.send(req)
+            use std::sync::atomic::Ordering;
+            if req.method == "GET"
+                && req.url.contains("/pulls/")
+                && self.merged.load(Ordering::SeqCst)
+                && self.pr_reads_fail_after_merge.load(Ordering::SeqCst)
+            {
+                return Ok(HttpResponse::new(503, b"{}".to_vec()));
+            }
+            let res = self.fake.send(req)?;
+            if req.method == "PUT" && req.url.ends_with("/merge") {
+                self.merged.store(true, Ordering::SeqCst);
+            }
+            Ok(res)
         }
     }
 
@@ -566,10 +580,13 @@ mod tests {
         fake.gh_set_branch("acme/app", "main", &base_oid);
         fake.gh_set_branch("acme/app", &short_branch, &head_oid);
 
+        let pr_reads_fail_after_merge = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
         cfg.transport = Arc::new(ForgeTransport {
             fake: fake.clone(),
             advertised_base: base_oid.clone(),
+            pr_reads_fail_after_merge: pr_reads_fail_after_merge.clone(),
+            merged: std::sync::atomic::AtomicBool::new(false),
         });
         cfg.vault = Some(Arc::new(MemoryVault::new()));
         cfg.governance = Arc::new(AllowAll);
@@ -609,6 +626,7 @@ mod tests {
             branch,
             base_oid,
             head_oid,
+            pr_reads_fail_after_merge,
         }
     }
 
@@ -882,6 +900,7 @@ mod tests {
             branch,
             base_oid,
             head_oid,
+            ..
         } = setup_pr_mode();
 
         // Step 1: PR create via WorkflowForge.
