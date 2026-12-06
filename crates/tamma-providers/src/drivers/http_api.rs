@@ -1557,8 +1557,6 @@ impl ProviderDriver for HttpApiDriver {
         }
         c.notes
             .push("stateless HTTP: context continuity uses portable handoff".into());
-        // It runs no local tools.
-        c.reports_tool_activity = true;
         c
     }
 
@@ -1868,6 +1866,27 @@ mod tests {
             let body = serde_json::json!({"error": {"message": text}}).to_string();
             assert_eq!(classify_http(429, &[], &body).kind, *kind, "{text}");
             assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        // Gemini's per-minute body, in its JSON shape: a rate limit.
+        let gemini = serde_json::json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s.",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
+                    "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                    "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "36s"}]}});
+        assert_eq!(
+            classify_http(429, &[], &gemini.to_string()).kind,
+            ErrorKind::RateLimited
+        );
+        // A 400 that names a limit word only inside an identifier is about the request.
+        for text in super::super::harness::NOT_LIMITS {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(
+                classify_http(400, &[], &body).kind,
+                ErrorKind::InvalidRequest,
+                "{text}"
+            );
         }
         // A 402 is used up whatever its body says.
         assert_eq!(

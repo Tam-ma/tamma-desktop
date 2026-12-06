@@ -1621,9 +1621,7 @@ fn contentless(output: &str) -> bool {
         .chars()
         .filter(|c| !invisible(*c))
         .collect();
-    while let Some(range) = empty_think_block(&text) {
-        text.replace_range(range, "");
-    }
+    text = without_empty_think_blocks(&text);
     let text: String = text
         .lines()
         .filter(|l| !bare_fence(l))
@@ -1672,45 +1670,104 @@ fn invisible(c: char) -> bool {
         || BLANK_CHARS.contains(&c)
 }
 
-/// `text` without ANSI escape sequences (`ESC [ … final byte`, as in a colour reset
-/// `\u{1b}[0m`); a lone ESC is left for [`invisible`].
+/// `text` without terminal escape sequences: CSI (`ESC [`, parameter and intermediate bytes,
+/// then a final byte, as in a colour reset `\u{1b}[0m`), OSC (`ESC ]` up to BEL or `ESC \`,
+/// as in a window title) and a charset designation (`ESC (B`). A CSI cut short ends at the
+/// first byte that cannot belong to it, so the text after it is kept; an OSC with no end on
+/// its line is left as text. A lone ESC is left for [`invisible`].
 fn without_ansi_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            // Parameter and intermediate bytes, then one final byte in `@`..=`~`.
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
+    let mut rest = text;
+    // Where the line that an OSC found no end on ends: a later OSC before it has none either,
+    // so each line is searched once.
+    let mut no_osc_end_before = 0;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c != '\u{1b}' {
+            out.push(c);
+            rest = after;
+            continue;
+        }
+        let mut next = after.chars();
+        match (next.next(), next.next()) {
+            (Some('['), _) => {
+                let body = &after[1..];
+                let params = body
+                    .find(|c: char| !('\u{20}'..='\u{3f}').contains(&c))
+                    .unwrap_or(body.len());
+                let tail = &body[params..];
+                rest = match tail.chars().next() {
+                    Some(f) if ('@'..='~').contains(&f) => &tail[1..],
+                    _ => tail,
+                };
+            }
+            (Some(']'), _) => {
+                let body = &after[1..];
+                let at = text.len() - body.len();
+                let end = if at < no_osc_end_before {
+                    None
+                } else {
+                    let line = &body[..body.find('\n').unwrap_or(body.len())];
+                    let end = [("\u{7}", 1), ("\u{1b}\\", 2)]
+                        .iter()
+                        .filter_map(|(t, n)| line.find(t).map(|i| i + n))
+                        .min();
+                    if end.is_none() {
+                        no_osc_end_before = at + line.len();
+                    }
+                    end
+                };
+                if let Some(end) = end {
+                    rest = &body[end..];
+                } else {
+                    out.push(c);
+                    rest = after;
                 }
             }
-        } else {
-            out.push(c);
+            (Some(set @ ('(' | ')' | '*' | '+')), Some(charset)) => {
+                rest = &after[set.len_utf8() + charset.len_utf8()..];
+            }
+            _ => {
+                out.push(c);
+                rest = after;
+            }
         }
     }
     out
 }
 
-/// The byte range of the first `<think>…</think>` or `<thinking>…</thinking>` block (any
-/// case) when it holds only whitespace.
-fn empty_think_block(text: &str) -> Option<std::ops::Range<usize>> {
-    // ASCII lowercasing keeps every byte offset.
-    let lower = text.to_ascii_lowercase();
-    ["think", "thinking"].iter().find_map(|tag| {
-        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-        let mut from = 0;
-        while let Some(start) = lower[from..].find(&open).map(|i| i + from) {
-            let inner = start + open.len();
-            let end = lower[inner..].find(&close)? + inner;
-            if lower[inner..end].trim().is_empty() {
-                return Some(start..end + close.len());
+/// `text` without `<think>…</think>` and `<thinking>…</thinking>` blocks (any case) that hold
+/// only whitespace, nested ones included, in one pass: a closing tag drops the matching open
+/// tag when only whitespace lies between them in what is kept so far.
+fn without_empty_think_blocks(text: &str) -> String {
+    const TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            for (open, close) in TAGS {
+                let closes = rest
+                    .as_bytes()
+                    .get(..close.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(close.as_bytes()));
+                if !closes {
+                    continue;
+                }
+                let kept = out.trim_end().len();
+                let opened = kept >= open.len()
+                    && out.as_bytes()[kept - open.len()..kept]
+                        .eq_ignore_ascii_case(open.as_bytes());
+                if opened {
+                    out.truncate(kept - open.len());
+                    rest = &rest[close.len()..];
+                    continue 'scan;
+                }
             }
-            from = inner;
         }
-        None
-    })
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// A line that is only a code-fence marker (three or more backticks or tildes) with at most a
@@ -7749,22 +7806,11 @@ impl ProviderHub {
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
-            // A reply that is only a tool call never fails: the turn ran tools, or, on a turn
-            // that may use tools with a driver that can run tools without saying so, the model
-            // spent output tokens on a reply with no text (its unreported tool calls). Where
-            // tool calls are always reported, or with no tools allowed, output tokens and no
-            // text is a silent reply (the budget went to hidden reasoning, or the reply was cut
-            // off or filtered).
-            let unreported_tools = spec.allowed_tools.as_deref() != Some(&[])
-                && !dispatch
-                    .driver
-                    .capabilities(&dispatch.ctx)
-                    .reports_tool_activity;
-            let empty_reply = !tool_activity
-                && matches!(&result, Ok(outcome) if contentless(&outcome.output)
-                    && !(unreported_tools
-                        && outcome.output.trim().is_empty()
-                        && outcome.usage.output_tokens > 0));
+            // A reply that is only a tool call never fails: the turn ran tools. Output tokens
+            // with no text and no tool call is a silent reply (the budget went to hidden
+            // reasoning, or the reply was cut off or filtered).
+            let empty_reply =
+                !tool_activity && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(

@@ -986,6 +986,18 @@ const TOOL_ITEMS: &[&str] = &[
     "collabAgentToolCall",
 ];
 
+/// The `codex exec --json` item types that are tool calls (the exec form of [`TOOL_ITEMS`]).
+/// Any other item (`agent_message`, `reasoning`, `todo_list`, `error`) is no tool run.
+const EXEC_TOOL_ITEMS: &[&str] = &[
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "dynamic_tool_call",
+    "web_search",
+    "image_view",
+    "collab_agent_tool_call",
+];
+
 /// Tool name and input for a Codex tool item.
 fn tool_identity(item: &Value) -> Option<(String, Value)> {
     let ty = str_at(item, "type")?;
@@ -1924,7 +1936,7 @@ impl CodexDriver {
                         });
                     }
                 }
-                "item.started" if item_ty != "agent_message" && item_ty != "reasoning" => {
+                "item.started" if EXEC_TOOL_ITEMS.contains(&item_ty) => {
                     if tools.insert(item_id.clone()) {
                         exec.sink.on_event(TurnEvent::ToolCallStarted {
                             call_id: item_id,
@@ -1946,7 +1958,9 @@ impl CodexDriver {
                                 .on_event(TurnEvent::ThinkingDelta { text: t.into() });
                         }
                     }
-                    _ => {
+                    // Only a real tool call counts as one: an `error` item (such as missing
+                    // model metadata) or a plan update is no work done.
+                    t if EXEC_TOOL_ITEMS.contains(&t) => {
                         let output = str_at(item, "aggregated_output")
                             .map_or_else(|| item.to_string(), str::to_owned);
                         let is_error = str_at(item, "status") == Some("failed")
@@ -1964,6 +1978,7 @@ impl CodexDriver {
                                 .and_then(|c| i32::try_from(c).ok()),
                         });
                     }
+                    _ => {}
                 },
                 _ => {}
             }
@@ -2128,8 +2143,6 @@ impl ProviderDriver for CodexDriver {
         };
         caps.notes
             .push("no native tool allowlist / turn budget: restricted turns fail closed".into());
-        // Its streamed events carry every tool call.
-        caps.reports_tool_activity = caps.streaming;
         caps
     }
 

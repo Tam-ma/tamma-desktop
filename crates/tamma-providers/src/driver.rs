@@ -265,12 +265,6 @@ pub struct Capabilities {
     /// `sandbox_verified = false` (strict fail-closed).
     #[serde(default)]
     pub supports_command_sandbox: bool,
-    /// The driver reports every tool call the agent makes as it runs (streamed tool events),
-    /// or runs no local tools at all. A turn with no tool activity on such a driver ran none,
-    /// so a reply with no text is a silent one. A driver that reports `false` may run tools
-    /// it never tells Tamma about.
-    #[serde(default)]
-    pub reports_tool_activity: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -295,7 +289,6 @@ impl Capabilities {
             tool_allowlist_empty_only: false,
             enforces_max_turns: false,
             supports_command_sandbox: false,
-            reports_tool_activity: false,
             notes: Vec::new(),
         }
     }

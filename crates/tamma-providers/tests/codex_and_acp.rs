@@ -968,6 +968,41 @@ fn codex_failed_turns_are_classified() {
     launcher.join();
 }
 
+/// A Codex exec `error` item (here: no model metadata for a local model) is not a tool call:
+/// the turn that then says nothing shows no tool activity, so the hub fails it as an empty
+/// reply instead of counting it as a tool-only turn.
+#[test]
+fn a_codex_exec_error_item_is_not_a_tool_call() {
+    let jsonl = |a: Agent| {
+        for line in [
+            json!({"type": "thread.started", "thread_id": "th-err"}),
+            json!({"type": "item.completed", "item": {"id": "e1", "type": "error",
+                "message": "Model metadata for qwen2.5-coder:7b not found; using defaults"}}),
+            json!({"type": "item.completed", "item": {"id": "t1", "type": "todo_list", "items": []}}),
+            json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": ""}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 0}}),
+        ] {
+            a.emit(line);
+        }
+    };
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(vec![script(jsonl)]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let out = driver
+        .run_turn_streaming(&f.ctx, &turn("qwen2.5-coder:7b", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "");
+    assert!(!out.tool_activity);
+    assert!(!exec.saw_tool_activity());
+    assert!(!sink.events().iter().any(|e| matches!(
+        e,
+        TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. }
+    )));
+    drop(driver);
+    launcher.join();
+}
+
 #[test]
 fn codex_exec_transport_and_auto_fallback() {
     let jsonl = |a: Agent| {
@@ -1020,7 +1055,6 @@ fn codex_exec_transport_and_auto_fallback() {
     let caps = driver.capabilities(&f.ctx);
     assert_eq!(caps.protocol, Protocol::CliStructured);
     assert!(!caps.native_rollback && !caps.native_fork);
-    assert!(caps.reports_tool_activity);
     assert_eq!(
         driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err().kind,
         ErrorKind::Unsupported
@@ -1063,13 +1097,11 @@ fn codex_capabilities_and_factory_wiring() {
     assert_eq!(caps.protocol, Protocol::AppServerRpc);
     assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
     assert!(caps.native_resume && caps.native_fork && caps.native_rollback && caps.cancellation);
-    assert!(caps.reports_tool_activity);
     let factory = OfficialDriverFactory;
     let d = factory.driver(&f.ctx.instance);
     assert_eq!(d.capabilities(&f.ctx).protocol, Protocol::AppServerRpc);
     let bad = fixture("codex", json!({"transport": "smoke-signals"}));
-    let caps = CodexDriver::new().capabilities(&bad.ctx);
-    assert!(!caps.structured_turns && !caps.reports_tool_activity);
+    assert!(!CodexDriver::new().capabilities(&bad.ctx).structured_turns);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1778,7 +1810,6 @@ fn acp_capabilities_refuse_rollback_and_fork() {
     assert_eq!(caps.protocol, Protocol::Acp);
     assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
     assert!(caps.native_resume && caps.cancellation);
-    assert!(caps.reports_tool_activity);
     assert!(
         !caps.native_rollback,
         "Antigravity cannot roll back its conversation"
@@ -1813,8 +1844,7 @@ fn acp_registry_requires_a_validated_binary() {
         driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err().kind,
         ErrorKind::Unsupported
     );
-    let caps = driver.capabilities(&f.ctx);
-    assert!(!caps.structured_turns && !caps.reports_tool_activity);
+    assert!(!driver.capabilities(&f.ctx).structured_turns);
     // Relative or non-existent paths are refused too.
     let rel = fixture("acpRegistry:kimi-code", json!({"binary": "kimi"}));
     assert_eq!(

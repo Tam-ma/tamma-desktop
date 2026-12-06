@@ -933,7 +933,6 @@ fn official_factory_routes_http_and_extra_harness_kinds() {
             caps.structured_turns && caps.streaming && caps.cancellation,
             "{driver}"
         );
-        assert!(caps.reports_tool_activity, "{driver}");
         assert!(caps.handoff_injection, "{driver}");
         if protocol == Protocol::Http {
             assert!(caps.model_discovery && !caps.native_resume, "{driver}");
@@ -1797,8 +1796,6 @@ fn http_enforces_no_tools_and_one_turn_and_fails_closed_on_named_tools() {
     let caps = http_driver(HttpApi::Ollama).capabilities(&ctx);
     assert!(caps.enforces_tool_allowlist && caps.tool_allowlist_empty_only);
     assert!(caps.enforces_max_turns);
-    // It runs no local tools, so a turn with no tool events ran none.
-    assert!(caps.reports_tool_activity);
     assert!(caps.satisfies(Some(&[]), Some(1)));
     assert!(!caps.satisfies(Some(&["read".to_owned()]), Some(3)));
 

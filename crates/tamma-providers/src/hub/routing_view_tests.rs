@@ -342,6 +342,13 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "\u{1b}[1;32m\u{1b}[0m\n",
         "\u{0}",
         "\u{1b}\u{7}\u{7f}",
+        // A window title (OSC) and a charset reset.
+        "\u{1b}]0;window title\u{7}",
+        "\u{1b}]2;title\u{1b}\\\u{1b}[0m",
+        "\u{1b}(B\u{1b}[m",
+        // Nested empty think blocks.
+        "<think><think> </think></think>",
+        "<thinking><think></think>\n</thinking>",
         "{\"result\":{\"text\":\" \"}}",
     ] {
         assert!(contentless(empty), "{empty:?} has nothing to read");
@@ -365,6 +372,13 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "{\"issues\":{}}",
         "{\"issues\":[]}",
         "\u{1b}[1mDone\u{1b}[0m",
+        // A CSI cut short keeps the text after it.
+        "\u{1b}[日本語",
+        "\u{1b}[ ご確認ください",
+        "\u{1b}[12\n中文回复",
+        // An OSC with no end on its line is text.
+        "\u{1b}]0;not a title",
+        "<think><think>plan</think></think>",
         // A `type` field alone is something to read; only a text part's tag is not.
         "{\"type\":\"bug\"}",
         // A fence with code on the same line is content.
@@ -410,5 +424,33 @@ fn every_invisible_character_is_taken_out() {
         assert!(contentless(&c.to_string()), "U+{:04X}", c as u32);
         assert!(contentless(&format!(" {c}\n{c} ")), "U+{:04X}", c as u32);
         assert!(!contentless(&format!("{c}ok")), "U+{:04X}", c as u32);
+    }
+}
+
+/// Stripping is one pass: tens of thousands of think blocks or escapes, as a looping model
+/// can produce, are read in well under a second each.
+#[test]
+fn stripping_a_looping_reply_is_linear() {
+    let n = 20_000;
+    let cases = [
+        ("<think></think>".repeat(n), true),
+        (format!("{}</think>", "<think>".repeat(n)), false),
+        (format!("{}x", "</think>".repeat(n)), false),
+        ("\u{1b}]0;".repeat(n), false),
+        ("\u{1b}[".repeat(n), true),
+        (
+            format!("{}{}", "<think>".repeat(n), "</think>".repeat(n)),
+            true,
+        ),
+    ];
+    for (text, empty) in cases {
+        let started = std::time::Instant::now();
+        assert_eq!(contentless(&text), empty, "{}", &text[..20]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{} took {:?}",
+            &text[..20],
+            started.elapsed()
+        );
     }
 }

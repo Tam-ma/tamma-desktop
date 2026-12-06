@@ -175,13 +175,17 @@ pub(crate) fn run_bounded(
 /// Whether lowercase vendor text `t` reports a used-up plan or a rate limit, the one rule for
 /// text from a tool's output and from an HTTP error body ([`classify_http`]):
 ///
-/// 1. A plan window or credits mean used up: a usage, daily, weekly, monthly, session or
-///    hour limit, a per-day window, out of usage, out of or insufficient credits, a credit
-///    balance or limit, "add N credits", `insufficient_quota`, "exceeded your current quota".
+/// 1. A plan window or credits mean used up: a usage, daily, weekly, session or hour limit,
+///    "monthly" (as a word), a per-day window, out of usage, out of or insufficient credits, a
+///    credit balance or limit, "add N credits", `insufficient_quota`. A per-day window stays
+///    used up even with a retry in minutes; the error carries that time as its reset.
 /// 2. Otherwise a short retry time ("try again in 20s", "retry in 36.5s", "7m12s"), a
 ///    per-minute or per-second window, a concurrency cap, or an exhausted resource
 ///    (Gemini's per-minute `RESOURCE_EXHAUSTED`) means rate limited.
-/// 3. Otherwise a quota (as a word) or billing means used up.
+/// 3. Otherwise "quota", "billing" or "credit" (as words) means used up.
+///
+/// A word does not count inside a path, a file name or an identifier (`/srv/billing/`,
+/// `monthly_summary.csv`, `credit_card`, `accredited`).
 /// 4. Otherwise a rate limit, or too many requests, means rate limited.
 /// 5. Otherwise any other "… limit reached" means used up.
 ///
@@ -203,7 +207,6 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
         "usage limit",
         "daily limit",
         "weekly limit",
-        "monthly",
         "session limit",
         "hour limit",
         "per day",
@@ -216,8 +219,8 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
         "credit balance",
         "credit limit",
         "insufficient_quota",
-        "exceeded your current quota",
     ]) || add_credits.is_match(t)
+        || names_word(t, "monthly")
     {
         Some(ErrorKind::QuotaExhausted)
     } else if short_retry.is_match(t)
@@ -235,7 +238,7 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
         ])
     {
         Some(ErrorKind::RateLimited)
-    } else if names_quota(t) || any(&["billing", "credit"]) {
+    } else if names_quota(t) || names_word(t, "billing") || names_word(t, "credit") {
         Some(ErrorKind::QuotaExhausted)
     } else if any(&["rate limit", "rate_limit", "too many requests"]) {
         Some(ErrorKind::RateLimited)
@@ -275,7 +278,56 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
         "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
         ErrorKind::QuotaExhausted,
     ),
+    // Gemini's free tier per minute: "exceeded your current quota" and "billing", but a
+    // per-minute quota and a retry in seconds.
+    (
+        "You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s. RESOURCE_EXHAUSTED quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier retryDelay 36s",
+        ErrorKind::RateLimited,
+    ),
+    // OpenAI's plain-text out-of-quota message is still used up.
+    (
+        "You exceeded your current quota, please check your plan and billing details.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // A per-day window stays used up, with a retry in minutes as its reset.
+    (
+        "Rate limit reached for gpt-4o-mini in organization org-1 on requests per day (RPD): Limit 10000, Used 10000. Please try again in 7m12s.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached for model `llama-3.3-70b` on tokens per day (TPD): Limit 100000, Used 99990. Please try again in 12m52.8s.",
+        ErrorKind::QuotaExhausted,
+    ),
 ];
+
+/// Errors that only mention a limit word inside a path, a file name or an identifier: none
+/// of them is about an account's limits.
+#[cfg(test)]
+pub(crate) const NOT_LIMITS: &[&str] = &[
+    "error: failed to open /srv/billing/ledger.rs: permission denied",
+    "Error: ENOENT: no such file or directory, open 'reports/monthly_summary.csv'",
+    "error: could not parse accreditation.toml",
+    "ERROR: schema validation failed: credit_card field not allowed",
+    "Invalid schema for function 'monthly_report': additionalProperties must be false",
+    "Invalid value: 'accredited'. Supported values are: 'pending' and 'approved'.",
+];
+
+/// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
+/// word, a path, a file name or an identifier (`_`, `/`, `-`, or `.` before more of a name).
+fn names_word(t: &str, word: &str) -> bool {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '-');
+    t.match_indices(word).any(|(i, _)| {
+        let before = t[..i].chars().next_back();
+        let rest = &t[i + word.len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        let mut after = rest.chars();
+        let next = after.next();
+        let dotted_name = next == Some('.') && after.next().is_some_and(char::is_alphanumeric);
+        !before.is_some_and(|c| name_char(c) || c == '.')
+            && !next.is_some_and(name_char)
+            && !dotted_name
+    })
+}
 
 /// Whether lowercase `t` names a quota as a word ("quota", "quotas", "insufficient_quota"), not
 /// inside another word ("quotation", a `quotaincrease` link).
@@ -939,6 +991,30 @@ mod tests {
         for (text, kind) in LIMIT_CASES {
             assert_eq!(classify_text(text).kind, *kind, "{text}");
         }
+        for text in NOT_LIMITS {
+            let kind = classify_text(text).kind;
+            assert!(
+                !matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::RateLimited),
+                "{text}: {kind:?}"
+            );
+        }
+        // A per-day window carries its retry in minutes as the reset.
+        let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+        let daily = classify_text(LIMIT_CASES[LIMIT_CASES.len() - 2].0);
+        let reset = daily.resets_at_ms.expect("a reset time") - now;
+        assert!((430_000..=434_000).contains(&reset), "{reset}");
+        // The words still count in prose.
+        for used_up in [
+            "Your monthly limit is used up.",
+            "Check your billing details.",
+            "Not enough credit: top up to continue",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
         // Each plan term alone turns "Rate limit reached for …" into a used-up plan.
         for term in [
             "usage limit",
@@ -1100,8 +1176,6 @@ mod tests {
         let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         let caps = h.capabilities(&ctx);
         assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
-        // A one-shot harness never reports the tools its agent runs.
-        assert!(!caps.reports_tool_activity);
         let mut req = TurnRequest::new("wf", "a", "m", "x");
         req.max_turns = Some(2);
         assert_eq!(

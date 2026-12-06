@@ -422,6 +422,7 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
     static NAMED_NO_YEAR: OnceLock<Regex> = OnceLock::new();
     static REL: OnceLock<Regex> = OnceLock::new();
     static REL_PART: OnceLock<Regex> = OnceLock::new();
+    static COMPACT: OnceLock<Regex> = OnceLock::new();
     static CLOCK: OnceLock<Regex> = OnceLock::new();
     static CYCLE: OnceLock<Regex> = OnceLock::new();
 
@@ -513,11 +514,19 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
             .filter(|at| *at > now_ms && *at - now_ms <= 60 * DAY_MS)
             .map(|at| hint((at, false)));
     }
+    // A compact duration ("7m12s", "12m52.8s", "1h2m3s") reads as its spaced form.
+    let mut spaced = std::borrow::Cow::Borrowed(text);
+    for _ in 0..2 {
+        let next = re(&COMPACT, r"(\d[dhms])(\d)").replace_all(&spaced, "$1 $2");
+        if let std::borrow::Cow::Owned(next) = next {
+            spaced = std::borrow::Cow::Owned(next);
+        }
+    }
     if let Some(c) = re(
         &REL,
         r"(?i)\b(?:resets?|try\s+again|retry|available\s+again|wait)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)",
     )
-    .captures(text)
+    .captures(&spaced)
     {
         let mut total = 0f64;
         for p in re(
@@ -1007,6 +1016,22 @@ mod tests {
             (
                 "rate limited: retry after 45 seconds",
                 Some(NOW + 45_000),
+                ResetSource::Exact,
+            ),
+            // Compact durations (OpenAI and Groq per-day limits).
+            (
+                "Rate limit reached for gpt-4o-mini in organization org-1 on requests per day (RPD): Limit 10000, Used 10000. Please try again in 7m12s.",
+                Some(NOW + (7 * 60 + 12) * 1_000),
+                ResetSource::Exact,
+            ),
+            (
+                "Rate limit reached for model `llama-3.3-70b` on tokens per day (TPD): Limit 100000, Used 99990. Please try again in 12m52.8s.",
+                Some(NOW + (12 * 60 + 52) * 1_000 + 800),
+                ResetSource::Exact,
+            ),
+            (
+                "Weekly limit reached, resets in 1h2m3s",
+                Some(NOW + (3600 + 2 * 60 + 3) * 1_000),
                 ResetSource::Exact,
             ),
             (
