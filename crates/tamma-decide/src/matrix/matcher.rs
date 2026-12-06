@@ -5429,6 +5429,8 @@ fn classify_bash(
                 reason: SHELL_OPAQUE.to_owned(),
                 raised_by: None,
                 net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
             }];
             parts.extend(whole.part_decisions);
             cls.part_decisions = parts;
