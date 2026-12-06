@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde_json::{json, Map, Value};
 
@@ -272,7 +273,7 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = cmd.spawn().map_err(not_started)?;
+    let mut child = cmd.spawn_retrying().map_err(not_started)?;
     let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())

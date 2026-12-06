@@ -34,6 +34,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-agy-usage = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-store.workspace = true

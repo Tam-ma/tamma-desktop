@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `spawn_retry::write_executable` for other crates' tests.
+test-fixtures = []
+
 [dependencies]
 dunce = "1"
 hex.workspace = true
