@@ -84,15 +84,24 @@ const NO_LINE: &str = "\n";
 /// shell's reading can't be told from (a backslash, a `$`, quotes inside it) is ended by no
 /// line: the rest is body (fail closed).
 fn heredoc(line: &str) -> Option<(String, bool)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let caps = RE
-        .get_or_init(|| {
-            // The delimiter ends at a space, a tab or an operator, as in the shell; any other
-            // blank (a no-break space) is part of it.
-            Regex::new(r"(?:^|[^<])<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
-                .expect("constant regex compiles")
-        })
-        .captures(line)?;
+    heredoc_in(line, true)
+}
+
+/// [`heredoc`] on `text`, which starts the line when `line_start`; otherwise its first
+/// character is the one before any `<<` it may hold, so a `<<<` cut in two is not read as `<<`.
+fn heredoc_in(text: &str, line_start: bool) -> Option<(String, bool)> {
+    static AT_START: OnceLock<Regex> = OnceLock::new();
+    static INSIDE: OnceLock<Regex> = OnceLock::new();
+    // The delimiter ends at a space, a tab or an operator, as in the shell; any other blank (a
+    // no-break space) is part of it.
+    let (re, pattern) = if line_start {
+        (&AT_START, r"(?:^|[^<])<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
+    } else {
+        (&INSIDE, r"[^<]<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
+    };
+    let caps = re
+        .get_or_init(|| Regex::new(pattern).expect("constant regex compiles"))
+        .captures(text)?;
     let tabs = !caps[1].is_empty();
     let raw = &caps[2];
     let special = |t: &str| t.contains(['\'', '"', '\\', '$', '`']);
@@ -192,8 +201,10 @@ fn scrub_command_line(text: &str) -> String {
         let mut joined = all[at].to_owned();
         at += 1;
         // A line that opens a heredoc is followed by its body, never by more of the command.
-        // Only the newly joined text is searched for one (with the three characters before it,
-        // so a `<<` split over the join is seen), keeping the join linear in the input.
+        // Only the newly joined text is searched for one, keeping the join linear in the input.
+        // A `<<` split over the join starts at most one character before it (a `<<` ending the
+        // earlier text opened a heredoc there, `<<\`), so the search starts two characters
+        // back: that `<<` and the character before it.
         let mut opens_heredoc = heredoc(&joined).is_some();
         while at < all.len() && !opens_heredoc && continues(&joined) {
             if continued_word(&joined) {
@@ -202,13 +213,13 @@ fn scrub_command_line(text: &str) -> String {
             } else {
                 joined.push(' ');
             }
-            let mut from = joined.len().saturating_sub(3);
+            let mut from = joined.len().saturating_sub(2);
             while !joined.is_char_boundary(from) {
                 from -= 1;
             }
             joined.push_str(all[at]);
             at += 1;
-            opens_heredoc = heredoc(&joined[from..]).is_some();
+            opens_heredoc = heredoc_in(&joined[from..], from == 0).is_some();
         }
         let line = joined.as_str();
         let mut hide_next = false;
@@ -327,8 +338,9 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
 /// module docs), control characters stripped, line breaks shown as ` ⏎ `, at most `max`
 /// characters.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    // A CRLF line break is a line break: its `\r` must not end a `\` continuation.
-    let clean = spaced_controls(&text.trim().replace("\r\n", "\n"));
+    // A `\` before a CRLF still continues the line. Any other `\r` stays (as a space), so a
+    // heredoc's `EOF\r` line doesn't end a body the shell reads on.
+    let clean = spaced_controls(&text.trim().replace("\\\r\n", "\\\n"));
     let scrubbed = scrub_command_line(&clean);
     let redacted = redact(&scrubbed);
     let personal = redact_personal(&redacted);
@@ -514,10 +526,24 @@ mod tests {
                 format!("cat <<EOF |\n{fake}\nEOF\nwc -l"),
                 "cat <<EOF | ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ wc -l",
             ),
-            // The same with the `<<` split over a `\` join.
+            // The same with the `<<` split over a `\` join, mid-line and at the line's start.
             (
                 format!("cat <\\\n<EOF |\n{fake}\nEOF\nwc -l"),
                 "cat <<EOF | ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ wc -l",
+            ),
+            (
+                format!("<\\\n<EOF |\n{fake}\nEOF"),
+                "<<EOF | ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF",
+            ),
+            // A `<<<` cut by the join is a here-string, not a heredoc: the join goes on.
+            (
+                format!("cat <<<\\\nw -u \\\n{fake}"),
+                "cat <<<<hidden> -u <hidden>",
+            ),
+            // Only a `\` before a CRLF is folded: an `EOF\r` line doesn't end the body.
+            (
+                format!("cat <<EOF\nEOF\r\n{fake}\nEOF"),
+                "cat <<EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF",
             ),
         ];
         // Every row is checked, and a failure names each wrong row by its place and what was

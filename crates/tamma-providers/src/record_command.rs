@@ -838,9 +838,10 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
 /// or BiDi character hidden whole, home folders as `~`, the line through the shared scrubs, at
 /// most `max` characters.
 pub(crate) fn shown_command(command: &str, max: usize) -> String {
-    // A CRLF line break is a line break. Any other control or BiDi character stays in its word,
-    // which is then not plain and never shown (`ls x\x1bsecret` is `ls <arg>`, as in #532).
-    let line = rendered(&command.trim().replace("\r\n", "\n"));
+    // A `\` before a CRLF still continues the line. Any other control or BiDi character (a
+    // lone `\r` too) stays in its word, which is then not plain and never shown (`ls x\x1bsecret`
+    // is `ls <arg>`, as in #532), and a heredoc's `EOF\r` line doesn't end its body.
+    let line = rendered(&command.trim().replace("\\\r\n", "\\\n"));
     let line = tamma_core::homes::scrub_with_homes(&line, &[]);
     clip_chars(&redact_personal(&redact(&line)), max)
 }
@@ -1214,6 +1215,8 @@ mod tests {
             (format!("cat a\u{0}{pw}"), "cat <arg>"),
             (format!("git checkout main\u{1b}feature/{pw}"), "git checkout <arg>"),
             (format!("ls src\u{202e}{pw}"), "ls <arg>"),
+            // Only a `\` before a CRLF is folded: an `EOF\r` line doesn't end the body.
+            (format!("cat <<EOF\nEOF\r\n{pw}\nEOF"), "cat << EOF"),
             // A CRLF line break still continues a line after `\`.
             (
                 format!("curl -u \\\r\n  user:{pw} https://x.example"),

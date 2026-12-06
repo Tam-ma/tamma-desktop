@@ -722,7 +722,7 @@ fn work_then_stop(
 ) {
     let sink = exec.sink.clone();
     let root = root.to_owned();
-    rig.factory.account("a").during_next_call(move || {
+    rig.factory.account("a").during_next_turn(move || {
         std::fs::write(root.join("lib.rs"), "fn a() { b() }\n").unwrap();
         std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
         sink.on_event(TurnEvent::ToolCallStarted {
@@ -796,7 +796,7 @@ fn quota_mid_work_continues_the_same_task_on_the_next_account() {
         let rig_factory = rig.factory.clone();
         let seen = Arc::new(Mutex::new(None));
         let s = seen.clone();
-        rig.factory.account("b").during_next_call(move || {
+        rig.factory.account("b").during_next_turn(move || {
             *s.lock().unwrap() = Some(rig_factory.account("a").counters().turns)
         });
         seen
@@ -885,7 +885,7 @@ fn a_read_only_review_moves_on_after_reading_files() {
         .unwrap();
     let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
     let sink = exec.sink.clone();
-    rig.factory.account("a").during_next_call(move || {
+    rig.factory.account("a").during_next_turn(move || {
         sink.on_event(TurnEvent::ToolCallStarted {
             call_id: "1".into(),
             name: "Read".into(),
