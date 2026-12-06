@@ -656,7 +656,7 @@ fn an_unknown_shell_request_keeps_its_part_in_the_audit_shape() {
 /// in the run's own worktree, never in another project's folder.
 #[test]
 fn a_confirmed_lint_command_is_the_check_in_every_turn() {
-    let run = Run::new("gridcalc");
+    let run = Run::new("gridlint");
     let lines = [
         "git status --short; git log --oneline -1; npm test 2>&1 | tail -12; \
          npm run lint 2>&1 | tail -3; grep -rn \"console\\.\\|logger\\|trace\" src | head",
