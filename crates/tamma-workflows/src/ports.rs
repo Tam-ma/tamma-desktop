@@ -255,14 +255,19 @@ impl AgentRequest {
             // criterion cut off here would be planned and reviewed without. Its writer bounds
             // its size (`requirements::stages::MAX_DOCUMENT_BYTES`). The document under review
             // is given whole too: a reviewer that cannot see the end of a plan cannot check the
-            // answers there.
-            let is_subject = self
+            // answers there. The plan and the test spec are given whole as well: the tester binds
+            // a case to every planned task and the diff reviewer checks every task and case, so a
+            // cut-off tail would leave them to search elsewhere for the missing ones.
+            let whole = matches!(
+                input.document_type,
+                DocumentTypeKey::Plan | DocumentTypeKey::TestSpec
+            ) || self
                 .subject
                 .as_ref()
                 .is_some_and(|s| s.id == input.document_id);
             let (mut body, max) = match &input.body {
                 Value::String(text) => (format!("\n{text}"), usize::MAX),
-                b if is_subject => (b.to_string(), usize::MAX),
+                b if whole => (b.to_string(), usize::MAX),
                 b => (b.to_string(), MAX_INPUT),
             };
             if body.len() > max {
@@ -2097,6 +2102,52 @@ mod tests {
             !prompt.contains("FINDINGS_END"),
             "other inputs keep their cap"
         );
+    }
+
+    /// The tester binds a case to every planned task, and the diff reviewer checks the change
+    /// against every task and case: a plan or test spec cut off at the cap hid its last tasks
+    /// (a benchmark tester then searched its own transcript for them).
+    #[test]
+    fn the_plan_and_the_test_spec_are_given_whole() {
+        let input = |id: &str, document_type, tail: &str| AgentInput {
+            document_id: id.into(),
+            document_type,
+            body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
+        };
+        let request = AgentRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "reviewer".into(),
+            action: "review-diff".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: vec![
+                input("plan-1", DocumentTypeKey::Plan, "LAST_TASK"),
+                input("spec-1", DocumentTypeKey::TestSpec, "LAST_CASE"),
+                input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: None,
+            attempt: 0,
+            round: 0,
+            role_prompt: None,
+            may_ask_person: false,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains("LAST_TASK"), "the plan is not cut");
+        assert!(prompt.contains("LAST_CASE"), "the test spec is not cut");
+        assert!(!prompt.contains("FINDINGS_END"), "findings keep their cap");
     }
 
     #[test]
