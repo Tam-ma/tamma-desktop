@@ -1585,7 +1585,10 @@ impl Workflows {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
                 None => ValidationReport::from_violations(vec![output_violation()]),
             };
-            let mut report = report;
+            let mut report = match &body {
+                Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
+                None => report,
+            };
             if spec.role == crate::ux_design::ROLE {
                 if let Some(b) = &body {
                     report

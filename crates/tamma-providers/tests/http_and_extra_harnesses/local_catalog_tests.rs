@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use tamma_core::spawn_retry::write_executable;
 
 #[test]
 fn account_models_are_read_from_the_configured_peer() {
@@ -11,10 +11,7 @@ fn account_models_are_read_from_the_configured_peer() {
     ] {
         let (tmp, mut ctx) = mk_ctx(wire, json!({}), None);
         let tool = tmp.path().join("fixture-peer");
-        let script = |s: &str| {
-            std::fs::write(&tool, s).unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
+        let script = |s: &str| write_executable(&tool, s).unwrap();
         ctx.instance.config = json!({"binary":tool});
         let driver = ExtraHarnessDriver::for_driver(&ctx.instance.driver).unwrap();
         script("#!/bin/sh\ncase \"$1\" in\nmodels) echo fixture/m ;;\n--list-models) echo 'provider model'; echo 'fixture m' ;;\n*) exit 3 ;;\nesac\n");
@@ -44,8 +41,7 @@ fn login_success_is_checked_against_the_official_status_answer() {
     let driver = ExtraHarnessDriver::for_driver(&ctx.instance.driver).unwrap();
     for expected in [true, false] {
         let value = if expected { "true" } else { "false" };
-        std::fs::write(&tool,format!("#!/bin/sh\ncase \"$*\" in\n'auth login') exit 0 ;;\ncheck) echo '{{\"loggedIn\":{value}}}' ;;\n*) exit 8 ;;\nesac\n")).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&tool,format!("#!/bin/sh\ncase \"$*\" in\n'auth login') exit 0 ;;\ncheck) echo '{{\"loggedIn\":{value}}}' ;;\n*) exit 8 ;;\nesac\n")).unwrap();
         let outcome = default_login(&driver, &ctx, &TurnControl::new(), &|_| {});
         if expected {
             assert!(outcome.unwrap().verified);
@@ -91,12 +87,11 @@ fn health_reads_the_version_from_each_configured_cli() {
     for wire in ["codex", "opencode", "gemini", "pi", "cursor"] {
         let (dir, mut ctx) = mk_ctx(wire, json!({}), None);
         let tool = dir.path().join("fixture-version");
-        std::fs::write(
+        write_executable(
             &tool,
             "#!/bin/sh\n[ \"$1\" = '--version' ] || exit 2\necho fixture-1.0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
         ctx.instance.config = json!({"binary":tool});
         let driver = OfficialDriverFactory.driver(&ctx.instance);
         let result = driver.health(&ctx);

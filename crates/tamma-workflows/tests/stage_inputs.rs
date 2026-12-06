@@ -304,3 +304,70 @@ fn legacy_implementations_receive_supplied_context_and_reviews_keep_the_graph_st
         .is_some_and(|r| r.stage_id.as_deref() == Some("diff_review")));
     assert!(reviews.all(|r| r.stage_id.as_deref() == Some("diff_review")));
 }
+
+/// The tester binds a test case to every planned task, so it gets the whole plan: every task
+/// id and title, however long the plan is. (A benchmark plan of 21 KB reached the tester cut
+/// off in its sixth task of ten; the tester then searched its own transcript for the rest.)
+#[test]
+fn the_tester_gets_the_whole_plan() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[("tests/greeting.rs", "#[test] fn greets() {}\n")],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greeting.rs", "pub fn greet() {}\n")],
+    );
+    h.runner.outcomes(&[false, true, true]);
+    let tasks: Vec<Value> = (1..=12)
+        .map(|n| {
+            json!({"id": format!("T{n}"), "title": format!("Planned step {n}"),
+                   "files": ["src/greeting.rs"], "testIntent": "t".repeat(1500), "dependsOn": []})
+        })
+        .collect();
+    let plan = json!({"summary": "A long plan.", "tasks": tasks});
+    assert!(
+        plan.to_string().len() > 16 * 1024,
+        "longer than the old cap"
+    );
+    h.agent.push_body(K::Plan, plan);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "issue_id": "ISSUE-8",
+            "project_id": "proj",
+            "repo_path": repo.to_string_lossy(),
+            "test_command": ["cargo", "test"],
+            "brief": "Add a greeting.",
+            "title": "Add greeting",
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let tester = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::TestSpec)
+        .expect("the tester ran");
+    let prompt = tester.render_prompt();
+    for n in 1..=12 {
+        assert!(
+            prompt.contains(&format!("\"id\":\"T{n}\""))
+                && prompt.contains(&format!("\"title\":\"Planned step {n}\"")),
+            "task T{n} is missing from the tester's prompt"
+        );
+    }
+    assert!(!prompt.contains("…[truncated]"), "{prompt}");
+}
