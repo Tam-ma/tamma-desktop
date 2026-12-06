@@ -1,6 +1,7 @@
 //! `project.git_init`: a project folder without Git becomes a repository only when the person
 //! asks, and its Git features follow at once. Only the registered folder itself: never one
 //! inside a repository, the home folder or Tamma's data, and an existing `.git` is untouched.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

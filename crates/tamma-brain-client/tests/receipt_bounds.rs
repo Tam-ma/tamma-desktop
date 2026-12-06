@@ -1,4 +1,5 @@
 //! Validate the receipt fields consumed by the debug and coding workflow driver.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use tamma_brain_client::devruns::{CodingReceipt, DebugReceipt};

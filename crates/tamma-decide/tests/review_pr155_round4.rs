@@ -1,5 +1,6 @@
 //! Round-4 security regression tests, real-fs symlink copy/archive checks, archive create/list
 //! carve-out, and safe-command over-raise baselines for the action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

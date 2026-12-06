@@ -1,5 +1,6 @@
 //! D11-3 / D11-4 broker behavior: leases, semantic refs, hard exclusions, focus / overlay
 //! races, human auto-pause, the kill switch, policy modes, replay and crash reconciliation.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicBool, Ordering};

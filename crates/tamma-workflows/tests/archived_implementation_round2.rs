@@ -1,4 +1,5 @@
 //! Restarting a failed implementer must restore its actual work in the managed checkout.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

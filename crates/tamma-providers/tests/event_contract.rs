@@ -2,6 +2,7 @@
 //! tag rules and the `provider_instances` projection contract), carry no secrets and no machine
 //! paths. A rejected append is only logged by the daemon, so this guards against silently lost
 //! `PROVIDER.*` evidence.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;

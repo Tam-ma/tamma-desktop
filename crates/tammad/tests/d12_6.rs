@@ -1,4 +1,5 @@
 //! P4 integration at the daemon's normal provider and workflow entry points.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

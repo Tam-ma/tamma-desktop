@@ -2,6 +2,7 @@
 //! Tamma Desktop identity portal, automatic device registration on the mock Brain, silent
 //! seat refresh (before expiry and after a `401`), sign-out revocation, and strict
 //! non-disclosure of the device code, seat value and refresh value.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

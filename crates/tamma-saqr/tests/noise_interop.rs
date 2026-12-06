@@ -1,6 +1,6 @@
 //! Wire interoperability of the hand-written Noise IK against the `snow` reference
 //! implementation (dev-only dependency), in both directions.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tamma_saqr::noise::{prologue, Initiator, Responder};

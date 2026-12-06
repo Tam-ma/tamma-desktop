@@ -1,5 +1,5 @@
 //! Tests for per-run private temp folder (`scratch_root`) and sandboxed `/tmp` classification.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

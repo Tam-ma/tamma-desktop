@@ -2,6 +2,7 @@
 //! - Claim 1: `task.respond` with `wait: false` kicks the workflow out of `waiting`.
 //! - Claim 2: `TaskResponse::Escalate` resolves the task as escalated, opens a
 //!   "Needs you" decision card, moves the workflow to `escalated`, and resumes on answer.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

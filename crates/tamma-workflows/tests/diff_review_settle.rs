@@ -1,4 +1,5 @@
 //! End-to-end tests for team settle on diff review (`adl.issue-to-pr`).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
