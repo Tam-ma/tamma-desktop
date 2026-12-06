@@ -1677,14 +1677,29 @@ impl Workflows {
             }
             // Every acceptance criterion of the approved requirements has a planned test named
             // with its id: the implementation writes it and the done check looks for it.
-            if report.ok && spec.document_type == DocumentTypeKey::Plan {
-                if let (Some(b), Some(doc)) = (
-                    &body,
-                    ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
-                ) {
-                    let missing = crate::done_gates::plan_acceptance_violations(doc, b);
-                    if !missing.is_empty() {
-                        report = ValidationReport::from_violations(missing);
+            // The plan, the test specification and the design brief also keep what the person
+            // asked for: none leaves an asked item out or calls it out of scope or not
+            // supported (see `crate::asked`). Only the person drops one. Both are reported
+            // together, so one repair round fixes both.
+            if report.ok {
+                if let Some(b) = &body {
+                    let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
+                    let mut problems = Vec::new();
+                    if spec.document_type == DocumentTypeKey::Plan {
+                        if let Some(doc) = requirements {
+                            problems.extend(crate::done_gates::plan_acceptance_violations(doc, b));
+                        }
+                    }
+                    if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                        problems.extend(crate::asked::document_violations(
+                            &ledger,
+                            spec.document_type,
+                            b,
+                            requirements,
+                        ));
+                    }
+                    if !problems.is_empty() {
+                        report = ValidationReport::from_violations(problems);
                     }
                 }
             }

@@ -1273,7 +1273,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command" || kind === "asked_drop"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -1312,6 +1312,11 @@ export class DaemonStore {
           ? helpOptions
         : taskKind === "reviewer"
           ? REVIEWER_OPTIONS.map((o) => ({ ...o }))
+        : taskKind === "asked_drop"
+          ? [
+              { id: "accept", label: "Keep it", votes: 0, recommended: true },
+              { id: "reject", label: "Drop it", votes: 0, recommended: false },
+            ]
         : taskKind === "test_command"
           ? [
               { id: "accept", label: "Confirm", votes: 0, recommended: true },

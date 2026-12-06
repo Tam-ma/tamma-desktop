@@ -1099,6 +1099,65 @@ const ORC_START_FIELDS: &[&str] = &[
 /// moved to the top-level fields. Any other key is refused by name, never dropped.
 const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "lint_command"];
 
+/// The daemon's own `input` keys (the person's request, and the chat messages it is made
+/// of): taken when a model copies them from a proposal, and always replaced.
+const DAEMON_INPUT_FIELDS: &[&str] = &["original_request", "request_messages"];
+
+/// The most person messages one request gathers, and the most text kept of each.
+const REQUEST_MESSAGES_MAX: usize = 20;
+const REQUEST_MESSAGE_BYTES: usize = 32 * 1024;
+
+/// The person's chat messages a start from `message_id` serves, oldest first: the messages
+/// they wrote since the last run started (or was proposed) from this project's chat, up to and
+/// including `message_id`. A request is often several messages: the work in the first, the
+/// answers to Tamma's questions in the next. Empty when `message_id` is not a person's chat
+/// message.
+fn request_messages(
+    conn: &Connection,
+    project: &str,
+    message_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "WITH cur AS (
+           SELECT seq FROM orc_messages
+           WHERE message_id = ?2 AND project_id = ?1 AND channel = 'chat'
+             AND direction = 'inbound' AND kind = 'user'
+         ),
+         anchor AS (
+           SELECT COALESCE(MAX(m.seq), 0) AS seq FROM orc_messages m, cur
+           WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'outbound'
+             AND m.kind = 'tool.result' AND m.seq < cur.seq
+             AND json_extract(m.body, '$.tool') = 'workflow.start'
+             AND (json_extract(m.body, '$.status') = 'approval_required'
+                  OR (json_extract(m.body, '$.status') = 'completed'
+                      AND json_extract(m.body, '$.workflow_id') IS NOT NULL))
+         )
+         SELECT m.message_id, COALESCE(json_extract(m.body, '$.text'), '')
+         FROM orc_messages m, cur, anchor
+         WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'inbound'
+           AND m.kind = 'user' AND m.seq > anchor.seq AND m.seq <= cur.seq
+         ORDER BY m.seq DESC LIMIT ?3",
+    )?;
+    let max = i64::try_from(REQUEST_MESSAGES_MAX).unwrap_or(i64::MAX);
+    let mut out = stmt
+        .query_map(params![project, message_id, max], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.reverse();
+    for (_, text) in &mut out {
+        if text.len() > REQUEST_MESSAGE_BYTES {
+            let mut end = REQUEST_MESSAGE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+    }
+    out.retain(|(_, text)| !text.trim().is_empty());
+    Ok(out)
+}
+
 /// The `input` keys a start cannot take: keys outside [`ORC_START_INPUT_FIELDS`], and a
 /// proposed command that differs from the same top-level field (one of them would be lost).
 fn refused_input_keys<'a>(
@@ -1108,8 +1167,9 @@ fn refused_input_keys<'a>(
     input
         .iter()
         .filter(|(k, v)| {
-            !ORC_START_INPUT_FIELDS.contains(&k.as_str())
-                || (k.as_str() != "original_request"
+            (!ORC_START_INPUT_FIELDS.contains(&k.as_str())
+                && !DAEMON_INPUT_FIELDS.contains(&k.as_str()))
+                || (!DAEMON_INPUT_FIELDS.contains(&k.as_str())
                     && fields.get(k.as_str()).is_some_and(|top| top != *v))
         })
         .map(|(k, _)| k.as_str())
@@ -2006,8 +2066,39 @@ impl Workflows {
                             args["repo_path"] = json!(path);
                         }
                     }
-                    args["input"]["original_request"] =
-                        json!(original_request.unwrap_or(&chat.text));
+                    // The person's request: every message they wrote for it (the work and their
+                    // answers to Tamma's questions), not only the one this turn replies to. A run
+                    // started again keeps the request it already had.
+                    let messages = match original_request {
+                        Some(_) => Vec::new(),
+                        None => match self.read(|c| request_messages(c, project, &chat.message_id))
+                        {
+                            Ok(messages) => messages,
+                            Err(e) => {
+                                return json!({"tool":name,"status":"failed","reason":e.message})
+                            }
+                        },
+                    };
+                    let request = match (original_request, messages.as_slice()) {
+                        (Some(request), _) => request.to_owned(),
+                        (None, [] | [_]) => chat.text.clone(),
+                        (None, many) => many
+                            .iter()
+                            .map(|(_, text)| text.trim())
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                    };
+                    args["input"]["original_request"] = json!(request);
+                    if messages.is_empty() {
+                        if let Some(input) = args["input"].as_object_mut() {
+                            input.remove("request_messages");
+                        }
+                    } else {
+                        args["input"]["request_messages"] = json!(messages
+                            .iter()
+                            .map(|(id, text)| json!({"id": id, "text": text}))
+                            .collect::<Vec<_>>());
+                    }
                     // A person's work request gathers its requirements before planning (a run
                     // started again after a failure keeps the request it already had).
                     if self.requirements_gate_enabled()

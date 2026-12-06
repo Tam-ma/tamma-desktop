@@ -289,6 +289,40 @@ fn ask_verdict(
     (items, verdict)
 }
 
+/// The ask's verdict once the delivered work (a diff's added lines, or a delivered document)
+/// is read for asked items it says are not supported or out of scope: each one found is an
+/// item not done, and the ask fails naming it.
+fn left_out_verdict(
+    ledger: &crate::asked::Ledger,
+    delivered: &str,
+    items: &mut Vec<Item>,
+    ask: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let found = crate::asked::delivered_contradictions(ledger, delivered);
+    if found.is_empty() {
+        return ask;
+    }
+    let lines: Vec<String> = found
+        .iter()
+        .map(|(item, said)| {
+            format!(
+                "{} (the delivered work says \"{}\")",
+                item.line(),
+                tamma_core::redact::sanitize(said, 200)
+            )
+        })
+        .collect();
+    items.extend(lines.iter().map(|text| Item {
+        text: tamma_core::redact::sanitize(text, 2048),
+        done: false,
+    }));
+    let left_out = format!("Left out of the delivered work: {}.", lines.join("; "));
+    Err(match ask {
+        Ok(()) => left_out,
+        Err(earlier) => format!("{earlier} {left_out}"),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionFingerprint {
     dial: u8,
@@ -879,12 +913,24 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
             sources.push(raw);
         }
     };
-    if let Some(ask) = original_request(wf) {
-        push_unique(ask.to_owned());
-    }
-    // The approved requirements: the result is checked against them too.
-    if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
-        push_unique(format!("Approved requirements:\n{doc}"));
+    // What the person asked for, item by item in their own words, when the requirements
+    // built that list: each item is checked on its own, and a later document cannot have lost
+    // one. Without it, the request and the approved requirements.
+    match crate::asked::load(c, &wf.workflow_id)?.filter(|l| !l.items.is_empty()) {
+        Some(ledger) => {
+            for item in ledger.live() {
+                push_unique(format!("Asked item {}", item.line()));
+            }
+        }
+        None => {
+            if let Some(ask) = original_request(wf) {
+                push_unique(ask.to_owned());
+            }
+            // The approved requirements: the result is checked against them too.
+            if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
+                push_unique(format!("Approved requirements:\n{doc}"));
+            }
+        }
     }
     let mut stmt = c.prepare(
         "SELECT text FROM (
@@ -898,6 +944,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
            FROM bookmarks WHERE workflow_id=?4 AND response IS NOT NULL
              AND COALESCE(consumed_by, '') NOT LIKE 'orc:%'
              AND gate != 'test_command'
+             AND gate != 'asked_drop'
              AND NOT (gate='user_escalation' AND subject_id='not_done')
              AND NOT (
                gate IN ('accept','acceptance','user_escalation')
@@ -2285,9 +2332,10 @@ impl Workflows {
     pub(crate) fn completion(&self, wf: &WorkflowRow) -> Result<CompletionAssessment> {
         let read_only = is_read_only_definition(wf);
         let final_deliverable_stage = deliverable_stage_for(wf);
-        let (sources, plan, deliverable, history, waiting, active, requirements, answers) =
+        let (sources, plan, deliverable, history, waiting, active, requirements, answers, ledger) =
             self.read(|conn| {
             let sources = user_sources(conn, wf)?;
+            let ledger = crate::asked::load(conn, &wf.workflow_id)?;
             let requirements = crate::requirements::driver::approved_document(conn, wf)?;
             let answers = crate::done_gates::answers(conn, wf)?;
             let plan = wf
@@ -2341,6 +2389,7 @@ impl Workflows {
                 active,
                 requirements,
                 answers,
+                ledger,
             ))
         })?;
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -2508,6 +2557,10 @@ impl Workflows {
                         Ok(a) => (items, ask) = ask_verdict(a.sources, &asked),
                         Err(cause) => ask = Err(not_verified(&cause, &asked)),
                     }
+                    if let Some(l) = &ledger {
+                        let text = crate::asked::body_text(&doc.envelope.body);
+                        ask = left_out_verdict(l, &text, &mut items, ask);
+                    }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
                 }
@@ -2606,6 +2659,8 @@ impl Workflows {
                 }
                 let data = json!({
                     "sources": sources,
+                    // With asked items as the sources, the approved requirements are context.
+                    "approved_requirements": requirements.as_ref().filter(|_| ledger.is_some()),
                     "plan_tasks": plan,
                     "merged_diff": tamma_core::redact::truncate_to_budget(&base.diff, 96 * 1024),
                     "base_commit": base.revision,
@@ -2731,6 +2786,11 @@ impl Workflows {
                         }
                         (items, ask) = ask_verdict(a.sources, &asked);
                     }
+                }
+                // Delivered work that says an asked item is not supported or out of scope
+                // fails, whatever the reply said.
+                if let Some(l) = &ledger {
+                    ask = left_out_verdict(l, &base.diff, &mut items, ask);
                 }
             }
 

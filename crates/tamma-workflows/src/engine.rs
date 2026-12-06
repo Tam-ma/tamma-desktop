@@ -4245,6 +4245,12 @@ impl Workflows {
             None => self.open_points_hold(wf, &stage)?,
             held => held,
         };
+        // Part of the request the requirements left out: only the person drops it, on a card
+        // that says what is dropped, before planning or implementation starts.
+        let gated = match gated {
+            None => self.asked_drop_hold(wf, &stage)?,
+            held => held,
+        };
         let step = if let Some(step) = gated {
             step
         } else {
@@ -5691,6 +5697,14 @@ impl Workflows {
                 InputKind::Answers,
                 format!("answers:open-points-{}", wf.workflow_id),
             ));
+        }
+        // What the person asked for, item by item: every later step delivers each one.
+        if let Some(line) = self
+            .read(|c| crate::asked::load(c, &wf.workflow_id))?
+            .and_then(|l| l.brief())
+        {
+            answers.push(line);
+            manifest.push((InputKind::Request, format!("asked:{}", wf.workflow_id)));
         }
         Ok(RequestInputs {
             request,

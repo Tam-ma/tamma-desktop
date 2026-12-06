@@ -1360,6 +1360,8 @@ export const ar: Record<MessageKey, string> = {
   "decision.clarifyPlaceholder": "إجابتك",
   "decision.clarifySubmit": "أرسل الإجابات",
   "decision.clarifyReply": "رد بكلماتك",
+  "decision.askedDrop.keep": "أبقِه",
+  "decision.askedDrop.drop": "احذفه",
   "decision.testCommandAsk": "هل يشغّل Tamma هذا الأمر لفحص العمل؟ أكّده أو عدّله.",
   "decision.testCommandNone": "لم يجد Tamma أمر اختبار في ملفات هذا المشروع. اكتب الأمر الذي يشغّل اختباراته، أو ارفض.",
   "decision.testCommandLoading": "يبحث Tamma في ملفات هذا المشروع عن أمر اختبار…",
