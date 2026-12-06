@@ -254,7 +254,14 @@ fn scrub_command_line(text: &str) -> String {
         let mut words_out = Vec::new();
         for word in words(line) {
             let word = word.as_str();
-            if std::mem::take(&mut hide_next) || word.chars().any(hidden_char) {
+            if std::mem::take(&mut hide_next) {
+                words_out.push(HIDDEN.to_owned());
+                continue;
+            }
+            if word.chars().any(hidden_char) {
+                // It may be an option or a key whose value follows (`--password\x0b x`): that
+                // goes too.
+                hide_next = true;
                 words_out.push(HIDDEN.to_owned());
                 continue;
             }
@@ -316,7 +323,12 @@ fn scrub_command_line(text: &str) -> String {
             lines.push(format!("<heredoc: {body} line(s) hidden>"));
             at += body;
             if at < all.len() {
-                lines.push(delim);
+                // A delimiter holding a control or BiDi character is never shown raw.
+                lines.push(if delim.chars().any(hidden_char) {
+                    HIDDEN.to_owned()
+                } else {
+                    delim
+                });
                 at += 1;
             }
         }
@@ -499,8 +511,18 @@ mod tests {
             ),
             // A word holding a control character is hidden whole, never split.
             (format!("tool --password\u{b}{fake}"), "tool <hidden>"),
-            (format!("A=\u{200e}{fake} make"), "<hidden> make"),
+            (format!("A=\u{200e}{fake} make"), "<hidden> <hidden>"),
             (format!("tool --token=\r{fake}"), "tool <hidden>"),
+            // The word after one goes too: it may be the value of a hidden option name.
+            (
+                format!("tool --password\u{b} {fake}"),
+                "tool <hidden> <hidden>",
+            ),
+            // A delimiter holding a control character is not shown when its line ends the body.
+            (
+                format!("cat <<EOF\u{1b}\n{fake}\nEOF\u{1b}\nls src"),
+                "cat <hidden> ⏎ <heredoc: 1 line(s) hidden> ⏎ <hidden> ⏎ ls src",
+            ),
             // A delimiter followed by a control or BiDi character: no plain line ends it.
             (
                 format!("cat <<EOF\u{1b}\nEOF\n{fake}"),
