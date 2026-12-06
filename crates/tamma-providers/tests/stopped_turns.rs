@@ -1,5 +1,6 @@
 //! Only Tamma's own stop makes a turn `cancelled`: a tool that ends its turn as cancelled on
 //! its own is a failed turn, both straight from the hub and through the turn registry.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

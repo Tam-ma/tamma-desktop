@@ -2,6 +2,7 @@
 //! Tamma Desktop and the sign-in is stored and reused; a design goes create → wait → download
 //! and lands where the design step reads it; the designer role can call the tools and another
 //! role cannot; every action is held at its level. No real Juice, no account, no credits.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

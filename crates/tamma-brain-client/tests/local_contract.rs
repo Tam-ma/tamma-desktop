@@ -1,4 +1,5 @@
 //! Check what the daemon can report before an outbound Brain request is possible.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
 use std::sync::Arc;

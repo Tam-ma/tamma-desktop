@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 //! The bundled `uniffi-bindgen` CLI (identical to upstream), plus a strict post-pass for the
 //! Kotlin output.

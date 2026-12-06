@@ -21,6 +21,7 @@
 //! Every effect is preceded by an admission audit event: if the sink cannot record it the
 //! effect is refused. Revocations always apply first and queue their audit in a bounded
 //! outbox when the sink is unavailable.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![forbid(unsafe_code)]
 
 pub mod audit;

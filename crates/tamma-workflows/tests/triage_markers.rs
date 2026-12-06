@@ -1,5 +1,6 @@
 //! Stale `tamma:triaging` marker cleanup when a `desktop-triage` cell run is gone on resume
 //! or nudge, preserving human-added labels and markers Desktop did not set.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,5 +1,6 @@
 //! An account's agent variables over IPC: only Tamma Desktop may change them, and a secret
 //! value never comes back in an answer, an event or a saved file.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

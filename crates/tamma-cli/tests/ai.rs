@@ -3,7 +3,7 @@
 //! against a mock identity portal without any secret reaching the terminal, `login
 //! --token-stdin` never needs the value on the command line, and a paid run with
 //! sub-workflows completes end to end.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -61,6 +61,12 @@ pub const PLUGINS_LOADED: &str = "ACT.PLUGINS.LOADED";
 pub const SANDBOX_CREATED: &str = "ACT.SANDBOX.CREATED";
 /// A command ran with the sandbox turned off, and the decision that allowed it.
 pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
+/// Tamma itself started a program (its own git, a check, a dev server, a helper), outside any
+/// agent's tool call. Recorded by [`crate::process::Cmd`] and the git runner.
+pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
+/// Some of Tamma's own acts couldn't be recorded (no store yet, a full queue, a failed append):
+/// how many, and why. Written once the store takes events again ([`crate::act_own`]).
+pub const ACTS_DROPPED: &str = "ACT.ACTS.DROPPED";
 /// Tamma cleared one item of its own storage (the Storage page): a file or folder removed, a
 /// folder emptied, or a log truncated, and what that freed.
 pub const STORAGE_CLEARED: &str = "ACT.STORAGE.CLEARED";
@@ -91,6 +97,8 @@ pub const ALL_TYPES: &[&str] = &[
     PLUGINS_LOADED,
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
+    PROCESS_STARTED,
+    ACTS_DROPPED,
     STORAGE_CLEARED,
 ];
 
@@ -1135,6 +1143,8 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         ],
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
+        PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
+        ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],
         _ => return None,
     })
@@ -1195,6 +1205,54 @@ fn longest_string(v: &Value) -> usize {
     }
 }
 
+/// Defaults an act event leaves out: the value a reader restores when the field is absent.
+/// `decidedBy` and `actor` default to `"tamma"` only on Tamma's own act types.
+const DEFAULT_DECISION: &str = "auto";
+
+/// Tamma's own act types: `decidedBy` and `actor` are `"tamma"` when absent.
+fn own_type(event_type: &str) -> bool {
+    matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
+}
+
+/// The stored form of an act event's payload, small: drops every `null` field,
+/// `decision: "auto"`, and on Tamma's own types `decidedBy`/`actor: "tamma"`. A reader takes an
+/// absent field as that default (`null`, `"auto"`, `"tamma"`). Shared by every act family, so
+/// all of them can store one envelope shape.
+pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>) {
+    payload.retain(|_, v| !v.is_null());
+    if payload.get("decision").and_then(Value::as_str) == Some(DEFAULT_DECISION) {
+        payload.remove("decision");
+    }
+    if own_type(event_type) {
+        for field in ["decidedBy", "actor"] {
+            if payload.get(field).and_then(Value::as_str) == Some("tamma") {
+                payload.remove(field);
+            }
+        }
+    }
+}
+
+/// The reader's form of a stored act event, for tests: [`slim`] undone. Fills `decision` with
+/// its default, each absent one of [`REQUIRED_FIELDS`] with `null`, and on Tamma's own types
+/// `decidedBy` and `actor`. An event stored before slimming, with every field written out,
+/// comes back as it is.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn full(event_type: &str, payload: &Value) -> Value {
+    let mut out = payload.as_object().cloned().unwrap_or_default();
+    out.entry("decision")
+        .or_insert_with(|| Value::String(DEFAULT_DECISION.into()));
+    if own_type(event_type) {
+        for field in ["decidedBy", "actor"] {
+            out.entry(field)
+                .or_insert_with(|| Value::String("tamma".into()));
+        }
+    }
+    for field in REQUIRED_FIELDS {
+        out.entry(*field).or_insert(Value::Null);
+    }
+    Value::Object(out)
+}
+
 fn longest_list(v: &Value) -> usize {
     match v {
         Value::Array(items) => items
@@ -1208,11 +1266,12 @@ fn longest_list(v: &Value) -> usize {
 /// The required fields missing from an act event's payload (empty for a valid event): the ids
 /// every event carries, the gate's fields on a tool call's start and on what a call caused, and
 /// the final decision on a completion.
+/// Takes the reader's form: a stored event goes through [`full`] first.
 pub fn missing_fields(event_type: &str, payload: &Value) -> Vec<&'static str> {
     let gate: &[&'static str] = match event_type {
         TOOL_COMPLETED => &["decision"],
         SESSION_STARTED | SESSION_ENDED | MCP_CONFIGURED | MCP_STATUS | PLUGINS_LOADED
-        | SANDBOX_CREATED => &[],
+        | SANDBOX_CREATED | PROCESS_STARTED | ACTS_DROPPED => &[],
         _ => GATE_FIELDS,
     };
     REQUIRED_FIELDS
@@ -1788,9 +1847,53 @@ mod tests {
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
         assert_eq!(Decision::Unknown.as_str(), "unknown");
-        assert_eq!(ALL_TYPES.len(), 25);
+        assert_eq!(ALL_TYPES.len(), 27);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }
+    }
+
+    #[test]
+    fn a_slim_event_reads_back_whole_and_an_old_one_reads_as_it_was() {
+        // An own act as it was stored before slimming: every field written out, the thread
+        // repeated in the payload as well as its tag.
+        let old = json!({
+            "actionId": "git.read", "level": 1, "decision": "auto", "decidedBy": "tamma",
+            "actor": "tamma", "workflowId": "wf-1", "threadId": "th-1", "turnId": null,
+            "toolCallId": null, "program": "git", "subcommand": null, "argc": 1, "cwd": "~/p",
+        });
+        assert_eq!(full(PROCESS_STARTED, &old), old);
+        assert!(missing_fields(PROCESS_STARTED, &full(PROCESS_STARTED, &old)).is_empty());
+        let mut slimmed = old.as_object().unwrap().clone();
+        slim(PROCESS_STARTED, &mut slimmed);
+        assert_eq!(
+            Value::Object(slimmed.clone()),
+            json!({"actionId": "git.read", "level": 1, "workflowId": "wf-1", "threadId": "th-1",
+                "program": "git", "argc": 1, "cwd": "~/p"})
+        );
+        // Read back whole: every field as it was, and an optional `null` one (`subcommand`)
+        // absent, which a reader sees as the same `null`.
+        let back = full(PROCESS_STARTED, &Value::Object(slimmed));
+        let mut expected = old.clone();
+        expected.as_object_mut().unwrap().remove("subcommand");
+        assert_eq!(back, expected);
+        assert_eq!(back["subcommand"], Value::Null);
+        // A non-default decision stays.
+        let mut kept = old.as_object().unwrap().clone();
+        kept.insert("decision".into(), json!("asked"));
+        slim(PROCESS_STARTED, &mut kept);
+        assert_eq!(kept["decision"], "asked");
+        // A tool call's start as a turn writes it: no `actor` or `decidedBy` it never had.
+        let tool = json!({"actionId": "fs.read", "level": 1, "decidedBy": "harness",
+            "decision": "pending", "workflowId": "wf-1", "turnId": "t", "toolCallId": "c",
+            "toolName": "Read"});
+        let back = full(TOOL_STARTED, &tool);
+        assert!(back.get("actor").is_none(), "{back}");
+        assert_eq!(back["decidedBy"], "harness");
+        assert!(missing_fields(TOOL_STARTED, &back).is_empty(), "{back}");
+        // An own act with no workflow reads back with `null` ids, which is valid.
+        let bare = full(PROCESS_STARTED, &json!({"program": "git", "argc": 1}));
+        assert_eq!(bare["workflowId"], Value::Null);
+        assert!(missing_fields(PROCESS_STARTED, &bare).is_empty(), "{bare}");
     }
 }

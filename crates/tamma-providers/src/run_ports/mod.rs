@@ -1087,12 +1087,12 @@ n*:4001
     #[test]
     fn a_hung_lsof_helper_stops_at_its_deadline() {
         let started = Instant::now();
-        let mut cmd = std::process::Command::new("/bin/sleep");
+        let mut cmd = tamma_core::process::Cmd::new("/bin/sleep");
         cmd.arg("30");
         let out = lsof_fallback::output_by(cmd, started + Duration::from_millis(200));
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_secs(5));
-        let mut echo = std::process::Command::new("/bin/echo");
+        let mut echo = tamma_core::process::Cmd::new("/bin/echo");
         echo.arg("p1");
         let out = lsof_fallback::output_by(echo, Instant::now() + LSOF_PROBE_BUDGET);
         assert_eq!(out.as_deref(), Some(&b"p1\n"[..]));
