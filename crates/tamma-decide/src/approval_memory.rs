@@ -213,7 +213,7 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         .action
         .parts
         .iter()
-        .any(|p| p.args.options.iter().any(|o| o == UNREAD_OPTION))
+        .any(|p| p.options.iter().any(|o| o == UNREAD_OPTION))
     {
         return Err(NotRememberable::UnreadOption);
     }
@@ -238,7 +238,7 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         if p.reason == SHELL_OPAQUE || p.action_id == SHELL_OPAQUE || p.command.starts_with('<') {
             return Err(NotRememberable::Opaque);
         }
-        if p.args.prefixed {
+        if p.prefixed {
             return Err(NotRememberable::Prefixed);
         }
         if p.reason.starts_with(UNMAPPED_REASON) {
@@ -250,28 +250,17 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
     }
     let primary = &req.action.primary;
     let read_only_turn = primary.out_of_scope && primary.read_only_turn;
-    let parts: Vec<serde_json::Value> = req
-        .action
-        .parts
-        .iter()
-        .map(|p| {
-            serde_json::json!([
-                p.command,
-                p.subcommand,
-                p.args.options,
-                p.args.arg_kinds,
-                p.action_id,
-                p.level,
-            ])
-        })
-        .collect();
+    // The same normalised shape the audits group by (`matrix::shape_key`), with the levels it
+    // leaves out: an action whose level rises must not match a decision made before.
+    let levels: Vec<u8> = req.action.parts.iter().map(|p| p.level).collect();
     let canonical = serde_json::json!({
         "v": KEY_VERSION,
         "action": primary.action_id,
         "level": primary.level,
         "cwd": cwd.as_str(),
         "read_only_turn": read_only_turn,
-        "parts": parts,
+        "shape": crate::matrix::shape_key(&primary.action_id, &req.action.parts),
+        "part_levels": levels,
     });
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Ok(ShapeKey {
@@ -294,12 +283,11 @@ fn describe(req: &DecisionRequest, cwd: CwdClass, read_only_turn: bool) -> Strin
                     s.push(' ');
                     s.push_str(sub);
                 }
-                for o in &p.args.options {
+                for o in &p.options {
                     s.push(' ');
                     s.push_str(o);
                 }
                 let positionals = p
-                    .args
                     .arg_kinds
                     .iter()
                     .filter(|k| k.as_str() == "positional")

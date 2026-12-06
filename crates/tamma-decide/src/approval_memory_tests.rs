@@ -5,7 +5,7 @@ use crate::decision::{
     AbstractContext, ActionCategory, ActionEntry, ActionRef, ChoiceSet, DecisionReason,
     LocalContext, ReasonCode, ALWAYS_HUMAN,
 };
-use crate::matrix::{PartArgs, PartDecision};
+use crate::matrix::PartDecision;
 
 fn part(
     command: &str,
@@ -22,11 +22,9 @@ fn part(
         reason: "map".into(),
         raised_by: None,
         net: None,
-        args: PartArgs {
-            options: options.iter().map(|s| (*s).to_owned()).collect(),
-            arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
-            prefixed: false,
-        },
+        options: options.iter().map(|s| (*s).to_owned()).collect(),
+        arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
+        prefixed: false,
     }
 }
 
@@ -93,12 +91,11 @@ fn the_same_shape_has_the_same_key_and_no_values() {
 fn options_kinds_actions_cwd_and_step_kind_change_the_key() {
     let base = ok(&shell()).key;
     let mut other_option = shell();
-    other_option.action.parts[1].args.options = vec!["-f".into()];
+    other_option.action.parts[1].options = vec!["-f".into()];
     assert_ne!(ok(&other_option).key, base);
 
     let mut more_args = shell();
     more_args.action.parts[0]
-        .args
         .arg_kinds
         .push("positional".into());
     assert_ne!(ok(&more_args).key, base);
@@ -212,7 +209,7 @@ fn forced_refused_and_out_of_scope_entries_are_never_remembered() {
 fn a_variable_or_wrapper_in_front_is_never_remembered() {
     ok(&shell());
     let mut req = shell();
-    req.action.parts[0].args.prefixed = true;
+    req.action.parts[0].prefixed = true;
     assert_eq!(refused_because(&req), NotRememberable::Prefixed);
 }
 
