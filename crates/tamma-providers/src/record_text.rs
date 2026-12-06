@@ -8,14 +8,18 @@
 //! - the user and password of a URL (`https://user:pw@host` → `https://<hidden>@host`);
 //! - every value set on the command line (`NAME=value` → `NAME=<hidden>`), whatever the name,
 //!   also inside a path (`dir/NAME=value`);
-//! - the value of a long option named like a credential (`--password x`, `--token=x`,
-//!   `--user x`, `--header x`), attached or not;
-//! - the value of `-u`, `-p`, `-H` and `-a` (curl's user, a database password, a header,
-//!   redis' password), attached (`-pPW`) or not (`-u user:pw`). Other programs give those
-//!   letters other meanings; their value is hidden all the same;
+//! - the value of a long option named like a credential or form data (`--password x`,
+//!   `--token=x`, `--user x`, `--header x`, `--data-urlencode k=v`), attached or not;
+//! - the value of `-u`, `-p`, `-H`, `-a` and `-d` (curl's user, a database password, a header,
+//!   redis' password, form data), attached (`-pPW`) or not (`-u user:pw`). Other programs give
+//!   those letters other meanings; their value is hidden all the same;
 //! - a heredoc's body (only its line count is kept) and a here-string's word (`<<< x`);
 //! - what is piped into an option that reads a credential from stdin
-//!   (`echo x | docker login --password-stdin`).
+//!   (`echo x | docker login --password-stdin`, `echo x | sudo -S ls`).
+//!
+//! A command a tool ran is kept more strictly still, default deny
+//! ([`crate::record_command::shown_command`]); this is for the rest: paths, names, a tool's
+//! first output line, the values in a tool input's summary.
 
 use std::sync::OnceLock;
 
@@ -26,13 +30,16 @@ use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
 pub(crate) const HIDDEN: &str = "<hidden>";
 
 /// Short options whose value is hidden.
-const SECRET_SHORT: &[char] = &['u', 'p', 'H', 'a'];
+const SECRET_SHORT: &[char] = &['u', 'p', 'H', 'a', 'd'];
 
 /// Words that make a long option a credential option.
 const SECRET_WORDS: &[&str] = &[
     "pass", "secret", "token", "auth", "user", "key", "cred", "cookie", "header", "login",
     "private", "session",
 ];
+
+/// Words that make a long option's value form data (`--data-urlencode k=v`).
+const DATA_WORDS: &[&str] = &["data", "form"];
 
 fn url_userinfo() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -54,6 +61,11 @@ fn secret_long(name: &str) -> bool {
     SECRET_WORDS.iter().any(|w| name.contains(w))
 }
 
+fn data_long(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    DATA_WORDS.iter().any(|w| name.contains(w))
+}
+
 /// Whether a field named `name` may hold a credential: the shared sensitive-key rule, or any
 /// of [`SECRET_WORDS`] (`auth`, `key`, `session`, `user`, …).
 pub(crate) fn is_secret_name(name: &str) -> bool {
@@ -72,13 +84,13 @@ fn heredoc_delimiter(line: &str) -> Option<String> {
 }
 
 /// Hides what a pipeline feeds an option that reads a credential from stdin
-/// (`--password-stdin`): every word of the commands before the last `|` ahead of it, past the
-/// first program's name.
+/// (`--password-stdin`, `sudo -S`): every word of the commands before the last `|` ahead of it,
+/// past the first program's name.
 fn hide_piped_secret(words: &mut [String]) {
-    let Some(flag) = words
-        .iter()
-        .position(|w| w.starts_with("--") && w.ends_with("stdin") && secret_long(w))
-    else {
+    let Some(flag) = words.iter().enumerate().position(|(i, w)| {
+        (w.starts_with("--") && w.ends_with("stdin") && secret_long(w))
+            || (w == "-S" && i > 0 && words[i - 1] == "sudo")
+    }) else {
         return;
     };
     let Some(pipe) = words[..flag].iter().rposition(|w| w == "|") else {
@@ -155,13 +167,14 @@ fn scrub_command_line(text: &str) -> String {
             }
             if let Some(long) = word.strip_prefix("--") {
                 match long.split_once('=') {
-                    Some((name, _)) if secret_long(name) => {
+                    Some((name, _)) if secret_long(name) || data_long(name) => {
                         words_out.push(format!("--{name}={HIDDEN}"));
                     }
                     Some(_) => words_out.push(word.to_owned()),
                     None => {
                         // `--password-stdin` takes no value: what it reads comes down the pipe.
-                        hide_next = secret_long(long) && !long.ends_with("stdin");
+                        hide_next =
+                            (secret_long(long) && !long.ends_with("stdin")) || data_long(long);
                         words_out.push(word.to_owned());
                     }
                 }
@@ -205,7 +218,7 @@ fn scrub_command_line(text: &str) -> String {
 }
 
 /// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
-fn clip_chars(text: &str, max: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
@@ -295,6 +308,14 @@ mod tests {
                 format!("echo {fake} | docker login --password-stdin -u bot"),
                 "echo <hidden> | docker login --password-stdin -u <hidden>",
             ),
+            (
+                format!("curl --data-urlencode 'pw={fake}' -d k={fake} https://x.example"),
+                "curl --data-urlencode <hidden> -d <hidden> https://x.example",
+            ),
+            (
+                format!("echo {fake} | sudo -S ls"),
+                "echo <hidden> | sudo -S ls",
+            ),
         ];
         for (i, (command, want)) in cases.iter().enumerate() {
             let got = shown(command, 500);
@@ -303,6 +324,12 @@ mod tests {
                 "case {i}: the dummy value is still there"
             );
             assert!(got == *want, "case {i}: not shown as {want:?}");
+            // A command a tool ran is kept default deny: no dummy value there either.
+            let command_line = crate::record_command::shown_command(command, 500);
+            assert!(
+                !command_line.contains(&fake),
+                "case {i}: the dummy value is in the command as recorded"
+            );
         }
         // A home folder becomes `~`.
         if let Some(home) = home {

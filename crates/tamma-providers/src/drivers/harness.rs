@@ -173,28 +173,36 @@ pub(crate) fn run_bounded(
     })
 }
 
-/// Text saying the account cannot serve the requested model (lowercase input): OpenCode's
-/// "Model is unavailable", Claude Code's "There's an issue with the selected model … It may not
-/// exist or you may not have access to it", an API's `model_not_found` / `not_found_error`.
+/// Text saying the account cannot serve the requested model (lowercase input). Only a vendor's
+/// own sentence or error name counts, or a short phrase followed by the model it names
+/// (`model not found: qwen-x`, `unknown model 'x'`): a CLI's own "unknown model flag" or
+/// "model not found in registry.json" after a tool ran is not the account refusing a model.
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
+    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        regex::Regex::new(
+            // The phrase, then the model: after a colon, or quoted.
+            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::\s*['"`]?|\s+['"`])[a-z0-9]"#,
+        )
+        .expect("constant regex compiles")
+    });
     [
-        "model is unavailable",
-        "model unavailable",
-        "model is not available",
-        "model not available",
-        "model not found",
+        // OpenCode.
+        "request failed: model is unavailable",
+        "providermodelnotfounderror",
+        // Claude Code.
+        "there's an issue with the selected model",
+        "it may not exist or you may not have access to it",
+        // OpenAI's error code.
         "model_not_found",
-        "no such model",
-        "unknown model",
-        "invalid model",
-        "not a valid model",
-        "issue with the selected model",
-        "may not exist or you may not have access",
     ]
     .iter()
     .any(|m| lc.contains(m))
-        || (lc.contains("not_found_error") && lc.contains("model"))
-        || (lc.contains("the model") && lc.contains("does not exist or you do not have access"))
+        // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
+        || (lc.contains("not_found_error") && lc.contains(r#""message":"model:"#))
+        // OpenAI's API: "The model `gpt-x` does not exist or you do not have access to it."
+        || (lc.contains("the model ") && lc.contains("does not exist or you do not have access"))
+        || named.is_match(lc)
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -921,13 +929,24 @@ mod tests {
             r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
             "The model `gpt-x` does not exist or you do not have access to it.",
             "Error: model not found: qwen-x",
+            "error: unknown model 'gpt-x'",
             "ProviderModelNotFoundError: unknown model",
+            "Upstream request failed: Model is unavailable.",
         ] {
             assert_eq!(
                 classify_text(text).kind,
                 ErrorKind::ModelUnavailable,
                 "{text}"
             );
+        }
+        // A tool's own error that mentions a model is not the account refusing one.
+        for text in [
+            "error: unknown model flag --foo",
+            "error: model not found in registry.json",
+            "warning: model unavailable, using the default",
+            r#"{"type":"not_found_error","message":"file: model.bin"}"#,
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::Unknown, "{text}");
         }
         // A missing file that happens to be named after a model is not one.
         assert_eq!(

@@ -84,16 +84,16 @@ ed25519-dalek.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 
-# Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
-# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), and the `cfg(unix)` parent-death
-# pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
-# enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 # Live failover against real accounts: runs only with TAMMA_E2E_FAILOVER=1 (see the file).
 [[test]]
 name = "live_failover_handoff"
 path = "tests/live_failover_handoff.rs"
 harness = false
 
+# Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
+# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), and the `cfg(unix)` parent-death
+# pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
+# enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]
 unsafe_code = "allow"
 missing_debug_implementations = "warn"

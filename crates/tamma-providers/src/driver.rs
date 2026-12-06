@@ -1406,7 +1406,7 @@ fn tool_target(input: &serde_json::Value) -> String {
         .iter()
         .find_map(|k| text_field(&input[*k]))
     {
-        return shown(&command, TOOL_COMMAND_MAX);
+        return crate::record_command::shown_command(&command, TOOL_COMMAND_MAX);
     }
     if let Some(path) = ["file_path", "path", "notebook_path", "pattern", "url"]
         .iter()
@@ -1788,7 +1788,7 @@ mod streaming_tests {
             seen,
             vec![
                 // The whole command, every line.
-                ("Bash", "cargo test ⏎ --quiet", ok("test result: ok", false)),
+                ("Bash", "cargo test ; --quiet", ok("test result: ok", false)),
                 ("exec_command", "git status", ok("fatal: not a repo", true)),
                 ("Read", "src/lib.rs", None),
                 // A tool with none of the usual keys still says what it did; a credential key's

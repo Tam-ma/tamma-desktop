@@ -265,14 +265,19 @@ struct Daemon {
     secret: String,
 }
 
+/// `n` random bytes as lowercase hex.
+fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Daemon {
     fn start(tammad: &Path, home: &Path) -> Daemon {
-        let mut bytes = [0u8; 24];
-        std::fs::File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(&mut bytes)
-            .unwrap();
-        let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let secret = random_hex(24);
         StateRoot::open(home).unwrap();
         tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
         let log = std::fs::File::create(home.with_extension("daemon.log")).unwrap();
@@ -381,7 +386,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// One scenario's setup: a daemon on a fresh Tamma folder, accounts A then B ranked for coding
 /// work, a project repo, and a delegated coding thread with its own worktree.
 struct Rig {
-    daemon: Daemon,
+    /// Held for the scenario: dropping it stops the daemon.
+    _daemon: Daemon,
     client: Client,
     tools: PathBuf,
     thread: String,
@@ -475,7 +481,7 @@ async fn rig(env: &Env, b: &B, dir: &Path) -> Rig {
     let mut rig = Rig {
         thread: child["thread"]["thread_id"].as_str().unwrap().to_owned(),
         worktree: PathBuf::from(child["thread"]["worktree_path"].as_str().unwrap()),
-        daemon,
+        _daemon: daemon,
         client,
         tools,
         a,
@@ -542,7 +548,8 @@ impl Rig {
         panic!("the delegated thread did not settle within 5 minutes");
     }
 
-    /// Answers the turn's tool approvals as the person at the Desktop would: allow.
+    /// Answers the turn's tool approvals as the person at the Desktop would: allows the file and
+    /// shell tools the scenarios need, once each; denies any other tool.
     async fn approve_pending(&mut self) {
         loop {
             let page = call(
@@ -555,15 +562,23 @@ impl Rig {
             for e in page["events"].as_array().into_iter().flatten() {
                 let p = &e["payload"];
                 if p["event"]["type"] == "approval_requested" {
-                    let answer = json!({"turn_id": p["turnId"], "decision": "allow_once",
-                                        "request_id": p["event"]["request_id"]});
                     let tool = p["event"]["tool_name"].as_str().unwrap_or_default();
+                    let needed = NEEDED_TOOLS.contains(&tool.to_ascii_lowercase().as_str());
+                    let answer = if needed {
+                        json!({"turn_id": p["turnId"], "decision": "allow_once",
+                               "request_id": p["event"]["request_id"]})
+                    } else {
+                        json!({"turn_id": p["turnId"], "decision": "deny",
+                               "request_id": p["event"]["request_id"],
+                               "reason": "this test only needs file and shell tools"})
+                    };
                     match self
                         .client
                         .call("provider.turn.approval.respond", answer)
                         .await
                     {
-                        Ok(_) => self.approved.push(tool.to_owned()),
+                        Ok(_) if needed => self.approved.push(tool.to_owned()),
+                        Ok(_) => self.approved.push(format!("{tool}: denied")),
                         Err(e) => {
                             let why = format!("{tool}: refused: {e:?}");
                             eprintln!("approval answer {why}");
@@ -613,6 +628,19 @@ fn attempts(thread: &Value) -> Vec<Value> {
 /// Collects failed checks instead of stopping at the first one, so a report says everything.
 struct Checks(Vec<String>);
 
+/// The tools the scenarios need (lowercase, across Claude, Codex and OpenCode): reading,
+/// writing and editing files, and a shell. Any other approval is denied.
+const NEEDED_TOOLS: &[&str] = &[
+    "bash",
+    "shell",
+    "exec_command",
+    "read",
+    "write",
+    "edit",
+    "multiedit",
+    "apply_patch",
+];
+
 impl Checks {
     fn check(&mut self, ok: bool, what: impl Into<String>) {
         if !ok {
@@ -628,7 +656,8 @@ async fn run(env: &Env, scenario: &str, b: &B) -> Value {
         .unwrap();
     let dir_path = dir.path().canonicalize().unwrap();
     let mut rig = rig(env, b, &dir_path).await;
-    let codename = format!("ZEBRA-{}", rig.daemon.secret[..6].to_uppercase());
+    // Its own random value: nothing of the daemon's secret goes into a prompt or the report.
+    let codename = format!("ZEBRA-{}", random_hex(3).to_uppercase());
     let mut checks = Checks(Vec::new());
     let observed = match scenario {
         "S3" => s3(env, &mut rig, &codename, &mut checks).await,

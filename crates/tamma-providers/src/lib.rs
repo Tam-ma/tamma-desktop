@@ -67,6 +67,7 @@ pub mod pricing;
 pub mod probers;
 pub mod profiles;
 pub mod project_checks;
+mod record_command;
 mod record_text;
 pub mod registry;
 pub mod roles;

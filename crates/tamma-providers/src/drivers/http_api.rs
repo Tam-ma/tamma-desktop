@@ -896,8 +896,8 @@ fn names_unavailable_model(body: &str, model: Option<&str>) -> bool {
     let message = field(&["/error/message", "/error", "/message"]);
     let code = field(&["/error/code", "/error/type", "/code", "/type"]);
     let named = message.contains(&model.to_ascii_lowercase());
-    let unavailable = code.contains("model_not_found")
-        || code.contains("not_found")
+    // `not_found` also covers OpenAI's `model_not_found` and Anthropic's `not_found_error`.
+    let unavailable = code.contains("not_found")
         || crate::drivers::harness::mentions_model_unavailable(&message)
         || [
             "does not exist",
