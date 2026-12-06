@@ -359,10 +359,30 @@ pub fn ran_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
         .collect()
 }
 
+/// The tests a run names as skipped, ignored or to do (`node --test`, `cargo test`): they ran
+/// nothing, so they never pass or fail.
+pub fn skipped_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    let text = outcome.full_text();
+    if let Summary::Node(summary) = summary_of(text) {
+        return node_results(text, &summary).skipped;
+    }
+    text.lines()
+        .filter_map(|l| {
+            let (name, verdict) = l.trim().strip_prefix("test ")?.rsplit_once(" ... ")?;
+            verdict
+                .trim()
+                .starts_with("ignored")
+                .then(|| name.trim().to_owned())
+        })
+        .collect()
+}
+
 /// The leaf tests a `node --test` run names.
 struct NodeResults {
     failing: BTreeSet<String>,
     ran: BTreeSet<String>,
+    /// The tests the run skipped or marked to do (they ran nothing).
+    skipped: BTreeSet<String>,
 }
 
 /// The leaf tests `node --test` reports, read above its summary block, with the failing ones
@@ -373,6 +393,7 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     let lines = &all_lines[..summary.start.min(all_lines.len())];
     // (indent, failed, name) of each result line.
     let mut results: Vec<(usize, bool, String)> = Vec::new();
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut suite_headers: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut suite_names: BTreeSet<String> = BTreeSet::new();
     for l in lines {
@@ -401,6 +422,10 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
             let lower = name.to_ascii_lowercase();
             let directive = lower.contains("# skip") || lower.contains("# todo");
             let name = name.split(" # ").next().unwrap_or(name).trim();
+            let marked = t.to_ascii_lowercase();
+            if marked.contains("# skip") || marked.contains("# todo") || t.starts_with("﹣ ") {
+                skipped.insert(name.to_owned());
+            }
             results.push((indent, failed && !directive, name.to_owned()));
         }
     }
@@ -451,6 +476,7 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     NodeResults {
         failing: names,
         ran,
+        skipped,
     }
 }
 
@@ -873,8 +899,43 @@ pub struct RedInput<'a> {
     pub output_names_red_file: bool,
 }
 
-/// How many undeclared failing tests a note names before it says how many more there are.
+/// How many tests a note names before it says how many more there are.
 const NAMED_IN_NOTE: usize = 10;
+/// How many characters of one test name a note keeps.
+const NAME_CHARS_IN_NOTE: usize = 120;
+
+/// A test name as a note shows it: redacted as the activity records redact text
+/// ([`tamma_core::redact::redact`]), on one line, with no backticks and no control, format or
+/// separator characters (BiDi controls, zero-width characters, U+2028/U+2029, the BOM), at most
+/// [`NAME_CHARS_IN_NOTE`] characters. A note carries test names only, never the output around
+/// them.
+fn note_name(name: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static HIDDEN: OnceLock<Regex> = OnceLock::new();
+    let hidden = HIDDEN.get_or_init(|| {
+        Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]").expect("a valid literal pattern")
+    });
+    let redacted = tamma_core::redact::redact(name);
+    let clean = hidden.replace_all(&redacted, " ");
+    let clean = clean.trim();
+    if clean.chars().count() > NAME_CHARS_IN_NOTE {
+        let cut: String = clean.chars().take(NAME_CHARS_IN_NOTE).collect();
+        format!("{cut}…")
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// The first [`NAMED_IN_NOTE`] items, then "and K more".
+fn name_list(items: Vec<String>) -> String {
+    let more = items.len().saturating_sub(NAMED_IN_NOTE);
+    let mut shown: Vec<String> = items.into_iter().take(NAMED_IN_NOTE).collect();
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    shown.join(", ")
+}
 
 /// Why red was refused, for the next attempt (the receipt says `test_error`).
 pub fn refusal_note(rc: &RedCounts) -> Option<String> {
@@ -883,20 +944,82 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
     };
     Some(match reason {
         Refusal::OldTestBroke { undeclared } => {
-            let mut names: Vec<String> = undeclared
-                .iter()
-                .take(NAMED_IN_NOTE)
-                .map(|n| format!("`{n}`"))
-                .collect();
-            let more = undeclared.len().saturating_sub(NAMED_IN_NOTE);
-            if more > 0 {
-                names.push(format!("and {more} more"));
-            }
-            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", names.join(", "))
+            let names = undeclared.iter().map(|n| format!("`{}`", note_name(n))).collect();
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", name_list(names))
         }
         Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
         Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
     })
+}
+
+/// The note for red's next attempt, naming the tests Tamma's own runs name: for a refusal,
+/// [`refusal_note`], with the existing tests that no longer ran when fewer did; for new tests
+/// that already pass, each passing test red's run names, as a new test that passes without the
+/// change or an old test. `after_ran` and `after_skipped` are [`ran_tests`] and
+/// [`skipped_tests`] of the run after red: a skipped test never passed. Nothing is run
+/// again, and a runner that does not print the tests it ran leaves only the counts.
+pub fn red_note(
+    rc: &RedCounts,
+    inp: &RedInput,
+    after_ran: &BTreeSet<String>,
+    after_skipped: &BTreeSet<String>,
+) -> Option<String> {
+    // Which tests ran before red is known only when that run named them, or ran none.
+    let before = inp
+        .baseline_ran
+        .filter(|r| !r.is_empty() || inp.baseline.total == Some(0));
+    match rc {
+        RedCounts::Refused {
+            reason: Refusal::OldTestMissing,
+            ..
+        } => {
+            let base = refusal_note(rc)?;
+            let missing: Vec<String> = match before {
+                Some(b) if !after_ran.is_empty() => b
+                    .difference(after_ran)
+                    .map(|n| format!("`{}`", note_name(n)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(if missing.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base} These existing tests ran before red and did not run after it: {}.",
+                    name_list(missing)
+                )
+            })
+        }
+        RedCounts::Refused { .. } => refusal_note(rc),
+        RedCounts::Counted {
+            written, failed, ..
+        } if failed < written => {
+            let before = before?;
+            let declared = declared_tests(inp.added_text);
+            let passing: Vec<&String> = after_ran
+                .iter()
+                .filter(|n| !inp.after_failing.contains(*n) && !after_skipped.contains(*n))
+                .collect();
+            let new = passing.iter().filter(|n| !before.contains(**n)).map(|n| {
+                format!(
+                    "`{}` (a new test that passes without the change)",
+                    note_name(n)
+                )
+            });
+            let old = passing
+                .iter()
+                .filter(|n| before.contains(**n) && declared.exact(n))
+                .map(|n| format!("`{}` (an old test: it ran before red too)", note_name(n)));
+            let named: Vec<String> = new.chain(old).collect();
+            (!named.is_empty()).then(|| {
+                format!(
+                    "These tests pass in Tamma's run after red, so they do not show the change is needed: {}. Make each new test fail until the task is done; add new tests rather than reusing old ones.",
+                    name_list(named)
+                )
+            })
+        }
+        RedCounts::Unread | RedCounts::Counted { .. } => None,
+    }
 }
 
 /// Why red's measured result is not accepted, with what the person is told about it.
@@ -1163,6 +1286,355 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
         .run()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
+}
+
+/// The largest repository file Tamma reads to check an `n/a` reason.
+const MAX_NA_FILE_BYTES: u64 = 1_000_000;
+/// How long a quoted repository rule may be, in characters.
+const NA_QUOTE_CHARS: std::ops::RangeInclusive<usize> = 4..=300;
+/// The logging and output markers, as one extended regular expression `git grep` and Rust
+/// both read.
+const LOGGING_RE: &str = r"console\.[a-z]+\(|process\.std(out|err)|logger\.[a-z]+\(|log::|tracing::|e?println!|logging\.[a-z]+\(|System\.(out|err)\.|fmt\.(Print|Fprint)|(^|[^A-Za-z0-9_.])print\(";
+
+/// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
+#[derive(Debug)]
+pub struct NaRepo<'a> {
+    pub git: &'a tamma_git::Git,
+    pub root: &'a Path,
+    pub base: &'a str,
+}
+
+impl NaRepo<'_> {
+    /// A regular file tracked at the base commit, as text: no link, no folder, no file over
+    /// [`MAX_NA_FILE_BYTES`]. Git never tracks anything under `.git`.
+    fn base_file(&self, path: &str) -> Option<String> {
+        let tree = self
+            .git
+            .cmd(self.root)
+            .args(["ls-tree", "-l", self.base, "--", path])
+            .run()
+            .ok()?;
+        let line = String::from_utf8_lossy(&tree.stdout).into_owned();
+        // "<mode> blob <oid> <size>\t<path>\n": one regular file at exactly this path.
+        let (meta, listed) = line.split_once('\t')?;
+        let [mode, _, oid, size] = meta.split_whitespace().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let size: u64 = size.parse().ok()?;
+        if listed != format!("{path}\n")
+            || !matches!(mode, "100644" | "100755")
+            || size > MAX_NA_FILE_BYTES
+        {
+            return None;
+        }
+        let blob = self
+            .git
+            .cmd(self.root)
+            .args(["cat-file", "blob", oid])
+            .run()
+            .ok()?;
+        Some(String::from_utf8_lossy(&blob.stdout).into_owned())
+    }
+
+    /// The first [`MAX_NA_FILE_BYTES`] of a regular worktree file that stays inside the
+    /// repository. A link out of it, a folder, a pipe or a device is never opened.
+    fn work_file(&self, path: &str) -> Option<String> {
+        use std::io::Read;
+        let root = self.root.canonicalize().ok()?;
+        let full = root.join(path).canonicalize().ok()?;
+        if !full.starts_with(&root) || !std::fs::metadata(&full).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&full)
+            .ok()?
+            .take(MAX_NA_FILE_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The first code file at the base commit that already logs or writes output.
+    fn base_code_that_logs(&self) -> Option<(String, &'static str)> {
+        let spec = format!("{}:", self.base);
+        let out = self
+            .git
+            .cmd(self.root)
+            .args(["grep", "-I", "-l", "-E", "-e", LOGGING_RE, self.base])
+            .run_allow_fail()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix(&spec))
+            .filter(|p| is_code_path(p))
+            .find_map(|p| {
+                let text = self.base_file(p)?;
+                logging_marker(&text).map(|m| (p.to_owned(), m))
+            })
+    }
+}
+
+/// Whether a path is in a real test location: a `tests` or `__tests__` folder, or a
+/// `*_test.*`, `*.test.*` or `*.spec.*` file.
+fn is_test_location(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or(&p);
+    p.split('/').any(|c| c == "tests" || c == "__tests__")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+}
+
+/// Whether a changed path holds code whose lines can write or fail: not a test, a document, a
+/// lock file, a generated or built file, or a style sheet.
+fn is_code_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or(&p);
+    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
+    let doc = matches!(ext, "md" | "markdown" | "txt" | "rst" | "adoc");
+    let style = matches!(ext, "css" | "scss" | "sass" | "less" | "styl");
+    let lock = ext == "lock"
+        || matches!(
+            file,
+            "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum"
+        );
+    let generated = file.contains(".min.")
+        || file.contains(".generated.")
+        || file.contains("_generated.")
+        || ext == "snap"
+        || p.split('/')
+            .any(|c| matches!(c, "dist" | "generated" | "__generated__"));
+    !(is_test_location(path) || doc || style || lock || generated)
+}
+
+/// The files a diff changes, each with its added and removed lines. The path is read from the
+/// `+++ b/` line (`--- a/` for a deleted file), and only lines inside a hunk are changes, so an
+/// added line that starts with `++` is still a change.
+fn diff_changes(diff: &str) -> Vec<(String, Vec<&str>)> {
+    let mut files: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut old: Option<&str> = None;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            old = None;
+            continue;
+        }
+        if !in_hunk {
+            if let Some(p) = line.strip_prefix("--- ") {
+                old = p.strip_prefix("a/");
+            } else if let Some(p) = line.strip_prefix("+++ ") {
+                let path = p.strip_prefix("b/").or(old).unwrap_or(p);
+                files.push((path.to_owned(), Vec::new()));
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            continue;
+        }
+        if let Some(changed) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
+            if let Some((_, lines)) = files.last_mut() {
+                lines.push(changed);
+            }
+        }
+    }
+    files
+}
+
+/// The shape of code that writes or fails in a changed line, by a closed name: a call that
+/// writes or runs (`.save(`, `.setItem(`, `.execute(`, `os.Create(`), Rust's `fs::`, `?;`,
+/// `panic!` and `bail!`, a `throw`, `raise`, `catch`, `try` block, `Err(`, an exit, or SQL that
+/// writes. Bare words (`update`, `open`, `error`) are not shapes.
+fn write_or_fail_shape(line: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static SHAPES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| {
+        [
+            ("a write call", r"\.(?:(?i:write|save|insert|put|post|execute|exec|run|create|persist|commit)\w*|set|setItem|delete|remove|update|unlink|truncate)\("),
+            ("fs::", r"\bfs::"),
+            ("?;", r"\?;"),
+            ("panic!", r"\bpanic!"),
+            ("bail!", r"\bbail!"),
+            ("throw", r"\bthrow\s"),
+            ("raise", r"\braise\s"),
+            ("catch", r"\bcatch\s*[({]|\.catch\("),
+            ("try", r"\btry\s*[{:]"),
+            ("except", r"^\s*except\b"),
+            ("Err(", r"\bErr\("),
+            ("exit", r"\b(?:process\.exit|os\.Exit|sys\.exit)\(|process::exit\("),
+            ("SQL write", r"\b(?:UPDATE|INSERT|DELETE)\b"),
+        ]
+        .into_iter()
+        .map(|(name, re)| (name, Regex::new(re).expect("valid literal patterns")))
+        .collect()
+    });
+    shapes
+        .iter()
+        .find(|(_, re)| re.is_match(line))
+        .map(|(name, _)| *name)
+}
+
+/// Logging or output already in a file, by the marker that shows it.
+fn logging_marker(text: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(&format!("(?m){LOGGING_RE}")).expect("a valid literal pattern"));
+    let found = re.find(text)?.as_str();
+    [
+        "console.",
+        "process.stdout",
+        "process.stderr",
+        "logger.",
+        "log::",
+        "tracing::",
+        "eprintln!",
+        "println!",
+        "logging.",
+        "System.out",
+        "System.err",
+        "fmt.Print",
+        "fmt.Fprint",
+        "print(",
+    ]
+    .into_iter()
+    .find(|m| found.contains(m))
+}
+
+/// The words that tie a quoted rule to its item: the rule must be about logging, errors or data.
+fn rule_words(id: &str) -> &'static [&'static str] {
+    match id {
+        "logging" | "logs" => &["console", "log", "logs", "print"],
+        "error_handling" => &[
+            "throw",
+            "catch",
+            "error",
+            "errors",
+            "exception",
+            "exceptions",
+        ],
+        _ => &["write", "writes", "store", "persist", "save", "database"],
+    }
+}
+
+/// Whether `needle` occurs in `hay` as whole words: neither end cuts into a letter or digit.
+fn whole_words_in(hay: &str, needle: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    hay.match_indices(needle).any(|(at, _)| {
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + needle.len()..].chars().next();
+        let first = needle.chars().next();
+        let last = needle.chars().next_back();
+        !(word(before) && word(first)) && !(word(after) && word(last))
+    })
+}
+
+/// Why an `n/a` on error handling, logging or data is not accepted, as the note for the next
+/// attempt; `None` when Tamma checked its reason and it holds. `diff` is the run's change
+/// against its base: `None` at design, before any change exists. `repo` is `None` when there
+/// is no repository to check against. The note names only the item, a path and a closed name:
+/// never a file's text.
+pub fn na_refusal(
+    claim: &super::coding::NaClaim,
+    diff: Option<&str>,
+    repo: Option<&NaRepo>,
+) -> Option<String> {
+    use super::coding::NaReason;
+    let id = &claim.id;
+    let refuse = |why: String| {
+        Some(format!(
+            "`{id}` n/a was not accepted: {why} Otherwise mark `{id}` done and say what the change does."
+        ))
+    };
+    let Some(reason) = &claim.reason else {
+        return refuse(format!(
+            "it has no reason Tamma can check. Give `na`: {{\"kind\": \"{}\"}} when the change touches no code that writes or fails, or {{\"kind\": \"{}\", \"file\": \"...\", \"quote\": \"...\"}} citing the repository rule.",
+            super::coding::NA_NO_WRITE_OR_FAIL_PATH,
+            super::coding::NA_REPO_RULE
+        ));
+    };
+    let Some(repo) = repo else {
+        return refuse("Tamma has no repository to check the reason against.".into());
+    };
+    let changes = diff.map(diff_changes);
+    match reason {
+        NaReason::NoWriteOrFailPath => {
+            let Some(changes) = changes else {
+                return refuse("at design there is no change yet to check \"no code that writes or fails is touched\" against; at design, cite a repo_rule.".into());
+            };
+            let hit = changes
+                .into_iter()
+                .filter(|(path, _)| is_code_path(path))
+                .find_map(|(path, lines)| {
+                    lines
+                        .iter()
+                        .find_map(|l| write_or_fail_shape(l))
+                        .map(|shape| (path, shape))
+                });
+            let (path, shape) = hit?;
+            refuse(format!(
+                "the change touches code that writes or fails: `{}` changes a line with {shape}.",
+                note_name(&path)
+            ))
+        }
+        NaReason::RepoRule { file, quote } => {
+            let file = file.trim();
+            let shown = note_name(file);
+            if changes.iter().flatten().any(|(p, _)| p == file) {
+                return refuse(format!("`{shown}` is changed by this run, so it is not a rule the repository already had."));
+            }
+            let Some(text) = repo.base_file(file) else {
+                return refuse(format!("`{shown}` is not a regular file tracked at the run's base commit (under 1 MB, outside `.git`)."));
+            };
+            let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+            let quote = words(quote);
+            if !NA_QUOTE_CHARS.contains(&quote.chars().count()) {
+                return refuse(format!(
+                    "the quoted rule must be {} to {} characters long.",
+                    NA_QUOTE_CHARS.start(),
+                    NA_QUOTE_CHARS.end()
+                ));
+            }
+            let lower = quote.to_lowercase();
+            if !rule_words(id).iter().any(|w| whole_words_in(&lower, w)) {
+                return refuse(format!(
+                    "the quoted rule is not about `{id}`: it names none of {}.",
+                    rule_words(id).join(", ")
+                ));
+            }
+            if !whole_words_in(&words(&text), &quote) {
+                return refuse(format!(
+                    "`{shown}` does not hold the quoted rule word for word."
+                ));
+            }
+            if matches!(id.as_str(), "logging" | "logs") {
+                let logged = match &changes {
+                    Some(changes) => {
+                        changes
+                            .iter()
+                            .filter(|(p, _)| is_code_path(p))
+                            .find_map(|(p, _)| {
+                                repo.work_file(p)
+                                    .and_then(|t| logging_marker(&t))
+                                    .map(|m| (p.clone(), m))
+                            })
+                    }
+                    None => repo.base_code_that_logs(),
+                };
+                if let Some((path, marker)) = logged {
+                    return refuse(format!(
+                        "`{}` already logs or writes output (`{marker}`), so the rule does not rule logging out. Report failures the same way.",
+                        note_name(&path)
+                    ));
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Whether a path names a test file (by the common layouts and names).
@@ -2006,6 +2478,625 @@ mod tests {
             card(&rc).unwrap().text(),
             "2 failing tests in the run are not tests the new tests declare, so Tamma counted them as existing tests that broke"
         );
+    }
+
+    /// Red's new tests that already pass are named from Tamma's own run, each as a new test
+    /// that passes without the change or an old test red's lines declare again.
+    #[test]
+    fn already_passing_tests_are_named_new_or_old() {
+        let base = counts(Some(2), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let before_ran = names(&["tests::old_a", "tests::old_b"]);
+        let failing = names(&["tests::subtracts"]);
+        let after_ran = names(&[
+            "tests::old_a",
+            "tests::old_b",
+            "tests::adds",
+            "tests::subtracts",
+        ]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn adds() {}\nfn subtracts() {}\nfn old_a() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(card(&rc).map(|r| r.code()), Some("tests_already_pass"));
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert!(
+            note.contains("`tests::adds` (a new test that passes without the change)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("`tests::old_a` (an old test: it ran before red too)"),
+            "{note}"
+        );
+        // Neither the failing new test nor an old test red did not touch is named.
+        assert!(
+            !note.contains("subtracts") && !note.contains("old_b"),
+            "{note}"
+        );
+        // A runner that does not name the tests it ran leaves the counts alone.
+        assert_eq!(
+            red_note(&rc, &inp, &BTreeSet::new(), &BTreeSet::new()),
+            None
+        );
+        let unnamed_before = RedInput {
+            baseline_ran: Some(&none),
+            ..inp
+        };
+        assert_eq!(
+            red_note(&rc, &unnamed_before, &after_ran, &BTreeSet::new()),
+            None
+        );
+    }
+
+    /// The note names at most ten tests, then how many more; each name is one capped line.
+    #[test]
+    fn a_red_note_names_ten_tests_then_how_many_more() {
+        let base = counts(Some(0), Some(0), false);
+        let after = counts(Some(14), Some(1), false);
+        let long = format!("tests::{}`x\ny", "a".repeat(200));
+        let mut ran: Vec<String> = (0..12).map(|i| format!("tests::p{i:02}")).collect();
+        ran.push(long);
+        ran.push("tests::fails".into());
+        let after_ran: BTreeSet<String> = ran.into_iter().collect();
+        let failing = names(&["tests::fails"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn fails() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            note.matches("(a new test that passes without the change)")
+                .count(),
+            10,
+            "{note}"
+        );
+        assert!(note.contains(", and 3 more."), "{note}");
+        // The cut name sorts first: one line, no backtick of its own, 120 characters.
+        let shown = format!("`tests::{}…`", "a".repeat(120 - "tests::".len()));
+        assert!(note.contains(&shown), "{note}");
+        assert!(!note.contains('\n') && !note.contains("`x"), "{note}");
+    }
+
+    /// Fewer tests ran after red: the note names the existing tests that did not run.
+    #[test]
+    fn a_missing_old_test_is_named() {
+        let base = counts(Some(3), Some(0), false);
+        let after = counts(Some(2), Some(1), false);
+        let before_ran = names(&["tests::a", "tests::b", "tests::c"]);
+        let after_ran = names(&["tests::a", "tests::new_one"]);
+        let failing = names(&["tests::new_one"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn new_one() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(rc.reason(), "old_test_missing");
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert!(
+            note.ends_with("These existing tests ran before red and did not run after it: `tests::b`, `tests::c`."),
+            "{note}"
+        );
+        // Without the names of the run after red, every old test would look missing: none is named.
+        assert_eq!(
+            red_note(&rc, &inp, &BTreeSet::new(), &BTreeSet::new()),
+            refusal_note(&rc)
+        );
+        // Other refusals keep their own note.
+        let broke = RedCounts::Refused {
+            written: 1,
+            reason: Refusal::Unnamed,
+        };
+        assert_eq!(
+            red_note(&broke, &inp, &after_ran, &BTreeSet::new()),
+            refusal_note(&broke)
+        );
+    }
+
+    use super::super::coding::{NaClaim, NaReason};
+
+    fn claim(id: &str, reason: Option<NaReason>) -> NaClaim {
+        NaClaim {
+            id: id.into(),
+            reason,
+        }
+    }
+
+    fn rule(file: &str, quote: &str) -> Option<NaReason> {
+        Some(NaReason::RepoRule {
+            file: file.into(),
+            quote: quote.into(),
+        })
+    }
+
+    /// A diff that changes one line of `path` to `added`.
+    fn diff_of(path: &str, added: &str) -> String {
+        format!("diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old line\n+{added}\n")
+    }
+
+    /// A repository with `files` committed; its base is `HEAD`.
+    fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, tamma_git::Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(root).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [
+            ("user.email", "test@example.invalid"),
+            ("user.name", "Test"),
+        ] {
+            git.cmd(root).args(["config", k, v]).run().unwrap();
+        }
+        for (path, text) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        git.cmd(root).args(["add", "-A"]).run().unwrap();
+        git.cmd(root)
+            .args(["commit", "-q", "--allow-empty", "-m", "base"])
+            .run()
+            .unwrap();
+        (dir, git)
+    }
+
+    fn at<'a>(dir: &'a tempfile::TempDir, git: &'a tamma_git::Git) -> NaRepo<'a> {
+        NaRepo {
+            git,
+            root: dir.path(),
+            base: "HEAD",
+        }
+    }
+
+    /// An n/a with no reason Tamma can check, with no repository, or "nothing that writes or
+    /// fails is touched" at design (no change yet) is not accepted.
+    #[test]
+    fn an_na_needs_a_reason_tamma_can_check() {
+        let (dir, git) = repo(&[]);
+        let r = at(&dir, &git);
+        let note = na_refusal(&claim("logging", None), Some(""), Some(&r)).unwrap();
+        assert!(
+            note.starts_with("`logging` n/a was not accepted: it has no reason Tamma can check."),
+            "{note}"
+        );
+        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
+        let note = na_refusal(&untouched, None, Some(&r)).unwrap();
+        assert!(note.contains("at design there is no change yet"), "{note}");
+        let note = na_refusal(&untouched, Some(""), None).unwrap();
+        assert!(note.contains("no repository to check"), "{note}");
+        assert!(!note.contains("design"), "{note}");
+        assert_eq!(na_refusal(&untouched, Some(""), Some(&r)), None);
+    }
+
+    /// Code that writes or fails is found by its shape, not by a bare word: everyday UI lines
+    /// pass, and writes, exits and failures in any common form are found.
+    #[test]
+    fn writes_and_failures_are_found_by_their_shape() {
+        let (dir, git) = repo(&[]);
+        let r = at(&dir, &git);
+        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
+        let check =
+            |path: &str, line: &str| na_refusal(&untouched, Some(&diff_of(path, line)), Some(&r));
+        for ui in [
+            "const [open, setOpen] = useState(false);",
+            "setOpen(true);",
+            "<div className=\"field--error\">{label}</div>",
+            "style={{ color: 'var(--color-error)' }}",
+            "<p>{'Update available'}</p>",
+            "<Button label=\"Try again\" onClick={retry} />",
+            "const expected = total * 2;",
+            "if (error) return <Alert kind=\"error\" />;",
+            "onUpdate={handleUpdate}",
+            "const label = open ? 'Close' : 'Open';",
+            "this.setState({ open: true });",
+            "items.filter((x) => !x.failed)",
+            "removeLabel(id)",
+            "let fs = files.length;",
+        ] {
+            assert_eq!(check("src/ui.jsx", ui), None, "{ui}");
+        }
+        for (line, shape) in [
+            ("localStorage.setItem('sheet', json);", "a write call"),
+            ("db.run(sql, params);", "a write call"),
+            ("await db.put(doc);", "a write call"),
+            ("await axios.post(url, body);", "a write call"),
+            ("cache.set(key, value);", "a write call"),
+            ("f, err := os.Create(path)", "a write call"),
+            ("cursor.execute(query)", "a write call"),
+            ("stmt.executeUpdate();", "a write call"),
+            ("store.save(sheet);", "a write call"),
+            ("fs::write(path, bytes)", "fs::"),
+            ("let text = read(path)?;", "?;"),
+            ("bail!(\"no sheet\");", "bail!"),
+            ("panic!(\"bad state\");", "panic!"),
+            ("throw new Error('unreadable');", "throw"),
+            ("} catch (e) {", "catch"),
+            ("process.exit(1);", "exit"),
+            ("\"UPDATE sheets SET body = ?\"", "SQL write"),
+        ] {
+            let note = check("src/store.js", line).unwrap_or_default();
+            assert!(
+                note.contains(&format!("`src/store.js` changes a line with {shape}.")),
+                "{line}: {note}"
+            );
+        }
+        // Where a write is not code that can fail at run time, or is a test.
+        for path in [
+            "package-lock.json",
+            "Cargo.lock",
+            "dist/app.js",
+            "src/sheet.generated.ts",
+            "src/vendor.min.js",
+            "styles/app.scss",
+            "tests/store.rs",
+            "src/__tests__/store.js",
+            "src/store.test.js",
+            "src/store.spec.ts",
+            "pkg/store_test.go",
+            "README.md",
+        ] {
+            assert_eq!(check(path, "store.save(sheet);"), None, "{path}");
+        }
+        // A name that starts with test_ under src/ or lib/ is code.
+        for path in ["src/test_helpers.js", "lib/test_utils.py"] {
+            assert!(check(path, "store.save(sheet);").is_some(), "{path}");
+        }
+    }
+
+    /// The path comes from the `+++ b/` line, and an added line that starts with `++` is a
+    /// change, not a header.
+    #[test]
+    fn a_diff_is_read_by_its_hunks() {
+        let (dir, git) = repo(&[]);
+        let r = at(&dir, &git);
+        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
+        let diff = "diff --git a/src/a b/x.js b/src/a b/x.js\n--- a/src/a b/x.js\n+++ b/src/a b/x.js\n@@ -1 +1,2 @@\n-let i = 0;\n+++i; db.run(q);\n";
+        let note = na_refusal(&untouched, Some(diff), Some(&r)).unwrap();
+        assert!(
+            note.contains("`src/a b/x.js` changes a line with a write call."),
+            "{note}"
+        );
+        // A deleted file is named by its old path.
+        let gone = "diff --git a/src/old.js b/src/old.js\ndeleted file mode 100644\n--- a/src/old.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-store.save(x);\n";
+        let note = na_refusal(&untouched, Some(gone), Some(&r)).unwrap();
+        assert!(note.contains("`src/old.js` changes a line"), "{note}");
+    }
+
+    const ESLINT: &str = "{\n  \"rules\": {\n    \"no-console\":   \"error\"\n  }\n}\n";
+    const RULES: &str = "# Rules\n\nNever write to the database from a request handler.\nErrors are thrown to the caller, never caught and dropped.\n";
+
+    /// A repository rule is a file tracked at the base commit, unchanged by the run, that holds
+    /// the quote as whole words, and the quote names what the rule is about.
+    #[test]
+    fn a_repo_rule_must_be_a_rule_the_repository_already_had() {
+        let big = format!("{}\nNever write to the database.\n", "x".repeat(1_000_001));
+        let long_rule = format!(
+            "Never write to the database {}.",
+            "and the cache ".repeat(25)
+        );
+        let (dir, git) = repo(&[
+            (".eslintrc.json", ESLINT),
+            ("docs/RULES.md", RULES),
+            ("docs/LONG.md", &long_rule),
+            ("docs/big.txt", &big),
+            (
+                "package.json",
+                "{\"name\": \"app\", \"version\": \"1.0.0\"}\n",
+            ),
+            (
+                "src/a.js",
+                "// TODO: no logging here\nmodule.exports = 1;\n",
+            ),
+            ("quiet.js", "module.exports = 1;\n"),
+        ]);
+        let root = dir.path();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("docs/RULES.md", root.join("LINKED.md")).unwrap();
+            git.cmd(root).args(["add", "LINKED.md"]).run().unwrap();
+            git.cmd(root)
+                .args(["commit", "-q", "-m", "link"])
+                .run()
+                .unwrap();
+        }
+        let r = at(&dir, &git);
+        let quiet = diff_of("quiet.js", "module.exports = 2;");
+        let ok = |id: &str, file: &str, quote: &str| {
+            na_refusal(&claim(id, rule(file, quote)), Some(&quiet), Some(&r))
+        };
+        assert_eq!(
+            ok("data", "docs/RULES.md", "Never write to the database"),
+            None
+        );
+        assert_eq!(
+            ok(
+                "error_handling",
+                "docs/RULES.md",
+                "Errors are thrown to the caller"
+            ),
+            None
+        );
+        assert_eq!(
+            ok("logging", ".eslintrc.json", "\"no-console\": \"error\""),
+            None
+        );
+        let refused = |id: &str, file: &str, quote: &str, why: &str| {
+            let note = ok(id, file, quote).unwrap_or_default();
+            assert!(note.contains(why), "{id} {file} {quote:?}: {note}");
+        };
+        // Not about the item.
+        refused(
+            "logging",
+            ".eslintrc.json",
+            "no-c",
+            "is not about `logging`",
+        );
+        refused("data", "package.json", "version", "is not about `data`");
+        refused(
+            "error_handling",
+            "package.json",
+            "name",
+            "is not about `error_handling`",
+        );
+        refused(
+            "logging",
+            "src/a.js",
+            "TODO: no logging here",
+            "is not about `logging`",
+        );
+        // Whole words only.
+        refused(
+            "logging",
+            ".eslintrc.json",
+            "\"no-console\": \"err",
+            "does not hold the quoted rule",
+        );
+        refused(
+            "data",
+            "docs/RULES.md",
+            "Never write to the data",
+            "does not hold the quoted rule",
+        );
+        // Too short or too long.
+        refused("logging", ".eslintrc.json", "log", "4 to 300 characters");
+        refused("data", "docs/LONG.md", &long_rule, "4 to 300 characters");
+        // Not a regular file tracked at the base, under the size cap.
+        for file in [
+            ".git/config",
+            "../outside.json",
+            "/etc/hosts",
+            "missing.md",
+            "docs/big.txt",
+            "docs/",
+            "docs",
+            "",
+        ] {
+            refused(
+                "data",
+                file,
+                "Never write to the database",
+                "is not a regular file tracked at the run's base commit",
+            );
+        }
+        #[cfg(unix)]
+        refused(
+            "data",
+            "LINKED.md",
+            "Never write to the database",
+            "is not a regular file tracked at the run's base commit",
+        );
+        // A rule the agent wrote in this run, new or edited.
+        std::fs::write(root.join("RULES2.md"), RULES).unwrap();
+        let new_file = trusted_diff(&git, root);
+        let note = na_refusal(
+            &claim("data", rule("RULES2.md", "Never write to the database")),
+            Some(&new_file),
+            Some(&r),
+        )
+        .unwrap();
+        assert!(
+            note.contains("`RULES2.md` is changed by this run"),
+            "{note}"
+        );
+        let note = na_refusal(
+            &claim("data", rule("RULES2.md", "Never write to the database")),
+            None,
+            Some(&r),
+        )
+        .unwrap();
+        assert!(note.contains("is not a regular file tracked"), "{note}");
+        std::fs::write(
+            root.join("docs/RULES.md"),
+            format!("{RULES}Never write to the cache.\n"),
+        )
+        .unwrap();
+        let edited = trusted_diff(&git, root);
+        let note = na_refusal(
+            &claim("data", rule("docs/RULES.md", "Never write to the database")),
+            Some(&edited),
+            Some(&r),
+        )
+        .unwrap();
+        assert!(
+            note.contains("`docs/RULES.md` is changed by this run"),
+            "{note}"
+        );
+    }
+
+    fn trusted_diff(git: &tamma_git::Git, root: &Path) -> String {
+        diff_against(git, root, "HEAD")
+    }
+
+    /// For logging and logs, code that already logs disproves the rule: the files the change
+    /// touches, or at design (no change yet) the repository's code at the base.
+    #[test]
+    fn a_logging_rule_is_disproved_by_code_that_already_logs() {
+        let (dir, git) = repo(&[
+            (".eslintrc.json", ESLINT),
+            (
+                "server.js",
+                "const http = require('http');\nprocess.stdout.write('listening\\n');\n",
+            ),
+            ("quiet.js", "module.exports = 1;\n"),
+            ("tests/log.test.js", "console.log('only a test');\n"),
+            ("README.md", "Run it with console.log on.\n"),
+        ]);
+        let r = at(&dir, &git);
+        let eslint = rule(".eslintrc.json", "\"no-console\": \"error\"");
+        for id in ["logging", "logs"] {
+            let note = na_refusal(
+                &claim(id, eslint.clone()),
+                Some(&diff_of("server.js", "const port = 3000;")),
+                Some(&r),
+            )
+            .unwrap();
+            assert!(
+                note.contains("`server.js` already logs or writes output (`process.stdout`)"),
+                "{id}: {note}"
+            );
+            // The benchmark case at design: nothing changed yet, and server.js logs.
+            let note = na_refusal(&claim(id, eslint.clone()), None, Some(&r)).unwrap();
+            assert!(
+                note.contains("`server.js` already logs or writes output"),
+                "{id}: {note}"
+            );
+        }
+        assert_eq!(
+            na_refusal(
+                &claim("logging", eslint.clone()),
+                Some(&diff_of("quiet.js", "module.exports = 2;")),
+                Some(&r)
+            ),
+            None
+        );
+        // A touched link that leads out of the repository is not read.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("out.js"), "console.log('outside');\n").unwrap();
+            std::os::unix::fs::symlink(outside.path().join("out.js"), dir.path().join("linked.js"))
+                .unwrap();
+            assert_eq!(
+                na_refusal(
+                    &claim("logging", eslint.clone()),
+                    Some(&diff_of("linked.js", "x")),
+                    Some(&r)
+                ),
+                None
+            );
+        }
+        // Only the first megabyte of a touched file is read.
+        let late = format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001));
+        std::fs::write(dir.path().join("late.js"), late).unwrap();
+        assert_eq!(
+            na_refusal(
+                &claim("logging", eslint.clone()),
+                Some(&diff_of("late.js", "x")),
+                Some(&r)
+            ),
+            None
+        );
+        // A touched link to a pipe is never opened (a read would wait for a writer forever).
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            std::os::unix::fs::symlink(&fifo, dir.path().join("piped.js")).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (root, eslint) = (dir.path().to_path_buf(), eslint.clone());
+            std::thread::spawn(move || {
+                let git = tamma_git::Git::system().unwrap();
+                let r = NaRepo {
+                    git: &git,
+                    root: &root,
+                    base: "HEAD",
+                };
+                let _ = tx.send(na_refusal(
+                    &claim("logging", eslint),
+                    Some(&diff_of("piped.js", "x")),
+                    Some(&r),
+                ));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(got, Ok(None), "a touched pipe was opened");
+        }
+        // Data rules are not about logging.
+        let (dir, git) = repo(&[
+            ("docs/RULES.md", RULES),
+            ("server.js", "console.log('x');\n"),
+        ]);
+        let r = at(&dir, &git);
+        assert_eq!(
+            na_refusal(
+                &claim("data", rule("docs/RULES.md", "Never write to the database")),
+                None,
+                Some(&r)
+            ),
+            None
+        );
+        // At design, a repository whose code does not log (tests and docs aside) holds the rule.
+        let (dir, git) = repo(&[
+            (".eslintrc.json", ESLINT),
+            ("quiet.js", "module.exports = 1;\n"),
+            ("tests/log.test.js", "console.log('only a test');\n"),
+            ("README.md", "Run it with console.log on.\n"),
+        ]);
+        let r = at(&dir, &git);
+        assert_eq!(na_refusal(&claim("logging", eslint), None, Some(&r)), None);
+    }
+
+    /// A test name in a note is redacted like the activity records, on one line, with no
+    /// backtick and no control, format or separator character.
+    #[test]
+    fn a_test_name_in_a_note_is_one_redacted_line() {
+        let token = format!("{}-ant-api03-{}", "sk", "Ab3xQ9kZ".repeat(6));
+        let name = format!("ac1 `x`\u{202E}y\u{200B}z\u{2028}w\u{2029}v\u{FEFF}u\nq\tr {token}");
+        let shown = note_name(&name);
+        assert!(
+            !shown.contains(&token) && shown.contains("[REDACTED]"),
+            "{shown}"
+        );
+        for c in [
+            '`', '\u{202E}', '\u{200B}', '\u{2028}', '\u{2029}', '\u{FEFF}', '\n', '\t',
+        ] {
+            assert!(!shown.contains(c), "{c:?} in {shown}");
+        }
+        assert!(shown.starts_with("ac1  x  y z w v u q r"), "{shown}");
+    }
+
+    /// A skipped or ignored test ran nothing: it is never named as a test that passes.
+    #[test]
+    fn a_skipped_test_is_not_named_as_passing() {
+        let cargo = out(0, "test tests::adds ... ok\ntest tests::later ... ignored\ntest tests::why ... ignored, flaky\ntest tests::fails ... FAILED\n\nfailures:\n    tests::fails\n\ntest result: FAILED. 1 passed; 1 failed; 2 ignored");
+        assert_eq!(
+            skipped_tests(&cargo),
+            names(&["tests::later", "tests::why"])
+        );
+        let node = out(1, "✔ adds (0.1ms)\n﹣ later (0.1ms) # SKIP\n✔ soon (0.1ms) # TODO\n✖ fails (0.2ms)\nℹ tests 4\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 1\nℹ duration_ms 3.1");
+        assert_eq!(skipped_tests(&node), names(&["later", "soon"]));
+        let base = counts(Some(0), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let none = BTreeSet::new();
+        let failing = names(&["tests::fails"]);
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn adds() {}\nfn later() {}\nfn why() {}\nfn fails() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        let note = red_note(&rc, &inp, &ran_tests(&cargo), &skipped_tests(&cargo)).unwrap();
+        assert!(note.contains("`tests::adds` (a new test"), "{note}");
+        assert!(!note.contains("later") && !note.contains("why"), "{note}");
     }
 
     #[test]
