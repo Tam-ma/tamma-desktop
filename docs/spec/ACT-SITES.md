@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 392 | 382 |
 | network | 101 | 101 |
-| durable_state | 607 | 239 |
-| **all** | **1103** | **722** |
+| durable_state | 609 | 240 |
+| **all** | **1105** | **723** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -176,7 +176,7 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.RUN.NOT_DONE] |
-| `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `record_design_spend`: 1 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |
+| `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |
 | `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |

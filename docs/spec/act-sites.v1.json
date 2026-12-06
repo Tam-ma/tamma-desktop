@@ -5672,11 +5672,19 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "reserve_design_spend",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
       "events": [
         "DESIGN.BUDGET.SPENT"
       ],
       "file": "crates/tamma-workflows/src/design_budget.rs",
-      "function": "record_design_spend",
+      "function": "settle_design_spend",
       "kind": "durable_state",
       "site": "tx.execute("
     },
