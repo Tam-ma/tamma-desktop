@@ -7535,10 +7535,17 @@ fn classify_bash_depth(
                     && git_hooks_present(&current_ctx);
             let in_run = seg_cls.scope == ActionScope::Run && !seg_cls.elevated;
             let in_run_action = S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
-            let check_in_run = SANDBOX_CONFINES_CHECK_READS
-                && in_run
+            // Only on macOS and Linux is the verified sandbox proven to keep a script the check
+            // runs from reading outside the run, even through a link it places there
+            // (`tamma-sandbox` `a_script_written_into_the_run_reads_nothing_outside_even_through_links`):
+            // only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the
+            // floor stays, verified or not.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let check_in_run = in_run
                 && seg_cls.action_id == "test.run"
                 && redirects_write_only_in_scratch(matrix, &current_ctx, seg_clean, resolver);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let check_in_run = false;
             seg_in_run_only &=
                 (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
             seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
@@ -7768,13 +7775,6 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 /// make a link out of the folder that a later `cat` follows.
 const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
 
-/// Where the verified sandbox is proven to keep a script the check runs from reading outside the
-/// run, even through a link it places there (`tamma-sandbox` tests
-/// `a_script_written_into_the_run_reads_nothing_outside_even_through_links`, on macOS and Linux):
-/// only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the floor
-/// stays, verified or not.
-const SANDBOX_CONFINES_CHECK_READS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
-
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.
 const S1_RUNS_CODE: &[&str] = &[
@@ -7942,16 +7942,11 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
 }
 
 /// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
-#[cfg(unix)]
+/// Only asked on macOS and Linux, where the check's redirect may be spared.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn has_other_names(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
-}
-
-/// The check's redirect is spared only on macOS and Linux (`SANDBOX_CONFINES_CHECK_READS`).
-#[cfg(not(unix))]
-fn has_other_names(_path: &Path) -> bool {
-    true
 }
 
 /// Whether every file a segment's redirections name is a plain write in the run's scratch
@@ -7962,6 +7957,7 @@ fn has_other_names(_path: &Path) -> bool {
 /// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
 /// the confirmed check's redirect counts as a write in the run, like
 /// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn redirects_write_only_in_scratch(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
