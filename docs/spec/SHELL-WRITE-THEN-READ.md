@@ -34,8 +34,12 @@ the verified sandbox.
 
 When all of these hold, the confirmed check also does not count as a change:
 - The part is the confirmed check (`test.run`, the project's test or lint command).
-- It does not run what the line just wrote. A check after a write in the run counts as running
-  code (above).
+- It does not run what the line writes. A check after a write in the run counts as running
+  code (above). Nothing else in the line changes files or git state, before or after the check:
+  in a loop, in the background (`&`) or across a pipe, a write after the check in the text can
+  run before it (`while …; do npm test > "$TMPDIR/o"; printf x > package.json; done`). With any
+  other change in the line, the read after the check keeps the floor, with reason
+  `map.s1_write_then_read`.
 - Every output redirect of that part writes inside the run: the run folder, or the private
   scratch folder Tamma made for this run (the sandbox's `$TMPDIR`, or its literal path).
   `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never means:
@@ -69,7 +73,8 @@ the only change before the floored read, the audit's `<script>` part says why: r
 **Why the sandbox matters.** Inside it, the check can write only in the run's folders and cannot
 reach the network. Reads are limited to the read roots, and a link resolves to its target before
 the check. So a link the check makes, or one already in the run, cannot lead the read after it to
-a file outside the run or to a secret.
+a file outside the run or to a secret outside it. The sandbox still lets the run read its own
+secret files (`.env*`); closing that is the follow-up PR #585.
 
 **Proof.** `tamma-sandbox`, `a_script_written_into_the_run_reads_nothing_outside_even_through_links`
 (`tests/macos.rs`, and `tests/linux.rs` at both levels; CI requires both levels). The confined
@@ -87,4 +92,6 @@ The OS denies every read, and the script's own read of a file in the run succeed
   mounted (`npm test > /tmp/x`);
 - the check after a write in the run (`sed -i …; npm test > "$TMPDIR/x"; grep …`): it runs what
   was just written;
+- any other change in the line, after the check too (`npm test > "$TMPDIR/o" & printf x >
+  package.json; wait; cat "$TMPDIR/o"`);
 - a part with a file redirect of its own, after code ran.

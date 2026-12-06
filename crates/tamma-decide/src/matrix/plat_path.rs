@@ -598,6 +598,23 @@ mod tests {
         );
     }
 
+    /// Recorded on Windows CI for PR #579: a test joined the run's verbatim scratch path with
+    /// `/`. After `\\?\` a `/` is not a separator, so the typed path can't be placed: it is
+    /// inside no folder, not the run's scratch and not Tamma's state. Joined with `\`, it is in
+    /// the scratch folder.
+    #[test]
+    fn a_slash_after_a_verbatim_prefix_is_part_of_the_name() {
+        let scratch =
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1";
+        let state = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state";
+        let slash = format!("{scratch}/test.log");
+        assert_eq!(win_within(Some(&slash), Some(scratch)), Some(false));
+        assert_eq!(win_within(Some(&slash), Some(state)), Some(false));
+        assert_eq!(split_raw_win_root(&slash), None);
+        let backslash = format!(r"{scratch}\test.log");
+        assert_eq!(win_within(Some(&backslash), Some(scratch)), Some(true));
+    }
+
     #[test]
     fn long_verbatim_and_unc_descendants_compare_under_short_root() {
         let long_seg = "a".repeat(270);

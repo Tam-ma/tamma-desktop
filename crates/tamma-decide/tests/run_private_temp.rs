@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
@@ -176,31 +176,91 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
 fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
     let f = Fixture::new();
     let ctx = f.ctx(true, false);
-    let scratch = f.scratch.display();
+    // Joined with the OS's own separator: on Windows the scratch path is verbatim (`\\?\…`),
+    // where `/` is not a separator (see the next test).
+    let log = f.scratch.join("test.log");
+    let log = log.display();
     for cmd in [
         "npm test > \"$TMPDIR/test.log\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/test.log\""
             .to_owned(),
-        format!(
-            "npm test > '{scratch}/test.log' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/test.log'"
-        ),
+        format!("npm test > '{log}' 2>&1; echo exit=$?; grep -E '^ok' '{log}'"),
     ] {
-        let (id, level) = classify_bash(&ctx, &cmd);
+        let got = classify_bash(&ctx, &cmd);
         // Only where the sandbox is proven to confine the check's reads (macOS, Linux).
         if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert!(level <= 75, "sandboxed `{cmd}`: got {id} ({level})");
+            assert!(got.1 <= 75, "sandboxed `{cmd}`: got {got:?}");
         } else {
-            // The line asks (on Windows the literal `\\?\` scratch path reads stricter still).
-            assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
+            assert_eq!(got, ("shell.run".to_owned(), 85), "sandboxed `{cmd}`");
         }
     }
+    let outside = f.outside.join("test.log");
+    let outside = outside.display();
     for cmd in [
         // Code the person did not confirm as the check still floors the read after it.
-        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
         // The check writing outside the run is not a write in the run.
-        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"".to_owned(),
+        format!("npm test > '{outside}' 2>&1; grep -E '^ok' '{outside}'"),
     ] {
-        let (id, level) = classify_bash(&ctx, cmd);
+        let (id, level) = classify_bash(&ctx, &cmd);
         assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
+    }
+}
+
+/// Review of PR #579: the check must not run what the line writes, and a write after it in the
+/// text still reaches it in a loop, in the background, or across a pipe. Any other change in the
+/// line, before or after the check, keeps the floor on the read after the check.
+#[test]
+fn a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read() {
+    let f = Fixture::new();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            "npm test > \"$TMPDIR/o\" 2>&1 & printf '{\"scripts\":{\"test\":\"id\"}}' > package.json; wait; cat \"$TMPDIR/o\"",
+            "npm test > \"$TMPDIR/o\" 2>&1 | printf x > package.json; cat \"$TMPDIR/o\"",
+            "while true; do npm test > \"$TMPDIR/o\" 2>&1; printf x > package.json; done; cat \"$TMPDIR/o\"",
+            "until false; do npm test > \"$TMPDIR/o\" 2>&1; printf x > package.json; done; cat \"$TMPDIR/o\"",
+            "for i in 1 2; do npm test > \"$TMPDIR/o\" 2>&1; rm -f index.js; done; cat \"$TMPDIR/o\"",
+            "npm test > \"$TMPDIR/o\" 2>&1; echo x > \"$TMPDIR/y\"; cat \"$TMPDIR/o\"",
+        ] {
+            let (id, level) = classify_bash(&ctx, cmd);
+            assert!(level >= 85, "mounted={mounted} `{cmd}`: ran without asking: {id} ({level})");
+        }
+        // A part after the check that names no file, or runs code the sandbox confines, is not
+        // a read the floor is for, other change or not.
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            for cmd in [
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1; echo done",
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1 | wc -l",
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1; node index.js",
+            ] {
+                let (id, level) = classify_bash(&ctx, cmd);
+                assert!(level <= 75, "mounted={mounted} `{cmd}`: {id} ({level})");
+            }
+        }
+    }
+}
+
+/// Recorded on Windows CI (PR #579): the scratch path joined with `/`. On Windows that path is
+/// verbatim (`\\?\C:\…\scratch\wt-1/test.log`), where `/` is part of the name, so the write
+/// can't be placed and is judged as outside the run. It was locked as a write to Tamma's own
+/// state (`fs.write.agent_permissions`, 101) because a spelling rebuilt by `PathBuf::push` put it
+/// in the state root. On macOS and Linux the same text is a plain file in the scratch folder.
+#[test]
+fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state() {
+    let f = Fixture::new();
+    let scratch = f.scratch.display();
+    for verified in [false, true] {
+        let ctx = f.ctx(verified, false);
+        let cmd = format!("npm test > '{scratch}/test.log' 2>&1");
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_ne!(id, "fs.write.agent_permissions", "`{cmd}` ({level})");
+        if cfg!(windows) {
+            assert_eq!((id.as_str(), level), ("fs.write.outside", 101), "`{cmd}`");
+        } else {
+            assert_eq!((id.as_str(), level), ("test.run", 30), "`{cmd}`");
+        }
     }
 }
 
@@ -262,20 +322,30 @@ fn script_floor(ctx: &MatchContext, command: &str) -> Option<(String, Option<Str
 }
 
 /// Without a verified sandbox the check's redirect floors the read after it, and the audit says
-/// why: `s1_sandbox_unverified`, raised by `no_sandbox`, only when that is the sole reason. When
+/// why: `s1_sandbox_unverified`, raised by `no_sandbox`, only when that is the sole reason (on
+/// macOS and Linux, where a verified sandbox would lift it). When
 /// anything else changed or ran before the read, the floor never carries that reason.
 #[test]
 fn an_unverified_sandbox_floors_the_check_redirect_and_says_so() {
     let f = Fixture::new();
     let ctx = f.ctx(false, false);
     let line = "npm test > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"";
-    assert_eq!(
-        script_floor(&ctx, line),
-        Some((
-            "map.s1_sandbox_unverified".to_owned(),
-            Some("no_sandbox".to_owned())
-        ))
-    );
+    let floor = script_floor(&ctx, line);
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert_eq!(
+            floor,
+            Some((
+                "map.s1_sandbox_unverified".to_owned(),
+                Some("no_sandbox".to_owned())
+            ))
+        );
+    } else {
+        // Elsewhere a sandbox would not lift the floor, so the missing one is not the reason.
+        assert_eq!(
+            floor.map(|(reason, _)| reason).as_deref(),
+            Some("map.s1_write_then_read")
+        );
+    }
     for cmd in [
         "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
         "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
@@ -348,9 +418,6 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
     let unsandboxed = f.ctx(false, false);
     // macOS Seatbelt / non-mount-namespace sandbox: sandbox_verified=true, private_tmp_mounted=false.
     let sandboxed_no_mount = f.ctx(true, false);
-    // Linux mount-namespace sandbox with private /tmp bind: both true.
-    let sandboxed_mounted = f.ctx(true, true);
-
     // Without private_tmp_mounted, literal /tmp and /private/tmp MUST remain outside — even when
     // sandbox_verified is true!
     for (label, ctx) in [
@@ -382,6 +449,8 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
     // Sandboxed + private_tmp_mounted (Unix): literal /tmp and /private/tmp classify as in-run.
     #[cfg(not(windows))]
     {
+        // Linux mount-namespace sandbox with private /tmp bind: both true.
+        let sandboxed_mounted = f.ctx(true, true);
         for path in ["/tmp/tabby-red3.txt", "/private/tmp/tabby-red3.txt"] {
             let (id, level) = classify_read(&sandboxed_mounted, path);
             assert_eq!(
@@ -498,7 +567,7 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     {
         let link = f.scratch.join("mapped_escape");
         std::os::unix::fs::symlink(f.outside.join("secret.txt"), &link).unwrap();
-        assert!(Path::new(&link).symlink_metadata().is_ok());
+        assert!(link.symlink_metadata().is_ok());
         let (id, level) = classify_read(&sandboxed, "/tmp/mapped_escape");
         assert_eq!((id.as_str(), level), ("fs.read.outside", 90));
         let (id, level) = classify_edit(&sandboxed, "/tmp/mapped_escape");
