@@ -82,6 +82,28 @@ done_gates! {
     BranchPushed => "branch_pushed",
 }
 
+/// The reason of a check skipped until earlier checks pass: it says nothing about the work.
+pub(crate) const SKIPPED: &str = "Skipped until earlier checks pass.";
+
+/// The plan tasks' reason when no plan is on record. A repair round cannot make a plan, so
+/// "Check again" re-runs the check only.
+pub(crate) const NO_PLAN: &str = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+
+/// A completion check's failing checks. A check skipped until earlier ones pass is left out
+/// while another check failed.
+pub(crate) fn failing_checks(check: &Value) -> Vec<&Value> {
+    let mut failing: Vec<&Value> = check["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ok"] != true)
+        .collect();
+    if failing.iter().any(|c| c["reason"] != SKIPPED) {
+        failing.retain(|c| c["reason"] != SKIPPED);
+    }
+    failing
+}
+
 /// Where to resume to clear a check. Every new verification must choose a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepairRoute {
@@ -1129,7 +1151,7 @@ impl Outcome {
 
 /// Runs the gates over what was measured.
 pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
-    let skipped = || Err::<(), String>("Skipped until earlier checks pass.".to_owned());
+    let skipped = || Err::<(), String>(SKIPPED.to_owned());
     let mut texts: Vec<&str> = inp.ask.clone();
     if let Some(doc) = inp.requirements {
         texts.push(doc);
@@ -1321,23 +1343,13 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
 }
 
 /// The open work a completion check failed on, as a repair round's trigger: each failing check
-/// with the tasks, requested items or criteria it measured as still open. A check skipped until
-/// earlier ones pass is left out while another check failed. Null when any failing check did
-/// not measure the work: a failed test command or an unreadable reply says nothing about which
-/// work is open, so two such failures cannot show that a repair round changed nothing.
+/// ([`failing_checks`]) with the tasks, requested items or criteria it measured as still open.
+/// Null when any failing check did not measure the work: a failed test command or an
+/// unreadable reply says nothing about which work is open, so two such failures cannot show
+/// that a repair round left the same work open.
 pub(crate) fn failure_signature(check: &Value) -> Value {
-    let mut failing: Vec<&Value> = check["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["ok"] != true)
-        .collect();
-    let skipped = |c: &Value| c["reason"] == "Skipped until earlier checks pass.";
-    if failing.iter().any(|c| !skipped(c)) {
-        failing.retain(|c| !skipped(c));
-    }
     let mut signature = Vec::new();
-    for c in failing {
+    for c in failing_checks(check) {
         let mut open: Vec<&str> = c["open"]
             .as_array()
             .into_iter()
@@ -1366,16 +1378,7 @@ pub(crate) fn hold(
     check: &Value,
     now: &str,
 ) -> Result<Option<String>> {
-    let mut failures: Vec<&Value> = check["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["ok"] != true)
-        .collect();
-    let skipped = |c: &Value| c["reason"] == "Skipped until earlier checks pass.";
-    if failures.iter().any(|c| !skipped(c)) {
-        failures.retain(|c| !skipped(c));
-    }
+    let failures = failing_checks(check);
     let mut failed: Vec<String> = failures
         .iter()
         .filter_map(|c| c["id"].as_str().map(str::to_owned))
@@ -1390,9 +1393,11 @@ pub(crate) fn hold(
             .outputs
             .get("completion_remediation")
             .is_some_and(|r| r["trigger"] == signature);
+    // No plan is the only failure: no repair round can clear it.
+    let no_plan = failures.len() == 1 && failures[0]["reason"] == NO_PLAN;
     let mut message = not_done_message(&failed);
     if repair_stalled {
-        message.push_str(" (the last repair round changed nothing)");
+        message.push_str(" (the same work is still open after the last repair round)");
     }
     let evidence = check.get("verification").cloned().unwrap_or(Value::Null);
     let local = wf_local_evidence(tx, &wf.workflow_id)?;
@@ -1430,16 +1435,19 @@ pub(crate) fn hold(
         "criteria_missing": criteria_missing,
         "counts": evidence["counts"],
         "repair_stalled": repair_stalled,
+        "no_plan": no_plan,
     });
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
     let mut summary = if repair_stalled {
         format!(
-            "{message}. The last repair round changed nothing: the same tasks, requests or criteria are still open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+            "{message}. The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
         )
+    } else if no_plan {
+        format!("{message}. Check again re-runs the check; it cannot make a plan.")
     } else {
         format!("{message}. Fix the failing checks and check again, or stop the run.")
     };
-    for check in failures.into_iter().filter(|c| !skipped(c)) {
+    for check in failures.iter().filter(|c| c["reason"] != SKIPPED) {
         if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
             let reason = tamma_core::redact::sanitize(reason, 240);
             if !reason.trim().is_empty() {
@@ -1571,9 +1579,11 @@ pub(crate) fn resume(
         && wf.outputs.contains_key("visual_verify")
         && crate::visual_verify::completion_blocker(wf).is_none();
     let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
-    // After a round that changed nothing, only the person's own direction starts another.
-    let stalled = request["repair_stalled"] == true
-        && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty());
+    // After a round that left the same work open, only the person's own direction starts
+    // another. No plan on record is no work for a repair round at all.
+    let stalled = request["no_plan"] == true
+        || (request["repair_stalled"] == true
+            && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty()));
     if by_person(principal)
         && !verification
         && !stalled
@@ -2416,7 +2426,7 @@ mod tests {
                 &["P2 Backoff"],
             ),
             failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
-            failing("run_command", "Skipped until earlier checks pass.", &[]),
+            failing("run_command", SKIPPED, &[]),
         ]);
         assert_eq!(failure_signature(&skipped), failure_signature(&p2));
     }
@@ -2442,7 +2452,7 @@ mod tests {
         )]});
         assert_eq!(failure_signature(&unread), Value::Null);
         let only_skipped = json!({"checks": [
-            failing("tasks", "Skipped until earlier checks pass.", &[]),
+            failing("tasks", SKIPPED, &[]),
         ]});
         assert_eq!(failure_signature(&only_skipped), Value::Null);
         assert_eq!(failure_signature(&json!({"checks": []})), Value::Null);

@@ -6167,6 +6167,7 @@ impl Workflows {
 
     /// Records the local plan task list for a `tamma-ai.*` workflow run.
     pub fn record_cloud_plan(&self, wf: &WorkflowRow, tasks: Vec<String>) -> Result<()> {
+        self.cfg.faults.hit("cloud_plan.record")?;
         self.save_stage_state(&wf.workflow_id, "cloud_plan", &json!({"tasks": tasks}))
     }
 
@@ -7818,7 +7819,7 @@ impl Workflows {
             .as_array()
             .is_some_and(|a| !a.is_empty());
         let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some("Skipped until earlier checks pass.") {
+            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
                 return false;
             }
             match c.id.as_str() {

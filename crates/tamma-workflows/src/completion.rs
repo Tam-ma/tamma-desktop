@@ -88,11 +88,9 @@ impl Check {
         }
     }
 
-    /// The same check, naming the work it found still open when it failed.
+    /// The same check, naming the work it found still open (empty when it passed).
     pub(crate) fn with_open(mut self, open: Vec<String>) -> Self {
-        if !self.ok {
-            self.open = open;
-        }
+        self.open = open;
         self
     }
 }
@@ -124,22 +122,66 @@ fn plan_task_names(plan: &Value) -> Vec<String> {
 }
 
 /// A request as a person reads it: its first line, quoted, the name of the approved
-/// requirements, or the step whose answer it is (answers are stored as JSON).
+/// requirements, or the step whose answer it is with the answer's first line (answers are
+/// stored as JSON).
 fn source_label(source: &str) -> String {
+    let first_line = |text: &str| {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        format!("\"{}\"", tamma_core::redact::sanitize(line, 80))
+    };
     if let Ok(Value::Object(answer)) = serde_json::from_str::<Value>(source) {
-        return match answer.get("gate").and_then(Value::as_str) {
+        let step = match answer.get("gate").and_then(Value::as_str) {
             Some(gate) => format!("Your {} answer", gate.replace('_', " ")),
             None => "A recorded answer".to_owned(),
         };
+        let reply = &answer.get("answer").cloned().unwrap_or_default();
+        let text = [
+            &reply["feedback"],
+            &reply["answers"][0]["answer"],
+            &reply["clarified_requirement"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|t| !t.trim().is_empty());
+        return match text {
+            Some(text) => format!("{step} {}", first_line(text)),
+            None => step,
+        };
     }
-    let line = source
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
-    match line.strip_suffix(':') {
-        Some(heading) if source.starts_with("Approved requirements:") => heading.to_owned(),
-        _ => format!("\"{}\"", tamma_core::redact::sanitize(line, 80)),
+    match source.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) if source.starts_with("Approved requirements:") && line.ends_with(':') => {
+            line.trim_end_matches(':').to_owned()
+        }
+        _ => first_line(source),
+    }
+}
+
+/// Each request's label ([`source_label`]), numbered where two read the same.
+fn source_labels(sources: &[String]) -> Vec<String> {
+    let labels: Vec<String> = sources.iter().map(|s| source_label(s)).collect();
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if labels.iter().filter(|l| *l == label).count() < 2 {
+                return label.clone();
+            }
+            let nth = labels[..=i].iter().filter(|l| *l == label).count();
+            format!("{label} ({nth})")
+        })
+        .collect()
+}
+
+/// `1 item list`, `2 item lists`.
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
@@ -148,7 +190,7 @@ fn source_label(source: &str) -> String {
 /// stay unverified, whatever the reply says.
 fn unverified_tasks(plan_tasks: &[String]) -> std::result::Result<(), String> {
     if plan_tasks.is_empty() {
-        Err("No plan is on record for this run, so its tasks cannot be verified.".to_owned())
+        Err(crate::done_gates::NO_PLAN.to_owned())
     } else {
         Err(not_verified("Tamma has not checked them yet.", plan_tasks))
     }
@@ -199,9 +241,9 @@ fn ask_verdict(
         .collect();
     if groups.len() != asked.len() {
         let cause = format!(
-            "Tamma's completion check answered {} item lists for {} requests.",
-            groups.len(),
-            asked.len()
+            "Tamma's completion check answered {} for {}.",
+            count(groups.len(), "item list"),
+            count(asked.len(), "request")
         );
         return (Vec::new(), Err(not_verified(&cause, asked)));
     }
@@ -2087,7 +2129,7 @@ impl Workflows {
                 evidence.base_test_files = plan.base_test_files.clone();
                 let pin = crate::check_pin::at_commit(git, repo, parent);
                 let Some(tmp) = tmp else {
-                    return Err("Skipped until earlier checks pass.".into());
+                    return Err(crate::done_gates::SKIPPED.into());
                 };
                 let clean = || -> std::result::Result<(), String> {
                     let head_now = git
@@ -2182,7 +2224,7 @@ impl Workflows {
             evidence.base_test_files = plan.base_test_files.clone();
             let pin = crate::check_pin::at_commit(git, repo, parent);
             let Some(tmp) = tmp else {
-                return Err("Skipped until earlier checks pass.".into());
+                return Err(crate::done_gates::SKIPPED.into());
             };
             let clean = || -> std::result::Result<(), String> {
                 let head_now = git
@@ -2356,9 +2398,9 @@ impl Workflows {
         // Tamma's item check verifies the plan tasks and the ask. It runs only once the cheap
         // checks pass, so until then both say they were skipped, not that they failed.
         // A failure names each task and request left unverified.
-        let skipped = || Err("Skipped until earlier checks pass.".to_owned());
+        let skipped = || Err(crate::done_gates::SKIPPED.to_owned());
         let plan_tasks = plan_task_names(&plan);
-        let asked: Vec<String> = sources.iter().map(|s| source_label(s)).collect();
+        let asked = source_labels(&sources);
         let not_checked = "Tamma has not checked them yet.";
         let mut tasks = if cheap_checks_ok {
             unverified_tasks(&plan_tasks)
@@ -2812,11 +2854,27 @@ mod tests {
             json!({"gate": "user_escalation", "question": {}, "answer": {"feedback": "Keep it."}});
         assert_eq!(
             source_label(&answer.to_string()),
-            "Your user escalation answer"
+            "Your user escalation answer \"Keep it.\""
         );
+        let clarified = json!({"gate": "clarification", "answer": {"answers": [{"answer": "Use Sort A-Z.\nAnd more."}]}});
+        assert_eq!(
+            source_label(&clarified.to_string()),
+            "Your clarification answer \"Use Sort A-Z.\""
+        );
+        let bare = json!({"gate": "acceptance", "answer": {"decision": "accept", "feedback": " "}});
+        assert_eq!(source_label(&bare.to_string()), "Your acceptance answer");
         assert_eq!(
             source_label("{\"feedback\": \"Keep it.\"}"),
             "A recorded answer"
+        );
+        // Two requests that read the same are numbered apart; the others keep their label.
+        assert_eq!(
+            source_labels(&[bare.to_string(), "Fix it.".into(), bare.to_string()]),
+            [
+                "Your acceptance answer (1)",
+                "\"Fix it.\"",
+                "Your acceptance answer (2)"
+            ]
         );
         assert_eq!(source_label("[1, 2]"), "\"[1, 2]\"");
         assert_eq!(not_verified("No request.", &[]), "No request.");
@@ -2832,7 +2890,7 @@ mod tests {
     fn a_run_with_no_plan_on_record_does_not_pass_its_tasks() {
         assert_eq!(
             unverified_tasks(&[]),
-            Err("No plan is on record for this run, so its tasks cannot be verified.".into())
+            Err(crate::done_gates::NO_PLAN.into())
         );
         assert_eq!(
             unverified_tasks(&["P1 Mutex".into()]),
@@ -2863,7 +2921,7 @@ mod tests {
         let (_, verdict) = ask_verdict(vec![vec![item("a", true)]], &asked);
         assert_eq!(
             verdict.unwrap_err(),
-            "Tamma's completion check answered 1 item lists for 2 requests. Not verified: \"A\"; \"B\"."
+            "Tamma's completion check answered 1 item list for 2 requests. Not verified: \"A\"; \"B\"."
         );
         let (items, verdict) =
             ask_verdict(vec![vec![item("a", true)], vec![item("b", false)]], &asked);

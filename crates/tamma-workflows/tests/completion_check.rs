@@ -2558,11 +2558,11 @@ impl ChatModel for NeverFinished {
     }
 }
 
-/// A repair round that ended with the same failing checks for the same reasons is not
-/// started again on "Check again": the person hears it changed nothing, the check runs again
+/// A repair round that ended with the same work open is not started again on "Check again":
+/// the person hears the same work is still open, the check runs again
 /// on the landed work, and only their own direction starts another round.
 #[test]
-fn a_repair_round_that_changed_nothing_is_not_started_again() {
+fn a_repair_round_that_left_the_same_work_open_is_not_started_again() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
     wf.governance_dial_set(json!({"value": 100}), "local:test")
@@ -2594,7 +2594,7 @@ fn a_repair_round_that_changed_nothing_is_not_started_again() {
         !card["summary"]
             .as_str()
             .unwrap()
-            .contains("changed nothing"),
+            .contains("still open after"),
         "{card}"
     );
 
@@ -2606,12 +2606,12 @@ fn a_repair_round_that_changed_nothing_is_not_started_again() {
     assert_eq!(after_repair["status"], "escalated", "{after_repair}");
     assert_eq!(
         after_repair["escalation"]["message"],
-        "Not done: tasks (the last repair round changed nothing)"
+        "Not done: tasks (the same work is still open after the last repair round)"
     );
     let card = common::pending_task(&wf, &id);
     let summary = card["summary"].as_str().unwrap();
     assert!(
-        summary.contains("The last repair round changed nothing"),
+        summary.contains("The last repair round left the same tasks, requests or criteria open"),
         "{summary}"
     );
     assert!(summary.contains("P2 Backoff"), "{summary}");
@@ -2629,7 +2629,7 @@ fn a_repair_round_that_changed_nothing_is_not_started_again() {
         card["summary"]
             .as_str()
             .unwrap()
-            .contains("The last repair round changed nothing"),
+            .contains("The last repair round left the same tasks, requests or criteria open"),
         "{card}"
     );
 
@@ -2644,97 +2644,110 @@ fn a_repair_round_that_changed_nothing_is_not_started_again() {
     assert_eq!(fixes(&h), 2);
 }
 
-/// Tamma's completion replies in turn, each an all-done reply with one part changed; the last
-/// one repeats.
-#[derive(Debug)]
-struct ScriptedChat {
-    edits: Vec<ReplyEdit>,
-    calls: Mutex<usize>,
-}
-
-impl ChatModel for ScriptedChat {
-    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        let mut calls = self.calls.lock().unwrap();
-        let edit = self.edits[(*calls).min(self.edits.len() - 1)];
-        *calls += 1;
-        EditedChat(edit).reply(req)
-    }
-}
-
-/// A repair round that changed the open work (fewer tasks open, another task open, or another
-/// check failing) is not held as having changed nothing: "Check again" starts another round.
+/// A test command that fails the same way after a repair round says nothing about which work
+/// is still open (the round may have fixed one test and broken another): the run is not held
+/// as unchanged, and "Check again" starts another round.
 #[test]
-fn a_repair_round_that_changed_the_open_work_is_not_held() {
-    let both_open: ReplyEdit = |b| b["tasks"] = json!([false, false]);
-    let p1_open: ReplyEdit = |b| b["tasks"] = json!([false, true]);
-    let p2_open: ReplyEdit = |b| b["tasks"] = json!([true, false]);
-    let item_open: ReplyEdit = |b| {
-        b["sources"][0]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"text": "Keep the RangeError", "done": false}));
-    };
-    for (change, first, second, failed, open) in [
-        (
-            "fewer tasks open",
-            both_open,
-            p2_open,
-            "tasks",
-            "P2 Backoff",
-        ),
-        ("another task open", p2_open, p1_open, "tasks", "P1 Mutex"),
-        (
-            "another check failing",
-            p2_open,
-            item_open,
-            "ask_completed",
-            "Keep the RangeError",
-        ),
-    ] {
-        let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(ScriptedChat {
-            edits: vec![first, second],
-            calls: Mutex::new(0),
-        });
-        let wf = open_with_local_forge(&h, None, Some(chat));
-        wf.governance_dial_set(json!({"value": 100}), "local:test")
-            .unwrap();
-        h.implementer
-            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-        h.implementer.on(
-            ImplementPhase::Fix,
-            &[("src/backoff.rs", "pub fn backoff() {}\n")],
-        );
-        h.runner.outcomes(&[true; 40]);
-        let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-        let id = first["workflow_id"].as_str().unwrap().to_owned();
-        assert_eq!(
-            first["escalation"]["failed_checks"],
-            json!(["tasks"]),
-            "{change}: {first}"
-        );
-        let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+fn a_test_failing_the_same_way_after_a_repair_round_is_not_held_as_unchanged() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/backoff.rs", "pub fn backoff() {}\n")],
+    );
+    // Red fails, green and the check before merge pass, the landed test fails; the repair
+    // round's own test and check before merge pass, and the landed test fails again.
+    h.runner
+        .outcomes(&[false, true, true, false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"]),
+        "{first}"
+    );
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
 
-        // "Check again" starts a repair round; it ends with different work open.
-        let card = common::pending_task(&wf, &id);
-        common::respond(&wf, &card, "request_revision", json!({}));
-        let after = common::status(&wf, &id);
-        assert_eq!(fixing(&h), 1, "{change}");
-        assert_eq!(after["status"], "escalated", "{change}: {after}");
-        assert_eq!(
-            after["escalation"]["message"],
-            format!("Not done: {failed}"),
-            "{change}"
-        );
-        let card = common::pending_task(&wf, &id);
-        let summary = card["summary"].as_str().unwrap();
-        assert!(!summary.contains("changed nothing"), "{change}: {summary}");
-        assert!(summary.contains(open), "{change}: {summary}");
+    common::respond(
+        &wf,
+        &common::pending_task(&wf, &id),
+        "request_revision",
+        json!({}),
+    );
+    let after = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["message"], "Not done: tests_on_base");
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(!summary.contains("still open"), "{summary}");
 
-        // So "Check again" starts another round.
-        common::respond(&wf, &card, "request_revision", json!({}));
-        assert_eq!(fixing(&h), 2, "{change}: no second repair round");
-    }
+    common::respond(&wf, &card, "request_revision", json!({}));
+    assert_eq!(fixing(&h), 2, "no second repair round");
+}
+
+/// No plan on record (a cloud run whose plan was not saved): the tasks cannot be verified, the
+/// card says how to go on, and "Check again" re-runs the check without a repair round that
+/// could not make a plan.
+#[test]
+fn a_run_with_no_plan_on_record_names_the_way_on_and_starts_no_repair_round() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // The landed test fails first, so the run is held before its plan record goes missing.
+    h.runner.outcomes(&[false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"])
+    );
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET accepted = json_remove(accepted, '$.plan') WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    // The Orchestrator checks again (no repair round): the tests pass now, the plan is gone.
+    wf.workflow_resume(json!({"workflow_id": id}), "orc:shop:1")
+        .unwrap();
+    let held = common::status(&wf, &id);
+    assert_eq!(
+        held["escalation"]["failed_checks"],
+        json!(["tasks"]),
+        "{held}"
+    );
+    let no_plan = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+    assert_eq!(check_reason(&held["completion_check"], "tasks"), no_plan);
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Check again re-runs the check; it cannot make a plan."),
+        "{summary}"
+    );
+    assert!(summary.contains(no_plan), "{summary}");
+
+    // Neither "Check again" nor written direction starts a repair round.
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let card = common::pending_task(&wf, &id);
+    common::respond(
+        &wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Finish the tasks."}),
+    );
+    assert_eq!(fixing(&h), 0);
+    let after = common::status(&wf, &id);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["failed_checks"], json!(["tasks"]));
 }
 
 /// The v0.1.42 gridcalc-sort run's shape: approved requirements with an acceptance criterion,
@@ -2845,7 +2858,7 @@ fn a_reply_short_of_tasks_or_requests_names_what_it_left_out() {
                     .push(json!([{"text": "Extra", "done": true}]));
             },
             "ask_completed",
-            "Tamma's completion check answered 2 item lists for 1 requests. Not verified: \"Fix pageCount.\".",
+            "Tamma's completion check answered 2 item lists for 1 request. Not verified: \"Fix pageCount.\".",
         ),
     ];
     for (edit, id, reason) in cases {

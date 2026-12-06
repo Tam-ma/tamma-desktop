@@ -252,9 +252,15 @@ fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
 }
 
 /// [`not_done`] after a repair round that ended with the same work open: the message says
-/// that round changed nothing.
+/// the same work is still open after that round.
 fn not_done_unchanged(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
-    held(h, wf, s, checks, " (the last repair round changed nothing)")
+    held(
+        h,
+        wf,
+        s,
+        checks,
+        " (the same work is still open after the last repair round)",
+    )
 }
 
 fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -> Value {
@@ -688,7 +694,7 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
 
         // A note that names no criterion records nothing, nor one that says it was not checked.
         let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
-        // That round ended with AC-2 still open: the person hears it changed nothing.
+        // That round ended with AC-2 still open: the person hears so.
         not_done_unchanged(&h, &wf, &again, &["acceptance"]);
         let again = answer(
             &wf,

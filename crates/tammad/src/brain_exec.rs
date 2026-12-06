@@ -450,6 +450,9 @@ Return a JSON object with:
                     let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
                     let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
                     delivery.approved = verdict == Some(Some(true));
+                    // A plan this computer could not save would leave the run's tasks unverified
+                    // at its completion check: the planning step fails instead of passing.
+                    let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
                         // Kept on this computer for the later steps (the server gets a hash).
@@ -480,17 +483,25 @@ Return a JSON object with:
                                 })
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| vec![format!("Complete {}", d.stage_id)]);
-                            let _ = w.record_cloud_plan(wf, tasks);
+                            if let Err(e) = w.record_cloud_plan(wf, tasks) {
+                                tracing::warn!(error = %e, "could not save the cloud run's plan");
+                                plan_unsaved = true;
+                            }
                         }
                     }
                     CallOutcome {
                         review_approved: verdict.map(|v| v.unwrap_or(false)),
                         status: match verdict {
+                            _ if plan_unsaved => CallStatus::Failed,
                             Some(None) => CallStatus::Blocked,
                             Some(Some(false)) => CallStatus::NeedsRevision,
                             _ => CallStatus::Succeeded,
                         },
-                        note: (verdict == Some(None)).then(|| "review.missing_verdict".into()),
+                        note: if plan_unsaved {
+                            Some("step.failed".into())
+                        } else {
+                            (verdict == Some(None)).then(|| "review.missing_verdict".into())
+                        },
                         artifacts: vec![Artifact {
                             kind: if role == Role::Planner && d.stage_id == "clarify" {
                                 DocumentKind::Summary
