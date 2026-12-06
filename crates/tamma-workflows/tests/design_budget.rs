@@ -137,6 +137,10 @@ impl Fx {
             .unwrap()
     }
 
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.h.base.join("state/workflows/workflows.sqlite")).unwrap()
+    }
+
     fn spent(&self) -> Vec<Value> {
         self.h.events_of("DESIGN.BUDGET.SPENT")
     }
@@ -789,17 +793,92 @@ fn a_long_prompt_is_shown_whole_on_the_card_with_how_many_designs() {
 
 #[test]
 fn a_negative_stored_amount_is_an_error_not_zero() {
-    let f = fx();
-    f.wf.design_budget_set(json!({"project_id": "shop", "usd": 5}), "local:person")
+    let corrupt: [(&str, fn(&Fx)); 3] = [
+        ("limit", |f| {
+            f.db()
+                .execute("UPDATE design_budgets SET limit_micros = -1", [])
+                .unwrap();
+        }),
+        ("spend", corrupt_spend),
+        ("price", |f| {
+            f.db()
+                .execute(
+                    "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+                     VALUES (1, -1, 'account', '2026-11-30T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        }),
+    ];
+    for (which, change) in corrupt {
+        let f = fx();
+        f.set_budget(json!(5));
+        change(&f);
+        let get =
+            f.wf.design_budget_get(json!({"project_id": PROJECT}))
+                .unwrap_err();
+        assert!(get.to_string().contains("budget records"), "{which}: {get}");
+        if which != "limit" {
+            // Setting a new budget does not hide the bad record either.
+            let set =
+                f.wf.design_budget_set(json!({"project_id": PROJECT, "usd": 6}), "local:person")
+                    .unwrap_err();
+            assert!(set.to_string().contains("budget records"), "{which}: {set}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_budget_records_stop_the_design_step_with_a_card_that_says_so() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let f = fx_on(h);
+    corrupt_spend(&f);
+    let (workflow_id, approval) = run_at_design(&f, &repo);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let (caller, access) = designer(Some(&workflow_id));
+    let out =
+        f.wf.design_tool_call(
+            &caller,
+            &access,
+            CREATE,
+            json!({"prompt": "A settings screen"}),
+        )
         .unwrap();
-    let conn =
-        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
-    conn.execute("UPDATE design_budgets SET limit_micros = -1", [])
-        .unwrap();
-    assert!(f
-        .wf
-        .design_budget_get(json!({"project_id": "shop"}))
-        .is_err());
+    held(&out);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    let after = respond(&f.wf, &approval, "accept", json!({}));
+    let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "waiting", "{run}");
+    let task = pending_task(&f.wf, &workflow_id);
+    let evidence = &task["subject"]["evidence"];
+    let question = evidence["question"].as_str().unwrap();
+    assert!(
+        question.contains("budget records") && question.contains("Nothing was sent to Juice"),
+        "{task}"
+    );
+    // Not a budget card: there is no create to allow.
+    assert!(evidence.get("designBudget").is_none(), "{task}");
+    assert_eq!(f.fake.count("create_generation"), 0);
+}
+
+#[test]
+fn after_allow_unreadable_records_still_record_the_spend_without_month_totals() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    corrupt_spend(&f);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 1);
+    let spent = f.spent();
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    // Measured from the balance; no month totals from records that cannot be read.
+    assert_eq!(spent[0]["source"], "measured", "{spent:?}");
+    assert_eq!(spent[0]["answeredBy"], "person");
+    for absent in ["monthUsedUsd", "monthDesigns", "limitUsd", "remainingUsd"] {
+        assert!(spent[0].get(absent).is_none(), "{absent}: {spent:?}");
+    }
 }
 
 #[test]
@@ -1013,5 +1092,70 @@ fn r3_the_card_shows_the_whole_prompt_that_allow_sends() {
         "the card hides {} of the {} bytes Allow sends",
         prompt.len() - shown.len(),
         prompt.len()
+    );
+}
+
+fn corrupt_spend(f: &Fx) {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+         VALUES ('s-bad', ?1, '2026-11', 1, -9000000000, 'measured', 'budget', 'd-bad', 'ok', '2026-11-30T00:00:00Z')",
+        [PROJECT],
+    )
+    .unwrap();
+}
+
+/// R4: a stored amount that is negative is an error. A designer whose create hits it must still
+/// be told, in the answer's own words, that the design step needs the person (`needs_you`), the
+/// way every other stop is told, not be handed a raw error it can route around by designing
+/// without Juice.
+#[test]
+fn r4_a_negative_stored_amount_stops_the_design_step_with_a_needs_you_answer() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let f = fx_on(h);
+    f.set_budget(json!(5));
+    corrupt_spend(&f);
+    let (workflow_id, _approval) = run_at_design(&f, &repo);
+    let (caller, access) = designer(Some(&workflow_id));
+    let out = f.wf.design_tool_call(
+        &caller,
+        &access,
+        CREATE,
+        json!({"prompt": "A settings screen"}),
+    );
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let out = out.expect("the designer gets an answer, not a raw error");
+    assert_eq!(out["status"], "needs_you", "{out}");
+}
+
+/// R4: Allow runs the held create (Juice charges), then the spend is recorded. If the record
+/// hits a negative stored amount, the person's allowed design must not vanish: the run must
+/// still be told what Juice made.
+#[test]
+fn r4_allow_then_a_negative_stored_amount_still_tells_the_designer_what_was_made() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    corrupt_spend(&f);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let after = respond(&f.wf, &card, "accept", json!({}));
+    let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        f.fake.count("create_generation"),
+        1,
+        "Juice made the design"
+    );
+    assert_ne!(
+        run["status"], "failed",
+        "the allowed design was lost: {run}"
+    );
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("Tamma made it once")),
+        "the designer was never told: {run}"
     );
 }

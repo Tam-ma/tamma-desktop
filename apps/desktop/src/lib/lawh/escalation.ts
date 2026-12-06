@@ -56,14 +56,18 @@ export interface DesignCreate {
 const strings = (value: unknown): string[] => arr(value).flatMap((v) => (typeof v === "string" && v ? [v] : []));
 
 function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | null {
-  const create = obj(obj(evidence["designBudget"])["create"]);
-  // The prompt exactly as Allow sends it: never trimmed or cut.
-  const prompt = typeof create["prompt"] === "string" && create["prompt"].trim() ? create["prompt"] : null;
-  // tammad always names how many designs the create makes.
-  const count = create["count"];
-  return prompt && typeof count === "number"
-    ? { prompt, count, images: strings(create["images"]), model: text(create["model"]), referenceIds: strings(create["reference_ids"]) }
-    : null;
+  // Only an ask before a Juice design carries `create`, and tammad always writes its prompt
+  // (whole, as Allow sends it) and its count.
+  const raw = obj(evidence["designBudget"])["create"];
+  if (raw === undefined) return null;
+  const create = obj(raw);
+  return {
+    prompt: String(create["prompt"]),
+    count: Number(create["count"]),
+    images: strings(create["images"]),
+    model: text(create["model"]),
+    referenceIds: strings(create["reference_ids"]),
+  };
 }
 
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;

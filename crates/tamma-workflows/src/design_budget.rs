@@ -205,9 +205,39 @@ impl Budget {
     }
 }
 
-pub(crate) fn load(conn: &Connection, project_id: &str, period: &str) -> Result<Budget> {
-    // Amounts are stored as non-negative integers and read as `u64`: a negative one is an error,
-    // never a silent zero.
+/// A stored budget amount is negative. Tamma never writes one, so the records were changed
+/// outside Tamma, and nothing that depends on them is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreadable;
+
+/// What the person and the designer are told about [`Unreadable`] records.
+pub const UNREADABLE: &str = "Tamma could not read this project's Juice budget records: a stored amount is negative, which Tamma never writes.";
+
+/// A project's budget this month and the known per-design price, read together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    pub budget: Budget,
+    pub price: Option<u64>,
+}
+
+/// Reads the project's budget this month and the price, or says the records are unreadable.
+/// Every amount is checked before any is read, so a read below cannot meet a negative one.
+pub(crate) fn state(
+    conn: &Connection,
+    project_id: &str,
+    period: &str,
+) -> Result<std::result::Result<State, Unreadable>> {
+    let negative: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM design_budgets WHERE project_id = ?1 AND limit_micros < 0)
+             OR EXISTS(SELECT 1 FROM design_spend WHERE project_id = ?1 AND period = ?2
+                       AND (usd_micros < 0 OR designs < 0))
+             OR EXISTS(SELECT 1 FROM design_price WHERE per_design_micros < 0)",
+        params![project_id, period],
+        |r| r.get(0),
+    )?;
+    if negative {
+        return Ok(Err(Unreadable));
+    }
     let row: Option<(u64, String)> = conn
         .query_row(
             "SELECT limit_micros, set_by FROM design_budgets WHERE project_id = ?1",
@@ -221,23 +251,27 @@ pub(crate) fn load(conn: &Connection, project_id: &str, period: &str) -> Result<
         params![project_id, period],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(Budget {
-        limit: row.map(|(micros, set_by)| Limit { micros, set_by }),
-        used,
-        designs,
-        period: period.to_owned(),
-    })
-}
-
-/// The per-design price Tamma last learned, in micro-dollars.
-pub(crate) fn price(conn: &Connection) -> Result<Option<u64>> {
-    Ok(conn
+    let price = conn
         .query_row(
             "SELECT per_design_micros FROM design_price WHERE id = 1",
             [],
             |r| r.get::<_, u64>(0),
         )
-        .optional()?)
+        .optional()?;
+    Ok(Ok(State {
+        budget: Budget {
+            limit: row.map(|(micros, set_by)| Limit { micros, set_by }),
+            used,
+            designs,
+            period: period.to_owned(),
+        },
+        price,
+    }))
+}
+
+/// [`state`] for an RPC answer: unreadable records are the call's error, in plain words.
+fn readable(conn: &Connection, project_id: &str, period: &str) -> Result<State> {
+    state(conn, project_id, period)?.map_err(|Unreadable| WorkflowError::internal(UNREADABLE))
 }
 
 fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Result<()> {
@@ -306,17 +340,17 @@ pub(crate) struct Ask<'a> {
     pub project_id: &'a str,
     /// The rules' ask the budget answers (`DECISION.AUDIT.MADE`, outcome `escalate`).
     pub ask: &'a tamma_decide::decision::AuditEvent,
+    /// The budget this month, read under the spend lock before the ask.
+    pub budget: Budget,
     pub designs: u64,
     /// The whole create's expected cost, when a price is known.
     pub cost: Option<u64>,
-    pub now_ms: i64,
 }
 
 /// Decides one ask before a create inside the ask's own transaction, and records the budget's
 /// answer when it gives one.
-pub(crate) fn answer(tx: &Connection, ask: &Ask<'_>) -> Result<Verdict> {
-    let (period, _) = period(ask.now_ms)?;
-    let budget = load(tx, ask.project_id, &period)?;
+pub(crate) fn answer(tx: &Connection, ask: Ask<'_>) -> Result<Verdict> {
+    let budget = ask.budget;
     Ok(match (&budget.limit, ask.cost) {
         (None, _) => Verdict::None(budget),
         (Some(_), None) => Verdict::Unpriced(budget),
@@ -489,9 +523,14 @@ fn project_param(raw: &Value) -> Result<String> {
 }
 
 impl Workflows {
-    /// The per-design price Tamma last learned.
-    pub(crate) fn design_price(&self) -> Result<Option<u64>> {
-        self.read(price)
+    /// The project's budget this month and the known price, or unreadable records.
+    pub(crate) fn design_budget_state(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<std::result::Result<State, Unreadable>> {
+        let (key, _) = period(now_ms)?;
+        self.read(|c| state(c, project_id, &key))
     }
 
     /// Remembers a per-design price Juice told Tamma (`source` says where it came from).
@@ -506,8 +545,15 @@ impl Workflows {
         let (period, _) = period(self.now_ms())?;
         let now = self.now();
         self.tx(|tx| {
-            let (usd_spent, source) =
-                settle(spend.designs, spend.before, spend.after, price(tx)?);
+            // Juice may have charged already, so the spend is recorded even when the earlier
+            // records are unreadable: then it has no price to estimate from and no month totals.
+            let earlier = state(tx, spend.project_id, &period)?.ok();
+            let (usd_spent, source) = settle(
+                spend.designs,
+                spend.before,
+                spend.after,
+                earlier.as_ref().and_then(|s| s.price),
+            );
             if source == Source::Measured {
                 learn_price(tx, usd_spent / spend.designs.max(1), "measured", &now)?;
             }
@@ -527,7 +573,6 @@ impl Workflows {
                     now,
                 ],
             )?;
-            let month = load(tx, spend.project_id, &period)?;
             let mut payload = json!({
                 "projectId": spend.project_id,
                 "decisionId": spend.decision_id,
@@ -536,11 +581,15 @@ impl Workflows {
                 "source": source.as_str(),
                 "answeredBy": spend.answered_by,
                 "outcome": spend.outcome,
-                "monthUsedUsd": usd(month.used),
-                "monthDesigns": month.designs,
-                "period": month.period,
+                "period": period,
             });
-            month.add_limit(&mut payload, "limitUsd", "remainingUsd");
+            if let Some(State { budget: mut month, .. }) = earlier {
+                month.used = month.used.saturating_add(usd_spent);
+                month.designs = month.designs.saturating_add(spend.designs);
+                payload["monthUsedUsd"] = usd(month.used);
+                payload["monthDesigns"] = json!(month.designs);
+                month.add_limit(&mut payload, "limitUsd", "remainingUsd");
+            }
             ev("DESIGN.BUDGET.SPENT", payload)
                 .tag("projectId", spend.project_id)
                 .tag("decisionId", spend.decision_id)
@@ -571,13 +620,8 @@ impl Workflows {
         let project_id = project_param(&raw)?;
         let (key, resets_at) = period(self.now_ms())?;
         self.read(|c| {
-            Ok(budget_json(
-                &project_id,
-                &load(c, &project_id, &key)?,
-                price(c)?,
-                &key,
-                &resets_at,
-            ))
+            let State { budget, price } = readable(c, &project_id, &key)?;
+            Ok(budget_json(&project_id, &budget, price, &key, &resets_at))
         })
     }
 
@@ -607,13 +651,8 @@ impl Workflows {
             )
             .tag("projectId", &project_id)
             .emit(tx)?;
-            Ok(budget_json(
-                &project_id,
-                &load(tx, &project_id, &key)?,
-                price(tx)?,
-                &key,
-                &resets_at,
-            ))
+            let State { budget, price } = readable(tx, &project_id, &key)?;
+            Ok(budget_json(&project_id, &budget, price, &key, &resets_at))
         })
     }
 }

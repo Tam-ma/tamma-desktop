@@ -54,6 +54,15 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
   card's project, whichever project is active.
+- **Unreadable records.** Tamma never stores a negative amount. A create first checks the
+  project's budget, this month's spends and the price, under the spend lock. If any is
+  negative, nothing is sent to Juice: the answer is `needs_you` (outcome `approval_needed`,
+  `reason: "budget_unreadable"`), and a design step stops with a card that says the budget
+  records are unreadable. It has no Allow, because there is no create to allow. `get` and
+  `set` answer an error in the same words.
+- **A spend is always recorded.** Once a create may have been charged (Allow included), its
+  spend is recorded even when the earlier records are unreadable. It then has no price to
+  estimate from, and its `DESIGN.BUDGET.SPENT` leaves out the month totals.
 - **No Juice after Allow.** If Juice did not start on this computer (its connectors could not
   open), the allowed create is not sent; the designer is told nothing was sent or charged.
 - **Allow.** The person's `accept` on that card approves exactly the held create whose ask the
@@ -143,7 +152,7 @@ Juice may have charged for a create.
 | `source` | `measured`, `estimated` or `unknown` (see Spend) |
 | `answeredBy` | `"budget"` or `"person"` |
 | `outcome` | `ok` or `outcome_unknown` |
-| `monthUsedUsd`, `monthDesigns` | Used this month, this create included |
+| `monthUsedUsd`, `monthDesigns` | Used this month, this create included (absent when this month's records are unreadable) |
 | `limitUsd`, `remainingUsd` | Present only when a budget is set |
 | `period` | `YYYY-MM` (UTC) |
 
@@ -160,7 +169,7 @@ Juice may have charged for a create.
 - `crates/tamma-workflows/tests/design_budget.rs`: each rule above, spend sources, the price
   learned from a 402, the records, the period boundary, the design step's card evidence (no
   budget, used up, room left), the whole prompt and the count on the card, Allow running exactly the held create once, Allow running nothing
-  for a create the card did not name, a $0 price never learned, a negative stored amount refused, the $10,000 limit, and a reply
+  for a create the card did not name, a $0 price never learned, a negative stored amount (limit, spend or price) refused, unreadable records stopping a design step before Juice, a spend after Allow recorded even then, the $10,000 limit, and a reply
   running nothing.
 - `crates/tamma-workflows/tests/design_budget_review.rs`: two creates at once cannot both fit
   in the last of a budget (the lock), a create whose reply was an unreadable page counts as

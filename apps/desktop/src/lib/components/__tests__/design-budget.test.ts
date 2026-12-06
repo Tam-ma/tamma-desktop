@@ -131,6 +131,19 @@ describe("the ask before a Juice design", () => {
     expect(screen.queryByTestId("decision-design-prompt")).not.toBeInTheDocument();
   });
 
+  it("reads the create only from an ask before a Juice design, exactly as sent", () => {
+    expect(readEscalation("t", { evidence: { designBudget: { state: "none" } } }).designCreate).toBeNull();
+    expect(readEscalation("t", { evidence: { question: "Juice is not signed in." } }).designCreate).toBeNull();
+    const create = { prompt: "  A calm page\n", count: 3, images: ["https://cdn.example/logo.png"], model: "juice-1", reference_ids: ["gen_1"] };
+    expect(readEscalation("t", { evidence: { designBudget: { state: "none", create } } }).designCreate).toEqual({
+      prompt: "  A calm page\n",
+      count: 3,
+      images: ["https://cdn.example/logo.png"],
+      model: "juice-1",
+      referenceIds: ["gen_1"],
+    });
+  });
+
   it("opens the budget of the card's own project, not the active one", async () => {
     daemon.state.projects = [
       { id: "shop", name: "Shop" } as (typeof daemon.state.projects)[number],

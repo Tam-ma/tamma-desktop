@@ -497,19 +497,30 @@ impl Workflows {
             (Some(juice), true) => self.read_account(juice)?,
             _ => crate::design_budget::Account::default(),
         };
-        let cost = self.design_price()?.map(|p| p.saturating_mul(designs));
-        let now_ms = self.now_ms();
+        // A create reads the budget before it is asked (under the spend lock); unreadable
+        // records stop it here, before anything is sent to Juice.
+        let state = if creates {
+            match self.design_budget_state(&project_id, self.now_ms())? {
+                Ok(state) => Some(state),
+                Err(crate::design_budget::Unreadable) => {
+                    return Ok(self.stop_on_unreadable_budget(access, base));
+                }
+            }
+        } else {
+            None
+        };
         let mut verdict = None;
-        let governed = if creates {
+        let governed = if let Some(state) = &state {
+            let cost = state.price.map(|p| p.saturating_mul(designs));
             self.govern_tool_call_with(caller, tool, &request, dial, &mut |tx, ask| {
                 let v = crate::design_budget::answer(
                     tx,
-                    &crate::design_budget::Ask {
+                    crate::design_budget::Ask {
                         project_id: &project_id,
                         ask,
+                        budget: state.budget.clone(),
                         designs,
                         cost,
-                        now_ms,
                     },
                 )?;
                 let answered = v.answered();
@@ -614,6 +625,28 @@ impl Workflows {
                 }),
             ),
         })
+    }
+
+    /// A create whose budget records are unreadable: nothing is sent, the designer is told it
+    /// needs the person, and a design step stops with a card that says why.
+    fn stop_on_unreadable_budget(&self, access: &DesignAccess, base: Value) -> Value {
+        let message = crate::design_budget::UNREADABLE;
+        if let Some(workflow_id) = access.workflow_id.as_deref() {
+            crate::service::lock(&self.design_stops).insert(
+                workflow_id.to_owned(),
+                DesignStop {
+                    question: format!(
+                        "{message} Nothing was sent to Juice and nothing was charged. The design step stopped so it does not design without Juice. Fix or remove the budget records, then answer here to run the design step again."
+                    ),
+                    budget: None,
+                },
+            );
+        }
+        answer(
+            base,
+            DesignOutcome::ApprovalNeeded,
+            json!({"message": message, "reason": "budget_unreadable"}),
+        )
     }
 
     /// A design step's stop follows its Juice calls: one only the person can clear stops it,
