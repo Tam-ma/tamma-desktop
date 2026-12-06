@@ -384,7 +384,7 @@ fn finish(act: OwnAct, levels: Levels, coalesced: u64) -> OwnEvent {
         body.insert("dropped".into(), json!(removed));
     }
     // Stored small: nulls and defaults are left out ([`act::full`] restores them).
-    act::slim(event_type, &mut body);
+    act::slim(event_type, &mut body, None);
     OwnEvent {
         event_type,
         payload: Value::Object(body),
