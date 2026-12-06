@@ -2,6 +2,7 @@
 //! diff, so a diff of the run's commits needs `--no-ext-diff --no-textconv` again. Its own test
 //! binary, since the variable is process-wide.
 
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;
