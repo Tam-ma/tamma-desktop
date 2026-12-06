@@ -2935,6 +2935,10 @@ fn path_is_inside_state_root(
     let Some(ref sr) = ctx.state_root else {
         return false;
     };
+    // A path that can't be placed has no canonical spelling to judge by: the one built for it
+    // (on Windows, `PathBuf::push` turns the `/` in `\\?\…\wt-1/x` into a separator) is not
+    // where the typed path leads. It is judged as outside, like every unplaceable path.
+    let canon_resolved = canon_resolved.filter(|_| !resolved.unplaceable);
     let norm_sr = normalize_path(sr);
     let in_state = plat_path::within(&resolved.path, &norm_sr)
         || canon_resolved.is_some_and(|cr| plat_path::within(&cr.path, &norm_sr));
@@ -7262,6 +7266,14 @@ fn classify_bash_depth(
     // floors the check itself, so when this flag is set at the first floor the check was the only
     // such change.
     let mut prior_unverified_check = false;
+    // The confirmed check's redirect did not count as a change because the sandbox confines it.
+    // That holds only when the check runs nothing the line writes, and in a loop, in the
+    // background or across a pipe a write after the check in the text can run before it. So the
+    // floor such a check spared a later part (`spared_read`) is applied after the loop when any
+    // other part of the line changes files or git state (`other_change`).
+    let mut prior_spared_check = false;
+    let mut spared_read = false;
+    let mut other_change = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7414,6 +7426,7 @@ fn classify_bash_depth(
                 s1_floor = Some(fb);
             }
         }
+        let spared_by_check = prior_spared_check && !segment_reads_no_files(matrix, seg_clean);
 
         part_count = part_count.saturating_add(1);
         let mut seg_max_unknown: u16 = 0;
@@ -7424,6 +7437,8 @@ fn classify_bash_depth(
         let mut seg_in_run_only = !map.is_empty();
         // What `seg_in_run_only` would be with the sandbox verified.
         let mut seg_in_run_only_if_sandboxed = !map.is_empty();
+        // What `seg_in_run_only` would be without the sandboxed check's redirect.
+        let mut seg_in_run_only_unsandboxed = !map.is_empty();
         let mut seg_runs_code = false;
         let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
@@ -7457,6 +7472,7 @@ fn classify_bash_depth(
             seg_in_run_only &=
                 (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
             seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
+            seg_in_run_only_unsandboxed &= in_run && in_run_action;
             // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
             // is never exempt from S1, because an earlier segment may have staged a symlink at
             // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
@@ -7477,9 +7493,16 @@ fn classify_bash_depth(
                 consider(fb);
             }
         }
+        spared_read |= spared_by_check && !seg_exempt_from_s1;
 
         prior_ran_code |= seg_runs_code;
-        match classify_s1_segment_state_role(matrix, seg_clean) {
+        let role = classify_s1_segment_state_role(matrix, seg_clean);
+        // A change by anything but the sandboxed check's redirect.
+        let spared_check =
+            role == SegmentStateRole::Mutates && seg_in_run_only && !seg_in_run_only_unsandboxed;
+        other_change |= role != SegmentStateRole::None && !spared_check;
+        prior_spared_check |= spared_check;
+        match role {
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
@@ -7522,6 +7545,20 @@ fn classify_bash_depth(
         {
             active_cwds.push(outside_unknown_cwd.clone());
         }
+    }
+    if spared_read && other_change {
+        let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
+        fb.command_shape = Some(build_command_shape(
+            &[],
+            "",
+            false,
+            false,
+            MapRejectionReason::S1WriteThenRead,
+            &fb.action_id,
+            fb.level,
+        ));
+        any_opaque = true;
+        consider(fb);
     }
 
     if ctx.is_path_budget_exceeded() {
@@ -19009,6 +19046,54 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    /// Recorded on Windows CI (PR #579): `npm test > '<scratch>/test.log'` with the run's
+    /// verbatim scratch path. After `\\?\` a `/` is part of the name, so the typed path can't be
+    /// placed, but `PathBuf::push` onto its canonical parent rebuilds it as `<scratch>\test.log`.
+    /// The state-root lock took that rebuilt spelling while the scratch carve-out also needed the
+    /// typed one, so a write that is in the run's scratch (or nowhere) locked at
+    /// `fs.write.agent_permissions` (101). A path that can't be placed has no canonical spelling
+    /// to judge by here; it is judged as outside, like every unplaceable path.
+    #[test]
+    fn an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(tmp.path()).unwrap().join("state");
+        let wt = state.join("worktrees").join("wt-1");
+        let scratch = state.join("worktrees").join("scratch").join("wt-1");
+        for d in [&wt, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ctx = MatchContext::for_run(&wt)
+            .with_scratch_root(&scratch)
+            .with_state_root(&state);
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
+        let rebuilt = scratch.join("test.log");
+        let canon = ResolvedPath {
+            path: rebuilt.clone(),
+            raw_joined: rebuilt.clone(),
+            unplaceable: true,
+            expanded_raw: rebuilt.to_string_lossy().into_owned(),
+        };
+        let mut lexical = ResolvedPath {
+            path: PathBuf::from(typed),
+            raw_joined: PathBuf::from(typed),
+            unplaceable: true,
+            expanded_raw: typed.to_owned(),
+        };
+        assert!(!path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        // A placed path keeps both spellings: in Tamma's state by either, out of it only when
+        // both are in the run's own folders.
+        lexical.unplaceable = false;
+        assert!(path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        let tamma_db = state.join("tamma.db");
+        let placed = ResolvedPath {
+            path: tamma_db.clone(),
+            raw_joined: tamma_db.clone(),
+            unplaceable: false,
+            expanded_raw: tamma_db.to_string_lossy().into_owned(),
+        };
+        assert!(path_is_inside_state_root(&placed, None, &ctx));
     }
 
     #[cfg(windows)]
