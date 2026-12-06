@@ -1,4 +1,5 @@
 //! D4-4 resident orchestrator and D4-5 autonomy governance.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

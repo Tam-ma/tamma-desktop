@@ -7,6 +7,7 @@
 //!
 //! `TAMMA_SANDBOX_REQUIRE=full` and/or `reduced` make a level that can't run here fail the
 //! test instead of being skipped, so CI can't pass by skipping. Neutral temporary folders only.
+#![allow(clippy::disallowed_types)]
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

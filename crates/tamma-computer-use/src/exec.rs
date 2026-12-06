@@ -6,8 +6,8 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
+use tamma_core::process::Cmd;
 
 use serde::Serialize;
 
@@ -96,7 +96,7 @@ impl CommandRunner for SystemRunner {
                 inv.program
             )));
         };
-        let mut cmd = Command::new(path);
+        let mut cmd = Cmd::new(path);
         cmd.args(&inv.args);
         if let Some(cwd) = &inv.cwd {
             cmd.current_dir(cwd);

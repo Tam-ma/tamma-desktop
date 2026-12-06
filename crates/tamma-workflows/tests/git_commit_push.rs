@@ -1,5 +1,6 @@
 //! `git-commit-push` v1: an agent's commit and push through the staged-secret guard. Every
 //! answer, event, task and receipt carries enums and counts only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

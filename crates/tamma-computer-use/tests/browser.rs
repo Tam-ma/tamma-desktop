@@ -1,5 +1,6 @@
 //! D11-1 broker behavior: profile continuity and isolation, ref expiry, redaction, external
 //! grants and honest capability reporting.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

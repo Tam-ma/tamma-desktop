@@ -1,4 +1,5 @@
 //! D4-1 service surface: register / validate / get / list / lineage, persisted across restarts.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,6 +1,7 @@
 //! The automation tutorial gate (owner decision 19): nothing runs by itself until the tutorial
 //! is finished, finishing it is recorded with its version, and a newer required version turns
 //! automation off again until the update is done.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

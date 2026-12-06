@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use serde_json::{json, Value};
 use tamma_desktop_lib::{
     daemon_client::{ClientError, RpcError, RPC_CONFLICT},

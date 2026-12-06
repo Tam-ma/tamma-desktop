@@ -3,6 +3,7 @@
 //! coding run's hand-off to debugging, the values Desktop trusts (counted from the runner and
 //! hashed from the files, never read from the model), the evidence documents, a fix that masks
 //! the symptom, routing an unknown-cause bug to debugging, and what never reaches the events.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

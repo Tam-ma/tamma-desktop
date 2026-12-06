@@ -32,7 +32,6 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -679,7 +678,7 @@ fn replace(path: &Path, bytes: &[u8], meta: &std::fs::Metadata) -> Result<()> {
 /// temporary index, and only that index says what is being committed. A removal is never a
 /// finding (it is the fix).
 pub fn staged_secret_names(git: &Path, cwd: &Path) -> std::io::Result<Vec<String>> {
-    let out = std::process::Command::new(git)
+    let out = tamma_core::process::Cmd::new(git)
         .current_dir(cwd)
         .args([
             "--no-pager",

@@ -3,6 +3,7 @@
 //! (the outbox, tasks with their titles, summaries and subjects, bookmarks), every other file
 //! under the state root, Brain request bodies, IPC answers and the agent-facing workflow status
 //! tool. Only the local-only `repo.hygiene.proposal` and `repo.hygiene.keep` answers name files.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

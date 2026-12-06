@@ -1,4 +1,5 @@
 //! P3 at the daemon RPC boundary, with scripted decisions and provider drivers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 

@@ -1,4 +1,5 @@
 //! Read the actual rendered thread row after a daemon event updates the TUI.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;

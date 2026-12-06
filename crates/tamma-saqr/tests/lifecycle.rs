@@ -1,7 +1,7 @@
 //! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
 //! offline envelopes with durable dedup → immediate revocation → restart persistence →
 //! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};

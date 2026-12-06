@@ -2,6 +2,7 @@
 //! through the shared [`tamma_workflows::decision::DecisionModule`], emit
 //! `DECISION.AUDIT.MADE` with abstract-only fields and closed reason codes, and
 //! preserve today's exact acceptance and per-project orchestrator (#117) behaviour.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

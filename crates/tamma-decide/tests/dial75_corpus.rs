@@ -2,7 +2,7 @@
 //! map with no `ACTION.MISSING`; commands that stay in the run folder run at 75 with the same
 //! decision as the matching Edit or Read; the two transcript reads under `~/.claude*/projects`
 //! still ask; and every built-in entry names its verb, where and examples.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;

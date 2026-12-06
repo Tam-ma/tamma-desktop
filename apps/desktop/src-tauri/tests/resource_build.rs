@@ -1,4 +1,5 @@
 //! Run the build script with Cargo's target environment, substituting only the compiler.
+#![allow(clippy::disallowed_types)]
 include!("../../../../build-support/windows_resources.rs");
 
 mod embed_resource {

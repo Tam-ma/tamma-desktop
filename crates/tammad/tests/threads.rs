@@ -13,6 +13,7 @@
 //! and every event the runtime emitted landed in the real store without paths or nulls.
 //! Hermetic: scripted provider drivers, a real store, real SQLite thread state, the real D4
 //! Action Catalog and real system Git with a clean environment.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

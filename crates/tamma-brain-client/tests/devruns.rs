@@ -2,6 +2,7 @@
 //! policy: what a start carries, receipts outside the cells' closed sets never leave this
 //! computer, the `needs_debug` retry carries only a root-cause hash, and an issue cycle's
 //! `desktop-coding` child is driven by the executor (where the trusted values are measured).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex, OnceLock};

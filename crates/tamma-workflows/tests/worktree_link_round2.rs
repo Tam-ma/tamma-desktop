@@ -1,4 +1,5 @@
 //! The worktree browser needs the owning project and the PR recorded in each workflow format.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;
