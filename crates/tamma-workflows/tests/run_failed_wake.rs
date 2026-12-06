@@ -396,7 +396,7 @@ fn rev_a_run_started_again_has_no_asked_items() {
     .unwrap();
     let wake = triggers(&h).last().unwrap().0.clone();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Triaging it first.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -458,7 +458,7 @@ fn a_start_cannot_name_another_runs_asked_items() {
     )
     .unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
