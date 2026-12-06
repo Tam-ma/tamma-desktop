@@ -2,19 +2,17 @@
 //! (`CLAUDE_CONFIG_DIR`, such as `~/.claude-work`) is found and checked without `~/.claude`
 //! existing, and nothing is written to either folder. A tool not found says where Tamma looked.
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 fn fake_claude(dir: &Path) -> PathBuf {
     let bin = dir.join("claude");
     std::fs::create_dir_all(dir).unwrap();
     // Answers only `--version` and `auth status`; writes nothing anywhere.
-    std::fs::write(
+    tamma_core::spawn_retry::write_executable(
         &bin,
         "#!/bin/sh\n[ \"$1\" = --version ] && { echo '2.3.4 (Claude Code)'; exit 0; }\n[ \"$1\" = auth ] && { echo '{\"loggedIn\":true}'; exit 0; }\nexit 1\n",
     )
     .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     bin
 }
 

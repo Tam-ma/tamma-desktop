@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde_json::Value;
 
@@ -144,7 +145,7 @@ pub(crate) fn run_bounded(
     }
     // Seal an unattended data folder before anything runs; refuse when that fails.
     ctx.agent_pids.ensure_sealed()?;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_retrying()?;
     let _pid_guard = ctx.agent_pids.register(child.id());
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
