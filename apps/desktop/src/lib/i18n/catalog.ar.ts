@@ -2105,6 +2105,7 @@ export const ar: Record<MessageKey, string> = {
   "devruns.status.handedOff": "يجري تصحيح التغيير قبل متابعته",
   "devruns.status.repeating": "{name} — النتيجة نفسها تتكرر: أخبر Tamma بما يجب تغييره، أو أوقفه",
   "devruns.status.cannot_run_commands": "{name} — لا يستطيع الوكيل تشغيل الأوامر",
+  "devruns.status.missing_tool": "{name} — يحتاج إلى برنامج لم يستطع Tamma تثبيته: تخطَّ الفحوص التي تحتاجه، أو استخدم بديلًا، أو أوقفه",
   "devruns.status.error": "سيحاول Tamma مجددًا: {message}",
   "devruns.held.title": "توقفت الخطوة قبل أن تكتمل",
   "devruns.held.body": "ربما غيّر الوكيل ملفات قبل أن يتوقف، ولن يعيد Tamma تشغيل الخطوة من تلقاء نفسه. افحص مساحة العمل، ثم أعد تشغيل الخطوة أو ألغِها.",
