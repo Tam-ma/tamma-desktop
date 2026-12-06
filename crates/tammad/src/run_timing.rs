@@ -67,6 +67,7 @@ pub(crate) const TYPES: &[&str] = &[
     "ORC.ACCEPTANCE.ROUTED",
     "ORC.MESSAGE.SUBMITTED",
     "ORC.TOOL.COMPLETED",
+    "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.FAILED",
     "REQUIREMENTS.RUN.STARTED",
     "REQUIREMENTS.RUN.STEPPED",
@@ -393,6 +394,70 @@ fn answerer(raw: &str) -> String {
     }
 }
 
+/// How a chat asked for a run (see [`request`]).
+pub(crate) struct Request<'a> {
+    /// The first message of the chat thread that asked, since any earlier start it asked for.
+    pub first: &'a StoredEvent,
+    /// The thread's later messages through the one that asked: the person's replies.
+    pub replies: Vec<&'a StoredEvent>,
+    /// The message whose `workflow.start` named the run.
+    pub trigger_id: &'a str,
+    /// The "Start the work?" card (`ORC.TOOL.APPROVAL_REQUIRED`), when the start waited for a
+    /// click.
+    pub card: Option<&'a StoredEvent>,
+    /// The `workflow.start` that started the run.
+    pub done: &'a StoredEvent,
+}
+
+/// How a chat asked for `wf`, from events in seq order: the `workflow.start` that named it,
+/// the message that asked (by `messageId`, or through the card the click answered, by
+/// `proposalId`), and the first message of that chat thread (`orcId`) after any earlier start
+/// in the project.
+pub(crate) fn request<'a>(wf: &str, events: &[&'a StoredEvent]) -> Option<Request<'a>> {
+    let s = |e: &'a StoredEvent, k: &str| e.payload.get(k).and_then(Value::as_str);
+    let is = |e: &StoredEvent, ty: &str| e.event_type.as_str() == ty;
+    let done = *events
+        .iter()
+        .find(|e| is(e, "ORC.TOOL.COMPLETED") && s(e, "workflowId") == Some(wf))?;
+    let card = s(done, "proposalId").and_then(|p| {
+        events
+            .iter()
+            .copied()
+            .filter(|e| e.seq < done.seq && is(e, "ORC.TOOL.APPROVAL_REQUIRED"))
+            .rfind(|e| s(e, "proposalId") == Some(p))
+    });
+    let trigger_id = s(done, "messageId").or_else(|| card.and_then(|c| s(c, "messageId")))?;
+    let trigger = events
+        .iter()
+        .copied()
+        .filter(|e| e.seq < done.seq && is(e, "ORC.MESSAGE.SUBMITTED"))
+        .rfind(|e| s(e, "messageId") == Some(trigger_id))?;
+    // An earlier start in the project closes the request before it.
+    let after = events
+        .iter()
+        .filter(|e| e.seq < trigger.seq && is(e, "ORC.TOOL.COMPLETED"))
+        .filter(|e| s(e, "tool") == Some("workflow.start") && s(e, "workflowId") != Some(wf))
+        .map(|e| e.seq)
+        .max();
+    let mut thread: Vec<&'a StoredEvent> = match trigger.tag("orcId") {
+        Some(orc) => events
+            .iter()
+            .copied()
+            .filter(|e| is(e, "ORC.MESSAGE.SUBMITTED") && e.tag("orcId") == Some(orc))
+            .filter(|e| e.seq <= trigger.seq && after.map_or(true, |a| e.seq > a))
+            .collect(),
+        None => vec![trigger],
+    };
+    let first = thread.remove(0);
+    Some(Request {
+        first,
+        replies: thread,
+        trigger_id,
+        card,
+        done,
+    })
+}
+
 /// A run's end events and the status each stands for.
 pub(crate) const END_TYPES: &[(&str, &str)] = &[
     ("WORKFLOW.RUN.COMPLETED", "completed"),
@@ -434,20 +499,31 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let wf_start = started.ms;
     let definition_id = started.s("definition_id").map(str::to_owned);
 
-    // The request that started the run.
-    let trigger = evs
-        .iter()
-        .find(|e| e.ty == "ORC.TOOL.COMPLETED" && e.s("workflowId") == Some(wf))
-        .and_then(|t| t.s("messageId"));
-    let message = trigger.and_then(|id| {
-        evs.iter()
-            .filter(|e| e.ty == "ORC.MESSAGE.SUBMITTED" && e.s("messageId") == Some(id))
-            .rfind(|e| e.ms <= wf_start)
-    });
+    // The request that started the run: the first message of the chat thread that asked.
+    let sorted: Vec<&StoredEvent> = evs.iter().map(|e| e.e).collect();
+    let req = request(wf, &sorted);
+    let trigger = req.as_ref().map(|r| r.trigger_id);
+    let message = req
+        .as_ref()
+        .and_then(|r| parse_ms(&r.first.recorded_at))
+        .filter(|ms| *ms <= wf_start);
     let (start, start_source) = match message {
-        Some(m) => (m.ms, "request_message"),
+        Some(ms) => (ms, "request_message"),
         None => (wf_start, "workflow_started"),
     };
+    // The "Start the work?" card, from its ask to the start the click made.
+    let start_card = req.as_ref().and_then(|r| {
+        let card = r.card?;
+        let subject = match card.payload.get("flowKind").and_then(Value::as_str) {
+            Some(kind) => format!("start: {}", clip(kind)),
+            None => "start".to_owned(),
+        };
+        Some((
+            parse_ms(&card.recorded_at)?,
+            parse_ms(&r.done.recorded_at)?,
+            subject,
+        ))
+    });
 
     // The runs behind the workflow: its requirements run and its coding or debugging runs.
     let req_run = evs
@@ -1507,6 +1583,45 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         }
     }
     unpaired += open_marks.len() as u32;
+    // The person's replies in the request thread: from the end of the last turn since the
+    // message before each reply to that reply.
+    let thread: Vec<i64> = req
+        .iter()
+        .flat_map(|r| std::iter::once(r.first).chain(r.replies.iter().copied()))
+        .filter_map(|m| parse_ms(&m.recorded_at))
+        .collect();
+    for pair in thread.windows(2) {
+        let (before, to) = (pair[0], pair[1]);
+        let from = turn_intervals
+            .iter()
+            .map(|(_, e, _)| *e)
+            .filter(|e| (before..=to).contains(e))
+            .max();
+        if let Some(from) = from {
+            wait(
+                &mut intervals,
+                &mut delays,
+                &mut answers,
+                "question",
+                "reply in the request thread".to_owned(),
+                from,
+                to,
+                "person".to_owned(),
+            );
+        }
+    }
+    if let Some((from, to, subject)) = start_card {
+        wait(
+            &mut intervals,
+            &mut delays,
+            &mut answers,
+            "card",
+            subject,
+            from,
+            to,
+            "person".to_owned(),
+        );
+    }
     // Pauses: the run ended, then was resumed. Waiting on the person when the person resumed
     // it; otherwise the pause is listed and its time stays with the gap it falls in.
     for (from, to, status, by) in pauses {

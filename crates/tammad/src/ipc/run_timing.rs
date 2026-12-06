@@ -18,7 +18,7 @@ use tamma_store::{EventQuery, Store};
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
-use crate::run_timing::{build, END_TYPES, TYPES};
+use crate::run_timing::{build, request, END_TYPES, TYPES};
 
 pub(crate) const METHOD: &str = "workflow.timing";
 
@@ -157,19 +157,21 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
         events.extend(store.read_page(&q).map_err(internal)?.events);
     }
     // The chat message that started the run comes before its first event.
-    let message_id = events
-        .iter()
-        .find(|e| {
-            e.event_type.as_str() == "ORC.TOOL.COMPLETED"
-                && e.payload.get("workflowId").and_then(Value::as_str) == Some(wf)
-        })
-        .and_then(|e| e.payload.get("messageId").and_then(Value::as_str))
-        .map(str::to_owned);
-    if let Some(id) = message_id {
-        let messages = read_all(
+    // The chat that asked for the run comes before its first event: its messages, the start
+    // card and earlier starts in the project, then the events from its first message on.
+    let started_by_chat = events.iter().any(|e| {
+        e.event_type.as_str() == "ORC.TOOL.COMPLETED"
+            && e.payload.get("workflowId").and_then(Value::as_str) == Some(wf)
+    });
+    if started_by_chat {
+        let mut chat = read_all(
             store,
             &EventFilter {
-                types: types(&["ORC.MESSAGE.SUBMITTED"]),
+                types: types(&[
+                    "ORC.MESSAGE.SUBMITTED",
+                    "ORC.TOOL.APPROVAL_REQUIRED",
+                    "ORC.TOOL.COMPLETED",
+                ]),
                 tags: project
                     .as_deref()
                     .map(|p| Tag::new("projectId", p))
@@ -181,12 +183,15 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
             Seq::ZERO,
             Some(first),
         )?;
-        let message = messages
-            .iter()
-            .rev()
-            .find(|e| e.payload.get("messageId").and_then(Value::as_str) == Some(id.as_str()));
-        if let Some(m) = message.filter(|m| m.seq < first) {
-            events.extend(window(before(m.seq), Some(before(first)))?);
+        chat.extend(events.iter().cloned());
+        chat.sort_by_key(|e| e.seq);
+        chat.dedup_by_key(|e| e.seq);
+        let refs: Vec<&StoredEvent> = chat.iter().collect();
+        let lead = request(wf, &refs)
+            .map(|r| r.first.seq)
+            .filter(|s| *s < first);
+        if let Some(lead) = lead {
+            events.extend(window(before(lead), Some(before(first)))?);
         }
     }
     events.sort_by_key(|e| e.seq);

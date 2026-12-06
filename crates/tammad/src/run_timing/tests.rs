@@ -845,6 +845,100 @@ fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
 }
 
 /// An event `ms` after 10:00:00 with the given tags.
+/// The gridcalc-sort benchmark run on v0.1.46, trimmed like the others. Its start was a
+/// "Start the work?" card, answered through the card's proposal id (no message id).
+const GRIDCALC_46: &str = include_str!("fixtures/gridcalc-sort-v0146.events.json");
+const GRIDCALC_46_WF: &str = "wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6";
+
+#[test]
+fn the_third_recorded_run_agrees_with_the_supervisor_s_rows() {
+    let events: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let t = build(GRIDCALC_46_WF, &events).unwrap();
+    assert_adds_up(&t);
+    // Whole seconds from the request, as the supervisor counts them (mm:ss, truncated).
+    let at = |ms: i64| (ms - t.started_at_ms) / 1000;
+    let secs = |m: i64, s: i64| m * 60 + s;
+    // The run starts at the chat thread's first message, not at the message the card asked
+    // about, and lasts 39:32.
+    assert_eq!(t.start_source, "request_message");
+    assert_eq!(at(t.ended_at_ms), secs(39, 32));
+    assert!(t.buckets.unexplained_ms < 5_000);
+    let delay = |kind: &str, cause: &str| {
+        let d = t
+            .delays
+            .iter()
+            .find(|d| d.kind == kind && d.cause.starts_with(cause))
+            .unwrap_or_else(|| panic!("no {kind} delay {cause}"));
+        assert_eq!(d.answered_by.as_deref(), Some("person"));
+        (at(d.started_at_ms), at(d.started_at_ms + d.ms))
+    };
+    // The person's reply in the thread: from the orchestrator's last turn to 01:15.
+    assert_eq!(delay("question", "reply"), (secs(0, 28), secs(1, 15)));
+    // The "Start the work?" card, from 01:29 to the start its click made (04:54: no click
+    // event, so the start stands for it).
+    assert_eq!(delay("card", "start"), (secs(1, 29), secs(4, 54)));
+    assert_eq!(delay("card", "clarification"), (secs(11, 9), secs(13, 30)));
+    assert_eq!(delay("card", "test_command"), (secs(19, 4), secs(25, 43)));
+    assert_eq!(delay("card", "action"), (secs(38, 35), secs(39, 12)));
+    let phase = |id: &str| {
+        let p = t.phases.iter().find(|p| p.id == id).unwrap();
+        (at(p.started_at_ms), at(p.ended_at_ms))
+    };
+    assert_eq!(phase("requirements"), (secs(4, 54), secs(8, 59)));
+    assert_eq!(phase("ambiguity").1, secs(11, 9));
+    assert_eq!(phase("plan").1, secs(15, 53));
+    assert_eq!(phase("ux_design").1, secs(18, 2));
+    assert_eq!(phase("test_spec").1, secs(19, 4));
+    assert_eq!(phase("diff_review").1, secs(38, 31));
+    let implement = t.phases.iter().find(|p| p.id == "implement").unwrap();
+    let design = implement.steps.iter().find(|s| s.id == "design").unwrap();
+    let review = implement
+        .steps
+        .iter()
+        .find(|s| s.id == "self_review")
+        .unwrap();
+    // Coding from 25:44; the coding run completed at 37:25 and the stage ended at 37:26.
+    assert_eq!(
+        (at(design.started_at_ms), at(review.ended_at_ms)),
+        (secs(25, 44), secs(37, 25))
+    );
+    assert_eq!(at(implement.ended_at_ms), secs(37, 26));
+    let reds: Vec<i64> = implement
+        .steps
+        .iter()
+        .filter(|s| s.id == "red")
+        .map(|s| at(s.started_at_ms))
+        .collect();
+    assert_eq!(reds, [secs(26, 29), secs(29, 25), secs(31, 15)]);
+    // 11 tool approvals, 110 s in all.
+    assert_eq!(t.person.tool_approvals, 11);
+    assert_eq!(t.person.tool_approval_ms / 1000, 110);
+    let mut actions: HashMap<&str, u32> = HashMap::new();
+    for d in t.delays.iter().filter(|d| d.kind == "tool_approval") {
+        *actions
+            .entry(d.cause.split(':').next().unwrap())
+            .or_default() += 1;
+    }
+    let expected = [
+        ("fs.read.outside", 5),
+        ("shell.run", 3),
+        ("shell.run.local", 2),
+        ("unknown", 1),
+    ];
+    assert_eq!(actions, expected.into_iter().collect());
+    // 29 turns, $8.69: the supervisor's 28 and $8.47 leave out the completion turn, which ran
+    // inside the run (39:15 to 39:32).
+    let cost = |x: &Turn| x.cost_usd.as_deref().unwrap().parse::<f64>().unwrap();
+    assert_eq!(t.turns.len(), 29);
+    let total: f64 = t.turns.iter().map(cost).sum();
+    assert!((total - 8.69).abs() < 0.005);
+    let last = t.turns.last().unwrap();
+    assert_eq!(last.phase, "completion");
+    assert!((total - cost(last) - 8.47).abs() < 0.005);
+    let chat = t.turns.iter().filter(|x| x.phase == "request").count();
+    assert_eq!(chat, 4);
+}
+
 fn at(seq: u64, ty: &str, ms: i64, payload: Value, tags: &[(&str, &str)]) -> StoredEvent {
     let base = OffsetDateTime::parse("2026-12-06T10:00:00Z", &Rfc3339).unwrap();
     let when = base + time::Duration::milliseconds(ms);
@@ -1035,6 +1129,87 @@ fn only_the_run_s_own_project_s_chat_turns_count() {
         .unwrap();
     assert!(note.detail.starts_with("1 Orchestrator chat turn(s)"));
     assert_adds_up(&t);
+}
+
+#[test]
+fn a_carded_start_walks_back_its_thread_and_each_reply_waits_from_the_last_turn() {
+    let orc = &[("orcId", "orc-1"), ("projectId", "p1")];
+    let msg = |seq, ms, id: &str| {
+        at(
+            seq,
+            "ORC.MESSAGE.SUBMITTED",
+            ms,
+            json!({"messageId": id}),
+            orc,
+        )
+    };
+    let events = vec![
+        // An earlier request in the same thread, closed by the start it asked for.
+        msg(1, 0, "m0"),
+        at(
+            2,
+            "ORC.TOOL.COMPLETED",
+            5_000,
+            json!({"tool": "workflow.start", "workflowId": "wf-old", "messageId": "m0"}),
+            &[("projectId", "p1")],
+        ),
+        msg(3, 10_000, "m1"),
+        turn_at(4, 20_000, 10_000, "orc-default", &[("projectId", "p1")]),
+        // The person replies at 40 s, then again at 50 s with no turn between: one wait only.
+        msg(5, 40_000, "m2"),
+        msg(6, 50_000, "m3"),
+        at(
+            7,
+            "ORC.TOOL.APPROVAL_REQUIRED",
+            55_000,
+            json!({"messageId": "m3", "proposalId": "p-1", "flowKind": "issue"}),
+            orc,
+        ),
+        at(
+            8,
+            "WORKFLOW.RUN.STARTED",
+            70_000,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // The click: the start names the card's proposal, not a message.
+        at(
+            9,
+            "ORC.TOOL.COMPLETED",
+            70_000,
+            json!({"tool": "workflow.start", "workflowId": "wf-x", "proposalId": "p-1"}),
+            &[("projectId", "p1")],
+        ),
+        at(
+            10,
+            "WORKFLOW.RUN.COMPLETED",
+            100_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.start_source, "request_message");
+    assert_eq!(t.wall_ms, 90_000);
+    let waits: Vec<(&str, &str, i64, i64)> = t
+        .delays
+        .iter()
+        .filter(|d| d.answered_by.as_deref() == Some("person"))
+        .map(|d| {
+            let from = d.started_at_ms - t.started_at_ms;
+            (d.kind, d.cause.as_str(), from, from + d.ms)
+        })
+        .collect();
+    assert_eq!(
+        waits,
+        [
+            ("question", "reply in the request thread", 10_000, 30_000),
+            ("card", "start: issue", 45_000, 60_000),
+        ]
+    );
+    assert_eq!(t.buckets.person_ms, 35_000);
+    assert_eq!(t.buckets.agent_ms, 10_000);
 }
 
 #[test]

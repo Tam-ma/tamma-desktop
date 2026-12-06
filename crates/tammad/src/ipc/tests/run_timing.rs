@@ -7,6 +7,7 @@ use super::*;
 const WF: &str = "wf-01a24a21-66d7-713c-b818-c0ff037b3d4d";
 const GRIDCALC: &str = include_str!("../../run_timing/fixtures/gridcalc-sort.events.json");
 const ROOMBOOK: &str = include_str!("../../run_timing/fixtures/roombook-move.events.json");
+const GRIDCALC_46: &str = include_str!("../../run_timing/fixtures/gridcalc-sort-v0146.events.json");
 
 /// A store holding the gridcalc-sort fixture's events (the store stamps its own times), with
 /// another run's start after it.
@@ -137,6 +138,8 @@ fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
     for (fixture, wf) in [
         (GRIDCALC, WF),
         (ROOMBOOK, "wf-01a24a5a-0632-710e-8f41-5c2ed388f210"),
+        // Started by a card's click: the request is found through the card's proposal id.
+        (GRIDCALC_46, "wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = store_with(dir.path(), fixture, other_project());
@@ -163,9 +166,18 @@ fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
             after = page.next_after_seq;
         }
         let full = serde_json::to_value(build(wf, &every).unwrap()).unwrap();
-        for key in ["buckets", "person", "turns", "delays", "answers", "phases"] {
+        for key in [
+            "started_at_ms",
+            "buckets",
+            "person",
+            "turns",
+            "delays",
+            "answers",
+            "phases",
+        ] {
             assert_eq!(v[key], full[key], "{wf} {key}");
         }
+        assert_eq!(v["start_source"], "request_message", "{wf}");
         let turns = v["turns"].as_array().unwrap();
         assert!(turns.iter().any(|t| t["turn_id"] == "late"), "{wf}");
         assert!(!turns
