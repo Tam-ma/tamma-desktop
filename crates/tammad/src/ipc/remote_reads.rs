@@ -141,8 +141,8 @@ impl LocalPaths {
     /// `text` with each project path made relative, each home folder made `~` and each other
     /// absolute path replaced by [`OUTSIDE_PROJECT`].
     pub(crate) fn scrub(&self, text: &str) -> String {
-        // A percent-encoded path (`%2FUsers%2F<name>…`) is read decoded: where the decoded word
-        // has a path to rewrite, the rewritten, decoded word replaces it.
+        // A percent-encoded word (`%2FUsers%2F<name>…`, `%7E<name>`, `%252F…`) is read decoded:
+        // where the decoded word has a path to rewrite, the rewritten, decoded word replaces it.
         let decoded: String = text
             .split_inclusive(char::is_whitespace)
             .map(|piece| {
@@ -170,24 +170,41 @@ impl LocalPaths {
     }
 }
 
-/// `word` percent-decoded, when it holds an encoded path separator (`%2F` or `%5C`) and decodes
-/// to UTF-8.
+/// Most rounds of percent-decoding read, so an escape inside an escape (`%252F`) is read too;
+/// the same depth `tamma_core::homes` reads.
+const MAX_DECODE_ROUNDS: usize = 6;
+
+/// `word` percent-decoded round after round until a round changes nothing, when it holds at
+/// least one escape (`%XX`). Each escape is decoded on its own, and bytes that do not form
+/// UTF-8 become U+FFFD, so one bad escape (`%FF`) never leaves the rest of the word encoded.
 fn percent_decoded(word: &str) -> Option<String> {
-    let lower = word.to_ascii_lowercase();
-    if !lower.contains("%2f") && !lower.contains("%5c") {
-        return None;
+    let mut current = percent_round(word)?;
+    for _ in 1..MAX_DECODE_ROUNDS {
+        match percent_round(&current) {
+            Some(next) => current = next,
+            None => break,
+        }
     }
-    let bytes = word.as_bytes();
+    Some(current)
+}
+
+/// One round of percent-decoding, or `None` when `text` holds no escape.
+fn percent_round(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
     let mut i = 0;
     while i < bytes.len() {
+        // Two hex digits, never a sign (`from_str_radix` would take `%+F`).
         let hex = bytes
             .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok())
             .and_then(|h| u8::from_str_radix(h, 16).ok());
         match (bytes[i], hex) {
             (b'%', Some(b)) => {
                 out.push(b);
+                changed = true;
                 i += 3;
             }
             (b, _) => {
@@ -196,18 +213,27 @@ fn percent_decoded(word: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok()
+    changed.then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Request methods after which a `/path` is a web route (`GET /health`), not a file.
 const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
-/// Folders under which a path names a person: never read as a route.
-const HOME_ROOTS: &[&str] = &["/Users/", "/home/", "/root/"];
+/// Folder names (compared without case) that put a person's name in the segment after them,
+/// wherever they sit (`/Volumes/Data/Users/<name>`, `/mnt/data/home/<name>`): a path holding
+/// one is never read as a route.
+const HOME_SEGMENTS: &[&str] = &["users", "home", "homes", "root"];
 
 /// Whether the `path` that follows `before` is a web route: `before` ends with a request method
-/// and one space, and the path is not under a home root.
+/// and one space, and the path starts with `/` (not a drive or a share; [`absolute_path_len`]
+/// never starts one at `//`) and has no [`HOME_SEGMENTS`] segment.
 fn is_route(before: &str, path: &str) -> bool {
+    let names_a_home = path
+        .split(['/', '\\'])
+        .any(|seg| HOME_SEGMENTS.iter().any(|h| seg.eq_ignore_ascii_case(h)));
+    if !path.starts_with('/') || names_a_home {
+        return false;
+    }
     let Some(before) = before.strip_suffix(' ') else {
         return false;
     };
@@ -218,7 +244,17 @@ fn is_route(before: &str, path: &str) -> bool {
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric())
     });
-    starts_word && !HOME_ROOTS.iter().any(|root| path.starts_with(root))
+    starts_word
+}
+
+/// Whether `word` (the rest of a folder name, then more of a path) holds a [`HOME_SEGMENTS`]
+/// folder with a name after it.
+fn enters_a_home(word: &str) -> bool {
+    let segments: Vec<&str> = word.split(['/', '\\']).collect();
+    segments.len() > 2
+        && segments[1..segments.len() - 1]
+            .iter()
+            .any(|seg| HOME_SEGMENTS.iter().any(|h| seg.eq_ignore_ascii_case(h)))
 }
 
 /// Whether `c` ends a path in prose.
@@ -227,10 +263,10 @@ fn ends_path(c: char) -> bool {
 }
 
 /// Whether a path may start right after `prev` (the start of the text, a space, a quote, an
-/// opening bracket, or the `:` of an scp-style `user@host:/path`), so a URL's or a relative
-/// path's inner `/` is never taken for one.
+/// opening bracket, the `:` of an scp-style `user@host:/path`, or the U+FFFD a bad escape
+/// decodes to), so a URL's or a relative path's inner `/` is never taken for one.
 fn may_start_path(prev: Option<char>) -> bool {
-    prev.is_none_or(|c| c.is_whitespace() || "\"'`<([{=,;:".contains(c))
+    prev.is_none_or(|c| c.is_whitespace() || "\"'`<([{=,;:\u{FFFD}".contains(c))
 }
 
 /// The length in bytes of a `~name` home shorthand at the start of `rest` (another user's
@@ -319,7 +355,16 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
     if !starts {
         return None;
     }
-    let end = rest.find(ends_path).unwrap_or(rest.len());
+    let mut end = rest.find(ends_path).unwrap_or(rest.len());
+    // A folder name with a space in it (`/Volumes/Macintosh HD/Users/<name>`): the path runs on
+    // through a word after one space when that word goes on into a home folder and a name.
+    while let Some(word) = rest[end..].strip_prefix(' ') {
+        let len = word.find(ends_path).unwrap_or(word.len());
+        if !enters_a_home(&word[..len]) {
+            break;
+        }
+        end += 1 + len;
+    }
     // Sentence punctuation after a path is not part of it.
     Some(rest[..end].trim_end_matches(['.', ':']).len())
 }
@@ -1620,23 +1665,68 @@ mod tests {
         format!("see {}/notes.txt and {windows}", home())
     }
 
+    /// How many [`Shape::Either`] nodes `shape` holds, counting both branches of each.
+    fn eithers(shape: &Shape) -> usize {
+        match shape {
+            Scalar | Prose => 0,
+            List(item) => eithers(item),
+            Fields(fields) | NonEmptyFields(fields) | Keyed(fields) => {
+                fields.iter().map(|(_, s)| eithers(s)).sum()
+            }
+            Either(first, other) => 1 + eithers(first) + eithers(other),
+        }
+    }
+
     /// A local reply with the probe in every string leaf `shape` names.
     ///
-    /// An [`Shape::Either`] is filled by its first shape, or with `second` by its second, so a
-    /// sweep of both passes reaches every branch.
-    fn fill(shape: &Shape, second: bool) -> Value {
+    /// Every [`Shape::Either`] has a fixed index (pre-order, over both branches), counted in
+    /// `next`; it is filled by its second shape when its bit in `flipped` is set and by its first
+    /// otherwise. Filling every `flipped` below `1 << eithers(shape)` reaches every branch at
+    /// every depth, including an `Either` inside another's first branch.
+    fn fill(shape: &Shape, flipped: u64, next: &mut usize) -> Value {
         match shape {
             Scalar | Prose => json!(sweep_probe()),
-            List(item) => json!([fill(item, second)]),
+            List(item) => json!([fill(item, flipped, next)]),
             Fields(fields) | NonEmptyFields(fields) => Value::Object(
                 fields
                     .iter()
-                    .map(|(k, s)| ((*k).to_owned(), fill(s, second)))
+                    .map(|(k, s)| ((*k).to_owned(), fill(s, flipped, next)))
                     .collect(),
             ),
-            Keyed(fields) => json!({"key": fill(&Fields(fields), second)}),
-            Either(first, other) => fill(if second { other } else { first }, second),
+            Keyed(fields) => json!({"key": fill(&Fields(fields), flipped, next)}),
+            Either(first, other) => {
+                let index = *next;
+                *next += 1;
+                if flipped & (1 << index) == 0 {
+                    let v = fill(first, flipped, next);
+                    *next += eithers(other);
+                    v
+                } else {
+                    *next += eithers(first);
+                    fill(other, flipped, next)
+                }
+            }
         }
+    }
+
+    /// Every leaf of `method`'s reply, projected by `shape`, still equal to the probe for some
+    /// choice of [`Shape::Either`] branches, as `method/pointer`.
+    fn kept_as_written(method: &str, shape: &Shape) -> BTreeSet<String> {
+        let n = eithers(shape);
+        assert!(
+            n < 16,
+            "{method}: {n} Either nodes is too many to fill every combination"
+        );
+        let mut kept = BTreeSet::new();
+        for flipped in 0..1u64 << n {
+            let local = fill(shape, flipped, &mut 0);
+            let projected =
+                project(&local, shape, &paths().with_reply_roots(&local)).unwrap_or_default();
+            let mut out = BTreeSet::new();
+            unchanged(&projected, "", &mut out);
+            kept.extend(out.into_iter().map(|p| format!("{method}{p}")));
+        }
+        kept
     }
 
     /// The JSON pointer (list indexes as `*`) of every string in `v` still equal to the probe.
@@ -1963,14 +2053,10 @@ mod tests {
             .into_iter()
             .chain(RAW_FREE_TEXT.iter().map(|(leaf, _)| (*leaf).to_owned()))
             .collect();
-        let mut kept = BTreeSet::new();
-        for (method, _, shape) in REMOTE_REPLIES {
-            for second in [false, true] {
-                let mut out = BTreeSet::new();
-                unchanged(&reply(method, fill(shape, second)), "", &mut out);
-                kept.extend(out.into_iter().map(|p| format!("{method}{p}")));
-            }
-        }
+        let kept: BTreeSet<String> = REMOTE_REPLIES
+            .iter()
+            .flat_map(|(method, _, shape)| kept_as_written(method, shape))
+            .collect();
         let unexpected: Vec<_> = kept.difference(&raw).collect();
         assert!(
             unexpected.is_empty(),
@@ -1980,6 +2066,19 @@ mod tests {
         assert!(
             stale.is_empty(),
             "named raw leaves that no longer exist: {stale:#?}"
+        );
+    }
+
+    /// A raw fallback nested in another `Either`'s first branch, the review's example of a
+    /// mutation a sweep of "all first" and "all second" passes misses.
+    static NESTED_RAW: Shape = Either(&Fields(&[("title", Either(&Fields(&[]), &Scalar))]), &Prose);
+
+    #[test]
+    fn the_sweep_reaches_a_raw_leaf_inside_an_either_in_another_eithers_first_branch() {
+        assert_eq!(eithers(&NESTED_RAW), 2);
+        assert_eq!(
+            kept_as_written("probe", &NESTED_RAW),
+            BTreeSet::from(["probe/title".to_owned()])
         );
     }
 
@@ -2009,9 +2108,38 @@ mod tests {
         // This computer's own project, encoded, still becomes relative.
         let encoded = format!("{}/src/a.rs", repo()).replace('/', "%2F");
         assert_eq!(paths.scrub(&encoded), "src/a.rs");
-        // Not an encoding: a lone `%` or a bad escape is read as written.
+        // Not an encoding: a lone `%`, a bad escape or a sign is read as written.
         assert_eq!(percent_decoded("100%2"), None);
+        assert_eq!(percent_decoded("%+F"), None);
         assert_eq!(percent_decoded("%2Fa%zz"), Some("/a%zz".to_owned()));
+    }
+
+    #[test]
+    fn a_percent_encoded_home_loses_the_name_through_every_layer_and_a_bad_escape() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let cases = [
+            // Encoded twice.
+            ["", "Users", "probeuser", "x"].join("%252F"),
+            // One escape that is not UTF-8 beside the encoded path.
+            format!("%FF{}", ["", "Users", "probeuser", "x"].join("%2F")),
+            // A home shorthand, with no separator encoded.
+            "%7Eprobeuser".to_owned(),
+            // An encoded letter inside a file address.
+            "file:///%55sers/probeuser/x".to_owned(),
+        ];
+        for case in cases {
+            let out = paths.scrub(&format!("opened {case} today"));
+            assert!(!out.contains("probeuser"), "{case} -> {out}");
+            assert!(
+                out.starts_with("opened ") && out.ends_with(" today"),
+                "{out}"
+            );
+        }
+        assert_eq!(
+            percent_decoded("%252F%2541"),
+            Some("/A".to_owned()),
+            "decoding stops only when a round changes nothing"
+        );
     }
 
     #[test]
@@ -2021,12 +2149,51 @@ mod tests {
             paths.scrub("GET /health returns 500, POST /api/v1/runs too"),
             "GET /health returns 500, POST /api/v1/runs too"
         );
-        let home = ["", "Users", "probeuser", "x"].join("/");
-        assert!(!paths.scrub(&format!("GET {home}")).contains("probeuser"));
         // A method word inside another word, or without its space, is not a request.
         assert_eq!(
             paths.scrub("FORGET /etc/hosts, GET:/etc/hosts and GET  /etc/hosts"),
             "FORGET <outside project>, GET:<outside project> and GET  <outside project>"
         );
+    }
+
+    #[test]
+    fn a_path_with_a_home_folder_anywhere_in_it_is_never_a_route() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let unix = |parts: &[&str]| format!("/{}", parts.join("/"));
+        let u = "probeuser";
+        let cases = [
+            format!("GET {}", unix(&["Users", u, "x"])),
+            format!("GET {}", unix(&["Volumes", "Data", "Users", u, "x"])),
+            format!(
+                "GET {}",
+                unix(&["Volumes", "Macintosh HD", "Users", u, "x"])
+            ),
+            format!(
+                "GET {}",
+                unix(&["Network", "Servers", "h", "Users", u, "x"])
+            ),
+            format!("GET {}", unix(&["mnt", "data", "home", u, "x"])),
+            format!("GET {}", unix(&["export", "home", u, "x"])),
+            format!("GET {}", unix(&["usr", "home", u, "x"])),
+            format!("GET {}", unix(&["nfs", "users", u, "x"])),
+            format!("GET {}", unix(&["srv", "homes", u, "x"])),
+            format!("HEAD {}", unix(&["Volumes", "Big", "Users", u, "proj"])),
+            format!("GET {}", ["C:", "Data", "Users", u, "x"].join("\\")),
+            format!("GET \\\\server\\share\\{u}\\x"),
+        ];
+        for case in &cases {
+            let out = paths.scrub(case);
+            assert!(!out.contains(u), "{case} -> {out}");
+        }
+        // No user name in the path, but a home folder: still not a route.
+        let no_name = [
+            ("GET", unix(&["Users", "Shared", "x"])),
+            ("GET", unix(&["root", "x"])),
+            ("DELETE", unix(&["HOME", "x"])),
+        ];
+        for (method, path) in no_name {
+            let out = paths.scrub(&format!("{method} {path}"));
+            assert_eq!(out, format!("{method} {OUTSIDE_PROJECT}"), "{path}");
+        }
     }
 }
