@@ -21,7 +21,10 @@ use crate::error::{Result, StoreError};
 use crate::migrations;
 use crate::projection;
 use crate::query::{self, EventPage, EventQuery, Snapshot, SyncResponse};
-use crate::telemetry::{CheckpointMode, CheckpointReport, StatsState, StoreTelemetry};
+use crate::telemetry::{
+    BlobUsage, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats, StatsState,
+    StoreTelemetry,
+};
 
 /// `PRAGMA synchronous` level for the writer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +348,9 @@ impl ReplaySession {
     }
 }
 
+/// One event type's count and payload bytes, then `(events, bytes)` since each cutoff.
+type TypeRow = (String, u64, u64, Vec<(u64, u64)>);
+
 impl Store {
     /// Opens the store inside a canonical state root (`tamma.db`, `blobs/`).
     pub fn open(root: &StateRoot, config: StoreConfig) -> Result<Store> {
@@ -568,6 +574,143 @@ impl Store {
             checkpoint_log_frames: log,
             checkpoint_checkpointed_frames: ckpt,
             live_expendable_blob_bytes: u64::try_from(live_expendable).unwrap_or(0),
+        })
+    }
+
+    /// Event count, growth since each of `cutoffs` (RFC 3339, compared as recorded) and a
+    /// breakdown by family, in one read of the history. Read-only.
+    pub fn event_stats(&self, cutoffs: &[String]) -> Result<EventStats> {
+        let sums: String = (1..=cutoffs.len())
+            .map(|i| {
+                format!(
+                    ", SUM(CASE WHEN recorded_at >= ?{i} THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN recorded_at >= ?{i} THEN length(payload) ELSE 0 END)"
+                )
+            })
+            .collect();
+        let sql = format!(
+            "SELECT type, COUNT(*), SUM(length(payload)){sums} FROM dcb_events GROUP BY type"
+        );
+        let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+        let rows: Vec<TypeRow> = self.read(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(cutoffs.iter()), |r| {
+                    let mut since = Vec::with_capacity(cutoffs.len());
+                    for i in 0..cutoffs.len() {
+                        since.push((
+                            to_u64(r.get::<_, Option<i64>>(3 + 2 * i)?.unwrap_or(0)),
+                            to_u64(r.get::<_, Option<i64>>(4 + 2 * i)?.unwrap_or(0)),
+                        ));
+                    }
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        to_u64(r.get(1)?),
+                        to_u64(r.get::<_, Option<i64>>(2)?.unwrap_or(0)),
+                        since,
+                    ))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })?;
+        let mut stats = EventStats {
+            since: cutoffs
+                .iter()
+                .map(|c| EventGrowth {
+                    cutoff: c.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut families: BTreeMap<String, EventFamily> = BTreeMap::new();
+        for (ty, count, bytes, since) in rows {
+            stats.event_count += count;
+            let family = ty.split('.').next().unwrap_or_default().to_owned();
+            let f = families
+                .entry(family.clone())
+                .or_insert_with(|| EventFamily {
+                    family,
+                    ..Default::default()
+                });
+            f.events += count;
+            f.payload_bytes += bytes;
+            for (g, (events, bytes)) in stats.since.iter_mut().zip(since) {
+                g.events += events;
+                g.payload_bytes += bytes;
+            }
+        }
+        stats.families = families.into_values().collect();
+        stats.families.sort_by(|a, b| {
+            b.payload_bytes
+                .cmp(&a.payload_bytes)
+                .then(b.events.cmp(&a.events))
+        });
+        Ok(stats)
+    }
+
+    /// Live (not evicted) blobs by retention class.
+    pub fn blob_usage(&self) -> Result<BlobUsage> {
+        self.read(|c| {
+            let mut usage = BlobUsage::default();
+            let mut stmt = c.prepare(
+                "SELECT retention_class, COUNT(*), COALESCE(SUM(size), 0) FROM blobs
+                 WHERE evicted_at IS NULL GROUP BY retention_class",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (class, count, bytes) = row?;
+                let (count, bytes) = (
+                    u64::try_from(count).unwrap_or(0),
+                    u64::try_from(bytes).unwrap_or(0),
+                );
+                if class == Retention::Required.as_str() {
+                    (usage.required_count, usage.required_bytes) = (count, bytes);
+                } else {
+                    (usage.expendable_count, usage.expendable_bytes) = (count, bytes);
+                }
+            }
+            Ok(usage)
+        })
+    }
+
+    /// Evicts every live expendable blob (logs, scrollback, render caches) and unlinks its
+    /// file, returning how many and how many bytes. Required blobs are never touched; an
+    /// evicted blob reads as [`BlobLookup::Expired`], as after an LRU eviction.
+    pub fn evict_expendable_blobs(&self) -> Result<(u64, u64)> {
+        let files = self.inner.blobs.clone();
+        self.on_writer(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let victims: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT digest, size FROM blobs
+                     WHERE retention_class = 'expendable' AND evicted_at IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                rows
+            };
+            tx.execute(
+                "UPDATE blobs SET evicted_at = ?1
+                 WHERE retention_class = 'expendable' AND evicted_at IS NULL",
+                [tamma_core::now_rfc3339()],
+            )?;
+            tx.commit()?;
+            let mut bytes = 0u64;
+            for (digest, size) in &victims {
+                bytes += u64::try_from(*size).unwrap_or(0);
+                if let Err(e) = files.remove(digest) {
+                    tracing::warn!(digest = %digest, error = %e, "failed to unlink evicted blob");
+                }
+            }
+            Ok((victims.len() as u64, bytes))
         })
     }
 

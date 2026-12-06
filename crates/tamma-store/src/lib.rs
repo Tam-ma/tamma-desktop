@@ -28,4 +28,7 @@ pub use store::{
     BackupManifest, PragmaReport, ReconcileReport, ReplaySession, Store, StoreConfig,
     StoreDiagnostics, Synchronous,
 };
-pub use telemetry::{AppendStats, CheckpointMode, CheckpointReport, StoreTelemetry};
+pub use telemetry::{
+    AppendStats, BlobUsage, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats,
+    StoreTelemetry,
+};

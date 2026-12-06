@@ -12,7 +12,8 @@ use tamma_core::CommandId;
 
 use crate::cli::{
     AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, CostArgs, DevicesAction,
-    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, ThreadsAction,
+    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, StorageAction,
+    StorageArgs, ThreadsAction,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -204,10 +205,15 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
 
 /// Reads one confirmation line from the terminal. Non-interactive callers must pass `--yes`.
 fn confirm(prompt: &str) -> Result<bool, CliError> {
+    confirm_or(
+        prompt,
+        "refusing to stop a workflow without confirmation; pass --yes in scripts",
+    )
+}
+
+fn confirm_or(prompt: &str, refusal: &str) -> Result<bool, CliError> {
     if !std::io::stdin().is_terminal() {
-        return Err(CliError::usage(
-            "refusing to stop a workflow without confirmation; pass --yes in scripts",
-        ));
+        return Err(CliError::usage(refusal));
     }
     eprint!("{prompt} [y/N] ");
     let _ = std::io::stderr().flush();
@@ -918,6 +924,149 @@ pub async fn cost(ctx: &Ctx, args: &CostArgs) -> Result<Outcome, CliError> {
         json!({"buckets": COST_BUCKETS, "budget": v}),
         human,
     ))
+}
+
+// ── storage ─────────────────────────────────────────────────────────────────────────────────
+
+/// Daemon feature that serves `storage.*`.
+pub const STORAGE_FEATURE: &str = "storage";
+
+/// `1.5 GB`, `320 KB`, `12 B` (powers of 1024).
+pub(crate) fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// The report as text: the total, then each section's rows with what clears them.
+pub(crate) fn format_storage_human(v: &Value) -> String {
+    let report = &v["report"];
+    if report.is_null() {
+        return "Measuring now; run `tamma storage` again in a moment.".into();
+    }
+    let mut out = format!(
+        "Total {} (measured {}{})\n",
+        human_bytes(report["total_bytes"].as_u64().unwrap_or(0)),
+        format::clean(report["measured_at"].as_str().unwrap_or("")),
+        if v["measuring"] == true {
+            "; measuring again now"
+        } else {
+            ""
+        },
+    );
+    for section in array(report, "sections") {
+        let id = section["id"].as_str().unwrap_or("");
+        let _ = write!(
+            out,
+            "\n{id}  {}",
+            human_bytes(section["bytes"].as_u64().unwrap_or(0))
+        );
+        match section["status"].as_str() {
+            Some("planned") => out.push_str("  (planned)"),
+            Some("unavailable") => out.push_str("  (unavailable)"),
+            _ => {}
+        }
+        if section["kept_forever"] == true {
+            out.push_str("  kept forever: Tamma's long-term memory, append-only");
+        }
+        out.push('\n');
+        for row in array(&section, "rows") {
+            let name = match (row["group"].as_str(), row["label"].as_str()) {
+                (Some(g), Some(l)) => format!("{g} · {l}"),
+                (None, Some(l)) => format!("{} {l}", row["kind"].as_str().unwrap_or("")),
+                _ => row["kind"].as_str().unwrap_or("").to_owned(),
+            };
+            let clear = match row["clear_action"].as_str() {
+                Some(_) => format!(
+                    "clear: tamma storage clear {id} {}",
+                    format::clean(row["id"].as_str().unwrap_or(""))
+                ),
+                None => "kept".into(),
+            };
+            let _ = writeln!(
+                out,
+                "  {:<40} {:>10}  {}{}",
+                format::clean(&name),
+                human_bytes(row["bytes"].as_u64().unwrap_or(0)),
+                clear,
+                row["note"]
+                    .as_str()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    out
+}
+
+pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, STORAGE_FEATURE, "`tamma storage`")?;
+    match &args.action {
+        None => {
+            let v = s.client.call("storage.report", json!({})).await?;
+            let human = format_storage_human(&v);
+            Ok(Outcome::ok("storage", v, human))
+        }
+        Some(StorageAction::Refresh) => {
+            let v = s.client.call("storage.refresh", json!({})).await?;
+            Ok(Outcome::ok(
+                "storage.refresh",
+                v,
+                "Measuring in the background; run `tamma storage` to see the numbers.".into(),
+            ))
+        }
+        Some(StorageAction::Clear { section, row, yes }) => {
+            if json_mode && !yes {
+                return Err(CliError::usage(
+                    "`tamma storage clear --json` requires --yes",
+                ));
+            }
+            let target = json!({"section": section, "row": row});
+            let plan = s
+                .client
+                .call("storage.clear.preview", target.clone())
+                .await?;
+            let bytes = human_bytes(plan["bytes"].as_u64().unwrap_or(0));
+            if !yes {
+                eprintln!(
+                    "{} will remove:",
+                    format::clean(plan["action"].as_str().unwrap_or(""))
+                );
+                for p in array(&plan, "paths") {
+                    eprintln!("  {}", format::clean(p.as_str().unwrap_or("")));
+                }
+                let ok = confirm_or(
+                    &format!("Clear {bytes}?"),
+                    "refusing to clear without confirmation; pass --yes in scripts",
+                )?;
+                if !ok {
+                    return Ok(Outcome::with_exit(
+                        "storage.clear",
+                        json!({"cleared": false, "plan": plan}),
+                        "nothing cleared".into(),
+                        Exit::Interrupted,
+                    ));
+                }
+            }
+            let v = s.client.call("storage.clear", target).await?;
+            let human = format!(
+                "{}: freed {}",
+                format::clean(v["action"].as_str().unwrap_or("")),
+                human_bytes(v["bytes_freed"].as_u64().unwrap_or(0))
+            );
+            Ok(Outcome::ok("storage.clear", v, human))
+        }
+    }
 }
 
 // ── pair / devices ──────────────────────────────────────────────────────────────────────────

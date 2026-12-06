@@ -595,30 +595,35 @@ impl Workflows {
         false
     }
 
+    /// Every run this database knows to be finished: workflows in a terminal status and
+    /// debugging or coding runs that are done. A run that isn't listed may still be running
+    /// (or isn't a workflow at all), so callers must treat it as active.
+    pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
+        self.read(|c| {
+            let mut ids = std::collections::HashSet::new();
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows
+                 WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
+            )?;
+            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                ids.insert(id?);
+            }
+            if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'") {
+                if let Ok(rows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        ids.insert(id);
+                    }
+                }
+            }
+            Ok(ids)
+        })
+        .unwrap_or_default()
+    }
+
     /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
     /// and managed worktree scratch folders for any run already in a terminal database state.
     pub(crate) fn reconcile_terminal_temp_dirs(&self) {
-        let terminal: std::collections::HashSet<String> = self
-            .read(|c| {
-                let mut ids = std::collections::HashSet::new();
-                let mut stmt = c.prepare(
-                    "SELECT workflow_id FROM workflows
-                     WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
-                )?;
-                for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                    ids.insert(id?);
-                }
-                if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'")
-                {
-                    if let Ok(rows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
-                        for id in rows.flatten() {
-                            ids.insert(id);
-                        }
-                    }
-                }
-                Ok(ids)
-            })
-            .unwrap_or_default();
+        let terminal = self.finished_run_ids();
         if terminal.is_empty() {
             return;
         }

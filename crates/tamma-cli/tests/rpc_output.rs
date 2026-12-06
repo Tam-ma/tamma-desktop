@@ -585,3 +585,84 @@ async fn device_list_combines_the_registry_with_pending_requests_and_revoke_name
     assert_eq!(code, 0);
     assert!(text.contains("revoked old-id"));
 }
+
+#[tokio::test]
+async fn storage_lists_sizes_and_clears_one_row_after_its_preview() {
+    let report = json!({"measuring": false, "report": {
+    "measured_at": "2026-12-06T10:00:00Z", "took_ms": 12, "total_bytes": 3_221_225_472u64,
+    "sections": [
+        {"id": "event_store", "status": "measured", "kept_forever": true, "bytes": 2_147_483_648u64,
+         "rows": [{"id": "database", "kind": "event_database", "bytes": 2_147_483_648u64, "files": 3, "durable": true}]},
+        {"id": "worktrees", "status": "measured", "kept_forever": false, "bytes": 1_073_741_824u64,
+         "rows": [{"id": "worktree:wt-1", "kind": "worktree", "group": "app", "label": "tamma/wt-1",
+                   "bytes": 1_073_741_824u64, "files": 9, "durable": false,
+                   "clear_action": "storage.clear.worktree", "note": "run_finished"}]},
+        {"id": "checkpoints", "status": "unavailable", "kept_forever": false, "bytes": 0, "rows": []},
+        {"id": "provider_tools", "status": "measured", "kept_forever": false, "bytes": 12,
+         "rows": [{"id": "account:work", "kind": "provider_account", "label": "work", "bytes": 12, "files": 1, "durable": true}]},
+        {"id": "context_store", "status": "planned", "kept_forever": false, "bytes": 0, "rows": []}
+    ]}});
+    let (exit, text) = invoke(&["storage"], "storage.report", json!({}), report).await;
+    assert_eq!(exit, 0);
+    for fragment in [
+        "Total 3.0 GB",
+        "kept forever",
+        "app · tamma/wt-1",
+        "1.0 GB",
+        "tamma storage clear worktrees worktree:wt-1",
+        "(run_finished)",
+        "(planned)",
+        "(unavailable)",
+        "provider_account work",
+        "12 B",
+        "kept",
+    ] {
+        assert!(text.contains(fragment), "{fragment}: {text}");
+    }
+
+    let (exit, text) = invoke(
+        &["storage"],
+        "storage.report",
+        json!({}),
+        json!({"report": null, "measuring": true}),
+    )
+    .await;
+    assert_eq!(exit, 0);
+    assert!(text.contains("Measuring now"));
+
+    let (exit, text) = invoke(
+        &["storage", "refresh"],
+        "storage.refresh",
+        json!({}),
+        json!({"measuring": true}),
+    )
+    .await;
+    assert_eq!(exit, 0);
+    assert!(text.contains("Measuring in the background"));
+
+    let target = json!({"section": "logs", "row": "old_logs"});
+    let (exit, text) = invoke_sequence(
+        &["storage", "clear", "logs", "old_logs", "--yes"],
+        vec![
+            ("storage.clear.preview", target.clone(),
+             json!({"action": "storage.clear.logs", "paths": ["/x/logs/tammad.jsonl.1"], "bytes": 2048, "files": 1})),
+            ("storage.clear", target, json!({"action": "storage.clear.logs", "bytes_freed": 2048, "items_removed": 1})),
+        ],
+    )
+    .await;
+    assert_eq!(exit, 0);
+    assert!(text.contains("storage.clear.logs: freed 2.0 KB"), "{text}");
+}
+
+#[tokio::test]
+async fn storage_clear_without_yes_refuses_in_scripts() {
+    let target = json!({"section": "logs", "row": "old_logs"});
+    let (exit, _) = invoke(
+        &["storage", "clear", "logs", "old_logs"],
+        "storage.clear.preview",
+        target,
+        json!({"action": "storage.clear.logs", "paths": [], "bytes": 0, "files": 0}),
+    )
+    .await;
+    assert_eq!(exit, 2);
+}
