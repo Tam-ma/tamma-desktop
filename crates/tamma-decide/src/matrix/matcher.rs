@@ -5326,6 +5326,22 @@ fn classify_bash(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
+    // Nesting past what any reader walks is `shell.oversize` before one runs: every reader of
+    // the text, this pass's and the older parser's, recurses into what is nested, and a
+    // command thousands of levels deep would end the process.
+    let nested = super::normalize::nesting_depth(&super::normalize::join_continuations(command));
+    if nested > super::normalize::MAX_NESTING {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OVERSIZE,
+            "<size>",
+            format!(
+                "limit: nesting deeper than {}",
+                super::normalize::MAX_NESTING
+            ),
+        );
+    }
     // With an empty map every command is the fallback anyway; keep that path exactly as it was.
     if map.is_empty() {
         return classify_bash_depth(matrix, ctx, command, map, resolver, 0);
@@ -12144,6 +12160,34 @@ fn args_may_inject_option(
     false
 }
 
+/// Whether a word that starts with an unknown value can pick what a simple command does: it is
+/// the program itself (left after the wrappers are stripped), or any word before `--` of a
+/// program that reads its words (every one but the output-only builtins), where it can be the
+/// wrapped program, the subcommand, an option or the operand that decides the action.
+fn unknown_value_picks_action(cmd0: &str, argv: &[String], starts_with_var: &[bool]) -> bool {
+    if starts_with_var.first().copied().unwrap_or(false) {
+        return true;
+    }
+    if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
+        return false;
+    }
+    // `printf` takes no option after its format: past a typed format every word is data.
+    let data_from = match argv.get(1) {
+        Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
+        _ => argv.len(),
+    };
+    let allow_dd = command_allows_double_dash_paths(cmd0, argv);
+    for (idx, arg) in argv.iter().enumerate().take(data_from).skip(1) {
+        if allow_dd && arg == "--" {
+            break;
+        }
+        if starts_with_var.get(idx).copied().unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
 struct MatcherFormHost<'a> {
     matrix: &'a ActionMatrix,
     eff_ctx: &'a MatchContext,
@@ -12542,6 +12586,11 @@ impl FormValidationHost for MatcherFormHost<'_> {
     }
 }
 
+/// Decides one simple command. A value the reader cannot know (`$x`, a substitution's output)
+/// standing where it picks what runs never lets the command fall below 101: behind a wrapper it
+/// names the program, and in a program's words it can be the subcommand, an option or the
+/// operand that decides the action (`git "$(printf push)" --force`, `kubectl $x ns prod`,
+/// `dd $x`, `sed "$x" f`). A reading that already always asks under a name of its own keeps it.
 #[allow(clippy::too_many_arguments)]
 fn classify_bash_segment(
     matrix: &ActionMatrix,
@@ -12552,6 +12601,42 @@ fn classify_bash_segment(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
     depth: usize,
+) -> Classification {
+    let mut unknown_picks = false;
+    let cls = classify_bash_segment_inner(
+        matrix,
+        ctx,
+        segment,
+        is_pipe_rhs,
+        defined_names,
+        map,
+        resolver,
+        depth,
+        &mut unknown_picks,
+    );
+    if unknown_picks && cls.level < ALWAYS_HUMAN {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OPAQUE,
+            "<dynamic>",
+            "dynamic: a value that picks the program, subcommand or option".to_owned(),
+        );
+    }
+    cls
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_bash_segment_inner(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    segment: &str,
+    is_pipe_rhs: bool,
+    defined_names: &BTreeSet<String>,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+    unknown_picks: &mut bool,
 ) -> Classification {
     let parsed = parse_segment_redirects(segment);
     // A program named by a variable or substitution (`$CMD args`) is built while it runs.
@@ -12637,6 +12722,8 @@ fn classify_bash_segment(
         .first()
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
         .unwrap_or("");
+
+    *unknown_picks = unknown_value_picks_action(raw_cmd0, &stripped.argv, stripped_starts_var);
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.

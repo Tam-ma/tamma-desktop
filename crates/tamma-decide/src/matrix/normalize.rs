@@ -52,6 +52,9 @@ const MAX_LOOP_WORDS: usize = 64;
 const MAX_OUTPUT: usize = 256 * 1024;
 /// Deepest nesting of loops, groups, substitutions and inner shells.
 const MAX_DEPTH: usize = 8;
+/// Deepest nesting of quotes, substitutions, groups and compound commands any reader walks:
+/// past it a command is `shell.oversize`, so no recursive reader runs out of stack.
+pub(crate) const MAX_NESTING: usize = 64;
 /// More parts than this is left to the whole-command path and its own caps.
 const MAX_PARTS: usize = 256;
 
@@ -144,6 +147,9 @@ pub(crate) enum Split {
 /// Lexes `command` once: refuses a list with a missing command, then flattens it.
 pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
     let command = join_continuations(command);
+    if nesting_depth(&command) > MAX_NESTING {
+        return Split::Unread(Why::Limit("nesting deeper than 64"));
+    }
     let toks = match lex_checked(&command) {
         Ok(t) => t,
         Err(why) => return Split::Unread(why),
@@ -762,6 +768,266 @@ fn copy_heredoc_body(
     pos
 }
 
+/// One open construct, for [`nesting_depth`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nest {
+    /// `"…"`.
+    Double,
+    /// An unquoted heredoc body: substitutions open, quotes are text.
+    Body,
+    /// `` `…` ``.
+    Back,
+    /// `(`, `$(`, `<(`, `>(`, each `(` of `((`.
+    Paren,
+    /// `${` or a `{` group.
+    Brace,
+    /// `if`, `for`, `while`, `until` or `select`, until its `fi` or `done`.
+    Compound,
+    /// A `case`, at the point [`CaseAt`] says.
+    Case(CaseAt),
+}
+
+/// The deepest nesting of open quotes, substitutions, groups and compound commands in `src`,
+/// read the way [`join_continuations`] reads the text, in one pass and with no recursion (an
+/// unquoted heredoc body is walked once more, as text in quotes). A closer that matches nothing
+/// is ignored, so a misread can only make the depth larger. It stops counting past
+/// [`MAX_NESTING`].
+pub(crate) fn nesting_depth(src: &str) -> usize {
+    let mut max = depth_from(src, None, 0);
+    let mut bodies = std::mem::take(&mut max.1);
+    // Each unquoted body is read once, nested where its `<<` stood; bodies inside bodies are
+    // read in turn, never by recursion.
+    while let Some((range, base)) = bodies.pop() {
+        if max.0 > MAX_NESTING {
+            break;
+        }
+        let (d, more) = depth_from(&src[range.clone()], Some(base), range.start);
+        max.0 = max.0.max(d);
+        bodies.extend(more);
+    }
+    max.0
+}
+
+/// [`nesting_depth`] of `src` as code, or (`body` set) as an unquoted heredoc body nested
+/// `body` deep, `src` starting `offset` bytes into the command. Returns the deepest nesting and
+/// the unquoted bodies to read next (as ranges of the command), each with the depth its `<<`
+/// stood at.
+fn depth_from(
+    src: &str,
+    body: Option<usize>,
+    offset: usize,
+) -> (usize, Vec<(std::ops::Range<usize>, usize)>) {
+    let b = src.as_bytes();
+    let base = body.unwrap_or(0);
+    let mut stack: Vec<Nest> = body.map(|_| Nest::Body).into_iter().collect();
+    let mut bodies = Vec::new();
+    let mut pending: Vec<(String, bool, bool, usize)> = Vec::new();
+    let mut max = base;
+    let mut cmd = true;
+    let mut i = 0;
+    while i < b.len() {
+        let depth = base + stack.len() - usize::from(body.is_some());
+        max = max.max(depth);
+        if max > MAX_NESTING {
+            return (max, bodies);
+        }
+        let top = stack.last().copied();
+        let c = b[i];
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(top, Some(Nest::Double | Nest::Body)) {
+            match c {
+                b'"' if top == Some(Nest::Double) => {
+                    stack.pop();
+                }
+                b'`' => stack.push(Nest::Back),
+                b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
+                    stack.push(if b[i + 1] == b'(' {
+                        Nest::Paren
+                    } else {
+                        Nest::Brace
+                    });
+                    cmd = b[i + 1] == b'(';
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        // A backquote opens a command, so a word starts right after one.
+        let at_word = i == 0 || starts_word(Some(&b[i - 1])) || b[i - 1] == b'`';
+        if at_word && (c.is_ascii_alphabetic() || c == b'{' || c == b'}') {
+            let n = if c.is_ascii_alphabetic() {
+                b[i..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                    .count()
+            } else {
+                1
+            };
+            let ends = b.get(i + n).is_none_or(|c| {
+                matches!(c, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b')' | b'`')
+            });
+            if ends {
+                let word = &src[i..i + n];
+                match (word, top) {
+                    ("in", Some(Nest::Case(CaseAt::Head))) => {
+                        stack.pop();
+                        stack.push(Nest::Case(CaseAt::Pattern));
+                    }
+                    ("esac", Some(Nest::Case(CaseAt::Pattern | CaseAt::Body))) => {
+                        stack.pop();
+                    }
+                    ("case", _) if cmd => stack.push(Nest::Case(CaseAt::Head)),
+                    ("if" | "for" | "while" | "until" | "select", _) if cmd => {
+                        stack.push(Nest::Compound);
+                    }
+                    ("fi" | "done", Some(Nest::Compound)) if cmd => {
+                        stack.pop();
+                    }
+                    ("{", _) if cmd => stack.push(Nest::Brace),
+                    ("}", Some(Nest::Brace)) if cmd => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+                cmd = cmd
+                    && matches!(
+                        word,
+                        "if" | "then"
+                            | "else"
+                            | "elif"
+                            | "while"
+                            | "until"
+                            | "do"
+                            | "{"
+                            | "}"
+                            | "fi"
+                            | "done"
+                            | "esac"
+                            | "time"
+                            | "!"
+                    );
+                i += n;
+                continue;
+            }
+        }
+        match (c, top) {
+            (b')', Some(Nest::Case(CaseAt::Pattern))) => {
+                stack.pop();
+                stack.push(Nest::Case(CaseAt::Body));
+                cmd = true;
+                i += 1;
+                continue;
+            }
+            (b'(', Some(Nest::Case(CaseAt::Pattern))) => {
+                i += 1;
+                continue;
+            }
+            (b';', Some(Nest::Case(CaseAt::Body))) if matches!(b.get(i + 1), Some(b';' | b'&')) => {
+                stack.pop();
+                stack.push(Nest::Case(CaseAt::Pattern));
+                // `;;&`: its `&` is read next, and opens nothing.
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        match c {
+            b'\'' => {
+                i = src[i + 1..].find('\'').map_or(b.len(), |n| i + n + 2);
+                cmd = false;
+                continue;
+            }
+            b'$' if b.get(i + 1) == Some(&b'\'') => {
+                let mut j = i + 2;
+                while j < b.len() && b[j] != b'\'' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                i = (j + 1).min(b.len());
+                cmd = false;
+                continue;
+            }
+            b'"' => {
+                stack.push(Nest::Double);
+                cmd = false;
+            }
+            b'`' if top == Some(Nest::Back) => {
+                stack.pop();
+            }
+            b'`' => {
+                stack.push(Nest::Back);
+                cmd = true;
+            }
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                stack.push(Nest::Brace);
+                cmd = false;
+                i += 2;
+                continue;
+            }
+            b'}' if top == Some(Nest::Brace) => {
+                stack.pop();
+            }
+            b'(' => {
+                stack.push(Nest::Paren);
+                cmd = true;
+            }
+            b')' if top == Some(Nest::Paren) => {
+                stack.pop();
+                cmd = false;
+            }
+            b'#' if at_word => {
+                i = src[i..].find('\n').map_or(b.len(), |n| i + n);
+                continue;
+            }
+            b'<' if b[i..].starts_with(b"<<<") => {
+                i += 3;
+                continue;
+            }
+            b'<' if b[i..].starts_with(b"<<") => {
+                let mut j = i + 2;
+                let strip = b.get(j) == Some(&b'-');
+                if strip {
+                    j += 1;
+                }
+                while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if let Some((w, next)) = read_word(src, j) {
+                    if let Some((delim, quoted)) = heredoc_delim(&w) {
+                        pending.push((delim, strip, quoted, depth));
+                    }
+                    j = next;
+                }
+                i = j.max(i + 2);
+                continue;
+            }
+            b'\n' if !pending.is_empty() => {
+                i += 1;
+                for (delim, strip, quoted, at) in std::mem::take(&mut pending) {
+                    let start = i;
+                    i = copy_heredoc_body(src, i, &delim, strip, quoted, &mut Vec::new());
+                    if !quoted {
+                        bodies.push((offset + start..offset + i, at));
+                    }
+                }
+                cmd = true;
+                continue;
+            }
+            b';' | b'&' | b'|' | b'\n' => cmd = true,
+            b' ' | b'\t' => {}
+            _ => cmd = false,
+        }
+        i += 1;
+    }
+    let open = base + stack.len() - usize::from(body.is_some());
+    (max.max(open), bodies)
+}
+
 /// Splits a script into tokens, reading heredoc bodies after the line that names them.
 /// Line continuations are joined first ([`join_continuations`]).
 fn lex(src: &str) -> Option<Vec<Tok>> {
@@ -1063,11 +1329,6 @@ fn read_cond(src: &str, mut i: usize) -> Result<(Vec<String>, usize), Why> {
             i += 2;
             continue;
         }
-        if matches!(b[i], b'(' | b')' | b'<' | b'>') {
-            words.push(src[i..=i].to_owned());
-            i += 1;
-            continue;
-        }
         if words.last().is_some_and(|w| w == "=~") {
             let start = i;
             let mut depth = 0u32;
@@ -1095,6 +1356,11 @@ fn read_cond(src: &str, mut i: usize) -> Result<(Vec<String>, usize), Why> {
             let end = i.min(b.len());
             words.push(src[start..end].to_owned());
             i = end;
+            continue;
+        }
+        if matches!(b[i], b'(' | b')' | b'<' | b'>') {
+            words.push(src[i..=i].to_owned());
+            i += 1;
             continue;
         }
         let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
@@ -1214,10 +1480,7 @@ fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
             b'"' => i = skip_double(src, i + 1)?,
             b'`' => i = skip_backquote(b, i + 1)?,
             b'$' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
-            b'$' if b.get(i + 1) == Some(&b'{') => {
-                let close = src[i..].find('}')?;
-                i += close + 1;
-            }
+            b'$' if b.get(i + 1) == Some(&b'{') => i = skip_brace(src, i + 2)?,
             // `$[ 1 + 2 ]`, the old spelling of `$(( … ))`, is one word, spaces and all.
             b'$' if b.get(i + 1) == Some(&b'[') => {
                 i = closing_bracket(b, i + 2)? + 1;
@@ -1257,6 +1520,25 @@ fn skip_backquote(b: &[u8], mut i: usize) -> Option<usize> {
         i += 1;
     }
     (i < b.len()).then_some(i + 1)
+}
+
+/// Index just past the `}` closing a `${` whose contents start at `i`: quotes, substitutions
+/// and nested `${…}` inside (`${x:-'}'}`, `${x:-${y:-z}}`) are skipped whole.
+fn skip_brace(src: &str, mut i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b'}' => return Some(i + 1),
+            b'\\' => i += 2,
+            b'\'' => i += src[i + 1..].find('\'')? + 2,
+            b'"' => i = skip_double(src, i + 1)?,
+            b'`' => i = skip_backquote(b, i + 1)?,
+            b'$' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
+            b'$' if b.get(i + 1) == Some(&b'{') => i = skip_brace(src, i + 2)?,
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Index just past the `"` closing a double-quoted string whose contents start at `i`.
@@ -1339,6 +1621,11 @@ fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
             _ => {}
         }
         match b[i] {
+            // A comment runs to the end of its line: a `)` in it closes nothing.
+            b'#' if at_word => {
+                i = src[i..].find('\n').map_or(b.len(), |n| i + n);
+                continue;
+            }
             b'\\' => i += 1,
             b'\'' => {
                 i += 1;
@@ -1917,8 +2204,8 @@ impl State {
                     }
                 }
                 let (name, len) = if b.get(i + 1) == Some(&b'{') {
-                    match word[i + 2..].find('}') {
-                        Some(end) => (&word[i + 2..i + 2 + end], end + 3),
+                    match skip_brace(word, i + 2) {
+                        Some(end) => (&word[i + 2..end - 1], end - i),
                         None => ("", 0),
                     }
                 } else {
@@ -2034,6 +2321,14 @@ impl State {
                     i += 1;
                 }
                 Tok::Word(w) if w == "!" => i += 1,
+                // `time [-p]` before a subshell or group times it: the command is what follows.
+                Tok::Word(w) if w == "time" && times_compound(&toks[i + 1..]) => {
+                    i += if matches!(toks.get(i + 1), Some(Tok::Word(p)) if p == "-p") {
+                        2
+                    } else {
+                        1
+                    };
+                }
                 Tok::Word(w) if matches!(w.as_str(), "{" | "if" | "while" | "until") => {
                     self.cond += 1;
                     opened += 1;
@@ -2273,7 +2568,11 @@ impl State {
                 for sub in substitutions(w)? {
                     self.inner(&sub, depth, parts)?;
                 }
-                values.push(self.expand(w));
+                let v = self.expand(w);
+                if v.len() > MAX_OUTPUT {
+                    return self.fail(Why::Limit("a value longer than 256 KB"));
+                }
+                values.push(v);
             }
             if values.is_empty() {
                 values.push(String::from("''"));
@@ -2644,7 +2943,13 @@ impl State {
                     for w in ws {
                         text.push(' ');
                         let e = self.expand(w);
-                        let word = if e.contains(['$', '`']) {
+                        // A word left dynamic (`^(a|b)$`, where `$` anchors) whose operator
+                        // bytes would read as shell is only a value the test compares: unread.
+                        let word = if e.contains(['$', '`'])
+                            && e.contains(['(', ')', '|', '&', ';', '<', '>', ' ', '\t'])
+                        {
+                            format!("\"{UNREAD_VALUE}\"")
+                        } else if e.contains(['$', '`']) {
                             self.one_line(&e)
                         } else {
                             quote(&literal(&e).unwrap_or(e))
@@ -2670,6 +2975,11 @@ impl State {
             for (name, value) in &assigns {
                 self.newline_value = false;
                 let v = self.expand(value);
+                // A value built from values (`v2="$v1$v1$v1$v1"`) can double on every line: past
+                // the output cap it is a limit, so each expansion stays bounded.
+                if v.len() > MAX_OUTPUT {
+                    return self.fail(Why::Limit("a value longer than 256 KB"));
+                }
                 // An array's value is not bound: no later word reads it as one path.
                 if value.starts_with('(') {
                     if let Some(what) = self.array_dynamic(value) {
@@ -3172,6 +3482,19 @@ fn push_unread(out: &mut String, in_double: bool, next: Option<&u8>) {
 fn plain_integer(v: &str) -> bool {
     let d = v.strip_prefix(['-', '+']).unwrap_or(v);
     v.is_empty() || v == NUMBER_SENTINEL || (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether the words after a `time` start a subshell or group, past an optional `-p`.
+fn times_compound(rest: &[Tok]) -> bool {
+    let rest = match rest.first() {
+        Some(Tok::Word(p)) if p == "-p" => &rest[1..],
+        _ => rest,
+    };
+    match rest.first() {
+        Some(Tok::Open) => true,
+        Some(Tok::Word(w)) => w == "{",
+        _ => false,
+    }
 }
 
 /// The index of the `]` closing a `[` whose contents start at `from`, brackets nested.
@@ -4411,6 +4734,113 @@ mod tests {
     /// A `case` inside `$( … )` inside double quotes: its arm patterns end in `)`, which close
     /// nothing, and a backquote or another `$( … )` in an arm is read too (CI's generated set,
     /// bash 5).
+    /// The nesting every reader would walk: quotes, substitutions, groups and compound
+    /// commands, with a case pattern's `)`, quoted text, comments and a quoted heredoc body
+    /// opening and closing nothing.
+    #[test]
+    fn nesting_depth_counts_what_a_reader_walks() {
+        for (cmd, depth) in [
+            ("ls", 0),
+            ("echo $(ls)", 1),
+            ("echo \"$(ls)\"", 2),
+            ("echo `ls`", 1),
+            ("echo ${x:-${y}}", 2),
+            ("(( 1 ))", 2),
+            ("echo $(echo $(echo $(ls)))", 3),
+            ("echo $(if true; then ls; fi)", 2),
+            ("if true; then ls; fi; if true; then ls; fi", 1),
+            ("for x in a; do ls; done; while ls; do ls; done", 1),
+            ("case x in x) ls;; (y) ls;; esac; case x in x) ls;; esac", 1),
+            ("echo $(case x in x) ls;; esac)", 2),
+            ("echo \"$(case x in x) ls;;& y) ls;& esac)\"", 3),
+            ("{ ls; }; { ls; }", 1),
+            ("echo \"`ls`\"", 2),
+            ("case x in x) if true; then ls; fi;; esac", 2),
+            ("ls; if true; then ls; fi", 1),
+            ("echo `if true; then ls; fi`", 2),
+            ("cat <<EOF\nx\nEOF\nif true; then ls; fi", 1),
+            ("cat <<< x\necho '$('", 0),
+            ("case x in x) echo $(ls);; esac", 2),
+            ("echo $'\\'' $(ls)", 1),
+            ("echo \"a\" $(ls)", 1),
+            ("echo ${x} ${y}", 1),
+            ("cat <<-EOF\n\tEOF\necho '$('", 0),
+            (
+                "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; cat <<A\n$(cat <<B\n$(ls)\nB\n)\nA",
+                2,
+            ),
+            ("case x in x) echo $(ls);; esac", 2),
+            ("echo $'\\'' $(ls)", 1),
+            ("echo \"a\" $(ls)", 1),
+            ("echo ${x} ${y}", 1),
+            ("cat <<-EOF\n\tEOF\necho '$('", 0),
+            (
+                "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; cat <<A\n$(cat <<B\n$(ls)\nB\n)\nA",
+                2,
+            ),
+            ("echo for if while case {", 0),
+            ("echo ')))((('; echo $'((('", 0),
+            ("echo \\( \\(", 0),
+            ("# ((( $(", 0),
+            ("cat <<< (", 1),
+            ("cat <<'EOF'\n$($($(\nEOF", 0),
+            ("cat <<EOF\n$(ls) \"'\nEOF", 1),
+            ("cat <<-EOF\n\t$($(ls))\n\tEOF", 2),
+            ("echo $(cat <<EOF\n$(ls)\nEOF\n)", 2),
+        ] {
+            assert_eq!(nesting_depth(cmd), depth, "{cmd:?}");
+        }
+        let doubled = |k: usize, tail: &str| {
+            let mut parts = vec!["v0=ab".to_owned()];
+            parts.extend((1..=k).map(|n| format!("v{n}=\"$v{p}$v{p}$v{p}$v{p}\"", p = n - 1)));
+            parts.join("; ") + tail
+        };
+        for cmd in [
+            doubled(8, "; v9=\"$v8$v8$v8$v8\""),
+            doubled(8, "; for x in \"$v8$v8$v8$v8\"; do echo; done"),
+        ] {
+            assert!(
+                matches!(split(&cmd, None, None), Split::Unread(Why::Limit(_))),
+                "{cmd}"
+            );
+        }
+        let deep = format!("echo {}", "\"$(echo ".repeat(3_000));
+        assert!(nesting_depth(&deep) > MAX_NESTING);
+        assert!(matches!(
+            split(&deep, None, None),
+            Split::Unread(Why::Limit(_))
+        ));
+    }
+
+    /// Valid bash (`bash -n` accepts each) the reader once called invalid: `time` before a
+    /// subshell or group, a regex with `|` and parentheses after `=~`, a comment holding `)` in a
+    /// substitution, and a `}` quoted or nested inside `${…}`.
+    #[test]
+    fn valid_shapes_bash_accepts_are_read() {
+        for (cmd, joined) in [
+            ("time (echo a; echo b)", "echo a ; echo b"),
+            ("time -p { echo a; }", "echo a"),
+            ("! time ( ls )", "ls"),
+            ("[[ $x =~ (a|b)+ ]]", "test $x '=~' '(a|b)+'"),
+            (
+                "[[ $x =~ ^(a|b)$ && -n x ]]",
+                "test $x '=~' \"$tamma_unread_value\" '&&' -n x",
+            ),
+            (
+                "echo $(echo a # comment )\n)",
+                "echo a ; echo $tamma_unread_value",
+            ),
+            ("echo ${x:-'}'}", "echo $tamma_unread_value"),
+            ("echo \"${x:-'}'}\"", "echo \"$tamma_unread_value\""),
+            ("echo ${x:-${y:-z}}", "echo $tamma_unread_value"),
+        ] {
+            match split(cmd, None, None) {
+                Split::Parts(p) => assert_eq!(p.joined(), joined, "{cmd:?}"),
+                Split::Unread(why) => panic!("{cmd:?}: {why:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_case_in_a_quoted_substitution_is_read() {
         for cmd in [

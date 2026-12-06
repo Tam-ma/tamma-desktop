@@ -471,6 +471,123 @@ fn decisions(run: &Run, cmds: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Nesting thousands of levels deep is `shell.oversize` (101), never a stack overflow: every
+/// reader recurses into what is nested. A case pattern's `)` or a heredoc body never hides a
+/// level from the count.
+#[test]
+fn deep_nesting_is_oversize_never_a_crash() {
+    let run = Run::new();
+    let n = 5_000;
+    let cmds = [
+        format!("echo {}1{}", "$(( ".repeat(n), " ))".repeat(n)),
+        format!("{}echo;;{}", "case x in x) ".repeat(n), " esac;;".repeat(n)),
+        format!("echo {}", "\"$(echo ".repeat(3_000)),
+        format!(
+            "echo {}{}",
+            "$( case x in x) esac ".repeat(n),
+            ")".repeat(n)
+        ),
+        format!("cat <<EOF\n'\nEOF\necho {}", "$(".repeat(n)),
+        format!("cat <<EOF\n{}\nEOF", "$(".repeat(n)),
+        format!("{}ls{}", "if true; then ".repeat(n), "; fi".repeat(n)),
+        format!("{}ls{}", "{ ".repeat(n), "; }".repeat(n)),
+    ];
+    let got = decisions(&run, &cmds.iter().map(String::as_str).collect::<Vec<_>>());
+    let bad: Vec<String> = got
+        .iter()
+        .filter(|d| !d.ends_with("shell.oversize 101"))
+        .map(|d| d.chars().take(60).collect::<String>() + &d[d.rfind("=>").unwrap_or(0)..])
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    // With no command map the older parser decides alone: the limit holds there too.
+    for cmd in &cmds {
+        let cls = classify_call_with_map(
+            shipped_matrix(),
+            &run.ctx(),
+            &ToolCall::Bash {
+                command: cmd.clone(),
+            },
+            CommandMap::empty_ref(),
+            &ShippedLevels,
+        );
+        assert_eq!(cls.action_id, "shell.oversize", "{}", &cmd[..60]);
+    }
+}
+
+/// A value built by doubling another (`v2="$v1$v1$v1$v1"`) grows on every line: past the
+/// output cap it is a limit, decided at once and always asking, never minutes of expansion.
+#[test]
+fn a_doubling_value_is_bounded() {
+    let run = Run::new();
+    let doubled = |k: usize, tail: &str| {
+        let mut parts = vec!["v0=ab".to_owned()];
+        parts.extend((1..=k).map(|n| format!("v{n}=\"$v{p}$v{p}$v{p}$v{p}\"", p = n - 1)));
+        parts.join("; ") + tail
+    };
+    for cmd in [
+        doubled(12, "; echo \"$v12\""),
+        doubled(9, "; for x in \"$v9$v9$v9$v9\"; do echo \"$x\"; done"),
+    ] {
+        let start = std::time::Instant::now();
+        let cls = run.bash(&cmd);
+        assert!(cls.level >= 101, "{cmd}: {} {}", cls.action_id, cls.level);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{cmd}");
+    }
+}
+
+/// A value the reader cannot know (`$x`, a substitution's output) where it can pick what runs --
+/// the program behind a wrapper, a subcommand, an option, or the operand that decides the action
+/// -- always asks at 101, at the head, behind every wrapper, and as a plain variable. A typed
+/// `printf` format keeps its later words data, and an output-only builtin reads them as text.
+#[test]
+fn an_unknown_value_never_picks_the_action() {
+    let run = Run::new();
+    let mut picks = Vec::new();
+    for value in [
+        "$(printf push)",
+        "\"$(printf push)\"",
+        "`printf push`",
+        "$x",
+        "\"$x\"",
+    ] {
+        for shape in [
+            "git {} --force origin main",
+            "npm {} --access public",
+            "gh pr {} 1",
+            "kubectl {} ns prod",
+            "dd {}",
+            "sed {} src/a.js",
+            "env {} -rf ~",
+            "exec {} -rf ~",
+            "nohup {} -rf ~",
+            "command {} -rf ~",
+            "time {} -rf ~",
+            "timeout 5 {} -rf ~",
+            "nice {} -rf ~",
+            "builtin eval {}",
+            "{} -rf ~",
+        ] {
+            picks.push(shape.replace("{}", value));
+        }
+    }
+    // The shapes from the v0.1.46 replay: a loop that names each file, then reads it.
+    picks.push("for f in $(ls src); do printf '== %s\\n' \"$f\"; cat \"$f\"; done".to_owned());
+    picks.push("for f in src/*.js; do cat \"$(printf '%s' \"$f\")\"; done".to_owned());
+    let got = decisions(&run, &picks.iter().map(String::as_str).collect::<Vec<_>>());
+    let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with(" 101")).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    let text = [
+        "echo $(printf push) $x",
+        "printf '%s\\n' \"$x\" $(ls)",
+        "for f in src/*.js; do printf '== %s\\n' \"$f\"; done",
+        "cat -- \"$x\"",
+    ];
+    let got = decisions(&run, &text);
+    let locked: Vec<&String> = got.iter().filter(|d| d.ends_with(" 101")).collect();
+    assert!(locked.is_empty(), "{locked:#?}");
+}
+
 /// A function this command defines hides the program it is named after only when the
 /// definition certainly ran: in a branch, group, loop, subshell, substitution or pipeline stage,
 /// after `&&`/`||`, in the background, or after `unset`, the program may run, and the call is
