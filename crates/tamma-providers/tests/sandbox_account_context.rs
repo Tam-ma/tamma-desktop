@@ -1,4 +1,5 @@
 //! Exercise the account sandbox with the same two executable entry points as the daemon.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use std::sync::Arc;
 use tamma_providers::sandbox::{CommandSandbox, PreparedTurnSandbox, TurnSandboxController};

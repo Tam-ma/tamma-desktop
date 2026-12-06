@@ -3,6 +3,7 @@
 //! unknown, the approved work starts `desktop-debug` (not the issue cycle) with the same run
 //! context, every stage runs here, a restart at the person's wait picks the same run up, and
 //! the request, the report, the answers and the brief never reach the server or the disk.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

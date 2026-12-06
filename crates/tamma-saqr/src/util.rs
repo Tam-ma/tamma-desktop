@@ -125,7 +125,7 @@ fn read_computer_name() -> Option<String> {
         }
     }
     if cfg!(target_os = "macos") {
-        if let Some(n) = std::process::Command::new("/usr/sbin/scutil")
+        if let Some(n) = tamma_core::process::Cmd::new("/usr/sbin/scutil")
             .args(["--get", "ComputerName"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

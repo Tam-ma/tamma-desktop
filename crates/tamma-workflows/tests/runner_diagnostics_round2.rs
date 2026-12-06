@@ -1,4 +1,5 @@
 //! The repair agent reads the bounded failure summary after a noisy runner exits.
+#![allow(clippy::disallowed_types)]
 use tamma_workflows::devruns::test_report::{format_report, MAX_REPORT_BYTES};
 
 #[test]

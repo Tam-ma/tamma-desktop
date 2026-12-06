@@ -12,7 +12,7 @@
 //! - **What the database refuses.** At run time, updates and deletes of both tables fail, and the
 //!   six triggers (no update, no delete, no replacing insert, on each table) exist after every
 //!   migration has run.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

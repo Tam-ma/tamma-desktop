@@ -1,4 +1,5 @@
 //! `repo-hygiene` v1: a local, name-only check that reports enums and counts only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

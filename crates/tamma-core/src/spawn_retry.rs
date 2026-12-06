@@ -6,6 +6,7 @@
 //! program a tool just installed or updated, such as a CLI that updates itself while Tamma checks
 //! its health, can briefly refuse to start. [`SpawnRetry`] waits that window out: it tries again
 //! only on [`io::ErrorKind::ExecutableFileBusy`], and for at most one second in total.
+#![allow(clippy::disallowed_types)]
 
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output};
@@ -79,7 +80,7 @@ pub fn write_executable(path: &std::path::Path, contents: impl AsRef<[u8]>) -> i
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::Stdio;
-        let mut writer = Command::new("/bin/sh")
+        let mut writer = crate::process::Cmd::new("/bin/sh")
             .args(["-c", "cat > \"$1\"", "sh"])
             .arg(path)
             .stdin(Stdio::piped())

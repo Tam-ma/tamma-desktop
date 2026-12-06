@@ -3,7 +3,7 @@
 //! approved hosts, the warn and block lists, and what events may carry.
 //!
 //! Fake tokens are built at run time from pieces, so no source line holds one.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

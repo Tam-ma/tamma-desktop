@@ -2,6 +2,7 @@
 //! grammar, tag rules, projection contracts), carry no nulls (merge-patch safety), no local
 //! paths and no secrets, and the desktop-projected `SUBTHREAD.*` / `CONFIG.*` events must
 //! carry the fields `projection.ts` reads.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

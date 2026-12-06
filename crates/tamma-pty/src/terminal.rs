@@ -279,6 +279,19 @@ impl Terminal {
         ctx.agent_pids
             .ensure_sealed()
             .map_err(|e| PtyError::Spawn(format!("cannot close unattended setup: {e}")))?;
+        // The terminal's program is one of Tamma's own acts: a shell the person opened, or one
+        // a run started. Recorded before it starts (names only, never the arguments).
+        let args: Vec<String> = spec.argv.iter().skip(1).cloned().collect();
+        tamma_core::act_own::record(tamma_core::process::started(
+            &program,
+            &args,
+            Some(spec.cwd.as_path()),
+            Some(if spec.user_opened {
+                "human.channel"
+            } else {
+                "shell.run.local"
+            }),
+        ));
         let mut child = pair
             .slave
             .spawn_command(cmd)

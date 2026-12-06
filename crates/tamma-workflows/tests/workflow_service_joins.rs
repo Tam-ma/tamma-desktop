@@ -1,4 +1,5 @@
 //! Public adapters used by the local and hosted workflow drivers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

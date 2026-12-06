@@ -19,6 +19,7 @@
 //!   settings), for `git-commit-push`.
 //! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
 //! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod attribution;
 pub mod checkpoint;

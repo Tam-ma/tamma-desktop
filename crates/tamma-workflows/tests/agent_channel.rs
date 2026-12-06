@@ -1,6 +1,7 @@
 //! Agent channel (design: `docs/design/ORCHESTRATOR-PER-PROJECT.md`, step 4): sub-agents'
 //! help requests and approvals go to *their project's* Tamma, which decides through the shared
 //! decision module; above the dial the question goes to Needs you in that project only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

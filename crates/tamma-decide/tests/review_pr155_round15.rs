@@ -10,6 +10,7 @@
 //!   `cd crates && cargo test && cd .. && git status`, and default `rg foo` with gitignored `.env`
 //!   (while `grep -rn foo .` and `rg` with `.rgignore` / `--hidden` stay >= 85).
 //! - Perf bound: 12 KB / 2,000-component path fails closed in < 50 ms (was 2.5 s in debug).
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

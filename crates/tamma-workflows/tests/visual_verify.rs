@@ -19,6 +19,7 @@
 //!   - failed initial navigate against closed loopback port -> zero leaked sessions, profiles, or Chrome processes;
 //!   - broken-layout detection and console-error detection feeding review and blocking completion;
 //!   - per-project UI auto-detection, dial-80 provisional gate, and disabled config.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

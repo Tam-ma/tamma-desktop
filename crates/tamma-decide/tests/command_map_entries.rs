@@ -1,6 +1,7 @@
 //! Tests for CommandMap per-form validation, initial everyday entries, round-15 over-raises,
 //! confirming-review follow-ups (`git reflog -s5`, `GIT_CONFIG_GLOBAL` directory), `test_commands`
 //! exact-argv matching, separable S1 flag, `StateRoot` 101 lock, and `CommandShape` redaction.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

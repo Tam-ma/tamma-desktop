@@ -15,6 +15,7 @@
 //! [`Workflows`] is the single service object the daemon owns. Every domain write commits with
 //! its DCB events in one SQLite transaction (the outbox in [`events`]); the daemon drains the
 //! outbox into `tamma-store`.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod asked;
 pub mod canonical;

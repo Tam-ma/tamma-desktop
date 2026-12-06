@@ -15,6 +15,7 @@
 //! - Invalid/empty reviews retry repair and settle with plain-English titles/summaries.
 //! - Cloud runs poll `"awaiting_human"` without failing and restart cleanly on `"expired"`
 //!   (`unknown_instance` retention pruning), preserving local state and incrementing continuations.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

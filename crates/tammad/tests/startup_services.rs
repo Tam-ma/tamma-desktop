@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{client, Home};
@@ -135,6 +136,7 @@ fn watchdog_records_the_checkpoint_result_and_leaves_a_healthy_store_alone() {
     let inputs = HealthInputs {
         store: &store,
         native: None,
+        context: None,
     };
     let start = store.head().unwrap();
     let mut engine = HealthEngine::new(HealthConfig {

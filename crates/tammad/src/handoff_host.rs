@@ -41,7 +41,7 @@ fn folder_name(title: &str) -> String {
 
 /// `base` when the repository has it, else `HEAD` (a new project has no `origin` yet).
 fn base_or_head(repo: &Path, base: &str) -> String {
-    let known = std::process::Command::new("git")
+    let known = tamma_core::process::Cmd::new("git")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
