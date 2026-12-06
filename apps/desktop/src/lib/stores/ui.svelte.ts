@@ -158,6 +158,8 @@ export class UiStore {
   /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
   settingsSection = $state<SettingsSectionId>("providers");
   settingsPage = $state<string>("accounts");
+  /** A provider whose add-account dialog Settings opens next (`addProviderAccount`), then clears. */
+  pendingProviderAdd = $state<string | null>(null);
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
@@ -396,6 +398,15 @@ export class UiStore {
       return;
     }
     this.showSettings(section, page);
+  }
+
+  /**
+   * Settings → Providers with the add-account dialog open for `driver`: where a tool Tamma
+   * didn't find is chosen by its file (Welcome's "Choose the file…").
+   */
+  addProviderAccount(driver: string): void {
+    this.pendingProviderAdd = driver;
+    this.showSettings("providers", "accounts");
   }
 
   /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */
