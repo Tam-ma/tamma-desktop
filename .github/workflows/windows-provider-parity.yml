@@ -22,9 +22,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Signed out, agy and Kimi Code list no models; that they say "not signed in" is
+          # checked with the ACP model-list change (#526).
           - driver: antigravity
             install: agy
-            models: listed
+            models: not-checked
           - driver: acpRegistry:kimi-code
             install: kimi
             models: not-checked
