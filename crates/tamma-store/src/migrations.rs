@@ -23,6 +23,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0003_command_receipts.sql"),
     ),
     ("0004_blobs", include_str!("migrations/0004_blobs.sql")),
+    (
+        "0005_dcb_events_no_replace",
+        include_str!("migrations/0005_dcb_events_no_replace.sql"),
+    ),
 ];
 
 /// SQL that creates only the projection read models (used for in-memory historical replay).
@@ -81,7 +85,14 @@ mod tests {
         let first = migrate_to(&mut conn, 2).unwrap();
         assert_eq!(first, vec!["0001_dcb_events", "0002_projections"]);
         let rest = migrate(&mut conn).unwrap();
-        assert_eq!(rest, vec!["0003_command_receipts", "0004_blobs"]);
+        assert_eq!(
+            rest,
+            vec![
+                "0003_command_receipts",
+                "0004_blobs",
+                "0005_dcb_events_no_replace"
+            ]
+        );
         assert!(migrate(&mut conn).unwrap().is_empty());
         assert_eq!(applied(&conn).unwrap().len(), MIGRATIONS.len());
     }
