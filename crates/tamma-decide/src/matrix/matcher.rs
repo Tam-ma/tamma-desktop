@@ -1625,6 +1625,12 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
     if glob_path_is_potentially_escaping(&expanded_raw) {
         unplaceable = true;
     }
+    // A drive (`C:\x`, `C:x`), UNC (`\\host\share`) or rooted (`\x`) Windows path is never in
+    // the run: off Windows, `Path` would read it as a file name inside the run folder.
+    #[cfg(not(windows))]
+    if windows_rooted(&expanded_raw) {
+        unplaceable = true;
+    }
     let p = Path::new(&expanded_raw);
     let joined = if p.is_absolute() || expanded_raw.starts_with('~') || unplaceable {
         p.to_path_buf()
@@ -1656,6 +1662,14 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
         unplaceable,
         expanded_raw,
     }
+}
+
+/// A path Windows reads as absolute or drive-relative: a drive letter and a colon, or a
+/// leading backslash (rooted, UNC, `\\?\` and `\\.\`).
+#[cfg(not(windows))]
+fn windows_rooted(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with('\\')
 }
 
 /// Joins a relative path onto `base` for `ResolvedPath.raw_joined` without letting a Windows
