@@ -37,6 +37,9 @@ pub const BUDGET_ACTION: &str = "design.generation.create";
 /// The largest budget a person can set, in US dollars per month.
 pub const MAX_USD: u64 = 10_000;
 const MICROS: u64 = 1_000_000;
+/// The largest per-design price Tamma keeps: the largest budget. A larger one is never learned,
+/// and a stored one is unreadable (a create's estimate must fit what can be recorded).
+const MAX_PRICE_MICROS: u64 = MAX_USD * MICROS;
 /// Where the setting lives in Tamma Desktop (Settings → section/page).
 pub const SETTINGS_PAGE: &str = "agents/design-budget";
 
@@ -146,17 +149,21 @@ impl Source {
     }
 }
 
-/// One create's spend from the balance before and after it and the known price.
-pub fn settle(
-    designs: u64,
-    before: Option<u64>,
-    after: Option<u64>,
-    price: Option<u64>,
-) -> (u64, Source) {
-    match (before, after, price) {
-        (Some(b), Some(a), _) if b > a => (b - a, Source::Measured),
-        (_, _, Some(p)) => (p.saturating_mul(designs), Source::Estimated),
-        _ => (0, Source::Unknown),
+/// What a create spent by the balance: the drop, when the balance was read before and after
+/// it and fell.
+pub fn measured(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    match (before, after) {
+        (Some(b), Some(a)) if b > a => Some(b - a),
+        _ => None,
+    }
+}
+
+/// What a create is put on record at before it is sent: designs × the known price, or $0
+/// with nothing known.
+pub fn estimate(designs: u64, price: Option<u64>) -> (u64, Source) {
+    match price {
+        Some(p) => (p.saturating_mul(designs), Source::Estimated),
+        None => (0, Source::Unknown),
     }
 }
 
@@ -238,44 +245,64 @@ pub(crate) fn state(
                        AND (typeof(usd_micros) <> 'integer' OR typeof(designs) <> 'integer'
                             OR usd_micros < 0 OR designs < 0))
              OR (SELECT COALESCE(TOTAL(usd_micros), 0) >= 9.0e18 OR COALESCE(TOTAL(designs), 0) >= 9.0e18
-                 FROM design_spend WHERE project_id = ?1 AND period = ?2)
-             OR EXISTS(SELECT 1 FROM design_price
-                       WHERE typeof(per_design_micros) <> 'integer' OR per_design_micros < 0)",
+                 FROM design_spend WHERE project_id = ?1 AND period = ?2)",
         params![project_id, period],
         |r| r.get(0),
     )?;
     if negative {
         return Ok(Err(Unreadable));
     }
-    let row: Option<(u64, String)> = conn
+    // `set_by` is read as bytes: text that is not UTF-8 is still `text` to SQLite.
+    let row: Option<(u64, Vec<u8>)> = conn
         .query_row(
             "SELECT limit_micros, set_by FROM design_budgets WHERE project_id = ?1",
             [project_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get_ref(1)?.as_bytes()?.to_vec())),
         )
         .optional()?;
+    let limit = match row.map(|(micros, set_by)| (micros, String::from_utf8(set_by))) {
+        None => None,
+        Some((micros, Ok(set_by))) => Some(Limit { micros, set_by }),
+        Some((_, Err(_))) => return Ok(Err(Unreadable)),
+    };
+    // A create Juice refused is on record as not charged and counts for nothing.
     let (used, designs): (u64, u64) = conn.query_row(
         "SELECT COALESCE(SUM(usd_micros), 0), COALESCE(SUM(designs), 0) FROM design_spend
-         WHERE project_id = ?1 AND period = ?2",
+         WHERE project_id = ?1 AND period = ?2 AND outcome <> 'not_charged'",
         params![project_id, period],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let price = conn
-        .query_row(
-            "SELECT per_design_micros FROM design_price WHERE id = 1",
-            [],
-            |r| r.get::<_, u64>(0),
-        )
-        .optional()?;
+    let Ok(price) = checked_price(conn)? else {
+        return Ok(Err(Unreadable));
+    };
     Ok(Ok(State {
         budget: Budget {
-            limit: row.map(|(micros, set_by)| Limit { micros, set_by }),
+            limit,
             used,
             designs,
             period: period.to_owned(),
         },
         price,
     }))
+}
+
+/// The stored per-design price: a whole number above $0 and at most the largest budget, or
+/// unreadable (a price of $0 would make every create free; a larger one cannot be recorded).
+fn checked_price(conn: &Connection) -> Result<std::result::Result<Option<u64>, Unreadable>> {
+    let row: Option<Option<u64>> = conn
+        .query_row(
+            "SELECT CASE WHEN typeof(per_design_micros) = 'integer' AND per_design_micros > 0
+                              AND per_design_micros <= ?1 THEN per_design_micros END
+             FROM design_price WHERE id = 1",
+            [MAX_PRICE_MICROS],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match row {
+        None => Ok(None),
+        Some(Some(price)) => Ok(Some(price)),
+        Some(None) => Err(Unreadable),
+    })
 }
 
 /// [`state`] for an RPC answer: unreadable records are the call's error, in plain words.
@@ -286,7 +313,8 @@ fn readable(conn: &Connection, project_id: &str, period: &str) -> Result<State> 
 fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Result<()> {
     // A design is never free: a price of $0 (or one that rounds to it) would let every create
     // fit any budget, so it is not learned and the price stays unknown (the budget then asks).
-    if micros == 0 {
+    // One above the largest budget is not a price Tamma keeps either.
+    if micros == 0 || micros > MAX_PRICE_MICROS {
         return Ok(());
     }
     conn.execute(
@@ -400,15 +428,24 @@ pub(crate) fn answer(tx: &Connection, ask: Ask<'_>) -> Result<Verdict> {
     })
 }
 
-/// Credits Juice may have charged for one create.
-pub(crate) struct Spend<'a> {
+/// A create about to be sent, put on record first.
+pub(crate) struct Reserve<'a> {
     pub project_id: &'a str,
     pub decision_id: &'a str,
     pub designs: u64,
-    pub before: Option<u64>,
-    pub after: Option<u64>,
     pub answered_by: &'static str,
-    pub outcome: &'a str,
+}
+
+/// What Juice did with a create that was put on record.
+pub(crate) enum Charge {
+    /// Juice may have charged (`ok`, or `outcome_unknown`), with the balance around the call.
+    Charged {
+        outcome: &'static str,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+    /// A definite refusal: nothing was made or charged.
+    NotCharged,
 }
 
 /// A design step's create held for the person: the exact arguments the person allows.
@@ -548,62 +585,140 @@ impl Workflows {
         self.tx(|tx| learn_price(tx, micros, source, &now))
     }
 
-    /// Records the spend of one create Juice may have charged for, with its event. A measured
-    /// drop also teaches Tamma the per-design price.
-    pub(crate) fn record_design_spend(&self, spend: &Spend<'_>) -> Result<()> {
+    /// Puts a create on record before it is sent: a `pending` spend at its estimate, which
+    /// counts toward the month until it is settled. A create whose record cannot be written
+    /// (for any reason, unreadable price included) must not be sent.
+    pub(crate) fn reserve_design_spend(&self, r: &Reserve<'_>) -> Result<String> {
         let (period, _) = period(self.now_ms())?;
         let now = self.now();
+        let spend_id = crate::service::new_id();
         self.tx(|tx| {
-            // Juice may have charged already, so the spend is recorded even when the earlier
-            // records are unreadable: then it has no price to estimate from and no month totals.
-            let earlier = state(tx, spend.project_id, &period)?.ok();
-            let (usd_spent, source) = settle(
-                spend.designs,
-                spend.before,
-                spend.after,
-                earlier.as_ref().and_then(|s| s.price),
-            );
-            if source == Source::Measured {
-                learn_price(tx, usd_spent / spend.designs.max(1), "measured", &now)?;
-            }
+            let price = checked_price(tx)?.map_err(|Unreadable| WorkflowError::internal(UNREADABLE))?;
+            let (usd_micros, source) = estimate(r.designs, price);
             tx.execute(
                 "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
                 params![
-                    crate::service::new_id(),
-                    spend.project_id,
+                    spend_id,
+                    r.project_id,
                     period,
-                    spend.designs,
-                    usd_spent,
+                    r.designs,
+                    usd_micros,
                     source.as_str(),
-                    spend.answered_by,
-                    spend.decision_id,
-                    spend.outcome,
+                    r.answered_by,
+                    r.decision_id,
                     now,
                 ],
             )?;
+            Ok(())
+        })?;
+        Ok(spend_id)
+    }
+
+    /// Settles a create put on record by [`Self::reserve_design_spend`]: the measured drop, or
+    /// else its estimate, with `DESIGN.BUDGET.SPENT`; or not charged after a definite refusal.
+    /// A measured drop also teaches Tamma the per-design price. If this fails, the spend stays
+    /// pending at its estimate and is settled on the next start.
+    pub(crate) fn settle_design_spend(&self, spend_id: &str, charge: &Charge) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let (project_id, period, designs, estimated, source, answered_by, decision_id): (
+                String,
+                String,
+                u64,
+                u64,
+                String,
+                String,
+                String,
+            ) = tx.query_row(
+                "SELECT project_id, period, designs, usd_micros, source, answered_by, decision_id
+                 FROM design_spend WHERE spend_id = ?1 AND outcome = 'pending'",
+                [spend_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )?;
+            let Charge::Charged {
+                outcome,
+                before,
+                after,
+            } = charge
+            else {
+                tx.execute(
+                    "UPDATE design_spend SET usd_micros = 0, outcome = 'not_charged', at = ?2
+                     WHERE spend_id = ?1",
+                    params![spend_id, now],
+                )?;
+                return Ok(());
+            };
+            let (usd_spent, source) = match measured(*before, *after) {
+                Some(drop) => {
+                    learn_price(tx, drop / designs.max(1), "measured", &now)?;
+                    (drop, Source::Measured.as_str().to_owned())
+                }
+                None => (estimated, source),
+            };
+            tx.execute(
+                "UPDATE design_spend SET usd_micros = ?2, source = ?3, outcome = ?4, at = ?5
+                 WHERE spend_id = ?1",
+                params![spend_id, usd_spent, source, outcome, now],
+            )?;
             let mut payload = json!({
-                "projectId": spend.project_id,
-                "decisionId": spend.decision_id,
-                "designs": spend.designs,
+                "projectId": project_id,
+                "decisionId": decision_id,
+                "designs": designs,
                 "spentUsd": usd(usd_spent),
-                "source": source.as_str(),
-                "answeredBy": spend.answered_by,
-                "outcome": spend.outcome,
+                "source": source,
+                "answeredBy": answered_by,
+                "outcome": outcome,
                 "period": period,
             });
-            if let Some(State { budget: mut month, .. }) = earlier {
-                month.used = month.used.saturating_add(usd_spent);
-                month.designs = month.designs.saturating_add(spend.designs);
+            // The month with this create in it, when the records can be read at all: Juice may
+            // have charged, so the spend is settled whatever the other records hold.
+            if let Some(State { budget: month, .. }) = state(tx, &project_id, &period)
+                .ok()
+                .and_then(std::result::Result::ok)
+            {
                 payload["monthUsedUsd"] = usd(month.used);
                 payload["monthDesigns"] = json!(month.designs);
                 month.add_limit(&mut payload, "limitUsd", "remainingUsd");
             }
             ev("DESIGN.BUDGET.SPENT", payload)
-                .tag("projectId", spend.project_id)
-                .tag("decisionId", spend.decision_id)
+                .tag("projectId", &project_id)
+                .tag("decisionId", &decision_id)
                 .emit(tx)
         })
+    }
+
+    /// On start: every create still pending (the daemon stopped, or its settle failed) may have
+    /// been charged, so each is settled at its estimate as `outcome_unknown`.
+    pub(crate) fn settle_pending_design_spends(&self) -> Result<usize> {
+        let pending: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT spend_id FROM design_spend WHERE outcome = 'pending' ORDER BY at",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })?;
+        let charge = Charge::Charged {
+            outcome: "outcome_unknown",
+            before: None,
+            after: None,
+        };
+        for id in &pending {
+            self.settle_design_spend(id, &charge)?;
+        }
+        Ok(pending.len())
     }
 
     /// Holds a design step's create for the person's Allow.
@@ -742,23 +857,18 @@ mod tests {
     #[test]
     fn spend_is_the_measured_drop_or_else_the_estimate() {
         // The balance dropped: that is the spend, whatever the estimate says.
-        assert_eq!(
-            settle(2, Some(1_000_000), Some(910_000), Some(40_000)),
-            (90_000, Source::Measured)
-        );
-        // No drop seen (charged later, topped up, or not readable): count × price.
+        assert_eq!(measured(Some(1_000_000), Some(910_000)), Some(90_000));
+        // No drop seen (charged later, topped up, or not readable): the estimate stands.
         for (before, after) in [
             (Some(1_000_000), Some(1_000_000)),
             (Some(1_000_000), Some(2_000_000)),
             (None, Some(1)),
             (Some(1), None),
         ] {
-            assert_eq!(
-                settle(3, before, after, Some(40_000)),
-                (120_000, Source::Estimated)
-            );
+            assert_eq!(measured(before, after), None);
         }
-        assert_eq!(settle(3, None, None, None), (0, Source::Unknown));
+        assert_eq!(estimate(3, Some(40_000)), (120_000, Source::Estimated));
+        assert_eq!(estimate(3, None), (0, Source::Unknown));
         for s in [Source::Measured, Source::Estimated, Source::Unknown] {
             assert!(!s.as_str().is_empty());
         }

@@ -30,6 +30,10 @@ enum Mode {
     Garbled,
     /// The first create waits until a second arrives (or 1500 ms).
     HoldFirst,
+    /// The create is made and charged, and then another process takes the database's write lock
+    /// (as a person browsing it with a tool that holds a transaction open would) before the
+    /// reply is back.
+    LockAfterCreate,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +49,9 @@ struct Net {
     mode: Mutex<Mode>,
     flight: Mutex<Flight>,
     second: Condvar,
+    /// The workflow database and the other process's open write transaction on it.
+    db: std::path::PathBuf,
+    locker: Mutex<Option<rusqlite::Connection>>,
 }
 
 fn is_create(req: &HttpRequest) -> bool {
@@ -80,9 +87,14 @@ impl HttpTransport for Net {
         }
         let reply = self.fake.send(req);
         self.flight.lock().unwrap().in_flight -= 1;
+        if mode == Mode::LockAfterCreate {
+            let other = rusqlite::Connection::open(&self.db).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            *self.locker.lock().unwrap() = Some(other);
+        }
         match mode {
             Mode::Garbled => reply.map(|_| HttpResponse::new(200, "<html>gateway page</html>")),
-            Mode::Pass | Mode::HoldFirst => reply,
+            Mode::Pass | Mode::HoldFirst | Mode::LockAfterCreate => reply,
         }
     }
 }
@@ -107,6 +119,8 @@ fn fx(mode: Mode) -> Fx {
         mode: Mutex::new(mode),
         flight: Mutex::default(),
         second: Condvar::new(),
+        db: h.base.join("state/workflows/workflows.sqlite"),
+        locker: Mutex::new(None),
     });
     let juice = Juice::new(net.clone(), Some(Arc::new(MemoryVault::new())));
     juice.set_api_key(&key).unwrap();
@@ -222,4 +236,42 @@ fn a_budget_change_waits_for_the_create_in_progress() {
         changed >= created.1,
         "the budget changed while the create it was judged against was still running"
     );
+}
+
+/// R6: Juice made and charged a create, and the workflow database is locked by another process
+/// when the spend is to be written. The create's answer is an error and the spend is nowhere:
+/// the month's total is short by what Juice charged, and the caller, told nothing was made,
+/// may ask again. A create whose record cannot be kept must not be sent (the record is written
+/// first, and settled after), so what Juice charged is always on record.
+#[test]
+fn a_create_charged_while_the_database_is_locked_is_still_on_record() {
+    let f = fx(Mode::LockAfterCreate);
+    budget(&f.wf, "shop", 1.0);
+    let out = f.wf.design_tool_call(
+        &ToolCaller::Agent {
+            project_id: "shop".into(),
+            thread_id: "thread-designer".into(),
+        },
+        &DesignAccess {
+            role_allowed: true,
+            workflow_id: None,
+        },
+        "juice.create_generation",
+        json!({"prompt": "A pricing page", "count": 1}),
+    );
+    // The other process is done.
+    drop(f.net.locker.lock().unwrap().take());
+    // The design was made: the caller is told so, and is not left to ask again.
+    let out = out.expect("an answer, not an error, for a create Juice made");
+    assert_eq!(out["outcome"], "ok", "{out}");
+    let charged = 4_000_000 - f.fake.balance_micros();
+    assert_eq!(charged, 40_000, "Juice made and charged the design");
+    assert_eq!(
+        used(&f.wf, "shop"),
+        0.04,
+        "Juice charged $0.04 and the month's total does not show it (the call ended {out:?})"
+    );
+    // The spend stayed pending at its estimate; the next start settles it.
+    assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 1);
+    assert_eq!(used(&f.wf, "shop"), 0.04);
 }

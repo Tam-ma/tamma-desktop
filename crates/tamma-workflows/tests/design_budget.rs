@@ -796,7 +796,16 @@ type Corrupt = (&'static str, fn(&Fx));
 
 #[test]
 fn a_negative_stored_amount_is_an_error_not_zero() {
-    let corrupt: [Corrupt; 6] = [
+    let corrupt: [Corrupt; 7] = [
+        ("price too big", |f| {
+            f.db()
+                .execute(
+                    "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+                     VALUES (1, 5000000000000000000, 'account', '2026-11-30T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        }),
         ("limit text", |f| {
             f.db()
                 .execute(
@@ -1319,4 +1328,274 @@ fn r5_a_person_confirmed_create_is_not_stopped_by_unreadable_budget_records() {
     assert_eq!(out["outcome"], "ok", "{out}");
     assert_eq!(f.fake.count("create_generation"), 1);
     assert_eq!(f.spent().len(), 1, "the spend still counts");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R6. The money rule again: a create Juice may have charged for is on record, and a create the
+// budget answers never goes past the limit, whatever the stored rows hold.
+// ---------------------------------------------------------------------------------------------
+
+/// A create from the designer, as the answer or the error it ended in.
+fn try_design(f: &Fx, count: u64) -> std::result::Result<Value, String> {
+    let (caller, access) = designer(None);
+    f.wf.design_tool_call(
+        &caller,
+        &access,
+        CREATE,
+        json!({"prompt": "A pricing page", "count": count}),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// A create the person confirmed, as the answer or the error it ended in.
+fn try_confirmed(f: &Fx, count: u64) -> std::result::Result<Value, String> {
+    f.wf.design_tool_call(
+        &person(true),
+        &DesignAccess::default(),
+        CREATE,
+        json!({"prompt": "A page", "count": count}),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn spend_rows(f: &Fx) -> i64 {
+    f.db()
+        .query_row("SELECT COUNT(*) FROM design_spend", [], |r| r.get(0))
+        .unwrap_or(-1)
+}
+
+/// `Some(why)` when Juice was asked to make a design and no spend record and no
+/// `DESIGN.BUDGET.SPENT` event followed.
+fn charged_but_unrecorded(f: &Fx, seeded_rows: i64) -> Option<String> {
+    let created = f.fake.count("create_generation");
+    let rows = spend_rows(f) - seeded_rows;
+    let events = f.spent().len();
+    (created > 0 && (rows < 1 || events < 1)).then(|| {
+        format!("{created} create(s) reached Juice; {rows} spend rows and {events} SPENT events")
+    })
+}
+
+/// R6-1: a stored price of $0 is a value Tamma never writes (`learn_price` refuses it, "a
+/// design is never free"), so it is unreadable like any other. Today it is read as a price:
+/// every create then costs $0 and fits any budget, so the budget answers a create of four
+/// designs against a $0.05 budget and it goes to Juice. The account names no price here (the
+/// stored price is only replaced when it does).
+#[test]
+fn r6_a_stored_price_of_nothing_never_makes_a_create_free() {
+    let f = fx();
+    f.fake.set_account_money(false, false);
+    f.set_budget(json!(0.05));
+    f.db()
+        .execute(
+            "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+             VALUES (1, 0, 'account', '2026-11-30T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let out = try_design(&f, 4);
+    assert_eq!(
+        f.fake.count("create_generation"),
+        0,
+        "four designs went to Juice against a $0.05 budget on a stored price of $0: {out:?}"
+    );
+}
+
+/// R6-2: a stored price large enough that a create's estimated spend does not fit an SQLite
+/// integer (5e18 micro-dollars × 2 designs). The price itself is a whole non-negative number,
+/// so it reads fine, and a person-confirmed create is not asked about the budget. Juice charges;
+/// the spend row cannot be written, and the create's answer is an error.
+#[test]
+fn r6_a_price_too_big_to_record_stops_a_create_before_it_is_sent() {
+    let f = fx();
+    f.fake.set_account_money(false, false);
+    f.db()
+        .execute(
+            "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+             VALUES (1, 5000000000000000000, 'account', '2026-11-30T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let out = try_confirmed(&f, 2);
+    assert_eq!(
+        charged_but_unrecorded(&f, 0),
+        None,
+        "a confirmed create of 2 designs at a stored price of 5e18: {out:?}"
+    );
+}
+
+/// R6-3: text that is not valid UTF-8 in `set_by`. SQLite calls it `text`, so the type check
+/// passes, and reading it as a string fails: the budget read errors instead of saying the
+/// records are unreadable. A person-confirmed create never reads the budget, and then its spend
+/// record reads it, and the record fails with the create already charged.
+#[test]
+fn r6_a_set_by_that_is_not_text_never_loses_a_charged_creates_record() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute("UPDATE design_budgets SET set_by = CAST(X'ff' AS TEXT)", [])
+        .unwrap();
+    let out = try_confirmed(&f, 1);
+    assert_eq!(charged_but_unrecorded(&f, 0), None, "{out:?}");
+}
+
+/// R6-3: the same records stop a designer's create the way every other unreadable record does
+/// (a `needs_you` answer, nothing sent), and Settings says so in plain words.
+#[test]
+fn r6_a_set_by_that_is_not_text_is_unreadable_not_an_sql_error() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute("UPDATE design_budgets SET set_by = CAST(X'ff' AS TEXT)", [])
+        .unwrap();
+    let out = try_design(&f, 1);
+    match &out {
+        Ok(v) if v["reason"] == "budget_unreadable" => {}
+        other => panic!("not a budget_unreadable answer: {other:?}"),
+    }
+    assert_eq!(f.fake.count("create_generation"), 0);
+    match f.wf.design_budget_get(json!({"project_id": PROJECT})) {
+        Err(e) if e.to_string().contains("budget records") => {}
+        other => panic!("Settings did not say it in plain words: {other:?}"),
+    }
+}
+
+/// R6-4: a table the budget keeps its records in is gone (dropped outside Tamma). A
+/// person-confirmed create reads none of them, so it is sent, and the spend record reads
+/// `design_budgets` and `design_price` first: it fails on the missing table with the create
+/// charged. Each of the three tables is tried; a create must not be sent that cannot be
+/// recorded.
+#[test]
+fn r6_a_missing_budget_table_never_loses_a_charged_creates_record() {
+    let mut lost = Vec::new();
+    for table in ["design_budgets", "design_price", "design_spend"] {
+        let f = fx();
+        f.fake.set_account_money(false, false);
+        f.db().execute(&format!("DROP TABLE {table}"), []).unwrap();
+        let out = try_confirmed(&f, 1);
+        let rows = if table == "design_spend" {
+            0
+        } else {
+            spend_rows(&f)
+        };
+        let created = f.fake.count("create_generation");
+        let events = f.spent().len();
+        if created > 0 && (rows < 1 || events < 1) {
+            lost.push(format!(
+                "{table}: {created} create(s) sent, {rows} spend rows, {events} SPENT events ({out:?})"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "charged but unrecorded: {lost:?}");
+}
+
+/// R6-4: the same through Allow on a design step's card: the held create the person allowed
+/// runs, Juice charges, and the spend record fails on a dropped `design_budgets`.
+#[test]
+fn r6_allow_then_a_missing_budget_table_still_records_the_spend() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.db().execute("DROP TABLE design_budgets", []).unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert_eq!(
+        charged_but_unrecorded(&f, 0),
+        None,
+        "the allowed create was charged and not recorded"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// R6: the spend is reserved before the create is sent and settled after.
+// ---------------------------------------------------------------------------------------------
+
+fn spend_outcomes(f: &Fx) -> Vec<(String, i64)> {
+    let conn = f.db();
+    let mut stmt = conn
+        .prepare("SELECT outcome, usd_micros FROM design_spend ORDER BY at")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[test]
+fn a_create_juice_refused_is_on_record_as_not_charged_and_counts_for_nothing() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.fake.set_credits(0);
+    assert_eq!(f.confirmed(1)["outcome"], "out_of_credits");
+    assert_eq!(spend_outcomes(&f), vec![("not_charged".to_owned(), 0)]);
+    assert!(f.spent().is_empty());
+    assert_eq!(f.budget()["used_usd"], 0.0);
+    assert_eq!(f.budget()["designs"], 0);
+}
+
+#[test]
+fn a_create_left_pending_is_settled_at_its_estimate_on_the_next_start() {
+    let f = fx();
+    f.set_budget(json!(5));
+    // A create put on record and sent, and the daemon stopped before it was settled.
+    f.db()
+        .execute(
+            "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+             VALUES ('s-pending', ?1, '2026-11', 2, 80000, 'estimated', 'budget', 'd-pending', 'pending', '2026-11-30T00:00:00Z')",
+            [PROJECT],
+        )
+        .unwrap();
+    // It counts toward the month while pending.
+    assert_eq!(f.budget()["used_usd"], 0.08);
+    let report = f.wf.recover().unwrap();
+    assert_eq!(report["design_spends_settled"], 1, "{report}");
+    assert_eq!(
+        spend_outcomes(&f),
+        vec![("outcome_unknown".to_owned(), 80_000)]
+    );
+    let spent = f.spent();
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    assert_eq!(
+        (
+            &spent[0]["outcome"],
+            &spent[0]["source"],
+            &spent[0]["decisionId"]
+        ),
+        (
+            &json!("outcome_unknown"),
+            &json!("estimated"),
+            &json!("d-pending")
+        )
+    );
+    assert_eq!(spent[0]["monthUsedUsd"], 0.08);
+    assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 0);
+}
+
+#[test]
+fn a_price_above_the_largest_budget_is_never_learned() {
+    let f = fx();
+    // The account and the 402 both name $20,000 a design.
+    f.fake.set_price_usd(20_000.0).set_credits(0);
+    assert_eq!(f.confirmed(1)["outcome"], "out_of_credits");
+    assert!(f.budget().get("per_design_usd").is_none(), "{}", f.budget());
+}
+
+#[test]
+fn allow_whose_spend_cannot_be_put_on_record_sends_nothing_and_says_so() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.db().execute("DROP TABLE design_spend", []).unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("sent nothing to Juice and nothing was made or charged")),
+        "the designer was not told"
+    );
 }

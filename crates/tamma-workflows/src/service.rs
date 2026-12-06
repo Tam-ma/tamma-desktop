@@ -888,12 +888,20 @@ impl Workflows {
         })
     }
 
-    /// Restart recovery: re-delivers the outbox, boots the resident orchestrator, marks
-    /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
-    /// workflows that were mid-stage when the daemon stopped.
+    /// Restart recovery: re-delivers the outbox, settles Juice spends left pending, boots the
+    /// resident orchestrator, marks interrupted schedule claims `unknown`, redelivers pending
+    /// acceptance requests and drives workflows that were mid-stage when the daemon stopped.
     pub fn recover(&self) -> Result<Value> {
         crate::design_snapshot::sweep(&self.cfg.dir);
         self.flush();
+        // Juice creates whose spend was never settled may have been charged: settle each now.
+        let design_spends = match self.settle_pending_design_spends() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "settling pending Juice spends failed");
+                0
+            }
+        };
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
@@ -954,6 +962,7 @@ impl Workflows {
         }
         Ok(serde_json::json!({
             "orc": orc,
+            "design_spends_settled": design_spends,
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,

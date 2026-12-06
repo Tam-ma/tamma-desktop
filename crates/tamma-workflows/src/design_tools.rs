@@ -595,7 +595,7 @@ impl Workflows {
         // 3. Juice.
         let ran =
             match (&juice, creates) {
-                (Some(juice), true) => self.create_and_settle(
+                (Some(juice), true) => match self.create_and_settle(
                     juice,
                     &Settle {
                         project_id: &project_id,
@@ -608,7 +608,10 @@ impl Workflows {
                             "person"
                         },
                     },
-                )?,
+                ) {
+                    Ok(ran) => ran,
+                    Err(NotKept) => return Ok(self.stop_on_unreadable_budget(access, base)),
+                },
                 (Some(juice), false) => self.run_design(juice, &project_id, op, &juice_args)?,
                 (None, _) => Err(JuiceError::new(JuiceFailure::Unavailable)
                     .with("reason", "connector_unavailable")),
@@ -620,7 +623,14 @@ impl Workflows {
         if let Some(workflow_id) = access.workflow_id.as_deref() {
             self.note_design_outcome(workflow_id, op, outcome);
         }
-        self.tool_event(caller, tool, json!({"outcome": outcome.as_str()}))?;
+        let event = self.tool_event(caller, tool, json!({"outcome": outcome.as_str()}));
+        if creates {
+            // The create was sent and its spend is on record: its answer reaches the caller
+            // even when this event cannot be written, so it is never asked again.
+            warn_unrecorded_event(event);
+        } else {
+            event?;
+        }
         Ok(match ran {
             Ok(result) => answer(base, outcome, json!({"result": result})),
             Err(error) => answer(
@@ -688,44 +698,60 @@ impl Workflows {
         Ok(account)
     }
 
-    /// Runs one approved create and records what it may have spent: the balance drop across
-    /// it, or else `count` × the known price. A `402` teaches the price it names.
+    /// Runs one approved create with its spend on record from before it is sent to after
+    /// Juice answers: the create is reserved at its estimate first, and not sent at all when
+    /// that record cannot be written ([`NotKept`]); then it is settled to the balance drop (or
+    /// the estimate), or to not charged after a definite refusal. Nothing after the send fails
+    /// the call: a settle that cannot be written leaves the spend pending at its estimate,
+    /// counted, until the next start settles it. A `402` teaches the price it names.
     fn create_and_settle(
         &self,
         juice: &Juice,
         settle: &Settle<'_>,
-    ) -> Result<std::result::Result<Value, JuiceError>> {
+    ) -> std::result::Result<std::result::Result<Value, JuiceError>, NotKept> {
+        let designs = crate::design_budget::designs_for(settle.args);
+        let spend_id = self
+            .reserve_design_spend(&crate::design_budget::Reserve {
+                project_id: settle.project_id,
+                decision_id: settle.decision_id,
+                designs,
+                answered_by: settle.answered_by,
+            })
+            .map_err(|error| {
+                tracing::warn!(error = %error, "a Juice create was not sent: its spend could not be put on record");
+                NotKept
+            })?;
         let ran = juice.call(JuiceOp::CreateGeneration, settle.args);
-        let outcome = match &ran {
-            Ok(_) => DesignOutcome::Ok,
-            Err(error) => DesignOutcome::Failed(error.failure),
-        };
-        match &ran {
-            Err(error) if error.failure == JuiceFailure::OutOfCredits => {
-                if let Some(price) =
-                    crate::design_budget::usd_micros(&error.detail["estimated_per_design_usd"])
-                {
-                    self.learn_design_price(price, "insufficient_funds")?;
-                }
-            }
-            // A finished create and one whose reply was lost may both have been charged.
-            Ok(_)
-            | Err(JuiceError {
-                failure: JuiceFailure::OutcomeUnknown,
-                ..
-            }) => {
-                let after = self.read_account(juice)?;
-                self.record_design_spend(&crate::design_budget::Spend {
-                    project_id: settle.project_id,
-                    decision_id: settle.decision_id,
-                    designs: crate::design_budget::designs_for(settle.args),
+        let settled = (|| -> Result<()> {
+            let charge = match &ran {
+                // A finished create and one whose reply was lost may both have been charged.
+                Ok(_) => crate::design_budget::Charge::Charged {
+                    outcome: DesignOutcome::Ok.as_str(),
                     before: settle.before.balance,
-                    after: after.balance,
-                    answered_by: settle.answered_by,
-                    outcome: outcome.as_str(),
-                })?;
-            }
-            Err(_) => {}
+                    after: self.read_account(juice)?.balance,
+                },
+                Err(error) if error.failure == JuiceFailure::OutcomeUnknown => {
+                    crate::design_budget::Charge::Charged {
+                        outcome: DesignOutcome::Failed(JuiceFailure::OutcomeUnknown).as_str(),
+                        before: settle.before.balance,
+                        after: self.read_account(juice)?.balance,
+                    }
+                }
+                Err(error) => {
+                    if error.failure == JuiceFailure::OutOfCredits {
+                        if let Some(price) = crate::design_budget::usd_micros(
+                            &error.detail["estimated_per_design_usd"],
+                        ) {
+                            self.learn_design_price(price, "insufficient_funds")?;
+                        }
+                    }
+                    crate::design_budget::Charge::NotCharged
+                }
+            };
+            self.settle_design_spend(&spend_id, &charge)
+        })();
+        if let Err(error) = settled {
+            tracing::warn!(spend_id = %spend_id, error = %error, "a Juice create's spend stays pending at its estimate until the next start");
         }
         Ok(ran)
     }
@@ -757,7 +783,7 @@ impl Workflows {
             ));
         };
         let before = self.read_account(&juice)?;
-        let ran = self.create_and_settle(
+        let Ok(ran) = self.create_and_settle(
             &juice,
             &Settle {
                 project_id: &allowed.project_id,
@@ -766,17 +792,24 @@ impl Workflows {
                 decision_id: &allowed.decision_id,
                 answered_by: "person",
             },
-        )?;
+        ) else {
+            return Ok(Some(format!(
+                "The person allowed the Juice design you asked for, but {} Tamma could not put the design's spend on record, so it sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person the budget records need fixing.",
+                crate::design_budget::UNREADABLE
+            )));
+        };
         let outcome = match &ran {
             Ok(_) => DesignOutcome::Ok,
             Err(error) => DesignOutcome::Failed(error.failure),
         };
         self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
-        self.tool_event(
+        // The create was sent and its spend is on record: the designer is told even when this
+        // event cannot be written.
+        warn_unrecorded_event(self.tool_event(
             &caller,
             tool,
             json!({"outcome": outcome.as_str(), "allowedOnCard": true}),
-        )?;
+        ));
         Ok(Some(match ran {
             Ok(result) => {
                 let ids: Vec<&str> = result["data"]
@@ -933,6 +966,17 @@ fn untrusted_design(id: &str, path: &std::path::Path, page: &str, truncated: boo
         path.display()
     )
 }
+
+/// A tool event after a sent create that could not be written: logged, never the call's error.
+fn warn_unrecorded_event(event: Result<()>) {
+    if let Err(error) = event {
+        tracing::warn!(error = %error, "a sent Juice create's tool event was not written");
+    }
+}
+
+/// A create whose spend could not be put on record before it was sent: it was not sent.
+#[derive(Debug)]
+struct NotKept;
 
 /// One approved create to run and settle.
 struct Settle<'a> {

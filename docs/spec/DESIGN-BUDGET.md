@@ -26,6 +26,19 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `INSUFFICIENT_FUNDS` details (`estimated_per_design_usd`), or a measured spend divided by its
   designs. `get` shows it as `per_design_usd`. A price of $0 (or one that rounds to it) is
   never learned: it would let every create fit, so the price stays unknown and the budget asks.
+  Nor is a price above the largest budget ($10,000), so a create's estimate always fits what
+  can be recorded.
+- **Reserved before, settled after.** Every create is put on record before it is sent: a
+  `design_spend` row with outcome `pending` at its estimate (designs × the known price, source
+  `estimated`; $0 and `unknown` with no price). A pending row counts toward the month. If that
+  row cannot be written, for any reason (an unreadable price, a missing table, a locked
+  database), the create is not sent: the answer is `needs_you` with `reason:
+  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). After Juice
+  answers, the row is settled (below) and `DESIGN.BUDGET.SPENT` is emitted; after a definite
+  refusal it is marked `not_charged` at $0 and counts for nothing. Nothing after the send fails
+  the call: when the settle cannot be written, the row stays pending at its estimate, counted,
+  and the next start (`recover`, `design_spends_settled`) settles every pending row at its
+  estimate as `outcome_unknown`. So a create Juice may have charged for is always on record.
 - **Spend.** Measured as the drop in `balance_usd` from `get_account` (a read-only call) before
   and after the create; source `measured`. When the drop can't be measured (the balance was not
   readable, or did not drop), it is designs × the known price; source `estimated`. With neither,
@@ -34,8 +47,8 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   counted as spent. A create is `outcome_unknown` whenever it was sent and the reply was not a
   definite refusal: a lost reply, an unreadable page (even with status 200), a server error, or
   any failure Juice reports other than 401, 402, 403, 429 or an invalid request (400, 413,
-  422) (`tamma-connectors` `mcp::sent_and_unclear`). Only those definite refusals, and a create
-  that never left this computer, spend nothing and are not recorded.
+  422) (`tamma-connectors` `mcp::sent_and_unclear`). Only those definite refusals spend
+  nothing: their rows are `not_charged`.
 - **Period.** The calendar month in UTC, from the daemon's clock (`YYYY-MM`). Used resets at
   `00:00:00Z` on the first.
 - **One at a time.** A create holds a lock across the account read, the budget check, the Juice
@@ -56,7 +69,8 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
   card's project, whichever project is active.
 - **Unreadable records.** Tamma never stores a negative amount, an amount that is not a whole
-  number, spends that add past what can be summed, or a budget whose `set_by` is not text. A
+  number, spends that add past what can be summed, a budget whose `set_by` is not UTF-8 text,
+  or a price of $0 or above the largest budget. A
   create the budget may answer first checks the project's budget row, this month's spends and
   the stored price, under the spend lock and after the account read. If any of them holds such a
   value, nothing is sent to Juice: the answer is `needs_you` (outcome `approval_needed`,
@@ -65,11 +79,12 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   answer an error in the same words.
   - **The price is read last.** When the account names a price, reading the account first
     replaces the stored price, so a bad stored price then stops nothing.
-  - **A person-confirmed create and Allow are not stopped.** They are the person's own approval
-    of that create; the budget is never asked and so is not read. The spend is still recorded.
-- **A spend is always recorded.** Once a create may have been charged (Allow included), its
-  spend is recorded even when the earlier records are unreadable. It then has no price to
-  estimate from, and its `DESIGN.BUDGET.SPENT` leaves out the month totals.
+  - **A person-confirmed create and Allow are not stopped by the budget.** They are the
+    person's own approval of that create; the budget is never asked and so is not read. They
+    are still reserved first, so an unreadable price or a record that cannot be written stops
+    them before the send.
+- **Settling never needs the other records.** A settle reads only its own row. When the month
+  cannot be read, its `DESIGN.BUDGET.SPENT` leaves out the month totals.
 - **No Juice after Allow.** If Juice did not start on this computer (its connectors could not
   open), the allowed create is not sent; the designer is told nothing was sent or charged.
 - **Allow.** The person's `accept` on that card approves exactly the held create whose ask the
