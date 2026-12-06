@@ -374,6 +374,14 @@ pub(super) fn part_is(part: &std::ffi::OsStr, name: &str) -> bool {
     }
 }
 
+/// True for a verbatim path (`\\?\…`), which Windows reads exactly as written: nothing in it
+/// may be re-spelled. One that [`normalized`] can't parse (a `/` or `..` after the prefix) is
+/// kept as typed, so it is inside no folder. Rebuilding it part by part with `PathBuf::push`
+/// would not keep it: on Windows `push` onto a verbatim path splits what it adds at `/`.
+pub(super) fn is_verbatim(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| s.starts_with(r"\\?\"))
+}
+
 /// The one spelling of a full Windows path (`None` on other OSes or for any other
 /// spelling).
 pub(super) fn normalized(path: &Path) -> Option<PathBuf> {
@@ -596,6 +604,38 @@ mod tests {
             expand_short_names(w(r"C:\run\x"), &|_| Canon::Failed),
             Some(w(r"C:\run\x"))
         );
+    }
+
+    /// Recorded on Windows CI for PR #579: a test joined the run's verbatim scratch path with
+    /// `/`. After `\\?\` a `/` is not a separator, so the typed path can't be placed: it is
+    /// inside no folder, not the run's scratch and not Tamma's state. Joined with `\`, it is in
+    /// the scratch folder.
+    #[test]
+    fn a_slash_after_a_verbatim_prefix_is_part_of_the_name() {
+        let scratch =
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1";
+        let state = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state";
+        let slash = format!("{scratch}/test.log");
+        assert_eq!(win_within(Some(&slash), Some(scratch)), Some(false));
+        assert_eq!(win_within(Some(&slash), Some(state)), Some(false));
+        assert_eq!(split_raw_win_root(&slash), None);
+        let backslash = format!(r"{scratch}\test.log");
+        assert_eq!(win_within(Some(&backslash), Some(scratch)), Some(true));
+    }
+
+    /// The same recorded path is verbatim, so it is kept as typed (see `normalize_path`).
+    #[test]
+    fn a_verbatim_path_is_recognised_on_every_os() {
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpd45OF3\state\worktrees\scratch\wt-1/test.log";
+        assert!(is_verbatim(Path::new(typed)));
+        for other in [
+            r"C:\Users\x/test.log",
+            r"\\host\share\x",
+            "/tmp/x",
+            r"\\.\C:\x",
+        ] {
+            assert!(!is_verbatim(Path::new(other)), "{other}");
+        }
     }
 
     #[test]
