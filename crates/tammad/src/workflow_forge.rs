@@ -744,7 +744,7 @@ mod tests {
         );
     }
 
-    /// An agent may check out any commit in its own worktree (`git.checkout.existing`). Work it
+    /// An agent may check out any commit in its own worktree (`git.switch.ref`). Work it
     /// commits on a detached `HEAD` is on no branch, so the merge step refuses to merge until
     /// the worktree is back on the run's branch: nothing off the branch is merged or dropped.
     #[test]

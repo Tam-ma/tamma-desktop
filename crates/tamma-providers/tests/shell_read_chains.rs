@@ -482,7 +482,7 @@ fn an_unreadable_git_config_makes_every_git_read_ask() {
 
 /// The line that asked in the first benchmark run to reach done (v0.1.44 gridcalc-sort), in the
 /// run's own worktree with a full commit id. `git checkout`/`git switch` to an existing branch
-/// or commit is `git.checkout.existing` (20): the run's worktree is its own disposable copy, so
+/// or commit is `git.switch.ref` (20): the run's worktree is its own disposable copy, so
 /// in a turn that may edit it, nothing on the line asks. (Commits left on a detached `HEAD` are
 /// the merge step's to catch: it lands only what is on the run's branch.) A read-only turn
 /// changes no files, so there it asks like any edit; so does the same checkout anywhere but the
@@ -505,28 +505,19 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
         .iter()
         .map(|p| (p.command.as_str(), p.action_id.as_str()))
         .collect();
-    assert!(
-        parts.contains(&("git", "git.checkout.existing")),
-        "{parts:?}"
-    );
+    assert!(parts.contains(&("git", "git.switch.ref")), "{parts:?}");
     assert!(!run.decide(&edits, &req).1, "{parts:?}");
     table(
         &run,
         &edits,
         &[
-            ("git checkout -q {FIRST}", "git.checkout.existing", false),
-            (
-                "git checkout --detach {SHA}",
-                "git.checkout.existing",
-                false,
-            ),
-            (
-                "git switch --detach {FIRST}",
-                "git.checkout.existing",
-                false,
-            ),
-            ("git checkout {NAME}", "git.checkout.existing", false),
-            ("git switch -q {NAME}", "git.checkout.existing", false),
+            ("git checkout -q {FIRST}", "git.switch.ref", false),
+            ("git checkout --detach {SHA}", "git.switch.ref", false),
+            ("git switch --detach {FIRST}", "git.switch.ref", false),
+            ("git checkout {NAME}", "git.switch.ref", false),
+            ("git switch -q {NAME}", "git.switch.ref", false),
+            ("git checkout -", "git.switch.ref", false),
+            ("git switch -", "git.switch.ref", false),
         ],
     );
     // Anywhere but the run's worktree: the person's own checkout of the project.
@@ -534,6 +525,8 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
         "cd {PROJ} && git checkout -q {FIRST}",
         "git -C {PROJ} checkout -q {FIRST}",
         "cd {PROJ} && git switch --detach {FIRST}",
+        "cd {PROJ} && git checkout main",
+        "cd {PROJ} && git switch -",
     ] {
         let line = run.fill(line);
         let (action, asks) = run.decide(&edits, &bash(&line));
@@ -554,7 +547,7 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
     ] {
         let line = run.fill(line);
         let (action, _) = run.decide(&edits, &bash(&line));
-        assert_ne!(action, "git.checkout.existing", "{line}");
+        assert_ne!(action, "git.switch.ref", "{line}");
     }
     // `-b` makes a branch: its own action, at its own level.
     table(

@@ -136,8 +136,9 @@ pub enum ArgKind {
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
     BranchName,
-    /// What `git checkout`/`git switch` moves `HEAD` to: a branch name or commit id
-    /// ([`ArgKind::BranchName`], with no part that starts with `.`, so never `.`). The host check
+    /// What `git checkout`/`git switch` moves `HEAD` to: `-` (where it was before), or a branch
+    /// name or commit id ([`ArgKind::BranchName`], with no part that starts with `.`, so never
+    /// `.`). The host check
     /// also refuses a name that is a file or folder where the command runs: `git checkout`
     /// would restore it instead.
     CheckoutTarget,
@@ -1155,13 +1156,15 @@ pub fn is_branch_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
-/// A branch name or commit id `git checkout` moves to, by its spelling: no part of it starts
-/// with `.` (git refuses such a branch name), so `.` and `./x` are paths, never targets.
+/// What `git checkout` moves to, by its spelling: `-` (where `HEAD` was before), or a branch
+/// name or commit id no part of which starts with `.` (git refuses such a branch name), so `.`
+/// and `./x` are paths, never targets.
 pub fn is_checkout_target(value: &str) -> bool {
-    is_branch_name(value)
-        && value
-            .split('/')
-            .all(|p| !p.is_empty() && !p.starts_with('.'))
+    value == "-"
+        || is_branch_name(value)
+            && value
+                .split('/')
+                .all(|p| !p.is_empty() && !p.starts_with('.'))
 }
 
 pub fn is_date_format(value: &str) -> bool {

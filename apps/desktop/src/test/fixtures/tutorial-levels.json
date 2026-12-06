@@ -193,8 +193,8 @@
       "locked": false
     },
     {
-      "about": "Move the run's worktree to an existing branch or commit.",
-      "id": "git.checkout.existing",
+      "about": "Move HEAD to an existing branch or commit.",
+      "id": "git.switch.ref",
       "level": 20,
       "locked": false
     },
