@@ -248,8 +248,8 @@ pub(crate) fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Resu
 
 /// Serializes a message, refusing anything over the frame ceiling.
 fn encode(value: &impl Serialize) -> Result<Bytes, RpcError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode failed: {e}")))?;
+    // Responses and notifications hold JSON values, strings and integers only.
+    let bytes = serde_json::to_vec(value).expect("protocol messages serialize");
     if bytes.len() + 1 > MAX_FRAME_BYTES {
         return Err(RpcError::new(
             ErrorCode::FrameTooLarge,
@@ -711,8 +711,7 @@ impl Conn {
         self.out
             .respond(
                 id,
-                serde_json::to_value(ack)
-                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string())),
+                Ok(serde_json::to_value(ack).expect("a hello acknowledgement serializes")),
             )
             .await;
         Flow::Continue
@@ -1041,8 +1040,7 @@ async fn dispatch(
             let store = state.store.clone();
             let mut page = blocking(move || store.read_page(&query)).await?;
             strip_legacy_proposals(&mut page.events);
-            serde_json::to_value(page)
-                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+            Ok(serde_json::to_value(page).expect("an event page serializes"))
         }
         "command.submit" => submit(state, peer, raw).await,
         other => Err(RpcError::new(
@@ -1097,8 +1095,7 @@ async fn submit(
     }
     // Digest the *normalized* params (defaults filled, keys canonicalized) so equivalent
     // retries match and any semantic change is detected as ID reuse.
-    let normalized =
-        serde_json::to_value(&p).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let normalized = serde_json::to_value(&p).expect("submit params arrived as JSON");
     let digest = RequestDigest::compute("command.submit", &normalized);
     let command_id = p.command_id;
     let request = AppendRequest {
@@ -1113,8 +1110,7 @@ async fn submit(
     };
     let store = state.store.clone();
     let outcome = blocking(move || store.append(request)).await?;
-    let receipt = serde_json::to_value(&outcome.receipt)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let receipt = serde_json::to_value(&outcome.receipt).expect("a store receipt serializes");
     match outcome.receipt.outcome {
         ReceiptOutcome::Committed { .. } => {
             Ok(json!({"receipt": receipt, "replayed": outcome.replayed}))
