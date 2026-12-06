@@ -13,7 +13,10 @@
 //! Every millisecond of every phase goes to exactly one bucket, so the buckets add up to the
 //! wall time by construction. When several things overlap, the first in this list wins:
 //!
-//! 1. `person`: waiting on the person (tool approvals, questions, cards, gates).
+//! 1. `person`: waiting on the person (tool approvals, questions, cards, gates). A tool
+//!    approval runs from the streamed turn's `approval_requested` to its `approval_resolved`
+//!    (paired on `request_id`), named by the escalated audit made with it; without streamed
+//!    asks, from the escalated audit to the next audit for the same action.
 //! 2. `repair`: a repair round (the turn after `WORKFLOW.LIFECYCLE.REPAIR_REQUESTED`) or a retry
 //!    (the Orchestrator turn after a failed `workflow.start`).
 //! 3. `tools`: a tool call (`ACT.TOOL.STARTED` / `ACT.TOOL.COMPLETED`, paired on `turnId` and
@@ -100,6 +103,8 @@ const DELAY_LINE_MIN_MS: i64 = 1000;
 /// How far before a turn's start its `WORKFLOW.INPUTS.RECORDED` may be... after it: the inputs
 /// are recorded just before the turn starts, so a little clock skew is allowed.
 const INPUTS_AFTER_START_MS: i64 = 2000;
+/// How far apart a streamed approval ask and its escalated audit may be recorded.
+const ASK_AUDIT_MS: i64 = 2_000;
 
 /// The run's timing, as `workflow.timing` returns it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1151,7 +1156,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             wait_ms: ms,
         });
     };
-    // Tool approvals: an escalated audit, answered by the next audit for the same action.
+    // Tool approvals. The streamed turn events pair each ask with its answer by request id
+    // (`approval_requested` / `approval_resolved`); the audits name the action and why it was
+    // asked. Without streamed asks, an escalated audit is answered by the next audit for the
+    // same action (and request id, when recorded).
+    let mut audit_waits: Vec<(String, i64, i64, String)> = Vec::new();
+    let mut escalations: Vec<(i64, String)> = Vec::new();
     let mut asked: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     let mut auto_allowed: Vec<(i64, u32)> = Vec::new();
     // `DECISION.APPROVAL.REQUESTED`: when the person was asked, by request id. It can come
@@ -1178,6 +1188,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let escalated = e.p.get("escalate").and_then(Value::as_bool) == Some(true);
         if escalated {
             let why = e.s("reason").or(e.s("reasonCode")).unwrap_or("asked");
+            escalations.push((e.ms, format!("{action}: {why}")));
             asked
                 .entry(key)
                 .or_default()
@@ -1190,28 +1201,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             Some(queue) => {
                 let (from, subject) = queue.remove(0);
                 let from = ask.map_or(from, |(at, _)| at.min(from));
-                wait(
-                    &mut intervals,
-                    &mut delays,
-                    &mut answers,
-                    "tool_approval",
-                    subject,
-                    from,
-                    e.ms,
-                    answerer(decider),
-                );
+                audit_waits.push((subject, from, e.ms, answerer(decider)));
             }
             None => match ask {
-                Some((from, subject)) => wait(
-                    &mut intervals,
-                    &mut delays,
-                    &mut answers,
-                    "tool_approval",
-                    subject,
-                    from,
-                    e.ms,
-                    answerer(decider),
-                ),
+                Some((from, subject)) => {
+                    audit_waits.push((subject, from, e.ms, answerer(decider)));
+                }
                 None if decider == "rules" && e.s("choice") == Some("allow_once") => {
                     let n = u64_at(e.p, "count").unwrap_or(1) as u32;
                     auto_allowed.push((e.ms, n));
@@ -1220,7 +1215,69 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             },
         }
     }
-    unpaired += asked.values().map(|q| q.len() as u32).sum::<u32>() + requested.len() as u32;
+    let mut streamed_asks: HashMap<&str, (i64, Option<&str>)> = HashMap::new();
+    let mut streamed_waits: Vec<(String, i64, i64, String)> = Vec::new();
+    let mut used = vec![false; escalations.len()];
+    for e in evs.iter().filter(|e| e.ty == "PROVIDER_RUN.TURN.STREAMED") {
+        let wf_id = e.s("workflowId");
+        let chat = wf_id.is_some_and(|w| w.starts_with("orc-")) && e.ms >= start && e.ms <= end;
+        if !(is_ours(wf_id) || chat) {
+            continue;
+        }
+        let Some(inner) = e.p.get("event") else {
+            continue;
+        };
+        let field = |k: &str| inner.get(k).and_then(Value::as_str);
+        let Some(id) = field("request_id") else {
+            continue;
+        };
+        match field("type") {
+            Some("approval_requested") => {
+                streamed_asks.insert(id, (e.ms, field("tool_name")));
+            }
+            Some("approval_resolved") => {
+                let Some((from, tool)) = streamed_asks.remove(id) else {
+                    continue;
+                };
+                // The escalated audit made with the ask (the same instant, give or take).
+                let audit = (0..escalations.len())
+                    .filter(|&i| !used[i] && (escalations[i].0 - from).abs() <= ASK_AUDIT_MS)
+                    .min_by_key(|&i| (escalations[i].0 - from).abs());
+                let subject = match audit {
+                    Some(i) => {
+                        used[i] = true;
+                        escalations[i].1.clone()
+                    }
+                    None => format!("{}: asked", tool.unwrap_or("tool")),
+                };
+                let by = match field("cause") {
+                    Some("operator") | None => "person".to_owned(),
+                    Some(other) => answerer(other),
+                };
+                streamed_waits.push((subject, from, e.ms, by));
+            }
+            _ => {}
+        }
+    }
+    let approvals = if streamed_waits.is_empty() && streamed_asks.is_empty() {
+        unpaired += asked.values().map(|q| q.len() as u32).sum::<u32>() + requested.len() as u32;
+        audit_waits
+    } else {
+        unpaired += streamed_asks.len() as u32;
+        streamed_waits
+    };
+    for (subject, from, to, by) in approvals {
+        wait(
+            &mut intervals,
+            &mut delays,
+            &mut answers,
+            "tool_approval",
+            subject,
+            from,
+            to,
+            by,
+        );
+    }
     // Questions in the requirements run and in coding or debugging runs.
     let mut open_runs: HashMap<String, (i64, String)> = HashMap::new();
     for e in &evs {

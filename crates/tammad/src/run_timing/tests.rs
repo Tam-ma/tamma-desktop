@@ -697,3 +697,148 @@ fn stage_starts_repair_ends_approval_requests_and_turn_traces_are_read() {
     assert_eq!(merge.answered_by, "orchestrator");
     assert!(!t.notes.iter().any(|n| n.code == "unpaired_wait"));
 }
+
+/// The roombook-move benchmark run (v0.1.44, Opus), trimmed like the gridcalc one.
+const ROOMBOOK: &str = include_str!("fixtures/roombook-move.events.json");
+const ROOMBOOK_WF: &str = "wf-01a24a5a-0632-710e-8f41-5c2ed388f210";
+
+fn roombook() -> RunTiming {
+    let events: Vec<StoredEvent> = serde_json::from_str(ROOMBOOK).unwrap();
+    build(ROOMBOOK_WF, &events).unwrap()
+}
+
+/// Minutes from the request, as the supervisor counts them.
+fn from_request(t: &RunTiming, ms: i64) -> f64 {
+    minutes(ms - t.started_at_ms)
+}
+
+#[test]
+fn the_second_recorded_run_adds_up_and_agrees_with_the_supervisor_s_numbers() {
+    let t = roombook();
+    assert_eq!(t.status, "completed");
+    assert_eq!(t.buckets.total(), t.wall_ms);
+    assert!((minutes(t.wall_ms) - 110.4).abs() < 0.05);
+    assert!(t.buckets.unexplained_ms < 5_000);
+    // Waiting on the person: 31 tool approvals (one asked as `shell.run.unsandboxed` and
+    // answered as `fs.read.outside`: paired by its request id, not its action), plus the
+    // questions, cards, the plan escalation and the merge.
+    assert_eq!(t.person.tool_approvals, 31);
+    assert!((minutes(t.person.tool_approval_ms) - 56.8).abs() < 0.05);
+    assert!((minutes(t.person.card_ms) - 11.0).abs() < 0.05);
+    // 67.74 min: the supervisor's 67.8 is 56.8 + 11.0, each already rounded.
+    assert!((minutes(t.buckets.person_ms) - 67.8).abs() < 0.1);
+    assert!(!t.notes.iter().any(|n| n.code == "unpaired_wait"));
+    let mut actions: HashMap<&str, u32> = HashMap::new();
+    for d in t.delays.iter().filter(|d| d.kind == "tool_approval") {
+        *actions
+            .entry(d.cause.split(':').next().unwrap())
+            .or_default() += 1;
+    }
+    let expected = [
+        ("shell.run", 11),
+        ("fs.read.outside", 10),
+        ("shell.run.local", 4),
+        ("fs.write", 4),
+        ("shell.opaque", 1),
+        ("shell.run.unsandboxed", 1),
+    ];
+    assert_eq!(actions, expected.into_iter().collect());
+    // The plan escalation is a wait on the person: asked at 11:13, answered at 14:16.
+    let esc = t
+        .delays
+        .iter()
+        .find(|d| d.cause == "escalation: Plan needs your answer")
+        .unwrap();
+    assert_eq!(
+        (esc.phase.as_str(), esc.answered_by.as_deref()),
+        ("plan", Some("person"))
+    );
+    assert!((from_request(&t, esc.started_at_ms) - 11.22).abs() < 0.02);
+    assert!((from_request(&t, esc.started_at_ms + esc.ms) - 14.27).abs() < 0.02);
+    // Three repair rounds.
+    let repairs: Vec<&str> = t
+        .delays
+        .iter()
+        .filter(|d| d.kind == "repair")
+        .map(|d| d.cause.as_str())
+        .collect();
+    assert_eq!(repairs.len(), 3);
+    assert!(repairs[0].contains("RANKING_UNSTABLE"));
+    assert!(repairs[1].contains("TOKEN_NOT_GROUNDED"));
+    assert!(repairs[2].starts_with("SHAPE."));
+}
+
+#[test]
+fn the_second_recorded_run_shows_each_rework_loop_as_its_own_step() {
+    let t = roombook();
+    let implement = t.phases.iter().find(|p| p.id == "implement").unwrap();
+    let steps: Vec<(&str, i64)> = implement
+        .steps
+        .iter()
+        .filter(|s| !s.id.ends_with("_steps"))
+        .map(|s| (s.id.as_str(), (s.started_at_ms - t.started_at_ms) / 1000))
+        .collect();
+    let secs = |m: i64, s: i64| m * 60 + s;
+    assert_eq!(
+        steps,
+        [
+            ("design", secs(21, 52)),
+            ("red", secs(23, 16)),
+            ("red", secs(35, 51)),
+            ("red", secs(45, 55)),
+            ("green", secs(48, 37)),
+            ("refactor", secs(59, 14)),
+            ("verify", secs(61, 29)),
+            ("verify", secs(69, 4)),
+            ("self_review", secs(80, 38)),
+            ("green", secs(85, 19)),
+            ("verify", secs(97, 55)),
+            ("self_review", secs(103, 3)),
+        ]
+    );
+    let last = implement
+        .steps
+        .iter()
+        .rfind(|s| s.id == "self_review")
+        .unwrap();
+    // The coding run completed at 105:43; the stage ended at 105:45.
+    assert!((from_request(&t, last.ended_at_ms) - 105.72).abs() < 0.01);
+    assert!((from_request(&t, implement.ended_at_ms) - 105.75).abs() < 0.01);
+}
+
+#[test]
+fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
+    let t = roombook();
+    // 28 turns carry the run; 2 Orchestrator chat turns fall inside its time.
+    assert_eq!(t.turns.len(), 30);
+    let chat = t
+        .turns
+        .iter()
+        .filter(|x| x.agent.as_deref() == Some("orchestrator"))
+        .count();
+    assert_eq!(chat, 2);
+    assert!(t.turns.iter().all(|x| x.fell_back == Some(false)));
+    let mut models: HashMap<(&str, &str), u32> = HashMap::new();
+    for x in &t.turns {
+        let key = (
+            x.account.as_deref().unwrap(),
+            x.actual_model.as_deref().unwrap(),
+        );
+        *models.entry(key).or_default() += 1;
+    }
+    let expected = [
+        (("claude-a", "claude-opus-5-5"), 27),
+        (("claude", "claude-sonnet-5-5"), 3),
+    ];
+    assert_eq!(models, expected.into_iter().collect());
+    let reviewers = t
+        .turns
+        .iter()
+        .filter(|x| x.agent.as_deref() == Some("reviewer"));
+    assert!(reviewers.clone().count() == 3);
+    assert!(reviewers
+        .into_iter()
+        .all(|x| x.requested_model.as_deref() == Some("sonnet")));
+    let resumed = t.turns.iter().filter(|x| x.resumed == Some(true)).count();
+    assert_eq!(resumed, 24);
+}
