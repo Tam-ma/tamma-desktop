@@ -18,6 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -189,7 +190,7 @@ impl Git {
             cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
         }
         let out = cmd
-            .output()
+            .output_retrying()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         if !out.status.success() {
             return Err(GitError::GitUnavailable(
@@ -580,7 +581,7 @@ impl<'a> GitCmd<'a> {
             cmd.process_group(0);
         }
         let mut child = cmd
-            .spawn()
+            .spawn_retrying()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         // Feed stdin from a thread so a large input cannot deadlock against a full stdout pipe.
         let writer = match (self.stdin, child.stdin.take()) {
@@ -654,7 +655,7 @@ impl<'a> GitCmd<'a> {
 
         let mut cmd = self.build();
         let mut child = cmd
-            .spawn()
+            .spawn_retrying()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         let writer = match (self.stdin, child.stdin.take()) {
             (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
