@@ -3503,7 +3503,7 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
             {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     f.runner.push(0, PASS4); // baseline before red
@@ -3576,7 +3576,7 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
             {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     f.runner.push(0, PASS4); // baseline before red
