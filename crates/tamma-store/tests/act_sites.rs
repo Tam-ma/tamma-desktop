@@ -43,6 +43,13 @@ const KINDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// An `OpenOptions` builder, which writes only in a mode set by [`WRITE_MODE`].
+const OPEN_OPTIONS: &str = r"OpenOptions::new";
+
+/// A write mode on an `OpenOptions` builder: `write`, `append`, `create`, `create_new` or
+/// `truncate` with any argument but a literal `false`.
+const WRITE_MODE: &str = r"\.(write|append|create|create_new|truncate)\s*\(\s*(?:[^f\s)]|f[^a]|$)";
+
 /// Calls that build an event: the store's own types, the act recorder, and a row in a crate's
 /// event outbox (drained into the store in the same order).
 const EMIT_CALLS: &str = r"(?i:\binsert\s+into\s+(event_)?outbox\s*\()|\bNewEvent::new\s*\(|\bNewEvent\s*\{|\bProviderEvent::new\s*\(|\bProviderEvent\s*\{|\bAppendRequest::[a-z_]+\s*\(|\bAppendRequest\s*\{|\bact_emit\s*\(|\bact_fact\s*\(";
@@ -190,6 +197,11 @@ fn scan(files: &[(String, String)]) -> BTreeMap<Key, Site> {
         .map(|(k, re)| (*k, Regex::new(re).unwrap()))
         .collect();
     let event_type = Regex::new(EVENT_TYPE).unwrap();
+    let (open_options, write_mode) = (
+        Regex::new(OPEN_OPTIONS).unwrap(),
+        Regex::new(WRITE_MODE).unwrap(),
+    );
+    let opened = Regex::new(r"\.open\s*\(").unwrap();
     let space = Regex::new(r"\s+").unwrap();
     let mut sites: BTreeMap<Key, Site> = BTreeMap::new();
     for (key, body) in &bodies {
@@ -208,9 +220,16 @@ fn scan(files: &[(String, String)]) -> BTreeMap<Key, Site> {
         } else {
             Vec::new()
         };
+        // An `OpenOptions` the function opens itself, in no write mode, only reads. One that
+        // leaves the function unopened may be given a mode elsewhere, so it still counts.
+        let read_only = body.code.iter().any(|l| opened.is_match(l))
+            && !body.code.iter().any(|l| write_mode.is_match(l));
         for line in &body.lines {
             for (kind, re) in &kinds {
-                let n = re.find_iter(line).count() as u64;
+                let mut n = re.find_iter(line).count() as u64;
+                if *kind == "fs_write" && read_only {
+                    n -= open_options.find_iter(line).count() as u64;
+                }
                 if n == 0 {
                     continue;
                 }
@@ -477,6 +496,35 @@ fn naming_an_event_is_not_recording_one() {
         assert_eq!(found.len(), 1, "{body}: {found:?}");
         assert!(found[0].contains("new spawn"), "{found:?}");
     }
+}
+
+#[test]
+fn an_open_options_that_only_reads_is_not_a_write() {
+    let read = "fn meta(p: &Path) {\n    let mut o = std::fs::OpenOptions::new();\n    o.read(true);\n    o.custom_flags(NOFOLLOW);\n    let f = o.open(p);\n}\n";
+    assert!(check("", read).is_empty(), "{:?}", check("", read));
+    let off = "fn meta(p: &Path) {\n    OpenOptions::new().read(true).write(false).create( false ).open(p);\n}\n";
+    assert!(check("", off).is_empty(), "{:?}", check("", off));
+    for mode in [
+        ".write(true)",
+        ".append(true)",
+        ".create(true)",
+        ".create_new(true)",
+        ".truncate(true)",
+        ".write(wants_write)",
+        ".create(\n        true)",
+    ] {
+        let text =
+            format!("fn log(p: &Path) {{\n    OpenOptions::new().read(true){mode}.open(p);\n}}\n");
+        let found = check("", &text);
+        assert_eq!(found.len(), 1, "{mode}: {found:?}");
+        assert!(found[0].contains("new fs_write"), "{found:?}");
+    }
+    // A builder handed out unopened may get a write mode elsewhere.
+    let escapes = "fn options() -> OpenOptions {\n    let mut o = OpenOptions::new();\n    o.read(true);\n    o\n}\n";
+    assert_eq!(check("", escapes).len(), 1);
+    // Another write in the same function is still one.
+    let both = "fn meta(p: &Path) {\n    OpenOptions::new().read(true).open(p);\n    std::fs::write(p, b);\n}\n";
+    assert_eq!(check("", both).len(), 1);
 }
 
 #[test]

@@ -390,6 +390,8 @@ struct LiveTurn {
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
     approvals_listener: ApprovalsListenerSlot,
+    /// The configuration each thread's turns last recorded, shared by the registry's turns.
+    act_seen: act_log::SharedSeen,
 }
 
 fn now_ms() -> i64 {
@@ -990,36 +992,54 @@ pub fn replay_turn(
     cut_off: bool,
     drive: impl FnOnce(&dyn Fn(TurnEvent)),
 ) -> Vec<ProviderEvent> {
+    let drive = std::cell::Cell::new(Some(drive));
+    replay_turns(cwd, cut_off, 1, |_, emit| {
+        if let Some(d) = drive.take() {
+            d(emit);
+        }
+    })
+}
+
+/// Like [`replay_turn`], for `turns` turns one after another on the same registry and thread
+/// (`drive` gets each turn's index). Returns every event stored, in order.
+pub fn replay_turns(
+    cwd: Option<std::path::PathBuf>,
+    cut_off: bool,
+    turns: usize,
+    drive: impl Fn(usize, &dyn Fn(TurnEvent)),
+) -> Vec<ProviderEvent> {
     let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
     let sink = stored.clone();
     let registry = ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
         sink.lock().unwrap_or_else(|p| p.into_inner()).push(e);
     }));
-    let mut spec: TurnSpec = serde_json::from_value(json!({
-        "workflow_id": "wf-replay", "project_id": "project-replay", "role": "developer",
-        "input": "replay",
-    }))
-    .expect("a fixed turn spec deserializes");
-    spec.cwd = cwd;
-    let registered = registry.register_with_ask(
-        Arc::new(tamma_decide::RulesEngine),
-        &spec,
-        Some("thread-replay"),
-        false,
-        Duration::from_secs(1),
-        None,
-        None,
-        false,
-    );
-    let Ok((turn, exec)) = registered else {
-        return Vec::new();
-    };
-    drive(&|event| exec.sink.on_event(event));
-    if cut_off {
-        turn.control.cancel();
-        ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "cancelled"})));
-    } else {
-        ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "completed"})));
+    for index in 0..turns {
+        let mut spec: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": "wf-replay", "project_id": "project-replay", "role": "developer",
+            "input": "replay",
+        }))
+        .expect("a fixed turn spec deserializes");
+        spec.cwd.clone_from(&cwd);
+        let registered = registry.register_with_ask(
+            Arc::new(tamma_decide::RulesEngine),
+            &spec,
+            Some("thread-replay"),
+            false,
+            Duration::from_secs(1),
+            None,
+            None,
+            false,
+        );
+        let Ok((turn, exec)) = registered else {
+            break;
+        };
+        drive(index, &|event| exec.sink.on_event(event));
+        if cut_off {
+            turn.control.cancel();
+            ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "cancelled"})));
+        } else {
+            ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "completed"})));
+        }
     }
     let out = stored.lock().unwrap_or_else(|p| p.into_inner()).clone();
     out
@@ -1223,6 +1243,7 @@ pub struct ActiveTurnRegistry {
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
     approvals_listener: ApprovalsListenerSlot,
+    act_seen: act_log::SharedSeen,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -1243,6 +1264,7 @@ impl ActiveTurnRegistry {
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
+            act_seen: act_log::SharedSeen::default(),
         }
     }
 
@@ -1587,6 +1609,7 @@ impl ActiveTurnRegistry {
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
             approvals_listener: self.approvals_listener.clone(),
+            act_seen: self.act_seen.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),
@@ -3213,9 +3236,11 @@ mod tests {
             is_error: false,
             exit_code: None,
         });
-        assert_eq!(
-            completed(&format!("o{}", act_log::MAX_OPEN))["toolName"],
-            Value::Null
+        let overflow = completed(&format!("o{}", act_log::MAX_OPEN));
+        assert_eq!(overflow["toolName"], Value::Null);
+        assert!(
+            overflow["actionId"].is_string(),
+            "recorded as a call with no start"
         );
         exec.sink.on_event(TurnEvent::ToolCallCompleted {
             call_id: "o0".into(),
@@ -3223,7 +3248,13 @@ mod tests {
             is_error: false,
             exit_code: None,
         });
-        assert_eq!(completed("o0")["toolName"], "Bash");
+        // Its start was recorded: the completion repeats none of it, and has its duration.
+        let o0 = completed("o0");
+        assert!(
+            o0.get("toolName").is_none() && o0.get("actionId").is_none(),
+            "{o0}"
+        );
+        assert!(o0["durationMs"].is_u64(), "{o0}");
         drop(turn);
     }
 
@@ -3409,14 +3440,27 @@ mod tests {
             (Some("block"), Some("auth_challenge"))
         );
         drop(turn);
+        // Act events name the host a command reaches, for tracing (the owner's rule,
+        // `docs/spec/ACT-EVENTS.md`); the cards and every other stored event never do. No event
+        // of any family carries the token.
+        let (acts, rest): (Vec<_>, Vec<_>) =
+            stored.lock().unwrap().iter().cloned().partition(|e| {
+                e["event_type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("ACT."))
+            });
         let all = format!(
             "{}{}",
             serde_json::to_string(&shown).unwrap(),
-            serde_json::to_string(&*stored.lock().unwrap()).unwrap()
+            serde_json::to_string(&rest).unwrap()
         );
         for needle in [NET_HOST, "vendor-two", "example", token.as_str()] {
             assert!(!all.contains(needle), "{needle} leaked");
         }
+        assert!(!acts.is_empty());
+        assert!(!serde_json::to_string(&acts)
+            .unwrap()
+            .contains(token.as_str()));
     }
 }
 

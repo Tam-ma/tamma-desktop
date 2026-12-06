@@ -4,14 +4,6 @@
       "count": 1,
       "events": [],
       "file": "apps/desktop/src-tauri/src/cli_install.rs",
-      "function": "file_fingerprint",
-      "kind": "fs_write",
-      "site": "let mut file = std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/cli_install.rs",
       "function": "install_macos_with_admin_prompt",
       "kind": "spawn",
       "site": "let out = std::process::Command::new(\"osascript\")"
@@ -219,26 +211,10 @@
     {
       "count": 1,
       "events": [],
-      "file": "apps/desktop/src-tauri/src/native_consent.rs",
-      "function": "read_attestation",
-      "kind": "fs_write",
-      "site": "let file = std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "apps/desktop/src-tauri/src/project_create.rs",
       "function": "git_command",
       "kind": "spawn",
       "site": "let mut cmd = Command::new(git);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/project_create.rs",
-      "function": "hold",
-      "kind": "fs_write",
-      "site": "let dir = std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
@@ -327,14 +303,6 @@
       "function": "drop",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&self.socket);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/single_instance.rs",
-      "function": "owner_pid",
-      "kind": "fs_write",
-      "site": "std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
@@ -1844,14 +1812,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-core/src/private_dir.rs",
-      "function": "open_regular_nofollow",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/private_dir.rs",
       "function": "remove_private_dir",
       "kind": "fs_write",
       "site": "std::fs::remove_dir_all(&cur)"
@@ -1887,14 +1847,6 @@
       "function": "login_shell_path",
       "kind": "spawn",
       "site": "let mut cmd = Command::new(shell);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/tool_path.rs",
-      "function": "read_alias",
-      "kind": "fs_write",
-      "site": "let mut open = std::fs::OpenOptions::new();"
     },
     {
       "count": 2,
@@ -2415,14 +2367,6 @@
       "function": "isolated",
       "kind": "spawn",
       "site": "git.cmd(cwd)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "take",
-      "kind": "fs_write",
-      "site": "let held = std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
@@ -3159,14 +3103,6 @@
       "function": "resume_archived",
       "kind": "spawn",
       "site": "let add = self.git.cmd(&rec.repo_common_dir).args(["
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-jev-eval/src/key.rs",
-      "function": "read_key_file_with_metadata",
-      "kind": "fs_write",
-      "site": "let mut open = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,
@@ -4063,22 +3999,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-providers/src/drivers/antigravity_layout.rs",
-      "function": "private_to_owner",
-      "kind": "fs_write",
-      "site": "let Ok(file) = std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/antigravity_layout.rs",
-      "function": "read_from",
-      "kind": "fs_write",
-      "site": "let mut options = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-providers/src/drivers/antigravity_login.rs",
       "function": "login_response",
       "kind": "network",
@@ -4712,22 +4632,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "inspect_failure_marker",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "inspect_seen_marker_identity",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "open_failure_marker",
       "kind": "fs_write",
       "site": "let mut opts = std::fs::OpenOptions::new();"
@@ -4787,14 +4691,6 @@
       "function": "terminate_active_pgids_in",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(t.path);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "verify_seen_marker_file",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,
@@ -6759,14 +6655,6 @@
       "function": "make_removable",
       "kind": "fs_write",
       "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | wanted));"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "open_regular",
-      "kind": "fs_write",
-      "site": "let mut options = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,

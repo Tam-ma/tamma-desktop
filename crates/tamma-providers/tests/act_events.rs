@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tamma_core::act_events as act;
 use tamma_providers::driver::{SessionInventory, TurnEvent};
 use tamma_providers::events::ProviderEvent;
-use tamma_providers::turns::replay_turn;
+use tamma_providers::turns::{replay_turn, replay_turns};
 
 /// Text a tool's output and input carry in these tests: none of it may reach an event.
 const SECRET_OUTPUT: &str = "OUTPUT-CONTENT-7f3a";
@@ -78,7 +78,7 @@ fn assert_contract(events: &[ProviderEvent]) {
     for e in acts(events) {
         assert!(act::ALL_TYPES.contains(&e.event_type), "{}", e.event_type);
         assert!(
-            act::missing_fields(&e.payload).is_empty(),
+            act::missing_fields(e.event_type, &e.payload).is_empty(),
             "{} {}",
             e.event_type,
             e.payload
@@ -103,25 +103,26 @@ fn assert_contract(events: &[ProviderEvent]) {
                 e.event_type
             );
         }
-        for tag in [
-            act::TAG_WORKFLOW,
-            act::TAG_THREAD,
-            act::TAG_TURN,
-            act::TAG_PROJECT,
-        ] {
+        // One tag, the thread: small, and a thread's acts are one tag query.
+        assert_eq!(
+            e.tags,
+            vec![(act::TAG_THREAD, "thread-replay".to_owned())],
+            "{}",
+            e.event_type
+        );
+        assert_eq!(e.payload["workflowId"], "wf-replay");
+        if let Some(decision) = e.payload.get("decision") {
             assert!(
-                e.tags.iter().any(|(k, _)| *k == tag),
-                "{} lacks tag {tag}",
-                e.event_type
+                ["auto", "asked", "denied", "pending"].contains(&decision.as_str().unwrap()),
+                "{}",
+                e.payload
             );
         }
-        assert_eq!(e.payload["threadId"], "thread-replay");
-        assert_eq!(e.payload["workflowId"], "wf-replay");
         assert!(
-            ["auto", "asked", "denied", "pending"]
-                .contains(&e.payload["decision"].as_str().unwrap()),
-            "{}",
-            e.payload
+            text.len() <= act::MAX_EVENT_BYTES,
+            "{} is {} bytes",
+            e.event_type,
+            text.len()
         );
     }
 }
@@ -196,7 +197,11 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
         assert_eq!(e["status"], "ok");
         assert_eq!(e["outputBytes"], SECRET_OUTPUT.len());
         assert_eq!(e["decision"], "auto", "no one was asked: {e}");
-        assert_eq!(e["decidedBy"], "harness");
+        assert_eq!(s["decidedBy"], "harness");
+        assert!(
+            e.get("actionId").is_none() && e.get("toolName").is_none(),
+            "a completion with a start repeats none of it: {e}"
+        );
     }
     assert_eq!(starts[0]["kind"], "file_write");
     assert_eq!(starts[0]["paths"], json!(["a.txt"]));
@@ -204,8 +209,8 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(starts[1]["kind"], "shell");
     assert_eq!(starts[1]["program"], "sed");
     assert_eq!(
-        starts[1]["command"], "SECRET_TOKEN=<arg> sed -i <arg> <arg> <arg>",
-        "the command's shape, never its values"
+        starts[1]["command"], "SECRET_TOKEN=[REDACTED] sed -i '' s/bee/BEE/ b.txt",
+        "the command line, with the environment value hidden"
     );
     assert_eq!(starts[1]["cwd"], ".");
     assert_eq!(starts[2]["kind"], "file_read");
@@ -477,10 +482,11 @@ fn every_tool_of_every_driver_and_every_tamma_tool_emits_its_events() {
 #[test]
 fn web_mcp_and_session_facts_carry_targets_never_bodies() {
     let events = replay_turn(None, false, |emit| {
+        let cred = ["us", "er:p", "w"].concat();
         emit(started(
             "w",
             "WebFetch",
-            json!({"url": "https://user:pw@docs.example.com/a/b?token=abc#x", "prompt": FILE_CONTENT}),
+            json!({"url": format!("https://{cred}@docs.example.com/a/b?sig=abc#x"), "prompt": FILE_CONTENT}),
         ));
         emit(completed("w"));
         emit(started("s", "WebSearch", json!({"query": FILE_CONTENT})));
@@ -520,13 +526,17 @@ fn web_mcp_and_session_facts_carry_targets_never_bodies() {
     let starts = of_type(&events, act::TOOL_STARTED);
     assert_eq!(starts[0]["kind"], "web_fetch");
     assert_eq!(starts[0]["scheme"], "https");
+    assert_eq!(starts[0]["host"], "docs.example.com");
+    assert_eq!(starts[0]["path"], "/a/b");
     assert_eq!(starts[0]["hostClass"], "public");
     let all =
         serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>()).unwrap();
-    assert!(
-        !all.contains("docs.example.com"),
-        "no stored event names a host"
-    );
+    for secret in ["er:pw", "sig=abc", "#x"] {
+        assert!(
+            !all.contains(secret),
+            "{secret}: credentials, query and fragment never stored"
+        );
+    }
     assert_eq!(starts[1]["kind"], "web_search");
     assert_eq!(starts[2]["kind"], "mcp");
     assert_eq!(
@@ -575,4 +585,170 @@ fn path_lists_are_capped_with_a_count_for_the_rest() {
         files[1]["files"],
         json!([{"path": "b.txt", "kind": "deleted"}])
     );
+}
+
+/// Twenty tool calls of every common kind, file changes and a commit: one realistic turn
+/// (`turn` keeps each turn's files apart). The session and its full inventory come first.
+fn realistic_turn(r: &Path, turn: usize, emit: &dyn Fn(TurnEvent)) {
+    emit(TurnEvent::SessionStarted {
+        native_thread_id: format!("0b5c1e7a-61a9-4d3e-9a51-3f0e6f0b2c1{turn}"),
+    });
+    let names = |p: &str, n: usize| (0..n).map(|i| format!("{p}-{i}")).collect::<Vec<_>>();
+    emit(TurnEvent::SessionInventory(SessionInventory {
+        mcp_servers: vec![
+            ("tamma".into(), "connected".into()),
+            ("linear".into(), "connected".into()),
+        ],
+        plugins: names("plugin", 6),
+        skills: names("skill-name", 30),
+        slash_commands: names("command", 20),
+        agents: names("agent", 5),
+        tools: 40,
+    }));
+    let call = |kind: &str, i: usize| format!("toolu_01{kind}{turn}{i:09}");
+    for i in 0..5 {
+        let id = call("Read", i);
+        emit(started(
+            &id,
+            "Read",
+            json!({"file_path": r.join("src/lib.rs")}),
+        ));
+        emit(completed(&id));
+    }
+    for i in 0..3 {
+        let id = call("Grep", i);
+        emit(started(
+            &id,
+            "Grep",
+            json!({"pattern": FILE_CONTENT, "path": "src"}),
+        ));
+        emit(completed(&id));
+    }
+    for i in 0..6 {
+        let id = call("Edit", i);
+        let file = format!("t{turn}-f{i}.txt");
+        emit(started(
+            &id,
+            "Edit",
+            json!({"file_path": r.join(&file), "old_string": "a", "new_string": FILE_CONTENT}),
+        ));
+        std::fs::write(r.join(&file), FILE_CONTENT).unwrap();
+        emit(completed(&id));
+    }
+    for (i, cmd) in [
+        "cargo test -p tamma-core --lib act_events -- --nocapture",
+        "rg -n \"fn shown_command\" crates/tamma-core/src",
+        "git status --short && git diff --stat",
+        "npm run build -- --mode production 2>&1 | tail -20",
+        "ls -la src/components/ui",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = call("Bash", i);
+        emit(started(&id, "Bash", json!({"command": cmd})));
+        emit(completed(&id));
+    }
+    let id = call("Commit", 0);
+    emit(started(
+        &id,
+        "Bash",
+        json!({"command": "git add -A && git commit -m \"Add the feature\""}),
+    ));
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "feature"]);
+    emit(completed(&id));
+}
+
+/// Store A's bytes for one event, as the bench measurements count them: the row's fixed columns
+/// and indexes (event id twice, type, time, correlation id twice: about 300 bytes), the payload,
+/// and each tag twice (key, a UUID-length value, the sequence; primary key and lookup index).
+fn stored_bytes(e: &ProviderEvent) -> usize {
+    300 + e.payload.to_string().len()
+        + e.tags
+            .iter()
+            .map(|(k, _)| (k.len() + 36 + 8) * 2 + 10)
+            .sum::<usize>()
+}
+
+/// Store A's budget for act events: per tool call (its start and completion), and per turn on
+/// top (session start and end, file and git acts, and the configuration once per thread). A
+/// recorded run that outgrows it fails here, so growth is a decision, not an accident.
+const TOOL_CALL_BUDGET: usize = 1_400;
+const TURN_BUDGET: usize = 20 * TOOL_CALL_BUDGET + 9_000;
+
+#[test]
+fn a_turn_stays_within_its_store_budget_and_repeats_no_configuration() {
+    let (_dir, root) = repo();
+    let r = root.clone();
+    let events = replay_turns(Some(root), false, 2, |turn, emit| {
+        realistic_turn(&r, turn, emit)
+    });
+    assert_contract(&events);
+    let ended: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.event_type == act::SESSION_ENDED)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(ended.len(), 2);
+    let (first, second) = events.split_at(ended[0] + 1);
+    let bytes = |evs: &[ProviderEvent], f: &dyn Fn(&ProviderEvent) -> bool| -> usize {
+        evs.iter().filter(|e| f(e)).map(stored_bytes).sum()
+    };
+    for (i, turn) in [first, second].iter().enumerate() {
+        let tools = bytes(turn, &|e| {
+            e.event_type == act::TOOL_STARTED || e.event_type == act::TOOL_COMPLETED
+        });
+        let all_acts = bytes(turn, &|e| e.event_type.starts_with("ACT."));
+        eprintln!("turn {i}: tool events {tools} B for 20 calls, all act events {all_acts} B");
+        assert!(
+            tools <= 20 * TOOL_CALL_BUDGET,
+            "turn {i}: {tools} B of tool events"
+        );
+        assert!(
+            all_acts <= TURN_BUDGET,
+            "turn {i}: {all_acts} B of act events"
+        );
+    }
+    // The configuration is stored with the first turn; the second only refers to it.
+    for t in [act::MCP_STATUS, act::PLUGINS_LOADED] {
+        assert_eq!(of_type(first, t).len(), 1, "{t}");
+        assert!(of_type(second, t).is_empty(), "{t} repeated");
+    }
+    let unchanged = &of_type(second, act::SESSION_ENDED)[0]["unchanged"];
+    assert_eq!(
+        unchanged["pluginsLoaded"],
+        of_type(first, act::PLUGINS_LOADED)[0]["hash"]
+    );
+    assert_eq!(
+        unchanged["mcpStatus"],
+        of_type(first, act::MCP_STATUS)[0]["hash"]
+    );
+    assert!(of_type(first, act::SESSION_ENDED)[0]
+        .get("unchanged")
+        .is_none());
+}
+
+#[test]
+fn a_changed_configuration_is_stored_again() {
+    let events = replay_turns(None, false, 3, |turn, emit| {
+        let plugins = if turn == 2 {
+            vec!["new-plugin".to_owned()]
+        } else {
+            vec!["superpowers".to_owned()]
+        };
+        emit(TurnEvent::SessionInventory(SessionInventory {
+            plugins,
+            ..SessionInventory::default()
+        }));
+    });
+    let loaded = of_type(&events, act::PLUGINS_LOADED);
+    assert_eq!(
+        loaded.len(),
+        2,
+        "first turn and the changed third: {loaded:?}"
+    );
+    assert_eq!(loaded[1]["plugins"]["names"], json!(["new-plugin"]));
+    assert_ne!(loaded[0]["hash"], loaded[1]["hash"]);
 }
