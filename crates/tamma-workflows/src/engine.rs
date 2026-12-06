@@ -1661,6 +1661,44 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
     }
 }
 
+/// Who does a stage's work: `agent` (a model, as `role`), `cloud` (Tamma AI) or `tamma`
+/// (Tamma itself, with no model: effects such as push, PR and merge, local steps such as the
+/// repository check, and the headless visual check).
+fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
+    match stage {
+        StageDef::Lifecycle { spec, .. } => ("agent", Some(spec.role.as_str())),
+        StageDef::Implement { .. } => ("agent", Some("implementer")),
+        StageDef::Cloud { .. } => ("cloud", None),
+        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
+            ("tamma", None)
+        }
+    }
+}
+
+/// Records `WORKFLOW.STAGE.STARTED` the first time a stage of this generation is driven past
+/// its holds (the tutorial, open points and action gates, which are waits of their own), so
+/// the time between stages is measured rather than guessed. A stage is driven again after
+/// every wait; the `receipts` row (one per stage, never removed) keeps it to one event.
+fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Result<()> {
+    let key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('workflow.stage_started', ?1, '', '{}', ?2)",
+        params![key, tamma_core::now_rfc3339()],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    let (actor, role) = stage_actor(stage);
+    wf_event(
+        conn,
+        "WORKFLOW.STAGE.STARTED",
+        wf,
+        "running",
+        json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor, "role": role}),
+    )
+}
+
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -4241,6 +4279,7 @@ impl Workflows {
         let step = if let Some(step) = gated {
             step
         } else {
+            self.tx(|tx| stage_started(tx, wf, &stage))?;
             match &stage {
                 StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
                 StageDef::Lifecycle { spec, review_of } => {

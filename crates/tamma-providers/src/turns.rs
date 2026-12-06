@@ -153,6 +153,7 @@ impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
             stage_id: None,
+            place: Default::default(),
             review_author_models: Vec::new(),
             start_at: None,
             required_session: None,
@@ -448,7 +449,14 @@ impl LiveTurn {
     }
 
     fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
-        let mut event = ProviderEvent::new(DECISION_MADE_EVENT, audit.to_payload())
+        let mut payload = audit.to_payload();
+        // The approval this decides, so its request (`DECISION.APPROVAL.REQUESTED`) and the
+        // turn's other events can be found from it.
+        if let (Some(id), Some(fields)) = (request_id, payload.as_object_mut()) {
+            fields.insert("requestId".into(), json!(id));
+            fields.insert("turnId".into(), json!(self.turn_id));
+        }
+        let mut event = ProviderEvent::new(DECISION_MADE_EVENT, payload)
             .tag(ev::TAG_WORKFLOW, &self.workflow_id)
             .tag("decisionId", &audit.audit_id);
         if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
@@ -466,6 +474,36 @@ impl LiveTurn {
                 audit: audit.clone(),
             });
         }
+    }
+
+    /// Records that a tool call's approval card was put to a person: the start of the wait
+    /// its `DECISION.AUDIT.MADE` (same `requestId`) ends. Ids and the gate's action only.
+    fn emit_approval_requested(
+        &self,
+        req: &ApprovalRequest,
+        meta: &DecisionMeta,
+        timeout: Duration,
+    ) {
+        let mut payload = json!({
+            "requestId": req.request_id,
+            "turnId": self.turn_id,
+            "actionId": meta.action_id,
+            "level": meta.level,
+            "timeoutMs": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        });
+        if let Some(call) = req
+            .tool_use_id
+            .as_deref()
+            .filter(|c| !c.is_empty() && *c != req.request_id)
+        {
+            payload["toolCallId"] = json!(call);
+        }
+        let mut event = ProviderEvent::new(ev::APPROVAL_REQUESTED, payload)
+            .tag(ev::TAG_WORKFLOW, &self.workflow_id);
+        if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
+            event = event.tag(ev::TAG_PROJECT, pid);
+        }
+        (self.store)(event);
     }
 
     fn effective_policy<'a>(
@@ -542,7 +580,7 @@ impl LiveTurn {
         } else {
             Disposition::Ask
         };
-        let (review, _) = entry.get_or_init(|| {
+        let (review, meta) = entry.get_or_init(|| {
             // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
             let mut review =
@@ -706,8 +744,11 @@ impl LiveTurn {
                 ),
             );
             state.parked.insert(req.request_id.clone(), rx);
+            drop(state);
+            self.emit_approval_requested(req, meta, timeout);
+        } else {
+            drop(state);
         }
-        drop(state);
         if let Ok(mut event) = serde_json::to_value(TurnEvent::ApprovalRequested(req.clone())) {
             if let Some(hint) = review.hint {
                 event["hint"] = json!(hint);
@@ -1274,7 +1315,7 @@ impl ActiveTurnRegistry {
         let spec = spec.turn_spec();
         // Work nobody ranked never starts: the caller hears it now, not from the worker.
         hub.require_turn_ranked(&spec)?;
-        let spec = with_spend_state(&hub, spec);
+        let mut spec = with_spend_state(&hub, spec);
         let (turn, exec) = self.register_with_ask(
             hub.decisions.clone(),
             &spec,
@@ -1285,6 +1326,7 @@ impl ActiveTurnRegistry {
             notify,
             false,
         )?;
+        spec.place.live_turn_id = Some(turn.turn_id.clone());
         let worker = turn.clone();
         let spawned = std::thread::Builder::new()
             .name("tamma-provider-turn".into())
@@ -1330,6 +1372,8 @@ impl ActiveTurnRegistry {
             ask_eligible,
         )?;
         inject_turn_mcp(hub, &mut spec, &turn);
+        spec.place.live_turn_id = Some(turn.turn_id.clone());
+        spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
         let mut result = hub.run_turn_streaming(spec, &exec);
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
         // abort to a failure; this keeps the guarantee for every result shape).

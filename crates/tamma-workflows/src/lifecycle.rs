@@ -1640,6 +1640,28 @@ impl Workflows {
                     }
                 }
             }
+            // The end of a repair round: the turn it asked for (this one) passed, failed
+            // again (another round follows), or failed with no rounds left.
+            if run.repair_attempt > 0 {
+                let outcome = if report.ok {
+                    "repaired"
+                } else if run.repair_attempt >= self.cfg.limits.max_repairs {
+                    "exhausted"
+                } else {
+                    "failed_again"
+                };
+                lifecycle_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.REPAIR_ENDED",
+                    ctx,
+                    &run,
+                    if report.ok { "running" } else { "repairing" },
+                    json!({
+                        "outcome": outcome,
+                        "step_id": crate::ports::lifecycle_step(&op_id, &ctx.workflow_id),
+                    }),
+                )?;
+            }
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 if run.repair_attempt >= self.cfg.limits.max_repairs {
@@ -3116,6 +3138,7 @@ impl Workflows {
                 consume_bookmark(tx, bookmark_id, &principal, &json!({
                     "decision": "accept",
                     "by": principal,
+                    "decider": audit.decider,
                     "action": action_key,
                     "dial": resolved.dial,
                     "threshold": resolved.min_autonomy,

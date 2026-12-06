@@ -183,6 +183,21 @@ pub(crate) fn open_bookmark(
     Ok((require_bookmark(conn, &id)?, true))
 }
 
+/// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it: the decision module that
+/// decided for Tamma (`rules`, `jev`, as the response's `decider` says), the `orchestrator`,
+/// `tamma` itself (a card superseded or closed by Tamma's own state, such as the finished
+/// tutorial), or the `person`.
+pub(crate) fn answered_by(principal: &str, response: &Value) -> String {
+    if let Some(decider) = response["decider"].as_str().filter(|d| !d.is_empty()) {
+        return decider.to_owned();
+    }
+    match principal {
+        "superseded" | "tutorial" | "local" => "tamma".into(),
+        p if p.starts_with("orc:") => "orchestrator".into(),
+        _ => "person".into(),
+    }
+}
+
 /// Conditional consumption: `true` iff this call won the gate.
 pub(crate) fn consume_bookmark(
     conn: &Connection,
@@ -206,6 +221,7 @@ pub(crate) fn consume_bookmark(
                     "bookmark_id": id,
                     "gate": b.gate,
                     "consumed_by": principal,
+                    "answered_by": answered_by(principal, response),
                     "decision": response.get("decision").cloned().unwrap_or(Value::Null),
                 }),
             )

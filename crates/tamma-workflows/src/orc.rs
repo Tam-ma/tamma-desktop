@@ -803,7 +803,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state as plain text, findings as a list of texts, and documents [{id?, title, content}].",
+        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state each as one plain-text string (never an object), findings as a list of texts, and documents [{id?, title, content}].",
     ),
     (
         "workflow.resume",
@@ -1138,6 +1138,7 @@ fn normalize_start_args(args: &Value) -> Value {
         // only the person's answer to that card confirms it (see `crate::test_command`). A
         // lint command runs only once the person approves the proposal that shows it, or when
         // the person already confirmed it in the project's settings.
+        lift_work_state_checks(fields);
         let takes = fields
             .get("input")
             .and_then(Value::as_object)
@@ -1153,6 +1154,62 @@ fn normalize_start_args(args: &Value) -> Value {
         }
     }
     normalized
+}
+
+/// A start whose `context.work_state` is an object instead of text. Models send their proposed
+/// checks there (the v0.1.44 benchmark Orchestrator sent
+/// `{"proposed_test_command": [...], "proposed_lint_command": [...]}`), and refusing it cost a
+/// whole turn to resend the same start. The checks move to the top level, where they are
+/// validated and governed exactly as if sent there (a test command stays a suggestion the
+/// person confirms; a lint command waits for the person's approval), and the rest of the
+/// object becomes the plain text `work_state` takes, one `key: value` line each. A check that
+/// differs from one already given at the top level stays where it is, so the start is refused
+/// and names the field.
+fn lift_work_state_checks(fields: &mut serde_json::Map<String, Value>) {
+    let Some(Value::Object(state)) = fields
+        .get_mut("context")
+        .and_then(|c| c.get_mut("work_state"))
+    else {
+        return;
+    };
+    let mut state = std::mem::take(state);
+    for (top, names) in [
+        ("test_command", ["test_command", "proposed_test_command"]),
+        ("lint_command", ["lint_command", "proposed_lint_command"]),
+    ] {
+        for name in names {
+            let Some(cmd) = state.remove(name) else {
+                continue;
+            };
+            match fields.get(top) {
+                Some(given) if *given != cmd => {
+                    state.insert(name.into(), cmd);
+                }
+                Some(_) => {}
+                None => {
+                    fields.insert(top.into(), cmd);
+                }
+            }
+        }
+    }
+    let Some(context) = fields.get_mut("context").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if state.is_empty() {
+        context.remove("work_state");
+    } else if state.keys().any(|k| k.ends_with("_command")) {
+        // A conflicting check: keep the object so the refusal names it.
+        context.insert("work_state".into(), Value::Object(state));
+    } else {
+        let text: Vec<String> = state
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}: {s}"),
+                other => format!("{k}: {other}"),
+            })
+            .collect();
+        context.insert("work_state".into(), json!(text.join("\n")));
+    }
 }
 
 /// Argument keys `workflow.start` refuses, sorted. Key names only, redacted and capped, so the

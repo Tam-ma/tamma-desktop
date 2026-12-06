@@ -486,6 +486,22 @@ impl RouteSpec {
     }
 }
 
+/// Where a turn sits in its run, for its usage record ([`crate::turn_usage::TurnTrace`]).
+/// Ids and role names only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnPlace {
+    /// The step inside the stage (`assess-1`, `design-1`, `produce:r0:a1`).
+    pub step_id: Option<String>,
+    /// The role that does the step, when it is not the routing role (`role`): a requirements
+    /// step is the `product_owner`'s, a coding step the `developer`'s, `tester`'s or
+    /// `senior_developer`'s, while their turns route by the `planner` or `implementer` ranking.
+    pub step_role: Option<String>,
+    /// The agent's sub-thread.
+    pub sub_thread_id: Option<String>,
+    /// The turn registry's id for the live turn (its streamed and act events' `turnId`).
+    pub live_turn_id: Option<String>,
+}
+
 /// `provider.turn.run` params.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -493,6 +509,10 @@ pub struct TurnSpec {
     /// Workflow stage identity, bound by the owning runtime.
     #[serde(skip)]
     pub stage_id: Option<String>,
+    /// The rest of the turn's place in its run, bound by the owning runtime and the turn
+    /// registry for the turn's usage record (see [`TurnPlace`]).
+    #[serde(skip)]
+    pub place: TurnPlace,
     /// A report-only follow-up belongs to the exact account and native session
     /// that made the edits. Never replay it against a fallback account.
     #[serde(skip)]
@@ -1416,6 +1436,19 @@ fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
 }
 
 /// Accounts routing passed over because of their limits, with the reason (metadata only).
+/// Why routing passed over the accounts ranked ahead of `position`: the first reason of the
+/// nearest one that could not run. `None` for the first account, or when every account ahead
+/// could run (a turn started further down the ranking on purpose).
+fn fallback_reason(decisions: &[CandidateDecision], position: usize) -> Option<String> {
+    decisions
+        .iter()
+        .filter(|d| d.position < position && !d.eligible)
+        .max_by_key(|d| d.position)
+        .and_then(|d| d.exclusions.first())
+        .and_then(|x| serde_json::to_value(x).ok())
+        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+}
+
 fn skipped_accounts(decisions: &[CandidateDecision]) -> Vec<Value> {
     decisions
         .iter()
@@ -1607,6 +1640,40 @@ fn suspension(
     }
 }
 
+/// The role a turn is recorded under: the role that does its step, else its routing role.
+fn recorded_role(spec: &TurnSpec) -> String {
+    crate::turn_usage::canonical_role(spec.place.step_role.as_deref().or(spec.role.as_deref()))
+}
+
+/// The usage record's [`crate::turn_usage::TurnTrace`]: where the turn sat in its run and how
+/// it was routed, leaving out what is empty or usual.
+fn turn_trace(
+    spec: &TurnSpec,
+    d: &Dispatch,
+    record: &crate::turn_usage::TurnUsageRecord,
+) -> crate::turn_usage::TurnTrace {
+    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    crate::turn_usage::TurnTrace {
+        live_turn_id: nonempty(&spec.place.live_turn_id),
+        sub_thread_id: nonempty(&spec.place.sub_thread_id),
+        stage_id: nonempty(&spec.stage_id),
+        step_id: nonempty(&spec.place.step_id),
+        routing_role: (recorded_role(spec) != routing).then(|| routing.clone()),
+        work_role: crate::roles::work_role_of(&routing).map(|w| w.id.to_owned()),
+        requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
+            .then(|| d.selection.model.clone()),
+        resumed: d
+            .request
+            .native_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        rank_position: (d.selection.position > 0).then_some(d.selection.position),
+        fallback_reason: d.fallback_reason.clone(),
+        person_wait_ms: (d.person_wait_ms > 0).then_some(d.person_wait_ms),
+    }
+}
+
 /// The structured fail-closed error for a restricted turn no account can enforce.
 /// Run history for one completed turn: the role, the work role it belongs to, and the account
 /// and model that actually did it (and its place in the ranking). Metadata only.
@@ -1618,14 +1685,15 @@ fn role_resolved_event(
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
-    let role = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let role = recorded_role(spec);
     let mut e = ProviderEvent::new(
         ev::ROLE_RESOLVED,
         json!({
             "workflowId": spec.workflow_id,
             "runId": spec.run_id,
             "role": role,
-            "workRole": crate::roles::work_role_of(&role).map(|w| w.id),
+            "workRole": crate::roles::work_role_of(&routing).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
             "model": actual_model,
@@ -1634,15 +1702,19 @@ fn role_resolved_event(
             "reviewer_independence": reviewer_independence,
             "reviewer_model_listed": reviewer_model_listed,
         }),
-    )
-    .tag(
-        ev::TAG_WORKFLOW,
-        spec.run_id
-            .clone()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| spec.workflow_id.clone()),
-    )
-    .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+    );
+    if role != routing {
+        e.payload["routingRole"] = json!(routing);
+    }
+    e = e
+        .tag(
+            ev::TAG_WORKFLOW,
+            spec.run_id
+                .clone()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| spec.workflow_id.clone()),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
     if let Some(p) = &spec.project_id {
         e = e.tag(ev::TAG_PROJECT, p.clone());
     }
@@ -2993,6 +3065,12 @@ struct Dispatch {
     prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
+    /// The same moment, for the person-wait clock.
+    started: std::time::Instant,
+    /// Time the turn waited for a person, read from its execution context as it settles.
+    person_wait_ms: u64,
+    /// Why routing passed over the accounts ranked ahead of the selected one.
+    fallback_reason: Option<String>,
     /// For a review: how independent the selected reviewer is from the authors.
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
@@ -6986,6 +7064,7 @@ impl ProviderHub {
                     return Err(error);
                 }
                 self.emit(events);
+                let fallback_reason = fallback_reason(&e.decisions, selection.position);
                 Dispatch {
                     ctx,
                     driver,
@@ -6996,6 +7075,9 @@ impl ProviderHub {
                     prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
+                    started: std::time::Instant::now(),
+                    person_wait_ms: 0,
+                    fallback_reason,
                     reviewer_independence,
                     sandbox_candidate,
                 }
@@ -7115,6 +7197,13 @@ impl ProviderHub {
             }
             match result {
                 Ok(outcome) => {
+                    if let Some(e) = exec {
+                        let waited = e
+                            .person_wait()
+                            .waited_between(Some(dispatch.started), std::time::Instant::now());
+                        dispatch.person_wait_ms =
+                            u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                    }
                     let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
                     let mut v = v;
                     if let Some(payload) = dispatch.model_explanation {
@@ -7590,7 +7679,7 @@ impl ProviderHub {
             Billing::Subscription => "subscription",
             Billing::Local => "local",
         };
-        price_turn(
+        let mut record = price_turn(
             &self.pricing,
             TurnFacts {
                 turn_id: d.fence.attempt_id.clone(),
@@ -7614,7 +7703,10 @@ impl ProviderHub {
                 provider_reported_cost_micros: outcome.reported_cost_micros,
                 single_request: outcome.single_request,
             },
-        )
+        );
+        record.trace = turn_trace(spec, d, &record);
+        record.role = recorded_role(spec);
+        record
     }
 
     /// The plan renewal date from the tool's own stored sign-in, where it exposes one.
