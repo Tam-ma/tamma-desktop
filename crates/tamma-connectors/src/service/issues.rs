@@ -537,17 +537,14 @@ impl Connectors {
             .into_iter()
             .filter(|a| fits(a))
             .collect();
-        match candidates.len() {
-            1 => candidates
-                .into_iter()
-                .next()
-                .ok_or_else(|| ConnectorError::internal("empty")),
-            0 => Err(ConnectorError::coded(
+        match <[Account; 1]>::try_from(candidates) {
+            Ok([only]) => Ok(only),
+            Err(candidates) if candidates.is_empty() => Err(ConnectorError::coded(
                 tamma_core::ErrorCode::NotFound,
                 crate::error::codes::ACCOUNT_NOT_FOUND,
                 format!("no GitHub account is connected for {host}"),
             )),
-            _ => Err(ConnectorError::coded(
+            Err(candidates) => Err(ConnectorError::coded(
                 tamma_core::ErrorCode::InvalidParams,
                 crate::error::codes::ACCOUNT_AMBIGUOUS,
                 format!("several GitHub accounts on {host} could read `{owner}`; bind one to the project or org"),

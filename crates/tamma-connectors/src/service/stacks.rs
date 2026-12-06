@@ -252,11 +252,12 @@ impl Connectors {
         let mut legs = Vec::new();
         for (i, (branch, parent)) in ordered.iter().enumerate() {
             let leg_tip = tip(git, &top, branch)?;
+            // `order_legs` emits every parent (the trunk or an earlier leg) before its child.
             let parent_tip = tips
                 .iter()
                 .find(|(b, _)| b == parent)
                 .map(|(_, t)| t.clone())
-                .ok_or_else(|| ConnectorError::internal("parent tip missing"))?;
+                .expect("order_legs places every parent before its child");
             let base = git
                 .cmd(&top)
                 .args(["merge-base", "--end-of-options", &parent_tip, &leg_tip])
