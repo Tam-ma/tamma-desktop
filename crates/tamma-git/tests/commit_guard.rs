@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tamma_core::spawn_retry::write_executable;
 use tamma_git::hook_setup;
 use tamma_git::hygiene::{
     commit_index, commits_between, committed, current_branch, first_parent, head_commit, push,
@@ -89,12 +90,7 @@ impl Fx {
 
     fn hook(&self, name: &str, body: &str) {
         let path = self.repo.join(".git/hooks").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_executable(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     }
 
     fn with_remote(self) -> Fx {
@@ -913,7 +909,6 @@ fn a_moved_hooks_folder_an_ignored_config_or_a_link_counts() {
 #[cfg(unix)]
 #[test]
 fn the_baseline_wins_over_the_original_checkouts_hooks() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
     write(&fx.repo, ".gitignore", ".husky/_\n");
     write(&fx.repo, ".husky/pre-commit", "true\n");
@@ -921,16 +916,9 @@ fn the_baseline_wins_over_the_original_checkouts_hooks() {
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "husky"]);
     git(&fx.repo, &["config", "core.hooksPath", ".husky/_"]);
     let gen = |dir: &Path| {
-        write(
-            dir,
-            ".husky/_/pre-commit",
-            "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n",
-        );
-        std::fs::set_permissions(
-            dir.join(".husky/_/pre-commit"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        let path = dir.join(".husky/_/pre-commit");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_executable(&path, "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n").unwrap();
     };
     gen(&fx.repo);
     let wt = fx.base.join("wt");
@@ -1062,16 +1050,14 @@ fn the_guarded_git_switches_off_filters_and_unsafe_transports() {
 #[cfg(unix)]
 #[test]
 fn ssh_and_proxy_programs_from_the_environment_are_dropped() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
     let marker = fx.base.join("ssh-ran");
     let script = fx.base.join("fake-ssh");
-    std::fs::write(
+    write_executable(
         &script,
         format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.to_string_lossy()),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("GIT_SSH", &script);
     std::env::set_var("GIT_PROXY_COMMAND", &script);
     for url in [
@@ -1086,6 +1072,23 @@ fn ssh_and_proxy_programs_from_the_environment_are_dropped() {
             .run_allow_fail();
     }
     assert!(!marker.exists(), "the environment's program ran");
+    // Control: handed to git directly, the same program does run.
+    for (var, url) in [
+        ("GIT_SSH", "ssh://git@example.invalid/x.git"),
+        ("GIT_PROXY_COMMAND", "git://example.invalid/x.git"),
+    ] {
+        // Another test in this process may set `GIT_ALLOW_PROTOCOL` meanwhile.
+        let out = Command::new("git")
+            .current_dir(&fx.repo)
+            .args(["-c", "protocol.allow=always", "ls-remote", "--", url])
+            .env(var, &script)
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap();
+        assert!(marker.exists(), "{var} did not run the fixture: {out:?}");
+        std::fs::remove_file(&marker).unwrap();
+    }
 }
 
 /// Old, loose, unreachable objects, enough that `gc.auto=1` asks for maintenance (three of
@@ -1205,16 +1208,14 @@ fn a_push_url_rewritten_by_url_settings_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_git_protocol_url_with_a_proxy_set_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
     let marker = fx.base.join("proxy-ran");
     let script = fx.base.join("proxy");
-    std::fs::write(
+    write_executable(
         &script,
         format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.to_string_lossy()),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &fx.repo,
         &["remote", "add", "origin", "git://example.invalid/x.git"],
@@ -1225,6 +1226,13 @@ fn a_git_protocol_url_with_a_proxy_set_is_refused() {
     );
     assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     assert!(!marker.exists());
+    // Control: git itself does start the proxy for that remote.
+    let out = Command::new("git")
+        .current_dir(&fx.repo)
+        .args(["ls-remote", "origin"])
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "the proxy fixture did not run: {out:?}");
 }
 
 /// After a push with hooks off, updating the tracking branch runs no `reference-transaction`
@@ -1232,27 +1240,34 @@ fn a_git_protocol_url_with_a_proxy_set_is_refused() {
 #[cfg(unix)]
 #[test]
 fn no_hook_runs_around_a_push_unless_asked() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new().with_remote();
-    let marker = fx.base.join("hook-ran");
-    let touch = format!("touch '{}'", marker.to_string_lossy());
+    let own = fx.base.join("own-hook-ran");
+    let own_touch = format!("touch '{}'", own.to_string_lossy());
+    let remote = fx.base.join("remote-hook-ran");
     write(&fx.repo, "a.txt", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "a"]);
     // After the commit: `--no-verify` doesn't stop `reference-transaction`.
-    fx.hook("reference-transaction", &touch);
+    fx.hook("reference-transaction", &own_touch);
+    fx.hook("pre-push", &own_touch);
     let remote_hooks = fx.base.join("remote.git/hooks");
     for name in ["pre-receive", "update", "post-receive", "post-update"] {
-        let path = remote_hooks.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{touch}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(
+            &remote_hooks.join(name),
+            format!("#!/bin/sh\ntouch '{}'\n", remote.to_string_lossy()),
+        )
+        .unwrap();
     }
     let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, fx.off(), &fx.empty).unwrap(),
         Ran::Done(())
     );
-    assert!(!marker.exists(), "a hook ran with hooks off");
+    assert!(!own.exists(), "the project's hook ran with hooks off");
+    assert!(
+        !remote.exists(),
+        "the remote folder's hook ran with hooks off"
+    );
     assert_eq!(
         git(&fx.repo, &["rev-parse", "refs/remotes/origin/main"]),
         target.tip
@@ -1262,18 +1277,33 @@ fn no_hook_runs_around_a_push_unless_asked() {
         target.tip
     );
 
-    // Hooks approved: the project's own run, the remote folder's still don't.
+    // Hooks approved: the project's own (`pre-push`) run, the remote folder's still don't.
+    // `reference-transaction` goes, since the commit itself would run it.
     std::fs::remove_file(fx.repo.join(".git/hooks/reference-transaction")).unwrap();
     write(&fx.repo, "b.txt", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "b"]);
-    assert!(!marker.exists());
+    assert!(!own.exists());
     let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, Hooks::Run, &fx.empty).unwrap(),
         Ran::Done(())
     );
-    assert!(!marker.exists(), "the remote folder's hook ran");
+    assert!(
+        own.exists(),
+        "the project's hook did not run with hooks approved"
+    );
+    assert!(!remote.exists(), "the remote folder's hook ran");
+
+    // Control: a plain git push does run the remote folder's hooks.
+    write(&fx.repo, "c.txt", "x");
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "c"]);
+    git(&fx.repo, &["push", "-q", "origin", "HEAD:main"]);
+    assert!(
+        remote.exists(),
+        "the remote folder's hook fixture did not run"
+    );
 }
 
 /// `GIT_ALLOW_PROTOCOL` would override `protocol.*.allow` (`ext::` included): dropped.

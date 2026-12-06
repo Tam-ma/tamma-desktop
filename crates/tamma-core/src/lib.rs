@@ -9,6 +9,7 @@
 //! * [`paths`] — canonical `TAMMA_HOME` state-root resolution.
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
+//! * [`spawn_retry`] — starts a program that may be busy being written (Linux `ETXTBSY`).
 
 pub mod agent_pids;
 pub mod check_definitions;
@@ -23,6 +24,7 @@ pub mod private_dir;
 pub mod protocol;
 pub mod redact;
 pub mod seq;
+pub mod spawn_retry;
 pub mod tool_folders;
 pub mod tool_path;
 pub mod unattended;
