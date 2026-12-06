@@ -7,6 +7,7 @@ mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::json;
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 fn write(p: &std::path::Path, body: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1046,7 +1047,12 @@ fn manifest_commands_offer_the_first_preview_script_and_reconfirm_changed_script
     publish("1.0.0", " ", "vitest");
     assert_eq!(suggested()["preview_command"], json!([npm, "run", "dev"]));
     let argv = [npm, "run", "test"].map(str::to_owned);
-    t.set_project_test_command(&fx.repo, Some(&argv)).unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&argv),
+        LintAnswer::Unasked,
+    )
+    .unwrap();
     let project = || t.workflow_project_config(&fx.repo).unwrap();
     let confirmed = project()["test_command_fingerprint"].clone();
     assert_eq!(confirmed.as_str().unwrap().len(), 64);
