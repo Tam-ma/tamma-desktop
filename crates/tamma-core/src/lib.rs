@@ -9,6 +9,7 @@
 //! * [`paths`] — canonical `TAMMA_HOME` state-root resolution.
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
+//! * [`loopback_requests`] — request heads from a loopback listener anything may connect to.
 //! * [`spawn_retry`] — starts a program that may be busy being written (Linux `ETXTBSY`).
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
@@ -22,6 +23,7 @@ pub mod event;
 pub mod first_start;
 pub mod homes;
 pub mod lookup_log;
+pub mod loopback_requests;
 pub mod origin;
 pub mod os_keychain;
 pub mod paths;

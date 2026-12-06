@@ -395,7 +395,9 @@ Call sites never record by hand; the shared helpers do:
   `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
   import is caught too. `open::that`, `open::with`, `open::that_detached` and `open::with_detached`
   are refused the same way (clippy's `disallowed-methods`; the Desktop app opens links through
-  `external::open_recorded`, which records the act and then calls `open::that_detached`), and the site lint
+  `external::open_recorded`, which records the act and then calls `open::that_detached`, or on
+  macOS hands the link to LaunchServices in-process, so no program has the URL in its
+  arguments), and the site lint
   (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
   `tokio::process::Command`'s included.
 - The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.

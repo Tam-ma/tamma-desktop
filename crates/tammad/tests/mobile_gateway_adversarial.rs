@@ -1516,40 +1516,55 @@ async fn pairing_rate_limit_is_global_and_recovers() {
     let url = h.wait_for_lan(true).await;
     let bundle = h.bundle().await;
     let mut ws = Lan::connect(&url).await.unwrap();
-    // Thirty provisional handshakes per minute are budgeted before parsing: garbage counts,
-    // and the budget is host-wide rather than per source.
-    for i in 0..30 {
+    // Garbage names no invitation, so it spends nothing: anyone who can reach the gateway
+    // without a pairing code can't use the budget up.
+    for i in 0..40 {
         assert_eq!(
             ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
             codes::NOISE_HANDSHAKE,
-            "attempt {i}"
+            "garbage {i}"
         );
     }
-    assert_eq!(
-        ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
-        codes::PAIRING_RATE_LIMITED
-    );
+    // Thirty attempts per minute that name a real invitation are budgeted, whatever becomes of
+    // them: six codes, five tries each (each code's own limit).
+    for code in 0..6 {
+        let (qr, _, _) = h.qr(json!({})).await;
+        for attempt in 0..5 {
+            let phone = DeviceKeys::generate();
+            let tried = wire_pair(&mut ws, &bundle, &qr, &phone, "Try", h.now()).await;
+            assert_ne!(
+                tried.err().as_deref(),
+                Some(codes::PAIRING_RATE_LIMITED),
+                "code {code}, attempt {attempt}"
+            );
+        }
+    }
+    // The budget is host-wide rather than per source: a fresh connection and a fresh code are
+    // refused too.
+    let mut other = Lan::connect(&url).await.unwrap();
     let phone = DeviceKeys::generate();
     let (qr, _, _) = h.qr(json!({})).await;
     assert_eq!(
-        wire_pair(&mut ws, &bundle, &qr, &phone, "Late", h.now())
+        wire_pair(&mut other, &bundle, &qr, &phone, "Late", h.now())
             .await
             .unwrap_err(),
         codes::PAIRING_RATE_LIMITED
     );
     // The window slides with the host clock.
     h.advance(61_000);
-    assert!(wire_pair(&mut ws, &bundle, &qr, &phone, "Late", h.now())
+    let (request_id, _) = wire_pair(&mut other, &bundle, &qr, &phone, "Late", h.now())
         .await
-        .is_ok());
-    assert_eq!(
-        h.call("device.pair.pending", json!({})).await["pending"]
+        .unwrap();
+    let pending = h.call("device.pair.pending", json!({})).await;
+    assert!(
+        pending["pending"]
             .as_array()
             .unwrap()
-            .len(),
-        1
+            .iter()
+            .any(|p| p.to_string().contains(&request_id)),
+        "{pending}"
     );
-    drop(ws);
+    drop((ws, other));
     h.daemon.shutdown().await;
 }
 

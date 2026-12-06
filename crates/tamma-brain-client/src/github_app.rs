@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -31,6 +31,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+use tamma_core::loopback_requests::RefusalLog;
 
 use crate::device::now_ms;
 use crate::error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
@@ -915,8 +917,11 @@ impl GithubApp {
         let mut accept_errors = 0u32;
         // Each connection's request is read on its own, so one that says nothing (anything on
         // this computer may connect) never holds up the browser's. Dropped with this loop.
-        let mut readers = tokio::task::JoinSet::new();
-        let mut oldest = VecDeque::new();
+        let mut readers: tokio::task::JoinSet<(TcpStream, Option<String>)> =
+            tokio::task::JoinSet::new();
+        let mut held = VecDeque::new();
+        let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+        let untaken = RefusalLog::new(REFUSAL_LOG_INTERVAL);
         loop {
             let accepted = async {
                 match &listener {
@@ -924,38 +929,15 @@ impl GithubApp {
                     None => std::future::pending().await,
                 }
             };
+            // In this order: the end of the attempt, then readers that are done (so they never
+            // pile up, and a request that has arrived is answered before anything new is let
+            // in), and only then the next connection.
             tokio::select! {
-                _ = cancel.cancelled() => return,
+                biased;
+                _ = cancel.cancelled() => break,
                 _ = &mut deadline => {
                     self.update_connect(&connect_id, ConnectStatus::Expired, Some(copy::EXPIRED));
-                    return;
-                }
-                conn = accepted => {
-                    match conn {
-                        Some(Ok((mut stream, _))) => {
-                            accept_errors = 0;
-                            oldest.retain(|r: &tokio::task::AbortHandle| !r.is_finished());
-                            if oldest.len() >= MAX_LOOPBACK_READERS {
-                                if let Some(r) = oldest.pop_front() {
-                                    r.abort();
-                                }
-                            }
-                            oldest.push_back(readers.spawn(async move {
-                                let ticket = read_ticket(&mut stream).await;
-                                (stream, ticket)
-                            }));
-                        }
-                        Some(Err(_)) | None => {
-                            // No tight loop on a failing listener; after many failures in a
-                            // row the person can still type the code.
-                            accept_errors += 1;
-                            if accept_errors >= 50 {
-                                self.set_needs_code(&connect_id);
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                    }
+                    break;
                 }
                 joined = readers.join_next(), if !readers.is_empty() => {
                     // A reader dropped for a newer connection has nothing to answer.
@@ -963,11 +945,13 @@ impl GithubApp {
                         continue;
                     };
                     if !self.still(&a) {
-                        return;
+                        break;
                     }
                     let Some(ticket) = ticket else {
                         // Recorded without the request: it may hold anything.
-                        tracing::warn!("github connect callback refused a request without a ticket");
+                        if let Some(refused) = refusals.refused(Instant::now()) {
+                            log_refusals(refused, 0);
+                        }
                         let _ = reply(&mut stream, 404, "Not found", "This page isn't part of Tamma Desktop.").await;
                         continue;
                     };
@@ -977,7 +961,7 @@ impl GithubApp {
                             let _ = reply(&mut stream, 200, "GitHub is connected",
                                 "You can close this tab and go back to Tamma Desktop.").await;
                             self.update_connect(&connect_id, ConnectStatus::Connected, None);
-                            return;
+                            break;
                         }
                         // Anything on this computer can send a well-shaped ticket here, so no
                         // answer to one ends the attempt: a ticket the gateway refuses (stale
@@ -987,15 +971,43 @@ impl GithubApp {
                         // the attempt expires.
                         Err(message) => {
                             let status = if code_refused(message) { 403 } else { 502 };
-                            tracing::warn!(status, "github connect callback did not take a ticket");
+                            if let Some(not_taken) = untaken.refused(Instant::now()) {
+                                log_refusals(0, not_taken);
+                            }
                             let _ = reply(&mut stream, status, "Couldn't finish connecting",
                                 "Go back to Tamma Desktop to try again.").await;
                             self.note_connect(&connect_id, message);
                         }
                     }
                 }
+                conn = accepted => {
+                    match conn {
+                        Some(Ok((mut stream, _))) => {
+                            accept_errors = 0;
+                            make_room(&mut held);
+                            let spoke = Arc::new(AtomicBool::new(false));
+                            let said = spoke.clone();
+                            let handle = readers.spawn(async move {
+                                let ticket = read_ticket(&mut stream, &said).await;
+                                (stream, ticket)
+                            });
+                            held.push_back(Reader { handle, spoke });
+                        }
+                        Some(Err(_)) | None => {
+                            // No tight loop on a failing listener; after many failures in a
+                            // row the person can still type the code.
+                            accept_errors += 1;
+                            if accept_errors >= 50 {
+                                self.set_needs_code(&connect_id);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
             }
         }
+        log_refusals(refusals.take_unlogged(), untaken.take_unlogged());
     }
 
     /// Back to waiting, with a note on why the last code was refused.
@@ -1682,7 +1694,8 @@ impl GithubApp {
 
 /// Reads one request (bounded, 5 s) and returns the ticket from
 /// `GET /github/linked?ticket=XXXXX-XXXXX`, or `None` for anything else.
-async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
+/// Reads the request and its ticket; `spoke` is set once the first bytes arrive.
+async fn read_ticket(stream: &mut TcpStream, spoke: &AtomicBool) -> Option<String> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let read = async {
@@ -1691,6 +1704,7 @@ async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
             if n == 0 {
                 return None;
             }
+            spoke.store(true, Ordering::Relaxed);
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
                 return Some(());
@@ -1720,8 +1734,48 @@ async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
         .and_then(normalize_ticket)
 }
 
-/// Loopback connections read at once while connecting; past this the oldest is dropped.
+/// Loopback connections read at once while connecting; past this the silent ones go first.
 const MAX_LOOPBACK_READERS: usize = 64;
+/// At most one log line per this long for each kind of request the callback refused.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A connection being read while connecting, and whether it has sent anything yet.
+struct Reader {
+    handle: tokio::task::AbortHandle,
+    spoke: Arc<AtomicBool>,
+}
+
+/// Makes room for one more reader: past the limit, the oldest that has sent nothing is dropped,
+/// or the oldest of all when every one has sent part of its request.
+fn make_room(held: &mut VecDeque<Reader>) {
+    held.retain(|r| !r.handle.is_finished());
+    if held.len() < MAX_LOOPBACK_READERS {
+        return;
+    }
+    let at = held
+        .iter()
+        .position(|r| !r.spoke.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    if let Some(r) = held.remove(at) {
+        r.handle.abort();
+    }
+}
+
+/// One line for many refusals, so a flood of them can't grow the log without bound.
+fn log_refusals(without_ticket: u64, not_taken: u64) {
+    if without_ticket > 0 {
+        tracing::warn!(
+            refused = without_ticket,
+            "github connect callback refused requests without a ticket"
+        );
+    }
+    if not_taken > 0 {
+        tracing::warn!(
+            refused = not_taken,
+            "github connect callback did not take tickets it was sent"
+        );
+    }
+}
 
 /// A short page with no scripts, no external resources and nothing to cache or refer.
 async fn reply(
@@ -1759,6 +1813,55 @@ fn to_json<T: Serialize>(v: &T) -> BrainResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `MAX_LOOPBACK_READERS` readers that never finish, and whether each has spoken.
+    fn full_of(spoken: impl Fn(usize) -> bool) -> (tokio::task::JoinSet<()>, VecDeque<Reader>) {
+        let mut set = tokio::task::JoinSet::new();
+        let held = (0..MAX_LOOPBACK_READERS)
+            .map(|i| Reader {
+                handle: set.spawn(std::future::pending()),
+                spoke: Arc::new(AtomicBool::new(spoken(i))),
+            })
+            .collect();
+        (set, held)
+    }
+
+    #[tokio::test]
+    async fn past_the_limit_the_oldest_silent_reader_goes_before_any_that_has_spoken() {
+        let (_set, mut held) = full_of(|i| i != 5 && i != 9);
+        let fifth = held[5].handle.clone();
+        make_room(&mut held);
+        tokio::task::yield_now().await;
+        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+        assert!(
+            fifth.is_finished(),
+            "the oldest silent reader was not dropped"
+        );
+        assert!(!held[0].handle.is_finished());
+        assert!(
+            !held[8].spoke.load(Ordering::Relaxed) && !held[8].handle.is_finished(),
+            "the other silent one went too"
+        );
+    }
+
+    #[tokio::test]
+    async fn past_the_limit_with_every_reader_spoken_the_oldest_goes() {
+        let (_set, mut held) = full_of(|_| true);
+        let first = held[0].handle.clone();
+        make_room(&mut held);
+        tokio::task::yield_now().await;
+        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+        assert!(first.is_finished());
+    }
+
+    #[tokio::test]
+    async fn under_the_limit_no_reader_goes() {
+        let (_set, mut held) = full_of(|_| false);
+        let last = held.pop_back().unwrap_or_else(|| unreachable!());
+        make_room(&mut held);
+        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+        drop(last);
+    }
 
     #[test]
     fn gateway_errors_become_plain_english_without_server_text() {

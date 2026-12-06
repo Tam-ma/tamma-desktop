@@ -943,6 +943,76 @@ async fn a_flood_of_idle_connections_does_not_keep_the_real_ticket_out() {
     assert_eq!(page.status(), 200);
 }
 
+/// Review of #580 (round 5): while a command keeps opening connections, every request the
+/// listener is sent still gets its answer. Ten requests without a ticket (each answered 404 once
+/// read) sent during a flood, and then the browser's ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rev580r5_a_flood_of_connections_does_not_drop_a_request() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let unanswered = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let flooders: Vec<_> = (0..16)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    // Bounded, so the computer's ports last the test.
+                    for _ in 0..250 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut unanswered = Vec::new();
+        for round in 0..10 {
+            let mut real = loop {
+                if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    break s;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            real.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                real,
+                "GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = real.read_to_string(&mut answer);
+            if !answer.starts_with("HTTP/1.1 404") {
+                unanswered.push((round, answer));
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for f in flooders {
+            f.join().unwrap();
+        }
+        unanswered
+    })
+    .await
+    .unwrap();
+    assert!(
+        unanswered.is_empty(),
+        "a request was not answered in {} of 10 tries during a flood: {unanswered:?}",
+        unanswered.len()
+    );
+    let ticket = fx.mock.github_ticket(77, &[]);
+    let page = reqwest::get(format!(
+        "http://127.0.0.1:{port}/github/linked?ticket={ticket}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(page.status(), 200);
+}
+
 /// Review of #580 (round 4): anything on this computer can send a well-shaped ticket to the
 /// listener. When the gateway can't confirm it (here 503), the browser's real attempt is not
 /// ended: the made-up ticket gets 502 and a reason, and the real one still connects.

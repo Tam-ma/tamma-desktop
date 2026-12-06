@@ -29,7 +29,6 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "sessionid",
     "sig",
     "signature",
-    "tamma_preview",
     "token",
     "x-amz-signature",
     "x-amz-credential",
@@ -186,11 +185,6 @@ mod tests {
             "https://example.test/cb?code=[REDACTED]&state=x&access_token=[REDACTED]#id_token=[REDACTED]"
         );
         assert_eq!(strip_url_credentials("about:blank"), "about:blank");
-        // The screen check's preview secret, by its old query name.
-        assert_eq!(
-            strip_url_credentials("http://127.0.0.1:5000/?tamma_preview=abc"),
-            "http://127.0.0.1:5000/?tamma_preview=[REDACTED]"
-        );
     }
 
     #[test]

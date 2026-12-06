@@ -49,8 +49,8 @@ enum Incoming {
 }
 
 /// A header added to every request one target sends to one origin, through `Fetch`, where the
-/// page can't see it: the screen check's preview server and its secret.
-#[derive(Debug)]
+/// page can't see it: the screen check's preview server and its secret. No `Debug`, so nothing
+/// can print its value.
 struct OriginHeader {
     session_id: String,
     /// `http://host:port/`: a request whose URL starts with this gets the header.

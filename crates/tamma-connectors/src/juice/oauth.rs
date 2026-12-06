@@ -6,7 +6,7 @@
 //! Nothing here stores or logs a token. Every endpoint must be HTTPS; the only plain-HTTP
 //! address is the loopback redirect on `127.0.0.1`, which never carries a token.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::outcome::is_juice_https;
 use crate::http::{HttpRequest, HttpTransport};
+use tamma_core::loopback_requests::{RefusalLog, RequestHead, RequestHeads};
 
 /// Why a sign-in, or saving a key, did not finish. Closed codes only: never a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -508,42 +509,11 @@ pub(crate) fn bind_loopback() -> std::io::Result<(Loopback, String)> {
 
 /// How long a connection may take to send its request line and headers.
 const REQUEST_WINDOW: Duration = Duration::from_secs(2);
-/// Connections read at once; past this the oldest is dropped.
+/// Connections held while their heads arrive; past this the silent ones are closed first
+/// ([`RequestHeads`]).
 const MAX_PENDING: usize = 64;
-
-/// A connection whose request hasn't fully arrived. Read without blocking, so a connection that
-/// says nothing (or says it slowly) never holds up the browser's.
-struct Pending {
-    stream: TcpStream,
-    since: Instant,
-    head: Vec<u8>,
-}
-
-enum Arrival {
-    /// Still arriving.
-    More,
-    /// The whole head, or what there was when the peer stopped: the `GET` target, if any.
-    Done(Option<String>),
-}
-
-impl Pending {
-    fn read(&mut self) -> Arrival {
-        let mut chunk = [0u8; 1024];
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(n) if n > 0 => {
-                    self.head.extend_from_slice(&chunk[..n]);
-                    if self.head.len() >= 8192 || self.head.windows(4).any(|w| w == b"\r\n\r\n") {
-                        return Arrival::Done(get_target(&self.head));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Arrival::More,
-                // The peer stopped (or the connection broke): judge what arrived.
-                _ => return Arrival::Done(get_target(&self.head)),
-            }
-        }
-    }
-}
+/// At most one log line per this long for requests the callback refused.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn get_target(head: &[u8]) -> Option<String> {
     let head = String::from_utf8_lossy(head);
@@ -588,42 +558,21 @@ pub(crate) fn wait_for_code(
     state: &str,
     server: &AuthServer,
 ) -> Result<String, SignInError> {
-    let mut pending: Vec<Pending> = Vec::new();
-    loop {
+    // Read without blocking, so a connection that says nothing (or says it slowly) never holds
+    // up the browser's, and a flood of them never drops a request that has arrived.
+    let mut pending = RequestHeads::new(REQUEST_WINDOW, MAX_PENDING);
+    let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+    let outcome = loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(SignInError::Cancelled);
+            break Err(SignInError::Cancelled);
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(SignInError::TimedOut);
+        if Instant::now() >= deadline {
+            break Err(SignInError::TimedOut);
         }
-        while let Ok((stream, _)) = loopback.listener.accept() {
-            let _ = stream.set_nonblocking(true);
-            if pending.len() >= MAX_PENDING {
-                pending.remove(0);
-            }
-            pending.push(Pending {
-                stream,
-                since: now,
-                head: Vec::new(),
-            });
-        }
-        let mut i = 0;
-        while i < pending.len() {
-            let target = match pending[i].read() {
-                Arrival::More if now.duration_since(pending[i].since) < REQUEST_WINDOW => {
-                    i += 1;
-                    continue;
-                }
-                // Too slow: closed with nothing said.
-                Arrival::More => {
-                    pending.swap_remove(i);
-                    continue;
-                }
-                Arrival::Done(target) => target,
-            };
-            let mut stream = pending.swap_remove(i).stream;
-            let outcome = match target {
+        let pass = pending.pass(&loopback.listener);
+        let mut done = None;
+        for RequestHead { mut stream, head } in pass.heads {
+            let outcome = match get_target(&head) {
                 Some(target) => callback(&target, state, server),
                 None => Callback::Ignore(400),
             };
@@ -631,7 +580,9 @@ pub(crate) fn wait_for_code(
                 // Anything without this sign-in's state: answered with nothing, recorded, and the
                 // sign-in keeps waiting. Never the target, which may hold someone's code.
                 Callback::Ignore(status) => {
-                    tracing::warn!(status, "juice sign-in callback refused a request");
+                    if let Some(refused) = refusals.refused(Instant::now()) {
+                        log_refusals(refused);
+                    }
                     respond(&mut stream, status, "Nothing to see here.");
                 }
                 Callback::Code(code) => {
@@ -640,7 +591,8 @@ pub(crate) fn wait_for_code(
                         200,
                         "Juice is connected. You can close this tab and go back to Tamma.",
                     );
-                    return Ok(code);
+                    done = Some(Ok(code));
+                    break;
                 }
                 Callback::Failed(error) => {
                     respond(
@@ -648,11 +600,26 @@ pub(crate) fn wait_for_code(
                         200,
                         "The sign-in did not finish. Go back to Tamma and try again.",
                     );
-                    return Err(error);
+                    done = Some(Err(error));
+                    break;
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if let Some(done) = done {
+            break done;
+        }
+        if !pass.busy {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    log_refusals(refusals.take_unlogged());
+    outcome
+}
+
+/// One line for many refusals, so a flood of them can't grow the log without bound.
+fn log_refusals(refused: u64) {
+    if refused > 0 {
+        tracing::warn!(refused, "juice sign-in callback refused requests");
     }
 }
 
@@ -661,6 +628,7 @@ mod tests {
     use super::*;
     use crate::http::{HttpResponse, TransportError};
     use std::collections::HashMap;
+    use std::io::Read;
     use std::sync::{Arc, Mutex};
 
     /// Replies by `METHOD url`; anything else is 404.
@@ -1332,6 +1300,100 @@ mod tests {
         );
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
         assert_eq!(handle.join().unwrap(), Ok("the-code".to_owned()));
+    }
+
+    /// Review of #580 (round 5): while a command keeps opening connections, the listener's round
+    /// of accepting takes everything waiting before it reads any, and past `MAX_PENDING` drops the
+    /// oldest unread one: the browser's request among them. Ten requests (a stranger's, answered
+    /// 400 once read) sent during a flood.
+    #[test]
+    fn rev580r5_a_flood_of_connections_does_not_drop_a_request() {
+        let (port, cancel, handle) = waiting(Duration::from_secs(60));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flooders: Vec<_> = (0..16)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    // Bounded, so the computer's ports last the test.
+                    for _ in 0..250 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = TcpStream::connect(("127.0.0.1", port));
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut unanswered = Vec::new();
+        for round in 0..10 {
+            let mut real = loop {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                    break s;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            real.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                real,
+                "GET /callback?code=c&state=not-this-one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = real.read_to_string(&mut answer);
+            if !answer.starts_with("HTTP/1.1 400") {
+                unanswered.push((round, answer));
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for f in flooders {
+            f.join().unwrap();
+        }
+        cancel.store(true, Ordering::SeqCst);
+        let _ = handle.join().unwrap();
+        assert!(
+            unanswered.is_empty(),
+            "a request was not answered in {} of 10 tries during a flood: {unanswered:?}",
+            unanswered.len()
+        );
+    }
+
+    /// Connections that keep arriving (any command can open them) keep the accept round from
+    /// ending, and the deadline and the cancel flag are looked at only between rounds, so the
+    /// sign-in neither times out nor can be cancelled while they last.
+    #[test]
+    fn rev580r5_a_flood_of_connections_does_not_keep_the_sign_in_from_timing_out() {
+        let (port, _cancel, handle) = waiting(Duration::from_millis(1500));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flooders: Vec<_> = (0..32)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    // Bounded, so the computer's ports last the test.
+                    for _ in 0..250 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = TcpStream::connect(("127.0.0.1", port));
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        while !handle.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = handle.is_finished();
+        stop.store(true, Ordering::SeqCst);
+        for f in flooders {
+            f.join().unwrap();
+        }
+        let result = handle.join().unwrap();
+        assert!(
+            ended,
+            "a 1.5 s sign-in was still waiting 5 s into a flood of connections"
+        );
+        assert_eq!(result, Err(SignInError::TimedOut));
     }
 
     #[test]

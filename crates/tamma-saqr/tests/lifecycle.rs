@@ -597,6 +597,38 @@ fn session_open_and_envelope_ingest_budgets_are_spent_only_by_a_paired_device() 
     assert!(h.session(&phone).is_ok());
 }
 
+/// Review of #580 (round 5): the test above replaced `peer_same_user`'s
+/// `session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets`, which also proved that
+/// a minute later *both* budgets are back. The replacement checks only the session budget's
+/// return, so an envelope budget that never comes back passes it.
+#[test]
+fn rev580r5_the_envelope_budget_is_back_a_minute_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.envelope_attempts_per_minute = 2;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let session = h.session(&phone).unwrap();
+    let sealed = |session: &SessionClient| {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..2 {
+        assert_ne!(sealed(&session), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(&session), codes::RATE_LIMITED);
+    h.advance(61_000);
+    let session = h.session(&phone).unwrap();
+    assert_ne!(
+        sealed(&session),
+        codes::RATE_LIMITED,
+        "the envelope budget was not back a minute later"
+    );
+}
+
 #[test]
 fn invitation_expiry_single_use_concurrency_and_rate_limits() {
     let dir = tempfile::tempdir().unwrap();
