@@ -75,8 +75,12 @@ Orchestrator's answer, and record any such change.
 Tamma diffs the worktree around every read-only step's turn: research and the other stages of a
 workflow that do not implement, and the coding and debugging stages that do not edit (design,
 red review, verify, self-review, ...). Code: `crates/tamma-workflows/src/read_only_watch.rs`.
-What counts is what git sees: new, edited, deleted or reverted tracked and untracked files, and
-a moved `HEAD`. Ignored files (dependencies, build output) are not compared.
+The checkout belongs to the agent, so it is read with `tamma_git::observe::RepoSnapshot`: only
+the checkout's own git folders, guarded git (no file-system monitor, filter or hook a step could
+have planted), no link followed, no file content read. What counts is what git sees: created,
+modified, deleted, renamed or restored tracked and untracked files (by size and modification
+time), and a moved `HEAD`. Ignored files (dependencies, build output) are not compared. If the
+checkout's git folders were replaced during the step, that is recorded instead.
 
 A change is recorded as `STEP.WORKTREE.CHANGED`, an event and not an ask:
 
@@ -89,10 +93,11 @@ A change is recorded as `STEP.WORKTREE.CHANGED`, an event and not an ask:
 | `paths` | changed paths relative to the worktree, sorted, at most 20, each secret-redacted and cut to 200 bytes |
 | `pathCount` | how many paths changed in all |
 | `headMoved` | whether the branch's last commit changed |
+| `gitFoldersReplaced` | the checkout's git folders were replaced during the step, so its file changes could not be read |
 
 The coding run's verify and self-review briefs list every change recorded for the work run
-("Changes a read-only step made to the run folder"), and ask the step to report each one and say
-whether it belongs in the work.
+("Changes a read-only step made to the run folder"), each path quoted as data, and ask the step to
+report each one and say whether it belongs in the work.
 
 ## Timing
 

@@ -1683,8 +1683,7 @@ impl Workflows {
             .flatten();
         let reply = agent.turn(&turn);
         if let (Some(before), Some(g)) = (&before, git.as_ref()) {
-            let change = crate::read_only_watch::Snapshot::take(g, &root)
-                .and_then(|after| before.change_to(&after));
+            let change = before.change_now(g);
             if let Some(change) = change {
                 self.tx(|tx| {
                     crate::read_only_watch::record(

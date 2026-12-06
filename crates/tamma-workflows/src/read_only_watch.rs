@@ -1,17 +1,20 @@
 //! A read-only step must leave the run's worktree as it found it. The Orchestrator allows a
 //! read-only step's local runs (`node script.mjs`, `npm run lint`); the sandbox still lets such
 //! a run write inside the worktree until it mounts the run folder read-only. Until then, Tamma
-//! diffs the worktree around each read-only step and records what changed
+//! compares the worktree before and after each read-only step and records what changed
 //! ([`EVENT`], an event, not an ask), and tells verify and self-review so they report it.
 //!
-//! The diff covers what git sees: tracked and untracked files, not ignored ones (build output,
-//! dependencies), and whether `HEAD` moved.
-use std::collections::BTreeMap;
+//! The checkout belongs to the agent, so it is read with [`tamma_git::observe::RepoSnapshot`]:
+//! only the checkout's own git folders, guarded git (no file-system monitor, filter or hook a
+//! step could have planted), no link followed and no file content read. It sees what git sees:
+//! tracked and untracked files by size and modification time (not ignored files such as build
+//! output or dependencies), and the branch's last commit.
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::Connection;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use tamma_git::observe::{RepoChange, RepoSnapshot};
 
 use crate::error::Result;
 use crate::events::ev;
@@ -24,17 +27,12 @@ pub const NOTE_HEADING: &str = "### Changes a read-only step made to the run fol
 pub const MAX_PATHS: usize = 20;
 /// Bytes kept per path, after secret redaction.
 const MAX_PATH_BYTES: usize = 200;
-/// Files larger than this are compared by size and modification time, not content.
-const MAX_HASHED_BYTES: u64 = 8 << 20;
 /// Events read back for one brief.
 const MAX_NOTED: usize = 10;
 
-/// What git sees of a worktree: `HEAD` and every changed or untracked file's fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
-    head: Option<String>,
-    files: BTreeMap<String, String>,
-}
+/// The worktree as git sees it at one moment.
+#[derive(Debug, Clone)]
+pub struct Snapshot(RepoSnapshot);
 
 /// What a read-only step changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,53 +42,36 @@ pub struct Change {
     /// How many paths changed in all.
     pub path_count: usize,
     pub head_moved: bool,
+    /// The checkout's git folders were replaced during the step, so its file changes could not
+    /// be read.
+    pub git_folders_replaced: bool,
 }
 
 impl Snapshot {
-    /// The worktree at `root` as git sees it now; `None` when it is not a git checkout.
+    /// The worktree at `root` now; `None` when it is not a git checkout whose git folders are
+    /// its own.
     pub fn take(git: &tamma_git::Git, root: &Path) -> Option<Self> {
-        let status = git
-            .cmd(root)
-            .args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--no-renames",
-            ])
-            .run()
-            .ok()?;
-        let head = git
-            .cmd(root)
-            .args(["rev-parse", "--verify", "-q", "HEAD"])
-            .run()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|h| !h.is_empty());
-        let files = status
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|entry| entry.len() > 3)
-            .map(|entry| {
-                let rel = String::from_utf8_lossy(&entry[3..]).into_owned();
-                let print = fingerprint(&root.join(&rel));
-                (rel, print)
-            })
-            .collect();
-        Some(Self { head, files })
+        RepoSnapshot::capture(git, root).map(Self)
     }
 
-    /// What changed between `self` (before the step) and `after`; `None` when nothing did.
-    pub fn change_to(&self, after: &Self) -> Option<Change> {
-        let mut changed: Vec<&String> = self
-            .files
-            .keys()
-            .chain(after.files.keys())
-            .filter(|p| self.files.get(*p) != after.files.get(*p))
-            .collect();
-        changed.sort();
-        changed.dedup();
-        let head_moved = self.head != after.head;
+    /// What the step changed since this snapshot; `None` when nothing did.
+    pub fn change_now(&self, git: &tamma_git::Git) -> Option<Change> {
+        let Some(after) = self.0.recapture(git) else {
+            return Some(Change::replaced());
+        };
+        let Some(changes) = after.changes_since(&self.0, git) else {
+            return Some(Change::replaced());
+        };
+        let mut changed = BTreeSet::new();
+        for change in &changes {
+            if let RepoChange::Files(files) = change {
+                for f in files {
+                    changed.insert(f.path.as_str());
+                    changed.extend(f.from.as_deref());
+                }
+            }
+        }
+        let head_moved = self.0.head != after.head;
         if changed.is_empty() && !head_moved {
             return None;
         }
@@ -99,35 +80,29 @@ impl Snapshot {
             paths: changed
                 .into_iter()
                 .take(MAX_PATHS)
-                .map(|p| {
-                    tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::sanitize(
-                        p,
-                        MAX_PATH_BYTES,
-                    ))
-                })
+                .map(shown_path)
                 .collect(),
             head_moved,
+            git_folders_replaced: false,
         })
     }
 }
 
-/// A file's content hash, or its size and modification time when it is large; "missing" when
-/// it is gone (a deletion git lists).
-fn fingerprint(path: &Path) -> String {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return "missing".into();
-    };
-    if meta.is_file() && meta.len() <= MAX_HASHED_BYTES {
-        if let Ok(bytes) = std::fs::read(path) {
-            return hex::encode(Sha256::digest(&bytes));
+impl Change {
+    fn replaced() -> Self {
+        Self {
+            paths: Vec::new(),
+            path_count: 0,
+            head_moved: false,
+            git_folders_replaced: true,
         }
     }
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    format!("{}:{modified}", meta.len())
+}
+
+/// A path as recorded: secrets redacted, cut to [`MAX_PATH_BYTES`], one line of plain text.
+fn shown_path(path: &str) -> String {
+    tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::sanitize(path, MAX_PATH_BYTES))
+        .replace(['\n', '\t'], " ")
 }
 
 /// The step a change is recorded for.
@@ -155,6 +130,7 @@ pub fn record(tx: &Connection, step: Step<'_>, change: &Change) -> Result<()> {
             "paths": change.paths,
             "pathCount": change.path_count,
             "headMoved": change.head_moved,
+            "gitFoldersReplaced": change.git_folders_replaced,
         }),
     )
     .tag("projectId", step.project_id)
@@ -170,6 +146,7 @@ struct Recorded {
     paths: Vec<String>,
     path_count: usize,
     head_moved: bool,
+    git_folders_replaced: bool,
 }
 
 /// The note for a verify or self-review brief: every change a read-only step of `workflow_id`
@@ -187,17 +164,20 @@ pub fn brief_note(conn: &Connection, workflow_id: &str) -> Result<Option<String>
     let mut lines = Vec::new();
     for row in rows {
         let e: Recorded = serde_json::from_str(&row?)?;
-        let mut line = format!("- {}: {}", e.stage, e.paths.join(", "));
+        // Paths are data the step wrote: quoted, so none reads as an instruction.
+        let mut parts: Vec<String> = e.paths.iter().map(|p| json!(p).to_string()).collect();
         if e.path_count > e.paths.len() {
-            line.push_str(&format!(" (and {} more)", e.path_count - e.paths.len()));
+            parts.push(format!("and {} more", e.path_count - e.paths.len()));
         }
         if e.head_moved {
-            line.push_str(if e.paths.is_empty() {
-                "the branch's last commit moved"
-            } else {
-                "; the branch's last commit moved"
-            });
+            parts.push("the branch's last commit moved".into());
         }
+        if e.git_folders_replaced {
+            parts.push(
+                "its git folders were replaced, so its file changes could not be read".into(),
+            );
+        }
+        let line = format!("- {}: {}", e.stage, parts.join("; "));
         lines.push(line);
     }
     if lines.is_empty() {

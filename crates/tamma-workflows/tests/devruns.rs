@@ -452,7 +452,7 @@ fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_re
         assert!(
             call.prompt
                 .contains(tamma_workflows::read_only_watch::NOTE_HEADING)
-                && call.prompt.contains("- design: x.txt"),
+                && call.prompt.contains("- design: \"x.txt\""),
             "{stage} is not told what the read-only step changed:\n{}",
             call.prompt
         );

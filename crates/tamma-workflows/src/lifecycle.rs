@@ -1438,14 +1438,13 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         let watched = match (&git, &req.cwd) {
             (Some(g), Some(cwd)) if !req.approval_policy.worktree_edits => {
-                crate::read_only_watch::Snapshot::take(g, cwd).map(|before| (g, cwd, before))
+                crate::read_only_watch::Snapshot::take(g, cwd).map(|before| (g, before))
             }
             _ => None,
         };
         let output = self.cfg.ports.agent.run(&req);
-        if let Some((g, cwd, before)) = watched {
-            let change = crate::read_only_watch::Snapshot::take(g, cwd)
-                .and_then(|after| before.change_to(&after));
+        if let Some((g, before)) = watched {
+            let change = before.change_now(g);
             if let Some(change) = change {
                 let stage = req.stage_id.as_deref().unwrap_or(&req.role);
                 self.tx(|tx| {
