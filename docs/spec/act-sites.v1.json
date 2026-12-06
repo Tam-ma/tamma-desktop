@@ -3810,7 +3810,23 @@
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "drop",
       "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&files.tickets_dir);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "drop",
+      "kind": "fs_write",
       "site": "let _ = std::fs::remove_dir_all(&self.pgids_dir);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "drop",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&files.refused_marker);"
     },
     {
       "count": 1,
@@ -3861,7 +3877,15 @@
       "site": "let mut opts = std::fs::OpenOptions::new();"
     },
     {
-      "count": 2,
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "prepare_launcher",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&files.tickets_dir);"
+    },
+    {
+      "count": 3,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "prepare_launcher",
@@ -3877,7 +3901,7 @@
       "site": "let _ = std::fs::remove_file(&config_path);"
     },
     {
-      "count": 4,
+      "count": 5,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "prepare_launcher",
@@ -3885,12 +3909,36 @@
       "site": "let _ = std::fs::remove_file(&failure_marker);"
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "prepare_launcher",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&seen_marker);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "redeem_ticket",
+      "kind": "fs_write",
+      "site": "if std::fs::rename(files.tickets_dir.join(nonce), &claimed).is_err() {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "redeem_ticket",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&claimed);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "take_local_server_ticket",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(path);"
     },
     {
       "count": 5,
@@ -3931,6 +3979,14 @@
       "function": "write_private_file_atomic",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "write_ticket",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,
@@ -6120,7 +6176,7 @@
       "site": "let changed = tx.execute("
     },
     {
-      "count": 2,
+      "count": 3,
       "events": [
         "WORKFLOW.RUN.RESUMED"
       ],
@@ -6175,6 +6231,16 @@
       "function": "settle_diff_review",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.STAGE.STARTED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "stage_started",
+      "kind": "durable_state",
+      "site": "let inserted = conn.execute("
     },
     {
       "count": 1,
@@ -6617,6 +6683,19 @@
       "events": [],
       "file": "crates/tamma-workflows/src/issue_sources.rs",
       "function": "alert_triage_mark",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "LIFECYCLE.PROVIDER.FAILED",
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.LIFECYCLE.STEP_RERUN",
+        "WORKFLOW.STAGE.FAILED"
+      ],
+      "file": "crates/tamma-workflows/src/lifecycle.rs",
+      "function": "call_agent",
       "kind": "durable_state",
       "site": "tx.execute("
     },
