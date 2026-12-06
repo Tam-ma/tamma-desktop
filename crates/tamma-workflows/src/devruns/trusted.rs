@@ -2064,7 +2064,7 @@ mod tests {
             (unchecked.code(), unchecked.text().as_str()),
             (
                 "no_evidence",
-                "Tamma found no changed test file or no test report to check the new tests against"
+                "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added"
             )
         );
     }

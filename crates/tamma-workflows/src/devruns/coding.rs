@@ -650,7 +650,7 @@ impl State {
                     }
                     RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
                     RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
-                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failing than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
+                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
                 }
             }
             GREEN => {
@@ -1436,7 +1436,7 @@ mod tests {
         assert!(
             notes.contains(
                 "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
-                 attempt 2: wrong_fail_reason; attempt 3: no_run_evidence)."
+                 attempt 2: wrong_fail_reason; attempt 3: no_evidence)."
             ),
             "{notes}"
         );
