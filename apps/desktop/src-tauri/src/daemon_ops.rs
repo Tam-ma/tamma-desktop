@@ -261,6 +261,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// Where a run's time went, from the event store (`workflow.timing`).
+    WorkflowTiming {
+        workflow_id: String,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -799,6 +803,13 @@ pub enum DaemonOp {
         switch_back: bool,
         #[serde(default)]
         expected_revision: Option<u64>,
+    },
+    /// Whether a confirmed test command may run a local test server, and what this computer's
+    /// sandbox can give it.
+    SandboxLocalServerGet,
+    /// The person turns local test servers on or off (off restores the plain sandbox).
+    SandboxLocalServerSet {
+        enabled: bool,
     },
     /// Drops a project's own Tamma chat model so it follows the global order again.
     ProjectTammaModelClear {
@@ -2031,6 +2042,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
         }
+        DaemonOp::WorkflowTiming { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.timing"
+        }
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,
@@ -3104,6 +3119,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("auto_return_on_recovery".into(), json!(switch_back));
             put(&mut m, "expected_revision", *expected_revision);
             "provider.routing.switching.set"
+        }
+        DaemonOp::SandboxLocalServerGet => "provider.sandbox.local_server",
+        DaemonOp::SandboxLocalServerSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "provider.sandbox.local_server.set"
         }
         DaemonOp::ProjectTammaModelClear { project_id } => {
             let project = id("project_id", project_id)?;
