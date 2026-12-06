@@ -1473,7 +1473,7 @@ export const ar: Record<MessageKey, string> = {
   "runTiming.modelUnknown": "غير معروف",
   "runTiming.col.cli": "أداة سطر الأوامر",
   "runTiming.cliUnknown": "غير معروف",
-  "runTiming.cliNone": "بلا أداة سطر أوامر (واجهة برمجية)",
+  "runTiming.cliNone": "بلا أداة سطر أوامر",
   "runTiming.cliBundled": "(المضمّنة في Agent SDK)",
   "runTiming.answers": "من أجاب",
   "runTiming.col.asked": "وقت السؤال",

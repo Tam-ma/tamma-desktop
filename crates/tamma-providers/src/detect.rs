@@ -1490,6 +1490,10 @@ pub fn detect_account(
         || std::fs::canonicalize(&resolved)
             .is_ok_and(|real| tamma_core::tool_path::other_apps_copy(&real));
     let resolved_str = resolved.to_string_lossy().into_owned();
+    // The build the reading is for, stamped before it runs: a CLI that replaces itself while
+    // it answers leaves a new build that this reading doesn't speak for.
+    let (kept_file, kept_stamp) =
+        CliVersions::key(&launch_file(resolved.clone(), env, cfg!(windows)));
     let version_out = run_version_probe(&resolved_str, env, cwd, agent_pids);
     let outcome = match &version_out {
         Ok(out) if out.timed_out => "spawn failed: `--version` timed out".to_owned(),
@@ -1511,10 +1515,7 @@ pub fn detect_account(
         Ok(out) => {
             let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
             // Turns on this build of the program record it without asking again.
-            CLI_VERSIONS.remember(
-                &launch_file(resolved.clone(), env, cfg!(windows)),
-                v.clone(),
-            );
+            CLI_VERSIONS.finish(kept_file, kept_stamp, v.clone());
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
@@ -1670,7 +1671,7 @@ pub enum TurnCli {
     /// The Claude Agent SDK's own bundled CLI, run when no program is chosen: not the `claude`
     /// on the PATH. Its version isn't read.
     Bundled,
-    /// The account runs no CLI (an API account).
+    /// The account runs no CLI (an API account, or a local server such as Ollama or LM Studio).
     None,
 }
 
@@ -1723,14 +1724,17 @@ impl CliVersions {
         self.kept.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Keeps `version` (`None`: it couldn't be read) as `program`'s, current from now.
-    fn remember(&self, program: &Path, version: Option<String>) {
-        let (real, stamp) = Self::key(program);
-        self.finish(real, stamp, version);
-    }
-
+    /// Keeps `version` as the reading of the build of `real` stamped `stamp` (taken before the
+    /// reading ran), current from now. A failed reading (`None`) of the build already kept
+    /// leaves its good reading in place; either way it isn't asked again until it is stale.
     fn finish(&self, real: PathBuf, stamp: FileStamp, version: Option<String>) {
-        self.lock().insert(
+        let mut kept = self.lock();
+        let version = version.or_else(|| {
+            kept.get(&real)
+                .filter(|k| k.stamp == stamp)
+                .and_then(|k| k.version.clone())
+        });
+        kept.insert(
             real,
             KeptVersion {
                 stamp,
@@ -1778,9 +1782,37 @@ impl CliVersions {
         drop(kept);
         let job = due.then(|| {
             let store = std::sync::Arc::clone(self);
-            Box::new(move || store.finish(real, stamp, read())) as VersionRead
+            Box::new(move || {
+                // Finished when dropped: with `None` if `read` panics.
+                let mut reading = Reading {
+                    store,
+                    real,
+                    stamp,
+                    version: None,
+                };
+                reading.version = read();
+            }) as VersionRead
         });
         (version, job)
+    }
+}
+
+/// A background reading, kept when it ends: its version, or a failed reading (`None`) when
+/// `read` panicked, so the program isn't left marked as being read.
+struct Reading {
+    store: std::sync::Arc<CliVersions>,
+    real: PathBuf,
+    stamp: FileStamp,
+    version: Option<String>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.store.finish(
+            std::mem::take(&mut self.real),
+            self.stamp,
+            self.version.take(),
+        );
     }
 }
 
@@ -3423,6 +3455,143 @@ example   small-model  16K      4K       no        no";
                 version: UNKNOWN_CLI_VERSION.into(),
                 path: None,
             }
+        );
+    }
+
+    /// REVIEW: detection stamps the file AFTER `--version` has run. A CLI that replaces itself
+    /// while it answers (Claude Code updates in place) is recorded as the new build's version.
+    #[cfg(unix)]
+    #[test]
+    fn review586r_a_build_replaced_during_detection_is_not_recorded_as_the_old_version() {
+        let (tmp, env) = tool_folder();
+        let bin = tmp.path().join("claude");
+        let next = tmp.path().join("claude-next");
+        counting_tool(&next, Some("2.0.0"));
+        // Prints the old version, then swaps in the new build (as an in-place updater does).
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"1.0.0 (Claude Code)\"\n/bin/mv \"{}\" \"$0\"\n",
+                next.display()
+            ),
+        )
+        .unwrap();
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(&DriverKind::ClaudeAgent, None, &env, None, 0, &pids);
+        assert_eq!(found.version.as_deref(), Some("1.0.0"));
+        let cli = turn_cli_with(
+            &CLI_VERSIONS,
+            &reads.start(),
+            false,
+            &DriverKind::ClaudeAgent,
+            None,
+            false,
+            &env,
+            &pids,
+        );
+        // The file on disk is now the 2.0.0 build, which nothing has read.
+        assert_eq!(
+            version_of(&cli),
+            UNKNOWN_CLI_VERSION,
+            "the old build's reading was kept for the new build"
+        );
+    }
+
+    /// REVIEW: a failed re-reading of an unchanged file replaces a good reading with `None`,
+    /// so the turns record `unknown` for the next 5 minutes.
+    #[cfg(unix)]
+    #[test]
+    fn review586r_a_failed_rereading_of_an_unchanged_file_keeps_the_good_reading() {
+        let (tmp, env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        // Answers once, then fails (same file, so same size and change time).
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\nif [ -e \"$HOME/answered\" ]; then exit 3; fi\n: > \"$HOME/answered\"\necho \"1.0.0 (Claude Code)\"\n",
+        )
+        .unwrap();
+        let versions = CliVersions::new(Duration::ZERO);
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let turn = || {
+            turn_cli_with(
+                &versions,
+                &reads.start(),
+                false,
+                &DriverKind::Codex,
+                None,
+                false,
+                &env,
+                &pids,
+            )
+        };
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(reads.run(), 1);
+        assert_eq!(version_of(&turn()), "1.0.0");
+        assert_eq!(reads.run(), 1, "stale at once: read again, and it fails");
+        assert_eq!(
+            version_of(&turn()),
+            "1.0.0",
+            "the file did not change: the last good reading still stands"
+        );
+    }
+
+    /// A failed reading keeps only the same build's good reading: a new build that can't be
+    /// read is `unknown`, never the old build's version.
+    #[cfg(unix)]
+    #[test]
+    fn rev586_a_new_build_that_fails_to_read_does_not_take_the_old_version() {
+        let (tmp, env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::ZERO);
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let turn = || {
+            turn_cli_with(
+                &versions,
+                &reads.start(),
+                false,
+                &DriverKind::Codex,
+                None,
+                false,
+                &env,
+                &pids,
+            )
+        };
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(reads.run(), 1);
+        assert_eq!(version_of(&turn()), "1.0.0");
+        reads.run();
+        // A new build (another size) whose `--version` fails.
+        tamma_core::spawn_retry::write_executable(&bin, "#!/bin/sh\n# a broken build\nexit 3\n")
+            .unwrap();
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(reads.run(), 1, "the new build is read, and it fails");
+        assert_eq!(
+            version_of(&turn()),
+            UNKNOWN_CLI_VERSION,
+            "the old build's reading was kept for the new build"
+        );
+    }
+
+    /// A reading that panics is over all the same: the program isn't left marked as being read,
+    /// so a later turn asks again.
+    #[cfg(unix)]
+    #[test]
+    fn rev586_a_reading_that_panics_does_not_stop_later_readings() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::ZERO);
+        let (_, job) = versions.known(&bin, || panic!("the reading broke"));
+        let job = job.expect("a first reading is due");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err());
+        let (_, again) = versions.known(&bin, || Some("1.0.0".into()));
+        assert!(
+            again.is_some(),
+            "a reading that panicked left the program marked as being read"
         );
     }
 

@@ -263,10 +263,11 @@ describe("how the time went", () => {
     expect(cli(2).textContent!.trim()).toBe("codex unknown");
     // An older run's turn has no CLI on record.
     expect(cli(3).textContent!.trim()).toBe("unknown");
-    // No CLI ran (an API account), or the Agent SDK's own: said plainly, not as unknown.
-    expect(cli(5).textContent!.trim()).toBe("No CLI (API)");
+    // No CLI ran (an API account, or a local server such as Ollama or LM Studio), or the Agent SDK's own: said plainly, not as unknown,
+    // in the same words `tamma timing` uses.
+    expect(cli(5).textContent!.trim()).toBe("no CLI");
     expect(cli(5).querySelector(".text-warn")).toBeNull();
-    expect(cli(6).textContent!.replace(/\s+/g, " ").trim()).toBe("claude (the Agent SDK's own)");
+    expect(cli(6).textContent!.replace(/\s+/g, " ").trim()).toBe("claude (Agent SDK's own)");
   });
 
   it("says so when the timing can't be read", async () => {

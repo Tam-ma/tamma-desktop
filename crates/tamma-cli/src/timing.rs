@@ -318,7 +318,8 @@ pub fn human(v: &Value) -> String {
                 Some(false) => "no".into(),
                 None => "?".into(),
             };
-            // The CLI the turn ran: a program, the Agent SDK's own, or none (an API account).
+            // The CLI the turn ran: a program, the Agent SDK's own, or none (an API account, or a local server such as Ollama or LM Studio),
+            // in the same words as the desktop's run card.
             // A turn recorded before session starts named it: unknown.
             let c = &t["cli"];
             let cli = match (
@@ -326,7 +327,7 @@ pub fn human(v: &Value) -> String {
                 c["name"].as_str(),
                 c["version"].as_str(),
             ) {
-                (Some("none"), _, _) => "none".into(),
+                (Some("none"), _, _) => "no CLI".into(),
                 (Some("bundled"), _, _) => "claude (Agent SDK's own)".into(),
                 (_, Some(name), Some(version)) => {
                     format!("{} {}", format::clean(name), format::clean(version))
@@ -586,7 +587,7 @@ mod tests {
         assert!(row("3 ").contains("codex unknown"), "{}", row("3 "));
         // No CLI ran, or the Agent SDK's own: said so, never "unknown".
         assert!(
-            row("4 ").contains(" none ") && !row("4 ").contains("unknown"),
+            row("4 ").contains(" no CLI ") && !row("4 ").contains("unknown"),
             "{}",
             row("4 ")
         );
