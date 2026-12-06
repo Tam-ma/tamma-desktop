@@ -962,10 +962,14 @@ fn classify_git(args: &[String]) -> &'static str {
         {
             "git.branch.create"
         }
+        // `-m`/`--merge` merges local edits into the files it checks out, conflict markers
+        // and all.
         "checkout"
             if opts.has("--")
                 || opts.long("--force")
                 || opts.short('f')
+                || opts.long("--merge")
+                || opts.short('m')
                 || opts.long("--patch")
                 || opts.short('p')
                 || opts.long("--ours")
@@ -996,12 +1000,18 @@ fn classify_git(args: &[String]) -> &'static str {
         {
             "git.reset.hard"
         }
-        "switch" if opts.long("--discard-changes") || opts.long("--force") || opts.short('f') => {
+        // `--orphan` empties the work tree of every tracked file; `-m` merges local edits in.
+        "switch"
+            if opts.long("--discard-changes")
+                || opts.long("--force")
+                || opts.short('f')
+                || opts.long("--merge")
+                || opts.short('m')
+                || opts.long("--orphan") =>
+        {
             "git.restore.file"
         }
-        "switch" if opts.short('c') || opts.long("--create") || opts.long("--orphan") => {
-            "git.branch.create"
-        }
+        "switch" if opts.short('c') || opts.long("--create") => "git.branch.create",
         "switch" => "git.switch.ref",
         "restore" | "checkout-index" => "git.restore.file",
         "reset" if opts.long("--hard") || opts.long("--merge") || opts.long("--keep") => {
@@ -1624,6 +1634,32 @@ mod tests {
         ] {
             assert_eq!(id(form), want, "{form:?}");
         }
+        // A checkpoint restore with the runner's whole prefix (`runner.rs`) in front.
+        let runner = [
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.useReplaceRefs=false",
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "advice.detachedHead=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            &null,
+            "checkout",
+            "--quiet",
+            "--detach",
+            "1a2b3c4d",
+        ];
+        assert_eq!(id(&runner), "git.switch.ref");
         // The runner's and the repo guard's settings in front of any of them change nothing.
         let guard = [
             "--no-pager",
@@ -1811,6 +1847,16 @@ mod tests {
             (&["checkout", "*.rs"], "git.restore.file"),
             // `-` with a path restores that path from the previous branch.
             (&["checkout", "-", "a.txt"], "git.restore.file"),
+            // A merge of local edits into the files, short or long.
+            (&["switch", "-m", "main"], "git.restore.file"),
+            (&["switch", "--merge", "main"], "git.restore.file"),
+            (
+                &["checkout", "-m", "--detach", "1a2b3c4"],
+                "git.restore.file",
+            ),
+            (&["checkout", "--merge", "main"], "git.restore.file"),
+            // An orphan switch removes every tracked file from the work tree.
+            (&["switch", "--orphan", "x"], "git.restore.file"),
         ] {
             assert_eq!(id(form), want, "{form:?}");
         }

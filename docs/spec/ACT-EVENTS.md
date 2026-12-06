@@ -343,7 +343,10 @@ and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`
 existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout -` with no
 path, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
 `git.branch.create`. A one-word `checkout <word>` is `git.restore.file`: the word may be a ref or
-a path, and nothing on disk tells them apart (a tracked file deleted from the folder is restored). `switch -C`/`--force-create` is `git.reset.hard`;
+a path, and nothing on disk tells them apart (a tracked file deleted from the folder is restored).
+So is `-m`/`--merge` on `checkout` or `switch` (local edits merged into the files) and
+`switch --orphan` (every tracked file leaves the work tree). `switch -C`/`--force-create` is
+`git.reset.hard`;
 `update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
 `git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
 refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
