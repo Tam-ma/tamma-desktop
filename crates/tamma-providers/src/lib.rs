@@ -59,6 +59,7 @@ pub mod lease;
 pub mod limits;
 pub mod local_service;
 pub mod mcp_config;
+pub mod orchestrator_route;
 pub mod own_scope;
 mod persist;
 pub mod plan_sources;

@@ -666,6 +666,14 @@ impl TurnSandboxController {
         self.poll_seen_marker()
     }
 
+    /// Arms the controller as a verified, handshaken sandbox, for tests that replay a run
+    /// whose shell ran confined.
+    #[cfg(test)]
+    pub(crate) fn arm_verified_for_test(&self) {
+        self.active.store(true, Ordering::SeqCst);
+        self.wrapper_seen.store(true, Ordering::SeqCst);
+    }
+
     pub fn is_latched_failed(&self) -> bool {
         self.poll_failure_marker();
         self.latched_failed.load(Ordering::SeqCst)

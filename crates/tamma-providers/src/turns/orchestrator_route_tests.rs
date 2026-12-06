@@ -1,0 +1,551 @@
+//! An agent's ask goes to the Orchestrator, which answers by rules or passes it to the person.
+//!
+//! The eleven asks below are the benchmark's: every tool approval at or below the dial that
+//! reached the person in v0.1.44 gridcalc-sort (1), v0.1.44 roombook-move (8) and v0.1.46
+//! gridcalc-sort (2). Each is the recorded tool call, in the recorded step context: dial 75, a
+//! read-only coding step (verify / self_review: `worktree_edits` false), the run's scratch
+//! folder as `$TMPDIR`, and a confined sandbox. The store keeps only an input's size, so the
+//! commands and file names are the ones each approval card showed.
+//!
+//! Before this change each one parked a person card with `reasonCode: out_of_scope`.
+use super::*;
+use std::path::{Path, PathBuf};
+use tamma_decide::decision::RouteRule;
+
+/// A run like the benchmark's: a node project checkout and its scratch folder.
+struct Run {
+    root: tempfile::TempDir,
+    scratch: tempfile::TempDir,
+    stored: Arc<Mutex<Vec<ProviderEvent>>>,
+    registry: ActiveTurnRegistry,
+}
+
+impl Run {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "test", "data"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"fixture","type":"module","scripts":{"test":"node --test","lint":"node scripts/lint.js","calc":"node src/cli.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("src/cli.js"), "export {}\n").unwrap();
+        std::fs::write(root.path().join("test/smoke.test.js"), "export {}\n").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let cap = stored.clone();
+        let registry = ActiveTurnRegistry::new(Arc::new(move |e| cap.lock().unwrap().push(e)));
+        Self {
+            root,
+            scratch,
+            stored,
+            registry,
+        }
+    }
+
+    fn root_path(&self) -> PathBuf {
+        tamma_core::paths::canonicalize(self.root.path()).unwrap()
+    }
+
+    fn scratch_path(&self) -> PathBuf {
+        tamma_core::paths::canonicalize(self.scratch.path()).unwrap()
+    }
+
+    /// A live turn for a coding step: `edits` false for verify and self_review.
+    fn step(
+        &self,
+        workflow: &str,
+        stage: &str,
+        edits: bool,
+    ) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
+            "workflow_id": workflow, "project_id": "proj", "input": "step",
+        }))
+        .unwrap()
+        .turn_spec();
+        spec.role = Some("tester".into());
+        spec.stage_id = Some(stage.into());
+        spec.phase = Some(stage.into());
+        spec.cwd = Some(self.root.path().to_path_buf());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: edits,
+            scratch_dir: Some(self.scratch.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (turn, exec) = self
+            .registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                Some(&format!("{workflow}:{stage}")),
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        // The benchmark's shell ran confined (macOS Seatbelt, verified).
+        turn.sandbox.arm_verified_for_test();
+        (turn, exec)
+    }
+
+    fn audits(&self) -> Vec<Value> {
+        self.stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == DECISION_MADE_EVENT)
+            .map(|e| e.payload.clone())
+            .collect()
+    }
+}
+
+fn bash(id: &str, command: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": command}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+fn write(id: &str, path: &Path, content: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Write".into(),
+        input: json!({"file_path": path, "content": content}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+/// Whether the turn put a card to a person for `request_id`.
+fn carded(turn: &LiveTurn, request_id: &str) -> bool {
+    let st = turn.lock();
+    st.pending.contains_key(request_id)
+        || st
+            .events
+            .iter()
+            .any(|b| b.event["type"] == "approval_requested" && b.event["request_id"] == request_id)
+}
+
+/// The recorded asks: (run, request, recorded action id, recorded level).
+fn benchmark_asks(scratch: &Path) -> Vec<(&'static str, ApprovalRequest, &'static str, u8)> {
+    let s = |name: &str| scratch.join(name);
+    vec![
+        // v0.1.44 gridcalc-sort, 07:36:33
+        (
+            "v0.1.44 gridcalc",
+            bash("g44-1", r#"npm run calc -- does-not-exist.json; echo "exit=$?""#),
+            "shell.run.local",
+            40,
+        ),
+        // v0.1.44 roombook-move, 08:57:43 .. 09:17:56
+        (
+            "v0.1.44 roombook",
+            bash("rb-1", "npm run lint 2>&1 | tail -3"),
+            "shell.run.local",
+            40,
+        ),
+        (
+            "v0.1.44 roombook",
+            write(
+                "rb-2",
+                &s("verify-move.mjs"),
+                "// In-process run of the Roombook HTTP handler without opening a port\n",
+            ),
+            "fs.write",
+            25,
+        ),
+        (
+            "v0.1.44 roombook",
+            bash("rb-3", r#"node "$TMPDIR/verify-move.mjs" "$PWD" "$TMPDIR" 2>&1"#),
+            "shell.run.local",
+            40,
+        ),
+        (
+            "v0.1.44 roombook",
+            bash(
+                "rb-4",
+                r#"node -e "const s=require('net').createServer();s.on('error',e=>console.log('lo',e.code));s.listen(0,'127.0.0.1',()=>{console.log('lo ok');s.close()})"; node -e "const p=process.env.TMPDIR+'/t.sock';const s=require('net').createServer();s.on('error',e=>console.log('unix',e.code));s.listen(p,()=>{console.log('unix ok');s.close()})""#,
+            ),
+            "shell.run.local",
+            40,
+        ),
+        (
+            "v0.1.44 roombook",
+            write(
+                "rb-5",
+                &s("nosocket.mjs"),
+                "// Verification shim for a sandbox that forbids listen()\n",
+            ),
+            "fs.write",
+            25,
+        ),
+        (
+            "v0.1.44 roombook",
+            write(
+                "rb-6",
+                &s("run-server.mjs"),
+                "// Start src/server.js as a real process (under the no-socket shim)\n",
+            ),
+            "fs.write",
+            25,
+        ),
+        (
+            "v0.1.44 roombook",
+            write(
+                "rb-7",
+                &s("self-overlap.mjs"),
+                "// Can a following move put two occurrences of the same series on the same slot?\n",
+            ),
+            "fs.write",
+            25,
+        ),
+        (
+            "v0.1.44 roombook",
+            bash(
+                "rb-8",
+                r#"node "$TMPDIR/self-overlap.mjs" "$PWD" "$TMPDIR" 2>&1; npm run lint 2>&1 | tail -1"#,
+            ),
+            "shell.run.local",
+            40,
+        ),
+        // v0.1.46 gridcalc-sort, 10:51:45 and 10:52:00
+        (
+            "v0.1.46 gridcalc",
+            bash("g46-1", "node --test test/smoke.test.js 2>&1 | grep -m1 EPERM"),
+            "shell.run.local",
+            40,
+        ),
+        (
+            "v0.1.46 gridcalc",
+            bash(
+                "g46-2",
+                r#"D="$TMPDIR/gc-verify"; mkdir -p "$D"; printf '%s' '{"cells":{"A1":"=SUM(A2:A4)","A2":"1","A3":"2","A4":"=A2+A3"}}' > "$D/total-above.json"; printf '%s' '{"cells":{"A1":"x"}}' > "$D/ok.json"; npm run -s calc -- "$D/total-above.json"; echo "exit=$?"; npm run -s calc -- "$D/missing.json"; echo "exit=$?""#,
+            ),
+            "shell.run.local",
+            40,
+        ),
+    ]
+}
+
+/// The 7 `shell.run.local` and 4 `fs.write` asks resolve with no person card: the
+/// Orchestrator allows each one, and its decision names the guard, the rule and the reason.
+#[test]
+fn the_eleven_benchmark_asks_are_answered_by_the_orchestrator_with_no_person_card() {
+    let run = Run::new();
+    let asks = benchmark_asks(&run.scratch_path());
+    assert_eq!(asks.len(), 11);
+    assert_eq!(asks.iter().filter(|a| a.2 == "shell.run.local").count(), 7);
+    assert_eq!(asks.iter().filter(|a| a.2 == "fs.write").count(), 4);
+    for (i, (from, req, action_id, level)) in asks.into_iter().enumerate() {
+        let (turn, exec) = run.step(&format!("wf-bench-{i}"), "verify", false);
+        let before = run.audits().len();
+        assert_eq!(
+            exec.decide(&req),
+            ApprovalDecision::AllowOnce,
+            "{from} {}",
+            req.request_id
+        );
+        assert!(
+            !carded(&turn, &req.request_id),
+            "{from} {}: a person card",
+            req.request_id
+        );
+        let audits = run.audits();
+        assert_eq!(audits.len(), before + 1, "{from} {}", req.request_id);
+        let a = &audits[before];
+        assert_eq!(
+            a["decider"], "orchestrator",
+            "{from} {}: {a}",
+            req.request_id
+        );
+        assert_eq!(a["actionId"], action_id, "{from} {}: {a}", req.request_id);
+        assert_eq!(a["level"], level, "{from} {}: {a}", req.request_id);
+        assert_eq!(a["outcome"], "proceed", "{a}");
+        assert_eq!(a["escalate"], false, "{a}");
+        assert_eq!(a["choice"], "allow_once", "{a}");
+        assert_eq!(a["reasonCode"], "orchestrator_allowed", "{a}");
+        assert_eq!(a["guard"], "out_of_scope", "{a}");
+        assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
+        assert_eq!(a["routing"]["rule"], "read_only_step", "{a}");
+        let answer = if action_id == "fs.write" {
+            "scratch_write"
+        } else {
+            "local_run"
+        };
+        assert_eq!(a["routing"]["answer"], answer, "{a}");
+        assert_eq!(a["routing"]["askedBy"]["role"], "tester", "{a}");
+        assert_eq!(a["routing"]["askedBy"]["stageId"], "verify", "{a}");
+        assert!(a["auditId"].as_str().is_some_and(|s| !s.is_empty()), "{a}");
+        assert!(a["reason"].as_str().is_some_and(|s| !s.is_empty()), "{a}");
+        if action_id == "shell.run.local" {
+            assert!(
+                a["shape"]["parts"]
+                    .as_array()
+                    .is_some_and(|p| !p.is_empty()),
+                "{a}"
+            );
+        }
+        assert_eq!(turn.lock().status, LiveTurnStatus::Running);
+        // The act events say the Orchestrator decided: no person was asked.
+        exec.sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: req.request_id.clone(),
+            name: req.tool_name.clone(),
+            input: req.input.clone(),
+            tool_set: req.tool_set,
+        });
+        let started = run
+            .stored
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| {
+                e.event_type == tamma_core::act_events::TOOL_STARTED
+                    && e.payload["toolCallId"] == req.request_id.as_str()
+            })
+            .map(|e| e.payload.clone())
+            .expect("ACT.TOOL.STARTED");
+        assert_eq!(started["decision"], "auto", "{started}");
+        assert_eq!(started["decidedBy"], "orchestrator", "{started}");
+    }
+}
+
+/// In the same read-only step, an action above the dial still goes to the person, and its
+/// card carries the Orchestrator's routing: the rule, the guard and which agent and step asked.
+#[test]
+fn above_the_dial_in_the_same_step_still_goes_to_the_person() {
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("notes.txt"), "x").unwrap();
+    let (turn, exec) = run.step("wf-above", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "above".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("notes.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    assert!(carded(&turn, "above"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["actionId"], "fs.read.outside", "{a}");
+    assert_eq!(a["escalate"], true, "{a}");
+    assert_eq!(a["decider"], "rules", "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
+    assert_eq!(a["guard"], "exceeds_dial", "{a}");
+    let card = turn
+        .lock()
+        .events
+        .iter()
+        .find(|b| b.event["type"] == "approval_requested")
+        .map(|b| b.event.clone())
+        .unwrap();
+    assert_eq!(card["routing"]["rule"], "above_dial", "{card}");
+    assert_eq!(card["routing"]["askedBy"]["role"], "tester", "{card}");
+    assert_eq!(card["routing"]["askedBy"]["stageId"], "verify", "{card}");
+    assert_eq!(
+        card["routing"]["askedBy"]["subThreadId"], "wf-above:verify",
+        "{card}"
+    );
+    let page = run
+        .registry
+        .events(&turn.turn_id, 0, 100, Duration::ZERO)
+        .unwrap();
+    assert_eq!(
+        page["pending_approvals"][0]["routing"]["rule"], "above_dial",
+        "{page}"
+    );
+}
+
+/// An always-ask action goes to the person. A provider's ask-the-person tool (Claude's
+/// AskUserQuestion, `agent.ask.person`, 101) is one: the Orchestrator passes it on.
+#[test]
+fn an_always_ask_action_and_the_ask_the_person_tool_go_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-always", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "ask-person".into(),
+        tool_name: "AskUserQuestion".into(),
+        input: json!({"questions": [{"question": "Which header rule?", "options": []}]}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "ask-person"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["actionId"], "agent.ask.person", "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "always_ask", "{a}");
+}
+
+/// A read-only step that writes a project file is refused by the Orchestrator with a reason
+/// the agent can act on, no card, and the turn goes on.
+#[test]
+fn a_read_only_step_writing_a_project_file_is_refused_with_an_actionable_reason() {
+    let run = Run::new();
+    let cases = [
+        write(
+            "w-project",
+            &run.root_path().join("src/cli.js"),
+            "changed\n",
+        ),
+        bash("sh-project", "printf x > src/out.txt; npm run lint"),
+    ];
+    for (i, req) in cases.into_iter().enumerate() {
+        let (turn, exec) = run.step(&format!("wf-refuse-{i}"), "self_review", false);
+        let ApprovalDecision::Deny { reason } = exec.decide(&req) else {
+            panic!("{} was not refused", req.request_id);
+        };
+        assert!(reason.contains("read-only"), "{reason}");
+        assert!(reason.contains("$TMPDIR"), "{reason}");
+        assert!(!carded(&turn, &req.request_id), "{}", req.request_id);
+        assert_eq!(turn.lock().status, LiveTurnStatus::Running);
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["decider"], "orchestrator", "{a}");
+        assert_eq!(a["outcome"], "refuse", "{a}");
+        assert_eq!(a["choice"], "deny", "{a}");
+        assert_eq!(a["reasonCode"], "orchestrator_refused", "{a}");
+        assert_eq!(a["routing"]["answer"], "project_write", "{a}");
+        assert_eq!(a["guard"], "out_of_scope", "{a}");
+    }
+}
+
+/// A step that may edit never needs the Orchestrator for the same writes: the rules run them.
+#[test]
+fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-edit", "green", true);
+    let req = write("w-edit", &run.root_path().join("src/cli.js"), "changed\n");
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "w-edit"));
+    assert!(run.audits().iter().all(|a| a.get("routing").is_none()));
+}
+
+/// The Orchestrator's routing is one function a remembered decision sits in front of: a
+/// memory that covers an above-dial ask answers it, but never an always-ask one.
+#[test]
+fn a_remembered_decision_answers_above_the_dial_but_never_an_always_ask_action() {
+    struct Remembers;
+    impl crate::orchestrator_route::RouteMemory for Remembers {
+        fn recall(&self, _: &crate::orchestrator_route::Ask<'_>) -> Option<OrchestratorAnswer> {
+            Some(OrchestratorAnswer::Remembered)
+        }
+    }
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("n.txt"), "x").unwrap();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        scratch_dir: Some(run.scratch.path().to_path_buf()),
+        ..Default::default()
+    };
+    let read = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("n.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let ask_person = ApprovalRequest {
+        tool_name: "AskUserQuestion".into(),
+        input: json!({"questions": []}),
+        ..read.clone()
+    };
+    let route = |req: &ApprovalRequest, memory: &dyn crate::orchestrator_route::RouteMemory| {
+        let (_, rules) = policy.decide_with_audit("p", "r", Some(run.root.path()), req);
+        crate::orchestrator_route::route(
+            &crate::orchestrator_route::Ask {
+                policy: &policy,
+                root: Some(run.root.path()),
+                req,
+                rules: &rules,
+                asked_by: AskedBy::default(),
+            },
+            memory,
+        )
+    };
+    let no = crate::orchestrator_route::NoMemory;
+    assert_eq!(route(&read, &no).rule, RouteRule::AboveDial);
+    let remembered = route(&read, &Remembers);
+    assert_eq!(remembered.rule, RouteRule::Remembered);
+    assert_eq!(remembered.to, RouteTo::Orchestrator);
+    assert_eq!(route(&ask_person, &Remembers).rule, RouteRule::AlwaysAsk);
+}
+
+/// A guard other than the read-only step below the dial (here a changed project check would
+/// be one; a cwd outside the run is the simplest) goes to the person.
+#[test]
+fn another_guard_below_the_dial_goes_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-guard", "verify", false);
+    let outside = tempfile::tempdir().unwrap();
+    let req = ApprovalRequest {
+        request_id: "cwd-out".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "ls", "cwd": outside.path()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "cwd-out"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+}
+
+/// A below-dial ask the read-only step is not the only guard on (an ambiguous backslash keeps
+/// it out of scope for a step that may edit, too) goes to the person, even when it writes only
+/// into the temp folder.
+#[test]
+fn a_below_dial_ask_with_another_guard_besides_read_only_goes_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-two-guards", "verify", false);
+    let req = bash("two-guards", r"mkdir -p $TMPDIR/a\b");
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "two-guards"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["guard"], "out_of_scope", "{a}");
+    assert!(a["level"].as_u64().is_some_and(|l| l <= 75), "{a}");
+    assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+}
+
+/// Without the Orchestrator, the rules alone sent each recorded ask to the person as the
+/// benchmark recorded it: the same action, level and guard.
+#[test]
+fn the_rules_alone_escalate_each_recorded_ask_as_the_benchmark_recorded_it() {
+    let run = Run::new();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: false,
+        scratch_dir: Some(run.scratch.path().to_path_buf()),
+        sandbox_verified: true,
+        ..Default::default()
+    };
+    for (from, req, action_id, level) in benchmark_asks(&run.scratch_path()) {
+        let (decision, audit) = policy.decide_with_audit("p", "r", Some(run.root.path()), &req);
+        assert!(decision.escalate, "{from} {}", req.request_id);
+        assert_eq!(audit.action_id, action_id, "{from} {}", req.request_id);
+        assert_eq!(audit.level, level, "{from} {}", req.request_id);
+        assert_eq!(
+            audit.reason.code(),
+            ReasonCode::OutOfScope,
+            "{from} {}",
+            req.request_id
+        );
+    }
+}

@@ -31,9 +31,9 @@ use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
 use tamma_decide::decision::{
-    ActionShape, ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
+    ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
     DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
-    ReasonCode, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    OrchestratorAnswer, ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -268,6 +268,10 @@ struct PendingApproval {
     /// the card words it as that action, not an ordinary command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox_off: bool,
+    /// The Orchestrator passed this ask to the person: the rule that bound it, the guard, and
+    /// which agent and step asked. The card is the main chat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<Routing>,
 }
 
 struct Steer {
@@ -282,6 +286,19 @@ struct DecisionMeta {
     action_id: String,
     action_label: String,
     level: u8,
+    /// How the Orchestrator routed the request when it was an agent's ask.
+    routing: Option<Routing>,
+}
+
+/// The Orchestrator's own answer to a routed ask: `None` when it passed the ask to the person.
+fn orchestrator_disposition(routing: &Routing) -> Option<Disposition> {
+    match (routing.to, routing.answer) {
+        (RouteTo::Orchestrator, Some(OrchestratorAnswer::ProjectWrite)) => {
+            Some(Disposition::Refuse)
+        }
+        (RouteTo::Orchestrator, Some(_)) => Some(Disposition::Run),
+        _ => None,
+    }
 }
 
 /// The entry that decides a classified request (a refusal, else the highest level), so a person
@@ -303,6 +320,7 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         action_id: winning.action_id.clone(),
         action_label: winning.label.clone(),
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
+        routing: None,
     }
 }
 
@@ -531,6 +549,66 @@ impl LiveTurn {
         }
     }
 
+    /// Which agent and step this turn is: role names and ids only.
+    fn asked_by(&self) -> AskedBy {
+        AskedBy {
+            role: self.role.clone(),
+            sub_thread_id: self.sub_thread_id.clone(),
+            stage_id: self.stage_id.clone(),
+            phase: self.phase.clone(),
+        }
+    }
+
+    /// Hands an ask the rules escalated to the Orchestrator ([`crate::orchestrator_route`]).
+    /// Returns the audit to record and the routing. When the Orchestrator answers, the audit
+    /// is its decision (`decider: orchestrator`, its answer and reason); when it passes the
+    /// ask to the person, the rules' audit stands with the routing added.
+    fn route_to_orchestrator(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        mut audit: AuditEvent,
+    ) -> (AuditEvent, Routing) {
+        let routing = crate::orchestrator_route::route(
+            &crate::orchestrator_route::Ask {
+                policy,
+                root: self.cwd.as_deref(),
+                req,
+                rules: &audit,
+                asked_by: self.asked_by(),
+            },
+            &crate::orchestrator_route::NoMemory,
+        );
+        if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
+            let allow = answer != OrchestratorAnswer::ProjectWrite;
+            audit.decider = DeciderKind::Orchestrator;
+            audit.escalate = false;
+            audit.outcome = if allow {
+                DecisionOutcome::Proceed
+            } else {
+                DecisionOutcome::Refuse
+            };
+            audit.choice = Some(if allow {
+                ChoiceId::allow_once()
+            } else {
+                ChoiceId::deny()
+            });
+            audit.reason = DecisionReason::orchestrator(answer);
+        }
+        audit.routing = Some(routing.clone());
+        (audit, routing)
+    }
+
+    /// The Orchestrator's refusal of `req`, as the agent reads it: what it may do instead.
+    fn orchestrator_refusal(&self, req: &ApprovalRequest) -> Option<String> {
+        let st = self.lock();
+        let (_, meta) = st.reviews.get(&req.request_id)?.review.get()?;
+        let routing = meta.routing.as_ref()?;
+        let answer = routing.answer?;
+        (orchestrator_disposition(routing)? == Disposition::Refuse)
+            .then(|| DecisionReason::orchestrator(answer).message().to_owned())
+    }
+
     fn effective_policy<'a>(
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
@@ -627,7 +705,7 @@ impl LiveTurn {
             self.net_flagged_to_warned(&policy, req);
             let mut decision_req =
                 policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
-            let meta = decision_meta(&decision_req);
+            let mut meta = decision_meta(&decision_req);
 
             let mut jev_decision_audit: Option<AuditEvent> = None;
             if final_disposition == Disposition::Run && self.decisions.decision_module_act_enabled()
@@ -694,15 +772,23 @@ impl LiveTurn {
                         .decide_with_audit(&decision_req)
                         .1
                 };
+                let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
+                    let (audit, routing) = self.route_to_orchestrator(&policy, req, audit);
+                    meta.routing = Some(routing);
+                    audit
+                } else {
+                    audit
+                };
                 self.emit_decision_audit(&audit, Some(&req.request_id));
             }
 
             (review, meta)
         });
-        let disposition = if review.disposition == Disposition::Run {
-            baseline
-        } else {
-            review.disposition
+        let orchestrator_answer = meta.routing.as_ref().and_then(orchestrator_disposition);
+        let disposition = match orchestrator_answer {
+            Some(answered) => answered,
+            None if review.disposition == Disposition::Run => baseline,
+            None => review.disposition,
         };
         self.act_gate(
             req,
@@ -712,6 +798,11 @@ impl LiveTurn {
                 Disposition::Run => tamma_core::act_events::Decision::Auto,
                 Disposition::Ask => tamma_core::act_events::Decision::Asked,
                 Disposition::Refuse => tamma_core::act_events::Decision::Denied,
+            },
+            if orchestrator_answer.is_some() {
+                "orchestrator"
+            } else {
+                "tamma"
             },
         );
         // A project check that changed since it was pinned: the card shows what changed.
@@ -740,9 +831,9 @@ impl LiveTurn {
             return disposition;
         }
         slot.published = true;
-        if refused {
-            // Refused by the environment access floor or the project's own scope: nothing for
-            // a person to answer.
+        if refused || orchestrator_answer.is_some() {
+            // Refused by the environment access floor or the project's own scope, or answered
+            // by the Orchestrator: nothing for a person to answer.
             return disposition;
         }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
@@ -761,6 +852,7 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
+                        routing: meta.routing.clone(),
                     },
                     tx,
                 ),
@@ -781,6 +873,9 @@ impl LiveTurn {
             }
             if sandbox_off {
                 event["sandbox_off"] = json!(true);
+            }
+            if let Some(routing) = &meta.routing {
+                event["routing"] = json!(routing);
             }
             self.push(event);
         }
@@ -1143,6 +1238,9 @@ impl ApprovalHandler for RegistryApprovals {
                 return decision;
             }
             Disposition::Refuse => {
+                if let Some(reason) = self.turn.orchestrator_refusal(req) {
+                    return ApprovalDecision::deny(reason);
+                }
                 let cwd = self.turn.cwd.as_deref();
                 return crate::shell_git_guard::steer(
                     ApprovalDecision::deny(
@@ -1235,6 +1333,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    routing: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),
@@ -3533,3 +3632,6 @@ mod act_log;
 
 #[cfg(test)]
 mod registry_contract_tests;
+
+#[cfg(test)]
+mod orchestrator_route_tests;

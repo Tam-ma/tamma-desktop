@@ -1,0 +1,85 @@
+//! The Orchestrator's routing of an agent's ask.
+//!
+//! An agent never asks the person directly. Every tool approval the rules do not run outright
+//! comes here, and [`route`] decides, bound by rules, who answers:
+//!
+//! - **At or below the dial**, a read-only step's guard: the Orchestrator answers at once. It
+//!   allows a write into the run's temp folder or a local run, and refuses a change to project
+//!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
+//! - **Always-ask** actions (level 101), unknown actions and programs the command map does not
+//!   know go to the person ([`RouteRule::AlwaysAsk`]).
+//! - **Above the dial**, the person answers unless a remembered decision covers it
+//!   ([`RouteRule::AboveDial`], [`RouteRule::Remembered`]).
+//! - Any other guard below the dial (a changed project check, a policy that names the person,
+//!   a revision or folder the run does not own) goes to the person
+//!   ([`RouteRule::GuardNeedsPerson`]).
+//!
+//! [`RouteMemory`] is where a remembered decision answers before the rules do; this module
+//! ships none.
+use crate::approvals::ReadPolicy;
+use crate::driver::ApprovalRequest;
+use std::path::Path;
+use tamma_decide::decision::{
+    AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
+};
+
+/// One agent ask, as the rules left it: an escalation.
+#[derive(Debug)]
+pub struct Ask<'a> {
+    /// The turn's effective policy (dial, step flags, scratch folder, sandbox).
+    pub policy: &'a ReadPolicy,
+    /// The turn's run folder.
+    pub root: Option<&'a Path>,
+    pub req: &'a ApprovalRequest,
+    /// The rules' audit for the request: its action, level, dial, shape and guard.
+    pub rules: &'a AuditEvent,
+    pub asked_by: AskedBy,
+}
+
+/// Decisions remembered for a project, keyed by the normalised shape the matcher produces.
+/// Asked before the rules; `None` lets the rules decide.
+pub trait RouteMemory: Send + Sync {
+    fn recall(&self, ask: &Ask<'_>) -> Option<OrchestratorAnswer>;
+}
+
+/// No remembered decisions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoMemory;
+
+impl RouteMemory for NoMemory {
+    fn recall(&self, _ask: &Ask<'_>) -> Option<OrchestratorAnswer> {
+        None
+    }
+}
+
+/// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
+pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
+    let guard = ask.rules.reason.code();
+    let routing = |to, rule, answer| Routing {
+        to,
+        rule,
+        guard,
+        answer,
+        asked_by: ask.asked_by.clone(),
+    };
+    let always_ask = ask.rules.level >= ALWAYS_HUMAN
+        || matches!(
+            guard,
+            ReasonCode::AlwaysHuman | ReasonCode::UnknownAction | ReasonCode::ActionMissing
+        );
+    if always_ask {
+        return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
+    }
+    if let Some(answer) = memory.recall(ask) {
+        return routing(RouteTo::Orchestrator, RouteRule::Remembered, Some(answer));
+    }
+    if ask.rules.level > ask.rules.dial {
+        return routing(RouteTo::Person, RouteRule::AboveDial, None);
+    }
+    if guard == ReasonCode::OutOfScope {
+        if let Some(answer) = ask.policy.read_only_step_answer(ask.root, ask.req) {
+            return routing(RouteTo::Orchestrator, RouteRule::ReadOnlyStep, Some(answer));
+        }
+    }
+    routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+}
