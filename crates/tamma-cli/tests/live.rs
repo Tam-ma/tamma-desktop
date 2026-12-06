@@ -888,3 +888,40 @@ async fn project_add_returns_an_id_the_daemon_can_resolve() {
     assert_eq!(status["project_id"], project_id);
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timing_reads_a_run_from_the_event_store() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    submit(
+        &mut c,
+        "WORKFLOW.RUN.STARTED",
+        json!({"workflow_id": "wf-t", "definition_id": "adl.issue-to-pr"}),
+        json!([{"key": "workflowId", "value": "wf-t"}]),
+    )
+    .await;
+    submit(
+        &mut c,
+        "WORKFLOW.RUN.COMPLETED",
+        json!({"workflow_id": "wf-t", "status": "completed"}),
+        json!([{"key": "workflowId", "value": "wf-t"}]),
+    )
+    .await;
+
+    let out = tamma_async(home.path(), &["timing", "wf-t", "--json"]).await;
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let v = stdout_json(&out);
+    assert_eq!(v["command"], "timing");
+    assert_eq!(v["timing"]["workflow_id"], "wf-t");
+    assert_eq!(v["timing"]["status"], "completed");
+    assert_eq!(v["timing"]["phases"][0]["id"], "completion");
+
+    let out = tamma_async(home.path(), &["timing", "wf-t"]).await;
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("WHERE THE TIME WENT"));
+
+    let out = tamma_async(home.path(), &["timing", "wf-missing", "--json"]).await;
+    assert_eq!(code(&out), 6, "{}", String::from_utf8_lossy(&out.stdout));
+    daemon.shutdown().await;
+}
