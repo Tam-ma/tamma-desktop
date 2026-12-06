@@ -965,6 +965,11 @@ pub struct ApprovalRequest {
     /// Harness-proposed permission updates for an "allow for this session" answer.
     #[serde(default)]
     pub suggestions: Option<serde_json::Value>,
+    /// The harness whose tool names `tool_name` is one of: the gate maps a name only within
+    /// its own harness's set ([`crate::tool_actions::resolve`]). `None` for a request in one
+    /// of the gate's own shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 /// The answer to an [`ApprovalRequest`].
@@ -1576,6 +1581,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default();
         assert!(!exec.decide(&req).is_allow());
@@ -1668,6 +1674,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
             |_: &ApprovalRequest| {
