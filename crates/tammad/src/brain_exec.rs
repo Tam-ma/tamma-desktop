@@ -1807,6 +1807,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let path = |p: &std::path::Path| p.join("checks.txt").to_string_lossy().into_owned();
         // Quoted: on Windows `Bash` is Git Bash, where an unquoted `\` is an escape.
@@ -1904,6 +1905,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
 
@@ -2390,6 +2392,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         assert!(super::within_bounds(
             &edit_shell_policy,

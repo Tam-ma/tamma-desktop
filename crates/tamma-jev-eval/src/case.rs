@@ -351,6 +351,7 @@ fn p4_facts(
         input: case.context.get("input").cloned().unwrap_or(Value::Null),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let (baseline, kind, operation) = approvals::p4_facts(&request, baseline);
     let baseline = match baseline {
