@@ -1988,3 +1988,76 @@ fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
     assert!(t.notes.iter().any(|n| n.code == "truncated"));
     assert_eq!(t.buckets.total(), t.wall_ms);
 }
+
+#[test]
+fn a_turn_names_the_cli_its_session_start_recorded_and_an_older_turn_has_none() {
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            1,
+            json!({"workflowId": "wf-x", "turnId": "t1", "toolCallId": null,
+                   "harnessSessionId": "s-1",
+                   "cli": {"kind": "program", "name": "claude", "version": "2.1.337",
+                           "path": "~/.local/bin/claude"}}),
+        ),
+        turn(3, 10, 9, "t1"),
+        ev(
+            7,
+            "ACT.SESSION.STARTED",
+            12,
+            json!({"workflowId": "wf-x", "turnId": "t3", "toolCallId": null,
+                   "harnessSessionId": "s-3", "cli": {"kind": "none"}}),
+        ),
+        turn(8, 14, 1, "t3"),
+        // Recorded before session starts named their CLI.
+        ev(
+            4,
+            "ACT.SESSION.STARTED",
+            11,
+            json!({"workflowId": "wf-x", "turnId": "t2", "toolCallId": null,
+                   "harnessSessionId": "s-2"}),
+        ),
+        turn(5, 20, 9, "t2"),
+        ev(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            20,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let cli = |id: &str| {
+        t.turns
+            .iter()
+            .find(|t| t.turn_id == id)
+            .unwrap()
+            .cli
+            .clone()
+    };
+    assert_eq!(
+        cli("t1"),
+        Some(TurnCli {
+            kind: Some("program".into()),
+            name: Some("claude".into()),
+            version: Some("2.1.337".into()),
+            path: Some("~/.local/bin/claude".into()),
+        })
+    );
+    // An account that runs no CLI says so; an older turn has nothing on record.
+    assert_eq!(
+        cli("t3"),
+        Some(TurnCli {
+            kind: Some("none".into()),
+            name: None,
+            version: None,
+            path: None,
+        })
+    );
+    assert_eq!(cli("t2"), None);
+    // The fixture recorded before the field: every turn loads, with no CLI.
+    let t = gridcalc();
+    assert!(!t.turns.is_empty());
+    assert!(t.turns.iter().all(|turn| turn.cli.is_none()));
+}
