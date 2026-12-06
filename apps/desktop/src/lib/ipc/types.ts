@@ -332,6 +332,8 @@ export interface RunCompletionItem {
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
+  /** The run moved on after this check (it resumed, started again or ended), so its next step no longer waits on the person. */
+  closed?: boolean;
   at: number;
 }
 
@@ -517,6 +519,8 @@ export interface LawhDecision {
   myVote: string | null;
   /** Set once the decision is locked; final. */
   lockedOption: string | null;
+  /** What the person wrote with their answer (a reply, feedback or reason), once decided. */
+  answerNote?: string | null;
   /** Signed Lawh content URL (opaque-origin sandbox frame); absent until published. */
   contentUrl?: string | null;
   /** Agreeing deciders required before the decision can lock (multi-decider). */
