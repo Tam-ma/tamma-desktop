@@ -1730,8 +1730,10 @@ impl CliVersions {
     fn finish(&self, real: PathBuf, stamp: FileStamp, version: Option<String>) {
         // A reading of a build that is no longer the file's isn't kept over what is there: it
         // only ends the reading that was under way.
-        let current = Self::key(&real).1 == stamp;
+        // Looked at under the lock: a newer build's reading can't be kept between the look and
+        // this one's.
         let mut kept = self.lock();
+        let current = Self::key(&real).1 == stamp;
         if !current {
             if let Some(k) = kept.get_mut(&real).filter(|k| k.stamp == stamp) {
                 k.reading = false;
@@ -1783,6 +1785,11 @@ impl CliVersions {
                 true
             }
             Some(k) if !k.reading && (k.stamp != stamp || k.read_at.elapsed() >= self.max_age) => {
+                // The entry belongs to the build being read, so its reading's end finds it.
+                if k.stamp != stamp {
+                    k.stamp = stamp;
+                    k.version = None;
+                }
                 k.reading = true;
                 true
             }
@@ -3674,6 +3681,85 @@ example   small-model  16K      4K       no        no";
             version.as_deref(),
             Some("2.0.0"),
             "the old build's late reading replaced the new build's kept one"
+        );
+    }
+
+    /// REVIEW: a reading handed out for a new build (the entry still holds the old build's stamp)
+    /// ends after the file changed again: `finish` only clears the flag on an entry whose stamp
+    /// matches the reading's, so the flag stays set and no later build is ever read.
+    #[cfg(unix)]
+    #[test]
+    fn rev586r3_a_reading_of_a_second_new_build_that_goes_stale_does_not_stop_later_readings() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::from_secs(3600));
+        let (_, first) = versions.known(&bin, || Some("1.0.0".into()));
+        first.expect("a first reading is due")();
+        // A second build lands: its reading is handed out against the entry of the first.
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# second build, longer\necho 2\n",
+        )
+        .unwrap();
+        let (_, second) = versions.known(&bin, || Some("2.0.0".into()));
+        let second = second.expect("the second build is read");
+        // A third build lands before that reading ends.
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# third build, longer still than the second\necho 3\n",
+        )
+        .unwrap();
+        second();
+        let (_, third) = versions.known(&bin, || Some("3.0.0".into()));
+        assert!(
+            third.is_some(),
+            "the third build is never read: the second reading left the program marked as read"
+        );
+    }
+
+    /// REVIEW: `finish` re-stats the file before it takes the lock. A reading of the old build
+    /// that passes the re-stat, then waits on the lock while a new build lands and its reading is
+    /// kept, replaces the new build's reading when it gets the lock.
+    #[cfg(unix)]
+    #[test]
+    fn rev586r3_a_reading_that_waits_on_the_lock_does_not_replace_a_newer_builds() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::from_secs(3600));
+        let (real, old_stamp) = CliVersions::key(&bin);
+        let guard = versions.lock();
+        let late = {
+            let versions = std::sync::Arc::clone(&versions);
+            let real = real.clone();
+            std::thread::spawn(move || versions.finish(real, old_stamp, Some("1.0.0".into())))
+        };
+        // Time for the thread to re-stat (the old build still stands) and wait on the lock.
+        std::thread::sleep(Duration::from_millis(500));
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# the new build, a longer file\necho 2.0.0\n",
+        )
+        .unwrap();
+        let (_, new_stamp) = CliVersions::key(&bin);
+        let mut guard = guard;
+        guard.insert(
+            real.clone(),
+            KeptVersion {
+                stamp: new_stamp,
+                version: Some("2.0.0".into()),
+                read_at: Instant::now(),
+                reading: false,
+            },
+        );
+        drop(guard);
+        late.join().unwrap();
+        let (version, _) = versions.known(&bin, || Some("2.0.0".into()));
+        assert_eq!(
+            version.as_deref(),
+            Some("2.0.0"),
+            "the old build's reading replaced the new build's kept one"
         );
     }
 
