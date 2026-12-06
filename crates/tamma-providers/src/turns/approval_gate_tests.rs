@@ -38,10 +38,13 @@ fn rev_parse_head(root: &Path) -> String {
 /// A committed node project, its checks pinned at that commit as a read-only step pins them.
 struct PinnedRun {
     _tmp: tempfile::TempDir,
+    /// The daemon's state root, outside the project: the journal lives here.
+    _state: tempfile::TempDir,
     root: std::path::PathBuf,
     registry: ActiveTurnRegistry,
-    /// What the turn sent to the store, by event type.
-    stored: Arc<Mutex<Vec<&'static str>>>,
+    /// What the turn sent to the store, by event type. Records go through the journal first,
+    /// as the daemon's do, so the timed approvals include its write.
+    stored: Arc<Mutex<Vec<String>>>,
     engine: Arc<CountingEngine>,
 }
 
@@ -83,12 +86,20 @@ impl PinnedRun {
         git(&root, &["commit", "-q", "--no-verify", "-m", "base"]);
         let stored = Arc::new(Mutex::new(Vec::new()));
         let sink = stored.clone();
+        let state = tempfile::tempdir().unwrap();
+        let journal = state.path().join("journal/approval-records.jsonl");
         Self {
             _tmp: tmp,
+            _state: state,
             root,
-            registry: ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
-                sink.lock().unwrap().push(e.event_type)
-            })),
+            registry: ActiveTurnRegistry::recording_after_answers(
+                Arc::new(move |r: &store_writer::StoreRecord| {
+                    sink.lock().unwrap().push(r.event_type.clone());
+                    Ok(())
+                }),
+                Some(&journal),
+                store_writer::Retry::default(),
+            ),
             stored,
             engine: Arc::default(),
         }
@@ -251,6 +262,7 @@ fn after_a_call_has_ended_an_approval_still_checks_once() {
 fn an_approval_the_rules_run_asks_no_model_and_classifies_once() {
     let run = PinnedRun::new();
     let exec = run.verify_turn("wf-gate");
+    run.registry.flush_store();
     run.stored.lock().unwrap().clear();
     let req = run.checks_request("g46-2");
     let (classified, before) = (crate::approvals::classifier_runs(), git_spawns());
@@ -265,6 +277,7 @@ fn an_approval_the_rules_run_asks_no_model_and_classifies_once() {
         "{decision:?}"
     );
     assert_eq!(run.engine.calls.load(Ordering::SeqCst), 0, "model calls");
+    assert_eq!(run.registry.flush_store(), 0);
     let stored = run.stored.lock().unwrap().clone();
     assert!(stored.len() <= 1, "store appends: {stored:?}");
     assert_eq!(at_ask, 1, "classifier runs when asked");
@@ -272,6 +285,20 @@ fn an_approval_the_rules_run_asks_no_model_and_classifies_once() {
     // changed under it since the ask): one run more, no more.
     assert_eq!(at_dispatch, 1, "classifier runs at dispatch");
     assert!(spawns <= 4, "{spawns} git processes");
+}
+
+/// A registry whose store is `write`, which always takes the record; no journal.
+fn written_after_answers(
+    write: impl Fn(&store_writer::StoreRecord) + Send + Sync + 'static,
+) -> ActiveTurnRegistry {
+    ActiveTurnRegistry::recording_after_answers(
+        Arc::new(move |r: &store_writer::StoreRecord| {
+            write(r);
+            Ok(())
+        }),
+        None,
+        store_writer::Retry::default(),
+    )
 }
 
 /// An editing turn in `root` and an edit of its `a.txt`, which the rules run at once.
@@ -327,16 +354,15 @@ fn an_automatic_answer_does_not_wait_for_the_store() {
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let blocked = Mutex::new(blocked);
     let sink = stored.clone();
-    let registry =
-        ActiveTurnRegistry::recording_after_answers(Arc::new(move |e: ProviderEvent| {
-            if e.event_type == DECISION_MADE_EVENT {
-                // The store's writer is stuck until the test lets it go.
-                let _ = blocked.lock().unwrap().recv();
-                sink.lock()
-                    .unwrap()
-                    .push(e.payload["requestId"].to_string());
-            }
-        }));
+    let registry = written_after_answers(move |e: &store_writer::StoreRecord| {
+        if e.event_type == DECISION_MADE_EVENT {
+            // The store's writer is stuck until the test lets it go.
+            let _ = blocked.lock().unwrap().recv();
+            sink.lock()
+                .unwrap()
+                .push(e.payload["requestId"].to_string());
+        }
+    });
     let (turn, exec, req) = editing_turn(&registry, &root, "wf-store");
     let (answered, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -361,14 +387,13 @@ fn an_automatic_answer_does_not_wait_for_the_store() {
 fn a_finished_turn_has_its_records_in_the_store() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-    let stored = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let stored = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = stored.clone();
-    let registry =
-        ActiveTurnRegistry::recording_after_answers(Arc::new(move |e: ProviderEvent| {
-            // A slow store: each record takes a while to write.
-            std::thread::sleep(Duration::from_millis(50));
-            sink.lock().unwrap().push(e.event_type);
-        }));
+    let registry = written_after_answers(move |e: &store_writer::StoreRecord| {
+        // A slow store: each record takes a while to write.
+        std::thread::sleep(Duration::from_millis(50));
+        sink.lock().unwrap().push(e.event_type.clone());
+    });
     let (turn, exec, req) = editing_turn(&registry, &root, "wf-finish");
     assert!(matches!(
         approve(&exec, &req).0,
@@ -376,8 +401,15 @@ fn a_finished_turn_has_its_records_in_the_store() {
     ));
     ActiveTurnRegistry::finish(&turn, &Ok(json!({ "status": "completed" })));
     let stored = stored.lock().unwrap().clone();
-    assert!(stored.contains(&DECISION_MADE_EVENT), "{stored:?}");
-    assert_eq!(stored.last(), Some(&ev::TURN_STREAMED), "{stored:?}");
+    assert!(
+        stored.iter().any(|t| t == DECISION_MADE_EVENT),
+        "{stored:?}"
+    );
+    assert_eq!(
+        stored.last().map(String::as_str),
+        Some(ev::TURN_STREAMED),
+        "{stored:?}"
+    );
 }
 
 /// How long each of `n` approvals of g46-2 takes, from the ask to the answer, sorted.
@@ -430,4 +462,174 @@ fn release_an_approval_the_rules_run_is_answered_within_100ms_p95() {
     let p95 = delays[94];
     eprintln!("g46-2 p50 {:?} p95 {p95:?}", delays[49]);
     assert!(p95 <= Duration::from_millis(100), "p95 {p95:?}");
+}
+
+/// The daemon stops its turns (`cancel_all`) and then closes the store: an approval answered
+/// before that, still queued for the store, is written before the store closes, because the
+/// daemon flushes the writer first (`flush_store`). (#578 r2 review.)
+#[test]
+fn cancel_all_leaves_no_answered_approval_unrecorded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stored = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (gate, sink) = (closed.clone(), stored.clone());
+    let registry = written_after_answers(move |e: &store_writer::StoreRecord| {
+        // A store with a backlog: each record takes a while.
+        std::thread::sleep(Duration::from_millis(100));
+        if !gate.load(Ordering::SeqCst) {
+            sink.lock().unwrap().push(e.event_type.clone());
+        }
+    });
+    let (_turn, exec, req) = editing_turn(&registry, &root, "wf-close");
+    assert!(matches!(
+        approve(&exec, &req).0,
+        ApprovalDecision::AllowOnce
+    ));
+    // The daemon's stop: turns cancelled, the writer flushed, then the store closed
+    // (`Store::shutdown`).
+    registry.cancel_all();
+    assert_eq!(registry.flush_store(), 0);
+    closed.store(true, Ordering::SeqCst);
+    let stored = stored.lock().unwrap().clone();
+    assert!(
+        stored.iter().any(|t| t == DECISION_MADE_EVENT),
+        "the answered approval's record never reached the store: {stored:?}"
+    );
+}
+
+/// The journal's variable: set, this test is the child that answers and is killed.
+const KILLED_CHILD_JOURNAL: &str = "TAMMA_TEST_KILLED_CHILD_JOURNAL";
+
+/// The daemon killed right after an answer loses no record: the record was journaled before
+/// the answer, and the next start writes it to the store (the supervisor's ruling). The test
+/// runs itself again as a child process, whose store never takes a record; the child answers
+/// one approval and aborts.
+#[test]
+fn a_process_killed_right_after_an_answer_loses_no_record() {
+    if let Ok(journal) = std::env::var(KILLED_CHILD_JOURNAL) {
+        let journal = std::path::PathBuf::from(journal);
+        let registry = ActiveTurnRegistry::recording_after_answers(
+            // A store that never answers: nothing reaches it before the kill.
+            Arc::new(|_: &store_writer::StoreRecord| loop {
+                std::thread::park();
+            }),
+            Some(&journal),
+            store_writer::Retry::default(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let (_turn, exec, req) = editing_turn(&registry, &root, "wf-killed");
+        assert!(matches!(
+            approve(&exec, &req).0,
+            ApprovalDecision::AllowOnce
+        ));
+        std::fs::write(journal.with_extension("answered"), "").unwrap();
+        std::process::abort();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal").join("approval-records.jsonl");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "turns::approval_gate_tests::a_process_killed_right_after_an_answer_loses_no_record",
+            "--test-threads=1",
+        ])
+        .env(KILLED_CHILD_JOURNAL, &journal)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child was killed");
+    assert!(
+        journal.with_extension("answered").exists(),
+        "the child answered first"
+    );
+    // The next start: a registry on the same journal, with a store that takes records.
+    let stored = Arc::new(Mutex::new(Vec::<store_writer::StoreRecord>::new()));
+    let sink = stored.clone();
+    let registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(move |r: &store_writer::StoreRecord| {
+            sink.lock().unwrap().push(r.clone());
+            Ok(())
+        }),
+        Some(&journal),
+        store_writer::Retry::default(),
+    );
+    assert_eq!(registry.flush_store(), 0);
+    let stored = stored.lock().unwrap().clone();
+    let decision = stored
+        .iter()
+        .find(|r| r.event_type == DECISION_MADE_EVENT)
+        .unwrap_or_else(|| panic!("the answered approval's record is lost: {stored:?}"));
+    assert_eq!(
+        decision.payload["requestId"],
+        json!(tamma_core::act_events::join_key("edit-1"))
+    );
+}
+
+/// A journal that cannot be opened (its folder is a file) does not stop the turns: records
+/// are kept in memory until stored.
+#[test]
+fn a_journal_that_cannot_be_opened_leaves_the_records_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("journal");
+    std::fs::write(&blocker, "a file where the folder should be").unwrap();
+    let stored = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = stored.clone();
+    let registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(move |r: &store_writer::StoreRecord| {
+            sink.lock().unwrap().push(r.event_type.clone());
+            Ok(())
+        }),
+        Some(&blocker.join("approval-records.jsonl")),
+        store_writer::Retry::default(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let (_turn, exec, req) = editing_turn(&registry, &root, "wf-nojournal");
+    assert!(matches!(
+        approve(&exec, &req).0,
+        ApprovalDecision::AllowOnce
+    ));
+    assert_eq!(registry.flush_store(), 0);
+    assert!(stored
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t == DECISION_MADE_EVENT));
+}
+
+/// A store that keeps refusing records: each running turn's live stream says so (the person
+/// sees it; it is not stored), the registry counts what waits, and the answer was not delayed.
+#[test]
+fn a_store_that_keeps_refusing_records_is_shown_on_the_running_turns() {
+    let registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(|_: &store_writer::StoreRecord| Err("disk I/O error".to_owned())),
+        None,
+        store_writer::Retry {
+            backoff: vec![Duration::from_millis(1)],
+            later: Duration::from_secs(60),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let (turn, exec, req) = editing_turn(&registry, &root, "wf-refused");
+    assert!(matches!(
+        approve(&exec, &req).0,
+        ApprovalDecision::AllowOnce
+    ));
+    let waiting = registry.flush_store();
+    assert!(waiting >= 1, "{waiting}");
+    assert_eq!(registry.store_pending(), waiting);
+    let shown: Vec<Value> = turn
+        .lock()
+        .events
+        .iter()
+        .map(|b| b.event.clone())
+        .filter(|e| e["type"] == STORE_WRITE_FAILED)
+        .collect();
+    let last = shown.last().expect("the turn shows the failure");
+    assert_eq!(last["error"], "disk I/O error");
+    assert!(last["waiting"].as_u64().is_some_and(|n| n >= 1), "{last}");
 }

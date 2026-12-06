@@ -502,11 +502,11 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
 }
 
 /// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
-/// unclear to the rules, not always-ask: the Orchestrator's model is to judge it (follow-up),
-/// and the person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes
-/// shown).
+/// its own kind, `agent_question`: not always-ask, and not unclear, which is only for asks a
+/// model judged. The Orchestrator is to decide whether a person is needed (follow-up); the
+/// person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes shown).
 #[test]
-fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
+fn the_agents_question_to_the_person_is_an_agent_question_the_person_answers() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-always", "verify", false);
     let req = ApprovalRequest {
@@ -530,7 +530,7 @@ fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
     assert_eq!(a["actionId"], "agent.ask.person", "{a}");
     assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
-    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["routing"]["rule"], "agent_question", "{a}");
 }
 
 /// An always-ask action goes to the person.
@@ -938,4 +938,27 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     );
     // The parked ask ends at its own timeout, untouched by the answer above.
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
+}
+
+/// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),
+/// built as the removed replay built it, now on this head with #579 merged: a verify step's
+/// checks that save the test output to the temp folder. Nobody should be asked.
+#[test]
+fn roombook_888_shape_is_answered_without_a_person() {
+    let run = Run::new();
+    // The project's confirmed checks (the benchmark's run had them), as #579's relaxation needs.
+    let confirmed = vec![
+        vec!["npm".to_owned(), "run".to_owned(), "test".to_owned()],
+        vec!["npm".to_owned(), "run".to_owned(), "lint".to_owned()],
+    ];
+    let (turn, exec) = run.step_with("wf-rb888", "verify", false, confirmed);
+    let root = run.root_path();
+    let command = format!(
+        "cd '{}' && grep -E \"^ℹ (tests|pass|fail)|^✖\" .run-output/cod-01a24b18-396d-770c-8551-97907fa4550f-refactor-s7-test-output.txt | head; ls -l .run-output/*s7*; git diff --stat; npm run lint 2>&1 | tail -1; npm run test > \"$TMPDIR/v.txt\" 2>&1; echo exit=$?",
+        root.display()
+    );
+    let decision = exec.decide(&bash("rb-888", &command));
+    let a = run.audits().pop().unwrap();
+    assert!(!carded(&turn, "rb-888"), "a person card: {a}");
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
 }

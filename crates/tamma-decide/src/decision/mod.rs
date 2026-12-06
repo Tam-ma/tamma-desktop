@@ -1246,6 +1246,11 @@ pub enum RouteRule {
     /// rules cannot settle it. The Orchestrator's model is to judge these (a follow-up); until
     /// it does, the person answers.
     Unclear,
+    /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
+    /// the rules weigh, nor one a model judged. The owner's rule: the agent asks the
+    /// Orchestrator, which decides whether a person is needed and asks in the main chat (a
+    /// follow-up); until then, the person answers (supervisor's ruling on #578).
+    AgentQuestion,
 }
 
 /// Who answers an agent's ask.

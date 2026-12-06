@@ -206,9 +206,9 @@ async fn scenario(command: &str, ask: bool) -> String {
     .unwrap()
 }
 
-/// A read the rules allow under the dial runs at once: P4 is not asked, even when it would
-/// tighten it, and no card is put to the person (owner, 2026-12-06: a known action under the
-/// threshold is never delayed).
+/// A read the rules allow under the dial runs at once and no card is put to the person (owner,
+/// 2026-12-06: a known action under the threshold is never delayed). P4 is not asked, even when
+/// it would tighten it: that is the supervisor's option-A ruling on #578.
 #[tokio::test]
 async fn a_permitted_read_runs_at_once_and_asks_no_model() {
     let Started {

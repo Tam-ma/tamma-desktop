@@ -56,8 +56,21 @@ where
 /// Appends one bounded lifecycle event; failures are logged, never surfaced to the caller
 /// (the Git effect already happened and the registry is authoritative for it).
 pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&str, &str)]) {
+    if let Err(e) = try_record(store, event_type, payload, tags) {
+        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
+    }
+}
+
+/// [`record`], saying whether the store took the event. An event type the store does not know
+/// is skipped (`Ok`), as `record` skips it.
+pub(crate) fn try_record(
+    store: &Store,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
     let Ok(ty) = EventType::parse(event_type) else {
-        return;
+        return Ok(());
     };
     let mut event = NewEvent::new(ty, payload);
     for (k, v) in tags {
@@ -69,9 +82,10 @@ pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&
             Err(e) => tracing::debug!(error = %e, "skipping invalid tag"),
         }
     }
-    if let Err(e) = store.append(AppendRequest::events(vec![event])) {
-        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
-    }
+    store
+        .append(AppendRequest::events(vec![event]))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 async fn record_async(

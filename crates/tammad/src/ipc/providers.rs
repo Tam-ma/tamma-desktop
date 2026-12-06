@@ -112,6 +112,21 @@ fn require_ranking(
 }
 
 /// Appends hub events to the store (failures are logged; the hub state is authoritative).
+/// The provider turns' store append for their writer: the store's own answer, so a failed
+/// append is retried and reported.
+pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer::StoreAppend {
+    Arc::new(
+        move |r: &tamma_providers::turns::store_writer::StoreRecord| {
+            let tags: Vec<(&str, &str)> = r
+                .tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            super::workspace::try_record(&store, &r.event_type, r.payload.clone(), &tags)
+        },
+    )
+}
+
 pub(crate) fn event_sink(store: Store) -> EventSink {
     Arc::new(move |e: ProviderEvent| {
         let tags: Vec<(&str, &str)> = e.tags.iter().map(|(k, v)| (*k, v.as_str())).collect();

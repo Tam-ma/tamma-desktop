@@ -75,7 +75,8 @@ pub(crate) async fn dispatch(
                     native: state.native.as_deref(),
                     context: state.context.as_deref(),
                 };
-                let findings = state.health.check(&inputs, p.deep)?;
+                let mut findings = state.health.check(&inputs, p.deep)?;
+                findings.extend(records_pending(state.turns.store_pending()));
                 let healthy = findings.is_empty();
                 if !healthy {
                     super::record_event(
@@ -103,5 +104,29 @@ pub(crate) async fn dispatch(
     match task.await {
         Ok(r) => r.map_err(|e| RpcError::new(ErrorCode::Internal, e)),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "health task failed")),
+    }
+}
+
+/// Answered approvals whose records the store has not taken yet: the turns' writer keeps them
+/// and tries again, and the health check reports them until they are written.
+fn records_pending(waiting: usize) -> Option<crate::telemetry::Finding> {
+    (waiting > 0).then(|| crate::telemetry::Finding {
+        code: "APPROVAL_RECORDS_PENDING",
+        detail: format!("{waiting} approval records wait to be written to the store"),
+        healable: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::records_pending;
+
+    #[test]
+    fn records_the_store_has_not_taken_are_a_finding() {
+        assert!(records_pending(0).is_none());
+        let finding = records_pending(3).expect("a finding");
+        assert_eq!(finding.code, "APPROVAL_RECORDS_PENDING");
+        assert!(finding.detail.starts_with("3 "), "{}", finding.detail);
+        assert!(!finding.healable);
     }
 }

@@ -585,6 +585,10 @@ fn turn_servers<'a>(
     out
 }
 
+/// A turn's live event when the store keeps refusing records: they are kept and tried again.
+/// Live only: the store is what failed.
+pub const STORE_WRITE_FAILED: &str = "store_write_failed";
+
 /// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
 /// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
 /// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
@@ -594,7 +598,8 @@ fn turn_servers<'a>(
 /// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
 /// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
 /// the order of statuses within a turn have no other record.
-pub const LIVE_ONLY: [&str; 6] = [
+pub const LIVE_ONLY: [&str; 7] = [
+    STORE_WRITE_FAILED,
     "text_delta",
     "thinking_delta",
     "session_started",
@@ -1004,9 +1009,10 @@ impl LiveTurn {
                     Err(to_person) => routed = Some(*to_person),
                 }
             }
-            // A known action under the dial that the rules allow runs at once: no model (the
-            // fast-decisions point or its acting decider) is asked, and nothing delays it
-            // (owner, 2026-12-06). The model may still tighten what the rules do not allow.
+            // A known action under the dial that the rules allow runs at once: nothing delays it
+            // (owner's rule, 2026-12-06). So no model (the fast-decisions point or its acting
+            // decider) is asked (supervisor's option-A ruling on #578). The model may still
+            // tighten what the rules do not allow.
             let review = if baseline == Disposition::Run {
                 ApprovalReview {
                     disposition: Disposition::Run,
@@ -1757,7 +1763,7 @@ impl ApprovalHandler for RegistryApprovals {
 pub struct ActiveTurnRegistry {
     // One control spans the short gaps between turns of an in-progress workflow drive.
     drives: Mutex<HashMap<String, TurnControl>>,
-    turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
+    turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>>,
     store: EventSink,
     store_writer: Option<Arc<store_writer::StoreWriter>>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
@@ -1783,7 +1789,7 @@ impl ActiveTurnRegistry {
     pub fn new(store: EventSink) -> Self {
         ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::default(),
             store,
             store_writer: None,
             agent: OnceLock::new(),
@@ -1794,16 +1800,65 @@ impl ActiveTurnRegistry {
         }
     }
 
-    /// [`Self::new`], with `store` written on a thread of its own, in order: an automatic
-    /// approval is answered before its record is written, so a slow store never delays it.
-    /// A turn waits for its records once it finishes.
-    pub fn recording_after_answers(store: EventSink) -> Self {
-        let writer = Arc::new(store_writer::StoreWriter::spawn(store));
+    /// [`Self::new`], with each record journaled at `journal` and then written to the store
+    /// by `append` on a thread of its own ([`store_writer`]): an automatic approval is answered
+    /// before its record reaches the store, and a process kill loses nothing. Records a previous
+    /// run journaled and never stored are written first. When an append keeps failing, each
+    /// running turn's live stream says so (`store_write_failed`) and [`Self::store_pending`]
+    /// counts what waits. A journal that cannot be opened is logged, and records then live only
+    /// in memory until stored.
+    pub fn recording_after_answers(
+        append: store_writer::StoreAppend,
+        journal: Option<&std::path::Path>,
+        retry: store_writer::Retry,
+    ) -> Self {
+        let (journal, left) = match journal.map(store_writer::Journal::open) {
+            Some(Ok((journal, left))) => (Some(journal), left),
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "the approval journal could not be opened; answered approvals are kept in memory until stored");
+                (None, Vec::new())
+            }
+            None => (None, Vec::new()),
+        };
+        let turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>> = Arc::default();
+        let live = Arc::downgrade(&turns);
+        let on_failure: store_writer::StoreFailure = Arc::new(move |error: &str, waiting| {
+            let Some(turns) = live.upgrade() else {
+                return;
+            };
+            let running: Vec<_> = turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for turn in running {
+                turn.push(json!({"type": STORE_WRITE_FAILED, "waiting": waiting, "error": error}));
+            }
+        });
+        let writer = Arc::new(store_writer::StoreWriter::spawn(
+            append, journal, retry, on_failure,
+        ));
+        for record in left {
+            writer.send_record(record);
+        }
         let queued = writer.clone();
         ActiveTurnRegistry {
             store_writer: Some(writer),
+            turns,
             ..Self::new(Arc::new(move |event| queued.send(event)))
         }
+    }
+
+    /// Waits until every record sent to the store has been tried (the daemon calls it before
+    /// it closes the store); how many still wait.
+    pub fn flush_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.flush())
+    }
+
+    /// How many records failed to reach the store and wait to be tried again.
+    pub fn store_pending(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.pending())
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved
@@ -3392,8 +3447,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), "hello").unwrap();
 
-        // 1. A known action under the dial that the rules allow runs at once: the model is not
-        //    asked, so it cannot tighten it (owner, 2026-12-06). An ask the rules escalate is
+        // 1. A known action under the dial that the rules allow runs at once (owner's rule,
+        //    2026-12-06): the model is not asked, so it cannot tighten it (supervisor's
+        //    option-A ruling on #578). An ask the rules escalate is
         //    resolved by the person: decider=user, without leaking the person's comment.
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
@@ -4782,4 +4838,4 @@ mod orchestrator_route_tests;
 
 #[cfg(test)]
 mod approval_gate_tests;
-mod store_writer;
+pub mod store_writer;
