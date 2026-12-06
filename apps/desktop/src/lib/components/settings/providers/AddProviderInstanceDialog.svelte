@@ -369,6 +369,17 @@
     }
   }
 
+  const createBlocked = $derived(
+    creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || !!takenChoice
+      || (typeof accountHome === "object" && !accountHome.custom.trim()),
+  );
+
+  /** After **Install**: detect the tool again and, once it's found, add the account and sign in. */
+  async function afterInstall(): Promise<void> {
+    await probeSelected(draft.binaryPath);
+    if (step === 1 && activeDetection?.installed && !createBlocked) await createInstance();
+  }
+
   function finish(): void {
     open = false;
   }
@@ -515,6 +526,7 @@
                   toolLabel={selectedMeta.shortLabel}
                   disabled={daemonOffline || probingBinary}
                   onChooseFile={() => void chooseBinaryFile()}
+                  onInstalled={afterInstall}
                 />
                 <p class="text-xs text-muted">
                   {#if selectedMeta.installHint}
@@ -633,7 +645,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || !!takenChoice || (typeof accountHome === "object" && !accountHome.custom.trim())}
+            disabled={createBlocked}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

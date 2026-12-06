@@ -260,6 +260,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
         // `account.credentials.change`: signing in is something only the person does.
         "provider.account.login.submit_code" => Some("sign in to an account"),
+        // `provider.cli.install`: installs software for the person, who sees the command first.
+        "provider.cli.install" => Some("install a provider's command-line tool"),
         // Changes the program every Antigravity account runs.
         "provider.account.agy.update" => Some("update agy"),
         // `account.credentials.change` (locked): an account's agent variables hold its API keys,
@@ -950,6 +952,7 @@ mod tests {
             "provider.account.login.terminal",
             "provider.account.login.submit_code",
             "provider.account.agy.update",
+            "provider.cli.install",
             "provider.account.env.set",
             "provider.account.env.remove",
             "provider.account.credential.set",

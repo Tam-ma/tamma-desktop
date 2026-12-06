@@ -365,6 +365,18 @@ pub struct LoginTerminalLaunch {
     pub env: Vec<(String, String)>,
 }
 
+/// What `provider.cli.install` starts: the provider's documented command (shown to the person),
+/// and exactly the program, arguments and environment that run it.
+#[derive(Debug, Clone)]
+pub struct CliInstallLaunch {
+    pub command: String,
+    /// Installing is agreeing to the provider's terms (the person always confirms).
+    pub terms_on_install: bool,
+    pub cwd: PathBuf,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// `provider.detect` params: probe either a registered `instance_id` (inside its isolated
 /// profile) or a bare `driver` (against the host environment, e.g. in the Add Provider wizard).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -8819,6 +8831,54 @@ impl ProviderHub {
         let result =
             crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
+    }
+
+    /// `provider.cli.install.plan`: the reviewed install command for `driver` on this computer,
+    /// shown to the person before anything runs (see [`crate::cli_install`]).
+    pub fn cli_install_plan(
+        &self,
+        driver: &str,
+    ) -> Result<crate::cli_install::InstallPlan, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        Ok(crate::cli_install::InstallPlan::new(
+            recipe,
+            &self.ambient_vars(),
+            crate::cli_install::running_elevated(),
+        ))
+    }
+
+    /// What `provider.cli.install` starts for `driver`: the reviewed command in the person's own
+    /// environment (with the latest tool PATH), from their home folder.
+    pub fn cli_install_launch(&self, driver: &str) -> Result<CliInstallLaunch, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let launch = recipe
+            .launch(&env)
+            .map_err(|crate::cli_install::Missing::Npm| {
+                HubError::not_found("Install Node.js first: this provider installs with npm.")
+            })?;
+        let home = env
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            })
+            .map(|(_, v)| PathBuf::from(v))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.layout.root().to_path_buf());
+        Ok(CliInstallLaunch {
+            command: recipe.documented.to_owned(),
+            terms_on_install: recipe.terms_on_install,
+            cwd: home,
+            argv: launch.argv,
+            env: launch.env,
+        })
+    }
+
+    fn cli_install_recipe(driver: &str) -> Result<&'static crate::cli_install::Recipe, HubError> {
+        let driver = crate::ids::DriverKind::parse(driver)?;
+        crate::cli_install::Platform::current()
+            .and_then(|p| crate::cli_install::recipe(&driver, p))
+            .ok_or_else(crate::cli_install::no_recipe)
     }
 
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.

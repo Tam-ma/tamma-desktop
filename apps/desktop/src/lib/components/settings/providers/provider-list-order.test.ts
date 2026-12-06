@@ -58,7 +58,7 @@ describe("Add provider list", () => {
     expect(screen.queryByText(/Show more/)).toBeNull();
     for (const d of ALL_CLI_DRIVERS) expect(screen.getByTestId(`wizard-driver-${d.driverKind}`)).toBeVisible();
 
-    const order = () => screen.getAllByRole("radio").map((el) => el.dataset.testid!.replace("wizard-driver-", ""));
+    const order = () => screen.getAllByRole("radio").map((el) => el.dataset["testid"]!.replace("wizard-driver-", ""));
     await waitFor(() => expect(order()).toEqual(["pi", "antigravity", "codex", "gemini", "claudeAgent", "cursor", "opencode"]));
     expect(screen.getAllByTestId("wizard-driver-signed-in")).toHaveLength(2);
   });

@@ -39,6 +39,7 @@ mod acp_catalog;
 pub mod antigravity_usage;
 pub mod approvals;
 pub mod chains;
+pub mod cli_install;
 pub mod clock;
 mod codex_overlay;
 pub mod cost;

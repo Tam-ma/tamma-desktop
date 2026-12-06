@@ -514,6 +514,7 @@
           toolLabel={meta?.shortLabel ?? instance.displayName}
           disabled={daemonOffline || busy === "binary"}
           onChooseFile={() => void chooseBinaryFile()}
+          onInstalled={() => onRefreshDetection!()}
         />
       {:else if detection?.otherAppCopy}
         <p class="text-xs text-warn" data-testid="provider-other-app-copy">{t("provider.tool.otherAppCopy")}</p>

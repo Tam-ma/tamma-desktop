@@ -1,0 +1,48 @@
+name: Provider install (Windows)
+# Settings' Install button for real: each provider's official Windows install command, fetched
+# from the provider's own site, run through `provider.cli.install` by the built tammad started
+# with a Start-menu environment, then detection finds the tool. One provider per job. Kept apart
+# from "Provider detection (Windows)" so the two can change independently.
+on:
+  pull_request:
+    paths:
+      - 'crates/tamma-providers/src/cli_install.rs'
+      - 'crates/tamma-providers/tests/cli_install.rs'
+      - 'crates/tammad/src/ipc/cli_install.rs'
+      - 'crates/tammad/tests/windows_provider_install.rs'
+      - '.github/workflows/windows-provider-install.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        driver:
+          - claudeAgent
+          - codex
+          - antigravity
+          - 'acpRegistry:kimi-code'
+          - gemini
+          - pi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Where Node.js is, as a person's install leaves it
+        shell: pwsh
+        run: |
+          # npm installs (Gemini CLI, Pi) find Node.js on the PATH saved in the registry, as an
+          # app started from the Start menu does; print what the runner has there.
+          [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Select-String -Pattern 'node'
+          Get-Command node, npm -ErrorAction SilentlyContinue | Format-List Source
+      - name: Build the daemon and the test
+        run: cargo test --locked -p tammad --test windows_provider_install --no-run
+      - name: Install with Tamma's Install action, then detect
+        env:
+          INSTALL_DRIVER: ${{ matrix.driver }}
+        run: cargo test --locked -p tammad --test windows_provider_install -- --ignored --nocapture
