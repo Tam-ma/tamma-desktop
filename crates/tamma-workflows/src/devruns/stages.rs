@@ -511,10 +511,15 @@ pub fn reads_checks(kind: Kind, stage: &str) -> bool {
 
 /// Whether a stage is shown Tamma's own lint output. A coding run's only lint run is the last
 /// verify's (verify clears it before each run). It is shown to green, which that run sends
-/// back and which keeps it through its own retries, and to self-review, which follows it. Red
-/// review, refactor and verify itself (which runs lint again) are not shown it.
+/// back and which keeps it through its own retries; to red review, which judges a change green
+/// made to the red tests, whose reason may be that lint failure; and to self-review, which
+/// follows it. Refactor and verify itself (which runs lint again) are not shown it.
 pub fn reads_lint(kind: Kind, stage: &str) -> bool {
-    kind != Kind::Coding || stage == coding::GREEN || stage == coding::SELF_REVIEW
+    kind != Kind::Coding
+        || matches!(
+            stage,
+            coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+        )
 }
 
 /// Whether a stage reads the change itself (a diff).
@@ -1322,18 +1327,23 @@ mod tests {
         );
     }
 
-    /// A coding run shows the last verify's lint run to green and self-review only: red
-    /// review, refactor and verify never see it (review of #555).
+    /// A coding run shows the last verify's lint run to green, red review and self-review:
+    /// refactor and verify never see it (review of #555). Red review keeps it because it
+    /// judges a red-test change whose reason may be that lint failure (#459's
+    /// `the_red_reviewer_gets_only_the_frozen_tests_diff_and_the_saved_lint_evidence`).
     #[test]
-    fn only_green_and_self_review_read_the_coding_lint_run() {
+    fn refactor_and_verify_never_read_the_coding_lint_run() {
         for stage in coding::STAGE_IDS {
             assert_eq!(
                 reads_lint(Kind::Coding, stage),
-                matches!(stage, coding::GREEN | coding::SELF_REVIEW),
+                matches!(
+                    stage,
+                    coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+                ),
                 "{stage}"
             );
         }
-        for stage in [coding::RED_REVIEW, coding::REFACTOR, coding::VERIFY] {
+        for stage in [coding::REFACTOR, coding::VERIFY] {
             assert!(!reads_lint(Kind::Coding, stage), "{stage}");
         }
         assert!(reads_lint(Kind::Debug, debug::VERIFY));
