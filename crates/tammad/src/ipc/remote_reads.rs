@@ -429,17 +429,7 @@ fn relative_to(text: &str, root: &str) -> String {
 /// The length in bytes of an absolute path at the start of `rest`, if one starts there: a Unix
 /// path (`/a`, never `//`), a drive path (`C:\` or `C:/`) or a share (`\\server`).
 fn absolute_path_len(rest: &str) -> Option<usize> {
-    let b = rest.as_bytes();
-    let starts = match b {
-        [b'/', c, ..] => *c != b'/' && !ends_path(char::from(*c)),
-        [d, b':', b'/' | b'\\', ..] => d.is_ascii_alphabetic(),
-        [b'\\', b'\\', c, ..] => *c != b'\\' && !ends_path(char::from(*c)),
-        // A rooted Windows path with no drive (`\Users\<name>`), only into a home, so prose
-        // escapes such as `\n` stay.
-        [b'\\', ..] => rooted_home(rest),
-        _ => false,
-    };
-    if !starts {
+    if !starts_a_path(rest) {
         return None;
     }
     let mut end = rest.find(ends_path).unwrap_or(rest.len());
@@ -460,8 +450,8 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
         }
         probe = start + len;
         let word = &rest[start..probe];
-        // A word that starts with a separator is a path of its own, with its own run-on.
-        if word.starts_with(['/', '\\']) {
+        // A word that starts a path of its own has its own run-on.
+        if starts_a_path(word) {
             break;
         }
         if continues_the_path(word, windows) {
@@ -470,6 +460,21 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
     }
     // Sentence punctuation after a path is not part of it.
     Some(rest[..end].trim_end_matches(['.', ':']).len())
+}
+
+/// Whether an absolute path starts at the start of `rest`: a Unix path (`/a`, never `//`), a
+/// drive path (`C:\` or `C:/`), a share (`\\server`) or a rooted path into a home.
+fn starts_a_path(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    match b {
+        [b'/', c, ..] => *c != b'/' && !ends_path(char::from(*c)),
+        [d, b':', b'/' | b'\\', ..] => d.is_ascii_alphabetic(),
+        [b'\\', b'\\', c, ..] => *c != b'\\' && !ends_path(char::from(*c)),
+        // A rooted Windows path with no drive (`\Users\<name>`), only into a home, so prose
+        // escapes such as `\n` stay.
+        [b'\\', ..] => rooted_home(rest),
+        _ => false,
+    }
 }
 
 /// `text` with every absolute path that starts where a path may start replaced by
@@ -2389,6 +2394,38 @@ mod tests {
         assert_eq!(
             paths.scrub("GET /api/v1/runs?q=a%20b returns 500"),
             "GET /api/v1/runs?q=a%20b returns 500"
+        );
+    }
+
+    /// A word that starts with a separator but does not start a path (`\Disk\…`, `//Users`, a
+    /// lone `/`) is still read as the rest of a folder name.
+    #[test]
+    fn a_separator_that_starts_no_path_does_not_stop_the_run_on() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        for case in [
+            r"/Volumes/My \Disk\Users\probeuser\x",
+            r"C:\Foo \Zork\Users\probeuser\x",
+            r"/Volumes/My //Users/probeuser/x",
+            r"/Volumes/My / Disk/Users/probeuser/x",
+        ] {
+            let out = paths.scrub(case);
+            assert!(
+                !out.contains("probeuser") && !out.contains("Zork"),
+                "{case} -> {out}"
+            );
+            assert_eq!(out, OUTSIDE_PROJECT, "{case}");
+        }
+    }
+
+    /// A word that starts a path of its own ends the run-on: it is rewritten on its own, with its
+    /// own run-on, instead of being read again as the rest of the path before it.
+    #[test]
+    fn a_path_after_a_path_is_rewritten_on_its_own() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let second = ["", "srv", "Users", "probeuser", "x"].join("/");
+        assert_eq!(
+            paths.scrub(&format!("moved /tmp/a.log {second}")),
+            format!("moved {OUTSIDE_PROJECT} {OUTSIDE_PROJECT}")
         );
     }
 

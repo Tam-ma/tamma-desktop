@@ -1097,6 +1097,9 @@ mod tests {
         };
         assert_eq!(readings("a%2Fb"), ["a/b"]);
         assert!(readings("plain").is_empty());
+        // Quote layers alone: a POSIX `'"'"'` and a PowerShell backtick.
+        assert_eq!(readings(r#"it'"'"'s"#), ["it's"]);
+        assert_eq!(readings("a` b"), ["a b"]);
         // Every escape form a remote reply's prose is read through.
         for text in [r"a\u002fb", r"a\/b", r"a\x2fb", "a%252Fb"] {
             assert!(readings(text).iter().any(|t| t == "a/b"), "{text}");
