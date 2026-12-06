@@ -40,7 +40,9 @@ use crate::driver::{
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
 use crate::events::{self as ev, EventSink, ProviderEvent};
-use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, Lineage, SuppliedContext};
+use crate::handoff::{
+    CanonicalRun, ContextHandoff, HandoffStatus, Interruption, Lineage, SuppliedContext,
+};
 use crate::ids::{Billing, DriverKind, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
@@ -724,6 +726,7 @@ fn pin_error_reason(err: &ProviderError) -> String {
     }
     match err.kind {
         ErrorKind::QuotaExhausted => "quota_exhausted",
+        ErrorKind::ModelUnavailable => "model_unavailable",
         ErrorKind::AuthExpired => "auth_required",
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
@@ -758,6 +761,7 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
+        "model_unavailable" => "cannot use that model",
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
         }
@@ -1425,6 +1429,25 @@ fn preview_route_switch(
     })
 }
 
+/// What a handoff tells the account that continues an interrupted attempt (for the event).
+fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
+    lineage
+        .runs
+        .iter()
+        .rev()
+        .filter(|r| covered.contains(&r.ordinal))
+        .find_map(|r| {
+            r.interrupted.as_ref().map(|i| {
+                json!({
+                    "fromInstanceId": r.instance_id, "fromModel": r.model, "reason": i.reason,
+                    "branch": i.branch, "filesChanged": i.file_count(), "commandsRun": i.commands(),
+                    "toolCalls": i.tools.len() + i.more_tools,
+                })
+            })
+        })
+        .unwrap_or(Value::Null)
+}
+
 fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     if exclusions
         .iter()
@@ -1544,6 +1567,9 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
         Exclusion::CannotRun { .. } => "cannot_run".into(),
+        Exclusion::ModelUnavailable { until_ms } => {
+            format!("model unavailable until {}", rfc3339(*until_ms))
+        }
     }
 }
 
@@ -2424,10 +2450,15 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        exhausted: curd
-                            .exclusions
-                            .iter()
-                            .any(|e| matches!(e, Exclusion::QuotaExhausted { .. })),
+                        // An account that cannot serve its model is out for this turn the
+                        // same way a used-up one is: its siblings may take over.
+                        exhausted: curd.exclusions.iter().any(|e| {
+                            matches!(
+                                e,
+                                Exclusion::QuotaExhausted { .. }
+                                    | Exclusion::ModelUnavailable { .. }
+                            )
+                        }),
                     }),
                 ),
                 None => plain.clone(),
@@ -6524,6 +6555,12 @@ impl ProviderHub {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
         let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
+        // The commit a tool-using turn starts from: when its account stops partway, the one
+        // that continues is told what changed since (commits made partway included).
+        let step_base = cwd
+            .as_deref()
+            .filter(|_| exec.is_some() && !is_review(&spec) && !spec.ephemeral)
+            .and_then(crate::continuation::base_commit);
         let req = turn_request(&spec);
         // Never route on a stale "out" or "nearly used up" reading: re-check it first.
         self.recheck_stale();
@@ -6938,13 +6975,18 @@ impl ProviderHub {
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn). So does a turn that asks for one.
-                let lineage = if !is_review(&spec) && !spec.fresh_session {
+                // authors (any reviewer-role turn). So does a turn that asks for one, except
+                // that it is handed what an attempt at the same step did before it stopped.
+                // Any other turn gets the lineage, with only this request's stopped attempts.
+                let lineage = if !is_review(&spec) {
                     match inner
                         .state
                         .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
                     {
-                        Ok(l) => l.clone(),
+                        Ok(l) if spec.fresh_session => {
+                            l.pending_interruptions(spec.stage_id.as_deref())
+                        }
+                        Ok(l) => l.for_request(&crate::handoff::request_key(&spec.input)),
                         Err(err) => {
                             let _ = inner.attempts.finish(&fence);
                             inner.state.cost.release(&fence.attempt_id);
@@ -6998,6 +7040,7 @@ impl ProviderHub {
                                 "coveredRuns": handoff.covered_runs, "throughOrdinal": handoff.through_ordinal,
                                 "checkpointId": handoff.checkpoint_id, "resumesNativeThread": handoff.target_native_thread_id.is_some(),
                                 "summaryBytes": handoff.summary.len(), "generator": handoff.generator,
+                                "continues": continued_run(&lineage, &handoff.covered_runs),
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
@@ -7179,6 +7222,36 @@ impl ProviderHub {
             } else {
                 result
             };
+            // A tool-using attempt that stopped partway: what it did, read before the hub lock
+            // (Git runs here), for whichever account takes the request next. Not when a person
+            // cancelled it, or it failed for a reason nobody knows: nothing continues those.
+            let mut interruption = match &result {
+                Err(err)
+                    if tool_activity
+                        && !is_review(&spec)
+                        && !spec.ephemeral
+                        && !matches!(err.kind, ErrorKind::Cancelled | ErrorKind::Unknown) =>
+                {
+                    let tools = exec
+                        .map(TurnExecutionContext::take_tool_log)
+                        .unwrap_or_default();
+                    let workspace = cwd
+                        .as_deref()
+                        .map(|dir| crate::continuation::workspace(dir, step_base.as_deref()))
+                        .unwrap_or_default();
+                    Some(
+                        Interruption::new(
+                            err.kind,
+                            spec.stage_id.clone(),
+                            workspace.files_changed,
+                            tools,
+                        )
+                        .with_workspace(workspace.branch, step_base.clone())
+                        .for_request(&spec.input),
+                    )
+                }
+                _ => None,
+            };
 
             let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
             // Taken after every attempt, so the next attempt starts from none.
@@ -7243,7 +7316,23 @@ impl ProviderHub {
                     return Ok(v);
                 }
                 Err(mut err) => {
-                    err.outcome_uncertain |= tool_activity;
+                    // After tools ran, the request moves on only when that is safe: a read-only
+                    // review changed nothing, and an account that ran out of usage or cannot
+                    // use its model stopped cleanly — the next one continues the same task in
+                    // the same folder, told what was done. Anything else waits for a person.
+                    let read_only_review = is_review(&spec) && !spec.approval_policy.worktree_edits;
+                    let hands_over = tool_activity
+                        && !err.outcome_uncertain
+                        && (read_only_review
+                            || (interruption.is_some()
+                                && err.kind.hands_over_mid_work()
+                                && spec.required_session.is_none()));
+                    if !hands_over {
+                        err.outcome_uncertain |= tool_activity;
+                    }
+                    if let Some(i) = interruption.take() {
+                        self.record_interruption(inner, &spec, &dispatch, i, now)?;
+                    }
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -7252,7 +7341,7 @@ impl ProviderHub {
                         now,
                         &mut budget_excluded,
                         empty_no_work,
-                        tool_activity,
+                        tool_activity && !hands_over,
                         spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
@@ -7450,6 +7539,7 @@ impl ProviderHub {
             checkpoint_id: spec.checkpoint_id.clone(),
             at_ms: now,
             handoff_id: None,
+            interrupted: None,
         };
         // Reviews have their own lineage and always start a fresh session.
         let review = is_review(spec);
@@ -7780,6 +7870,35 @@ impl ProviderHub {
         &self.pricing
     }
 
+    /// Records an attempt that stopped partway as a run of the request's lineage, so every
+    /// account that takes the request (or a later step) next is handed what it did.
+    fn record_interruption(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        interruption: Interruption,
+        now: i64,
+    ) -> Result<(), HubError> {
+        let run = CanonicalRun {
+            ordinal: 0,
+            instance_id: d.selection.instance_id.clone(),
+            model: d.selection.model.clone(),
+            native_thread_id: None,
+            input: String::new(),
+            output: interruption.describe(&d.selection.instance_id, &d.selection.model),
+            checkpoint_id: spec.checkpoint_id.clone(),
+            at_ms: now,
+            handoff_id: None,
+            interrupted: Some(interruption),
+        };
+        inner
+            .state
+            .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())?
+            .record_run(run, d.credential_generation, None);
+        Ok(())
+    }
+
     /// Applies a failed attempt. Returns whether the coordinator should fail over.
     #[allow(clippy::too_many_arguments)]
     fn settle_failure(
@@ -7920,6 +8039,16 @@ impl ProviderHub {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
                 }
+                // The next model or account takes the work; this account is not offered the
+                // model again for a while (not this turn, not the next ones).
+                ErrorKind::ModelUnavailable => {
+                    inner
+                        .state
+                        .usage_mut(&inst)
+                        .record_model_unavailable(&d.selection.model, now);
+                    budget_excluded.insert(entry_key(&inst, &d.selection.model));
+                    true
+                }
                 // A reviewer that cannot take the review (a model the upstream says is
                 // unavailable, one added only for a single-provider review) gives way to the
                 // next ranked reviewer, down to the same model in a fresh session; one failing
@@ -7935,7 +8064,7 @@ impl ProviderHub {
                 | ErrorKind::Unknown => false,
             }
         };
-        // Never replay/rotate a turn onto another account after tool activity ran.
+        // Never replay a turn on another account after tool activity it cannot hand over.
         let rotate = rotate && !tool_activity;
         let mut events = vec![ProviderEvent::new(
             ev::TURN_FAILED,
@@ -9698,6 +9827,9 @@ mod account_reuse_tests {
             pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
             "auth_required"
         );
+        let unavailable = pin_error_reason(&ProviderError::new(ErrorKind::ModelUnavailable, "x"));
+        assert_eq!(unavailable, "model_unavailable");
+        assert_eq!(pin_fallback_phrase(&unavailable), "cannot use that model");
     }
 
     fn signed_in(email: &str) -> AuthStatus {

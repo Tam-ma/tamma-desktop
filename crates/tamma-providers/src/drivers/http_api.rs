@@ -875,11 +875,56 @@ fn mentions_bad_credentials(lc: &str) -> bool {
     .any(|m| lc.contains(m))
 }
 
-/// A model this account cannot use, reported as a 400: another model may take the work.
-fn mentions_unknown_model(lc: &str) -> bool {
-    ["model_not_found", "does not exist", "unknown model"]
+/// Whether an error response says the requested `model` is one this endpoint or account
+/// cannot use. Only the error's own fields count (its message, and its code or type), never
+/// the rest of the body (which may echo the request), and the message must name that model:
+/// a missing file or attachment is not a missing model.
+fn names_unavailable_model(body: &str, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let field = |paths: &[&str]| {
+        paths
+            .iter()
+            .find_map(|p| v.pointer(p).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let message = field(&["/error/message", "/error", "/message"]);
+    let code = field(&["/error/code", "/error/type", "/code", "/type"]);
+    let named = message.contains(&model.to_ascii_lowercase());
+    // `not_found` also covers OpenAI's `model_not_found` and Anthropic's `not_found_error`.
+    let unavailable = code.contains("not_found")
+        || crate::drivers::harness::mentions_model_unavailable(&message)
+        || [
+            "does not exist",
+            "not found",
+            "unknown model",
+            "not available",
+            "not supported",
+            "do not have access",
+            "no access",
+            "invalid model",
+        ]
         .iter()
-        .any(|m| lc.contains(m))
+        .any(|p| message.contains(p));
+    named && unavailable
+}
+
+/// The model a request asked for: the body's `model`, or the `models/<id>` part of the URL.
+fn requested_model(plan: &Plan) -> Option<String> {
+    plan.body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let rest = plan.url.split("/models/").nth(1)?;
+            let id = rest.split([':', '/', '?']).next()?;
+            (!id.is_empty()).then(|| id.to_owned())
+        })
 }
 
 fn quota_error(msg: &str) -> ProviderError {
@@ -888,8 +933,19 @@ fn quota_error(msg: &str) -> ProviderError {
     e
 }
 
-/// Normalizes a non-2xx HTTP response. Only this boundary looks at status and body text.
+/// Normalizes a non-2xx HTTP response that answered no particular model (a probe).
 pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> ProviderError {
+    classify_http_for(status, headers, body, None)
+}
+
+/// Normalizes a non-2xx HTTP response to a request for `model`. Only this boundary looks at
+/// status and body text.
+fn classify_http_for(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    model: Option<&str>,
+) -> ProviderError {
     let detail = error_message(body);
     let lc = format!("{detail} {body}").to_ascii_lowercase();
     let msg = format!("HTTP {status}: {detail}");
@@ -907,7 +963,11 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
         400 | 422 if mentions_bad_credentials(&lc) => {
             ProviderError::new(ErrorKind::AuthExpired, &msg)
         }
-        400 | 422 if mentions_unknown_model(&lc) => ProviderError::new(ErrorKind::Unknown, &msg),
+        // The endpoint serves no such model (or the account may not use it): another model or
+        // account takes the work.
+        400 | 404 | 422 if names_unavailable_model(body, model) => {
+            ProviderError::new(ErrorKind::ModelUnavailable, &msg)
+        }
         400 | 422 => ProviderError::new(ErrorKind::InvalidRequest, &msg),
         408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
         _ => ProviderError::new(ErrorKind::Unknown, &msg),
@@ -1428,6 +1488,7 @@ async fn stream_turn(
 ) -> Result<TurnOutcome, ProviderError> {
     let deadline = tokio::time::Instant::now() + limits.turn_timeout;
     let client = client(limits)?;
+    let model = requested_model(&plan);
     let send = client
         .post(&plan.url)
         .headers(plan.headers)
@@ -1450,7 +1511,7 @@ async fn stream_turn(
         if control.is_cancelled() {
             return Err(cancelled_error(false));
         }
-        return Err(classify_http(status, &headers, &body));
+        return Err(classify_http_for(status, &headers, &body, model.as_deref()));
     }
     let mut framer = Framer::for_dialect(plan.dialect);
     let mut acc = Acc::default();
@@ -1854,16 +1915,96 @@ mod tests {
             .kind,
             ErrorKind::AuthExpired
         );
-        assert_eq!(
-            classify_http(
-                400,
-                &[],
-                r#"{"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","code":"model_not_found"}}"#
-            )
-            .kind,
-            ErrorKind::Unknown
-        );
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
+    }
+
+    /// Only an error that names the requested model moves the work to another model (and keeps
+    /// the account off that model for an hour); anything else stays the request's own error.
+    #[test]
+    fn only_an_error_naming_the_requested_model_makes_it_unavailable() {
+        let kind = |status, body: &str, model| classify_http_for(status, &[], body, model).kind;
+        // Real unknown-model errors (OpenAI, Anthropic).
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","code":"model_not_found"}}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::ModelUnavailable
+        );
+        assert_eq!(
+            kind(
+                404,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-x-9"}}"#,
+                Some("claude-x-9"),
+            ),
+            ErrorKind::ModelUnavailable
+        );
+        // A missing attachment, in a body that echoes the request's `model` field.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The attachment `notes.txt` does not exist."},"model":"gpt-9"}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::InvalidRequest
+        );
+        // A generic 404 (a wrong path), even one that mentions models.
+        assert_eq!(
+            kind(404, r#"{"error":{"message":"Not found"}}"#, Some("gpt-9")),
+            ErrorKind::Unknown
+        );
+        assert_eq!(
+            kind(404, "<html>404</html>", Some("gpt-9")),
+            ErrorKind::Unknown
+        );
+        // Another model named: not this request's model.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-8` does not exist","code":"model_not_found"}}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::InvalidRequest
+        );
+        // No model known (a probe): never.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-9` does not exist","code":"model_not_found"}}"#,
+                None,
+            ),
+            ErrorKind::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn a_request_names_its_model_in_the_body_or_the_url() {
+        let plan = |url: &str, body: Value| Plan {
+            url: url.into(),
+            headers: HeaderMap::new(),
+            auth_value: None,
+            body,
+            dialect: Dialect::Chat,
+        };
+        assert_eq!(
+            requested_model(&plan(
+                "https://x/v1/chat",
+                serde_json::json!({"model": "m-1"})
+            )),
+            Some("m-1".into())
+        );
+        assert_eq!(
+            requested_model(&plan(
+                "https://x/v1beta/models/gemini-9:streamGenerateContent?alt=sse",
+                serde_json::json!({})
+            )),
+            Some("gemini-9".into())
+        );
+        assert_eq!(
+            requested_model(&plan("https://x/v1/chat", serde_json::json!({}))),
+            None
+        );
     }
 }
