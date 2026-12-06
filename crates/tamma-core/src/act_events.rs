@@ -196,29 +196,27 @@ enum Token {
     Op(String),
 }
 
-/// A control or BiDi character (other than a newline or tab) as U+FFFD, which no shown word
-/// holds ([`plain`]): the word it is in stays one word and is hidden whole. Any other character
-/// unchanged.
-fn masked_control(c: char) -> char {
-    let bidi = matches!(
-        c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    );
-    if bidi || (c.is_control() && c != '\n' && c != '\t') {
-        '\u{fffd}'
-    } else {
-        c
+/// The index after the line continuations (`\` then `\n` or `\r\n`) that start at `at`: `at`
+/// itself when none does. The shell removes them before it reads words and operators.
+fn after_continuations(chars: &[char], mut at: usize) -> usize {
+    while chars.get(at) == Some(&'\\') {
+        match (chars.get(at + 1), chars.get(at + 2)) {
+            (Some('\n'), _) => at += 2,
+            (Some('\r'), Some('\n')) => at += 3,
+            _ => break,
+        }
     }
+    at
 }
 
 /// Splits a command into words and operators as a POSIX shell reads it: a quoted word may span
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
 /// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
-/// escape (`C:\Users\<name>`), and a word holding one is never shown. A `\r\n` line end is a
-/// newline. Any other control or BiDi character (but a newline or tab) masks the word it is in,
-/// which is then never shown: it neither joins two words nor splits one (`API_KEY=\x1bSECRET`
-/// stays one hidden assignment).
+/// escape (`C:\Users\<name>`), and a word holding one is never shown. A continuation may end
+/// in `\r\n`; any other `\r`, like every other control or BiDi character, is part of its word
+/// as it is to the shell (only a space or a tab separates words), so that word is never shown
+/// and a heredoc line holding one isn't its delimiter.
 fn tokens(command: &str) -> Vec<Token> {
     /// A heredoc delimiter no line equals: a line never holds a newline.
     const UNMATCHED_DELIMITER: &str = "\n";
@@ -261,11 +259,7 @@ fn tokens(command: &str) -> Vec<Token> {
             self.dollar_quoted = false;
         }
     }
-    let chars: Vec<char> = command
-        .replace("\r\n", "\n")
-        .chars()
-        .map(masked_control)
-        .collect();
+    let chars: Vec<char> = command.chars().collect();
     let mut w = Words {
         out: Vec::new(),
         word: String::new(),
@@ -330,7 +324,9 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             '\\' => match chars.get(i + 1) {
                 // A line continuation joins the lines.
-                Some('\n') => i += 1,
+                Some('\n' | '\r') if after_continuations(&chars, i) > i => {
+                    i = after_continuations(&chars, i) - 1;
+                }
                 Some(n) => {
                     w.in_word = true;
                     w.word.push('\\');
@@ -409,13 +405,16 @@ fn tokens(command: &str) -> Vec<Token> {
                 let fd_len = op.len();
                 op.push(c);
                 // Only a shell operator's own characters join it, so a heredoc after `|`, `&`
-                // or `(` is an operator of its own (`x|<<EOF`).
-                while let Some(&n) = chars.get(i + 1) {
-                    if joins(&op[fd_len..], n) {
-                        op.push(n);
-                        i += 1;
-                    } else {
-                        break;
+                // or `(` is an operator of its own (`x|<<EOF`). A line continuation inside one
+                // is removed first (`<\⏎<EOF` is `<<EOF`).
+                loop {
+                    let next = after_continuations(&chars, i + 1);
+                    match chars.get(next) {
+                        Some(&n) if joins(&op[fd_len..], n) => {
+                            op.push(n);
+                            i = next;
+                        }
+                        _ => break,
                     }
                 }
                 // The operator after its fd (`3<<EOF`, `10<<-EOF`, `0<<<word`).
@@ -1486,6 +1485,7 @@ mod tests {
         let win_file = ["C:", "Users", &name, "f"].join("\\");
         let nbsp = '\u{a0}';
         let pin = ["12", "34"].concat();
+        let token = ["gh", "p_", &"Ab3".repeat(12)].concat();
         let cases: Vec<(String, &str)> = vec![
             // Shown: programs, operators, option names, variable names, URLs without their
             // credentials, query and fragment.
@@ -1832,8 +1832,8 @@ mod tests {
             // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
             (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
             (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
-            // A control character masks its word, which is hidden whole: it neither joins two
-            // words nor splits one.
+            // A control character is part of its word, which is hidden whole: it neither joins
+            // two words nor splits one.
             (format!("echo\u{b}{pw}"), "<arg>"),
             // A number given as an option is shown only as `head`'s or `tail`'s count, at most 4
             // digits.
@@ -1841,7 +1841,7 @@ mod tests {
             (format!("tool -{pin}"), "tool -<arg>"),
             (format!("tail -{pin} f"), "tail -1234 f"),
             (format!("head -{pin}5 f"), "head -<arg> <arg>"),
-            // End of #539's round 4. A BiDi mark masks its word too, and a masked word never
+            // End of #539's round 4. A BiDi mark is part of its word too, and such a word never
             // splits into a shown part.
             (format!("echo\u{202e}{pw}"), "<arg>"),
             (
@@ -1857,13 +1857,33 @@ mod tests {
             (format!("ssh {name}\u{1b}@h.example"), "ssh <arg>"),
             (format!("git push origin main\u{1b}{pw}"), "git push origin <arg>"),
             ("ls src\u{1b} && ls b".into(), "ls <arg> && ls b"),
-            // A `\r\n` line end is a newline, so a continuation across one keeps the option's
-            // value with its option.
+            // A continuation may end in `\r\n`, so the option keeps its value.
             (
                 format!("curl -u \\\r\n {pw} https://h.example/x"),
                 "curl -u <arg> https://h.example/<arg>",
             ),
-            ("ls a\r\nls b".into(), "ls a ; ls b"),
+            // Any other `\r` is part of its word, as it is to the shell, so a heredoc opened by
+            // a `\n` line doesn't end at a line spelled with `\r`: the body runs on.
+            ("ls a\r\nls b".into(), "ls <arg> ; ls b"),
+            (format!("cat <<EOF\nEOF\r\n{pw}\nEOF\nls src"), "cat << EOF ; ls src"),
+            (
+                format!("cat <<EOF\nEOF\r\ngit push origin {token}\nEOF"),
+                "cat << EOF",
+            ),
+            // One opened by a `\r\n` line ends at its `\r\n` line.
+            (
+                format!("cat <<EOF\r\n{pw}\r\nEOF\r\nls src\r\n"),
+                "cat << <arg> ; ls <arg>",
+            ),
+            // Two different control characters never spell the same delimiter.
+            (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),
+            // A continuation inside an operator is removed before the operator is read.
+            (format!("cat <\\\n<EOF |\n{pw}\nEOF"), "cat << EOF |"),
+            (format!("cat 3<\\\n<EOF |\n{pw}\nEOF"), "cat 3<< EOF |"),
+            (
+                format!("cat <\\\r\n<EOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
             // A heredoc or here-string right after another operator is an operator of its own.
             (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
             (format!("x&<<EOF\n{pw}\nEOF\nls"), "x & << EOF ; ls"),

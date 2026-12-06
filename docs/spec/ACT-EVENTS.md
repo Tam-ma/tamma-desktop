@@ -218,10 +218,14 @@ a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letter
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). Only a space or a tab separates words, so
-a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so. A
-`\r\n` line end is a newline. Any other control or BiDi character (but a newline or tab) masks
-the word it is in, which is then never shown: it neither joins two words nor splits one
-(`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`).
+a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
+Every other character, a control or BiDi character included, is part of its word as it is to the
+shell, and such a word is never shown: it neither joins two words nor splits one
+(`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`). That
+includes a `\r`, so a heredoc opened by a `\n` line doesn't end at `EOF\r`, and two different
+control characters never spell the same delimiter. A line continuation (`\` then `\n` or
+`\r\n`) is removed before words and operators are read, inside an operator too (`<\⏎<EOF` is
+`<<EOF`).
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
 heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
 `$"EOF"`. A
