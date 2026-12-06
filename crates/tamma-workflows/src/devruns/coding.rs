@@ -136,7 +136,7 @@ pub const RED_MUST_FAIL_RULE: &str = "A red test must fail before the change is 
 
 /// The note that sends red back when `passing` of its `written` new tests already pass,
 /// naming each one Tamma could tell from the run.
-pub(crate) fn already_passing_note(passing: u32, written: u32, names: Option<&[String]>) -> String {
+fn already_passing_note(passing: u32, written: u32, names: Option<&[String]>) -> String {
     let verb = if passing == 1 { "passes" } else { "pass" };
     match names.filter(|n| !n.is_empty()) {
         Some(names) => {
@@ -391,6 +391,21 @@ pub fn counted_verdict(written: u32, failed: u32, hashed: bool, reported: bool) 
         return CountedVerdict::AlreadyPassing { written, failed };
     }
     CountedVerdict::Accepted { written, failed }
+}
+
+/// The note a red attempt judged `verdict` is sent back with (`None` when it is accepted):
+/// the state machine sends it, and the run keeps it with each refused red step.
+pub(crate) fn red_revise_note(verdict: &RedVerdict, c: &CodingReceipt) -> Option<String> {
+    Some(match verdict {
+        RedVerdict::Counted(CountedVerdict::Accepted { .. }) => return None,
+        RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
+            already_passing_note(written - failed, *written, c.already_passing.as_deref())
+        }
+        RedVerdict::WrongReason => format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported")),
+        RedVerdict::Counted(CountedVerdict::NoNewTests) => "Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files.".into(),
+        RedVerdict::NoRunEvidence => "The receipt does not show a real test run. Run the tests and report fail_reason and the run output as a test_report document.".into(),
+        RedVerdict::Counted(CountedVerdict::Unchecked) => "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them.".into(),
+    })
 }
 
 /// [`red_verdict`] on a red receipt.
@@ -671,27 +686,32 @@ impl State {
                     next.red_tests_sha256 = c.red_tests_sha256;
                     return next.go(GREEN);
                 }
-                match judge_red(receipt) {
+                let verdict = judge_red(receipt);
+                let note = red_revise_note(&verdict, &c);
+                match verdict {
                     RedVerdict::Counted(CountedVerdict::Accepted { written, failed }) => {
                         next.red_tests_sha256 = c.red_tests_sha256;
                         next.tests_written = written;
                         next.red_tests_failed = failed;
                         next.go(GREEN)
                     }
-                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
-                        let passing = written - failed;
+                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { .. }) => {
                         next.red_rewrites += 1;
-                        let note = already_passing_note(passing, written, c.already_passing.as_deref());
-                        next.revise(RED, RED, Some(&note), true, "tests_already_pass")
+                        next.revise(RED, RED, note.as_deref(), true, "tests_already_pass")
                     }
                     RedVerdict::WrongReason => {
                         next.red_rewrites += 1;
-                        let note = format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported"));
-                        next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
+                        next.revise(RED, RED, note.as_deref(), true, "wrong_fail_reason")
                     }
-                    RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
-                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report fail_reason and the run output as a test_report document."), true, "no_run_evidence"),
-                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
+                    RedVerdict::Counted(CountedVerdict::NoNewTests) => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_new_tests")
+                    }
+                    RedVerdict::NoRunEvidence => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_run_evidence")
+                    }
+                    RedVerdict::Counted(CountedVerdict::Unchecked) => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_evidence")
+                    }
                 }
             }
             GREEN => {

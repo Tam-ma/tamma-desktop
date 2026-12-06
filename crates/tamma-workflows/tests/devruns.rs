@@ -4682,6 +4682,85 @@ fn a_red_test_titled_with_an_escaped_quote_is_counted_as_new() {
 
 /// Red's run shows one of its two new tests passing. Red is sent back with a note that names
 /// that test and says why a red test must fail; the second red is accepted.
+/// A red step refused for no new tests keeps the note red was sent back with, the state
+/// machine's own (review of #576: the person-facing text was kept instead). The refusal's
+/// names and output stay in the run's data: the summary has only `{step_seq, code}`, and no
+/// event or thread note carries them.
+#[test]
+fn a_refused_red_keeps_the_note_it_was_given_and_nothing_leaves_the_run_data() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    // As many tests ran as before red: no new tests.
+    f.runner.push(
+        0,
+        "running 4 tests\nmarker-output-7f3a\ntest result: ok. 4 passed; 0 failed; 0 ignored",
+    );
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(reds.len(), 2);
+    let refusals = r["summary"]["red_refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{r}");
+    assert_eq!(refusals[0]["code"], "no_new_tests");
+    let mut keys: Vec<&String> = refusals[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["code", "step_seq"]);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    let kept = &facts["red_refusals"][0];
+    let note = kept["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("Tamma's test run shows no new tests"),
+        "{kept}"
+    );
+    assert!(reds[1].contains(note), "{note}\n{}", reds[1]);
+    assert!(kept["output"]
+        .as_str()
+        .unwrap()
+        .contains("marker-output-7f3a"));
+    // Nothing of the output leaves the run's data.
+    let events = f.h.events.lock().unwrap();
+    assert!(events.iter().any(|e| e.event_type.starts_with("DEVRUN.")));
+    for e in events.iter() {
+        let text = e.payload.to_string();
+        assert!(
+            !text.contains("marker-output-7f3a"),
+            "{}: {text}",
+            e.event_type
+        );
+    }
+    drop(events);
+    for n in thread_notes(&f.h) {
+        assert!(!n.contains("marker-output-7f3a"), "{n}");
+    }
+}
+
 #[test]
 fn red_is_told_which_new_tests_already_pass() {
     let f = fx();

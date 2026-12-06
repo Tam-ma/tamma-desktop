@@ -651,13 +651,6 @@ pub fn declared_tests(added: &str) -> Declared {
         return declared;
     };
     for c in re.captures_iter(added) {
-        // A function is a test only under a test marker (or named as one, `def test_…`,
-        // `func TestX(t *testing.T)`): a helper red adds names no test.
-        if let Some(f) = c.get(1) {
-            if !function_is_test(added, f.start(), f.as_str()) {
-                continue;
-            }
-        }
         // Only a backtick title is a template literal; in quotes `${x}` is plain text.
         if let Some(t) = c
             .get(4)
@@ -674,6 +667,27 @@ pub fn declared_tests(added: &str) -> Declared {
         }
     }
     declared
+}
+
+/// Whether `name`, one of the names red declared, is a test in `text` (the red files as they
+/// are now): a title is; a function is when [`function_is_test`] says so wherever `text`
+/// declares it. A helper red added (`fn make_board()`) is not.
+fn declared_as_test(text: &str, name: &str) -> bool {
+    let Ok(re) = regex::Regex::new(&format!(
+        r"\b(?:fn|def|func|void|fun)\s+{}\b",
+        regex::escape(name)
+    )) else {
+        return false;
+    };
+    let mut functions = re.find_iter(text).peekable();
+    if functions.peek().is_none() {
+        // Not a function: a `test(…)` / `it(…)` title.
+        return true;
+    }
+    functions.any(|m| {
+        let at = m.end() - name.len();
+        function_is_test(text, at, name)
+    })
 }
 
 /// Whether the function named `name`, declared at byte `at` of `text`, is a test: under a
@@ -699,7 +713,9 @@ fn function_is_test(text: &str, at: usize, name: &str) -> bool {
         .lines()
         .rev()
         .map(str::trim)
-        .take_while(|l| l.starts_with("#[") || l.starts_with('@') || l.starts_with('[') || l.starts_with("//"))
+        .take_while(|l| {
+            l.starts_with("#[") || l.starts_with('@') || l.starts_with('[') || l.starts_with("//")
+        })
         .any(marked)
 }
 
@@ -719,7 +735,11 @@ fn unescape(title: &str) -> String {
             rest = "";
             break;
         };
-        let hex = |digits: &str| u32::from_str_radix(digits, 16).ok().and_then(char::from_u32);
+        let hex = |digits: &str| {
+            u32::from_str_radix(digits, 16)
+                .ok()
+                .and_then(char::from_u32)
+        };
         let (decoded, used): (Option<char>, usize) = match c {
             'n' => (Some('\n'), 1),
             't' => (Some('\t'), 1),
@@ -953,6 +973,9 @@ pub struct RedInput<'a> {
     /// for a runner that does not print the tests it ran too (Jest, Vitest, pytest and go test
     /// without verbose output leave [`RedInput::baseline_ran`] empty).
     pub before_text: &'a str,
+    /// The files red changed, as they are after red: whether a function it declared is a test
+    /// is read from the lines around it, which `added_text` may not hold.
+    pub after_text: &'a str,
     /// Red changed test files only (production code is as it was).
     pub only_tests_changed: bool,
     /// The failed build names a file red changed.
@@ -1104,9 +1127,8 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         // A test that ran before red is never red's, whatever title red's lines give: a
         // template may fit its name, and red may declare its title again.
         let existing = declared_tests(inp.before_text);
-        let ran_before = |n: &str| {
-            inp.baseline_ran.is_some_and(|r| r.contains(n)) || named_in(n, &existing)
-        };
+        let ran_before =
+            |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n)) || named_in(n, &existing);
         let undeclared: Vec<String> = new
             .iter()
             .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
@@ -1165,7 +1187,9 @@ pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
             names: BTreeSet::from([(*d).clone()]),
             templates: BTreeSet::new(),
         };
-        !inp.after_failing.iter().any(|n| one.exact(n)) && !ran_before(d)
+        !inp.after_failing.iter().any(|n| one.exact(n))
+            && !ran_before(d)
+            && declared_as_test(inp.after_text, d)
     });
     let templates = declared
         .templates
@@ -1587,6 +1611,8 @@ mod tests {
             after_failing: &failing,
             added_markers: 5,
             added_text: added,
+            before_text: "",
+            after_text: added,
             only_tests_changed: true,
             output_names_red_file: false,
         };
@@ -1739,6 +1765,7 @@ mod tests {
             added_markers: 0,
             added_text: "",
             before_text: "",
+            after_text: "",
             only_tests_changed: true,
             output_names_red_file: false,
         }
@@ -2432,6 +2459,101 @@ mod tests {
             note.contains("a title an existing test already has names that test, not a new one"),
             "{note}"
         );
+    }
+
+    /// A runner that prints no passing test names (Jest): red re-declaring an old title still
+    /// breaks that old test, read from the base version of the file (review of #576).
+    #[test]
+    fn a_redeclared_old_title_is_old_for_a_runner_that_prints_no_passing_names() {
+        let before = out(0, "Tests:       3 passed, 3 total\n");
+        let after = out(
+            1,
+            "  ● suite › sorts column 3 ascending\n\n    expect(received).toBe(expected)\n\nTests:       1 failed, 4 passed, 5 total\n",
+        );
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
+        assert!(ran.is_empty(), "{ran:?}");
+        let old_file = "test('sorts column 3 ascending', () => {});\ntest('sorts column 1', () => {});\ntest('sorts column 2', () => {});\n";
+        let added =
+            "test('sorts column 3 ascending', () => {});\ntest('sorts column 4', () => {});\n";
+        let base = RedInput {
+            added_text: added,
+            baseline_ran: Some(&ran),
+            ..input(&b, &a, Some(&bf), &failing)
+        };
+        // Without the base version it would pass as red's own failing test.
+        assert_eq!(red_counts(&base).reason(), "assertion");
+        let rc = red_counts(&RedInput {
+            before_text: old_file,
+            ..base
+        });
+        assert_eq!(rc.reason(), "old_test_broke");
+        assert_eq!(rc.undeclared(), ["suite › sorts column 3 ascending"]);
+    }
+
+    /// A template title with an escape is read as the runner prints it (review of #576).
+    #[test]
+    fn a_template_title_with_an_escaped_quote_is_unescaped() {
+        let declared = declared_tests("test(`the cell\\'s column ${n} sorts`, () => {});\n");
+        assert_eq!(
+            declared.templates,
+            BTreeSet::from(["the cell's column ${n} sorts".to_owned()])
+        );
+        assert!(named_in("suite › the cell's column 3 sorts", &declared));
+    }
+
+    /// JavaScript's string escapes read as the characters they stand for (review of #576:
+    /// `café` became `cafu00e9`).
+    #[test]
+    fn a_title_reads_javascript_escapes() {
+        for (written, printed) in [
+            (r"caf\u00e9 sorts", "café sorts"),
+            (r"caf\xe9 sorts", "café sorts"),
+            (r"smile \u{1F600}", "smile \u{1F600}"),
+            (r"two\nlines", "two\nlines"),
+            (r"a\tb", "a\tb"),
+            (r"it\'s", "it's"),
+            (r"back\\slash", "back\\slash"),
+            (r"bad \u12 escape", r"bad \u12 escape"),
+            (r"trailing \", r"trailing \"),
+        ] {
+            assert_eq!(unescape(written), printed, "{written}");
+        }
+        let declared = declared_tests("test('caf\\u00e9 sorts', () => {});\n");
+        assert!(declared.names.contains("café sorts"), "{declared:?}");
+    }
+
+    /// The note that names new tests that already pass names tests, never a helper red added
+    /// (review of #576).
+    #[test]
+    fn the_already_passing_note_names_no_helper_function() {
+        let after_text = "fn make_board() -> Board { Board::new() }\n#[test]\nfn passes_new() {}\n#[test]\n#[should_panic]\nfn fails_new() {}\n";
+        // The driver's added lines leave out a `#[test]` line the file already had.
+        let added =
+            "fn make_board() -> Board { Board::new() }\nfn passes_new() {}\nfn fails_new() {}\n";
+        let failing = BTreeSet::from(["tests::fails_new".to_owned()]);
+        let rc = RunCounts::default();
+        let inp = RedInput {
+            added_text: added,
+            after_text,
+            ..input(&rc, &rc, None, &failing)
+        };
+        assert_eq!(passing_new_tests(&inp), vec!["passes_new".to_owned()]);
+        // Tests by their names too: pytest, go and xUnit attributes.
+        assert!(declared_as_test("def test_sorts():\n", "test_sorts"));
+        assert!(declared_as_test(
+            "func TestSorts(t *testing.T) {}\n",
+            "TestSorts"
+        ));
+        assert!(declared_as_test(
+            "[Fact]\npublic void Sorts() {}\n",
+            "Sorts"
+        ));
+        assert!(!declared_as_test("def helper():\n", "helper"));
     }
 
     /// A refusal tells the next attempt which failing tests it read as old ones, and the person

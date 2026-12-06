@@ -2002,6 +2002,8 @@ impl Workflows {
                 // The test markers and the lines red added to the files it changed.
                 let mut added = 0u32;
                 let mut added_text = String::new();
+                let mut before_text = String::new();
+                let mut after_text = String::new();
                 let mut marked_files: Vec<&String> = Vec::new();
                 for p in &facts.red_files {
                     let now = std::fs::read_to_string(root.join(p)).unwrap_or_default();
@@ -2025,6 +2027,10 @@ impl Workflows {
                         added_text.push_str(line);
                         added_text.push('\n');
                     }
+                    before_text.push_str(&before);
+                    before_text.push('\n');
+                    after_text.push_str(&now);
+                    after_text.push('\n');
                 }
                 let output = after
                     .as_ref()
@@ -2052,6 +2058,8 @@ impl Workflows {
                     after_failing: &after_failing,
                     added_markers: added,
                     added_text: &added_text,
+                    before_text: &before_text,
+                    after_text: &after_text,
                     only_tests_changed,
                     output_names_red_file,
                 };
@@ -2098,18 +2106,31 @@ impl Workflows {
                         .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
                 );
                 if let Some(refused) = &facts.red_refused {
-                    let (note, names) = match refused {
-                        trusted::RedRefusal::TestsAlreadyPass { passing, written } => {
-                            let names = c.already_passing.clone().unwrap_or_default();
-                            (
-                                coding::already_passing_note(*passing, *written, Some(&names)),
-                                names,
-                            )
+                    // The note the next attempt gets: the state machine's, on this receipt,
+                    // and Tamma's note on the run (shown to it as the last attempt's notes).
+                    let reported = docs
+                        .iter()
+                        .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty());
+                    let verdict = coding::red_verdict(
+                        c.tests_written,
+                        c.tests_failed,
+                        c.fail_reason.as_deref(),
+                        c.red_tests_sha256.is_some(),
+                        reported,
+                    );
+                    let note = [
+                        coding::red_revise_note(&verdict, c),
+                        trusted::refusal_note(&rc),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                    let names = match refused {
+                        trusted::RedRefusal::TestsAlreadyPass { .. } => {
+                            c.already_passing.clone().unwrap_or_default()
                         }
-                        _ => (
-                            trusted::refusal_note(&rc).unwrap_or_else(|| refused.text()),
-                            rc.undeclared().to_vec(),
-                        ),
+                        _ => rc.undeclared().to_vec(),
                     };
                     let output = after
                         .as_ref()
@@ -3182,6 +3203,16 @@ fn is_spawned_child(wf: &Workflows, row: &DevRunRow) -> Result<bool> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The kept test output is cut at a character boundary, within its bound.
+    #[test]
+    fn the_kept_output_is_cut_at_a_char_boundary() {
+        let output = "€".repeat(100_000);
+        let max = store::RedRefusalRecord::MAX_OUTPUT_BYTES;
+        let kept = tail_bytes(&output, max);
+        assert!(kept.len() <= max && kept.len() > max - 3, "{}", kept.len());
+        assert!(kept.chars().all(|c| c == '€'));
+    }
     use crate::requirements::{ReqWait, WaitChoice};
 
     fn wait(stage: &str, id: &str) -> ReqWait {
