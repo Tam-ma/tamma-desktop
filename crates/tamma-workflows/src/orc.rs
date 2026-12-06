@@ -2423,7 +2423,7 @@ impl Workflows {
                     direction: "inbound",
                     project_id: &project,
                     kind: "user",
-                    body: json!({"text": text, "author": principal}),
+                    body: json!({"text": text, "author": principal, "person": person}),
                     correlation_id: p.command_id.as_deref(),
                     causation_id: None,
                 },

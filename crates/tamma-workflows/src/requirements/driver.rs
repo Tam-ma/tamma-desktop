@@ -284,10 +284,11 @@ fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str)
     .emit(tx)
 }
 
-/// Whether person message `message_id` reached a Tamma turn: the turn's reply (or its
-/// unavailable notice) names it as its cause. A held message, or one taken as an answer by a
-/// requirements run, did not.
-const REACHED_TAMMA: &str = "EXISTS(SELECT 1 FROM orc_messages r
+/// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
+/// unavailable notice) names it as its cause. A held message, one taken as an answer by a
+/// requirements run, and a message not from the person (marked so when recorded) did not.
+const PERSON_REACHED_TAMMA: &str = "json_extract(u.body, '$.person') = 1
+     AND EXISTS(SELECT 1 FROM orc_messages r
      WHERE r.causation_id = u.message_id AND r.kind IN ('orc', 'orc.unavailable'))";
 
 /// Whether a question Tamma asked with `chat.ask` in the project chat is still open: no later
@@ -300,7 +301,7 @@ fn tamma_question_open(conn: &Connection, project: &str, message_id: &str) -> Re
                AND json_extract(q.body, '$.asks') = 1
                AND NOT EXISTS(SELECT 1 FROM orc_messages u
                    WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
-                     AND u.seq > q.seq AND u.message_id <> ?2 AND {REACHED_TAMMA}))"
+                     AND u.seq > q.seq AND u.message_id <> ?2 AND {PERSON_REACHED_TAMMA}))"
         ),
         params![project, message_id],
         |r| r.get(0),
@@ -315,7 +316,7 @@ fn tamma_replied_after(conn: &Connection, project: &str, message_id: &str) -> Re
             "SELECT EXISTS(SELECT 1 FROM orc_messages u
              WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
                AND u.seq > (SELECT seq FROM orc_messages WHERE message_id = ?2)
-               AND {REACHED_TAMMA})"
+               AND {PERSON_REACHED_TAMMA})"
         ),
         params![project, message_id],
         |r| r.get(0),
@@ -1898,7 +1899,7 @@ impl Workflows {
     }
 
     /// A chat message to a thread with an open requirements run. `Ok(None)`: the message goes
-    /// to Tamma as usual, because no run is open here or because it replies to what Tamma
+    /// to Tamma as usual, because no run is open here or because the person replies to what Tamma
     /// asked in chat last (see [`route_chat`]). While the run waits on the person, a reply is
     /// the answer (or the approval or change); anything that reads as a new request, any
     /// message while the run is still working, a message that could answer both Tamma and the
@@ -1923,7 +1924,9 @@ impl Workflows {
                 return Ok(None);
             };
             let waiting = row.phase == phase::HUMAN;
-            let asked = tamma_question_open(tx, project, message_id)?;
+            // Only the person replies to Tamma's question: anyone else's message is routed as
+            // if Tamma asked nothing, and so held and refused below.
+            let asked = author.person && tamma_question_open(tx, project, message_id)?;
             let plan = match route_chat(text, waiting.then_some(row.stage.as_str()), asked) {
                 // A reply to Tamma's open question is a chat turn like any other, as with no run.
                 ChatTarget::Tamma => return Ok(None),

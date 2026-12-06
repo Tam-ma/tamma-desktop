@@ -5,16 +5,48 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use tamma_workflows::{devruns, requirements};
 
 const SHELL_OPS: &str = include_str!("../../../apps/desktop/src-tauri/src/daemon_ops.rs");
-const REQUIREMENTS_POLICY: &str = include_str!("../src/requirements/policy.rs");
-const DEVRUNS_SOURCES: [&str; 3] = [
-    include_str!("../src/devruns/debug.rs"),
-    include_str!("../src/devruns/coding.rs"),
-    include_str!("../src/devruns/driver.rs"),
-];
+/// The one place a `WaitChoice` is built as a struct literal: its constructor.
+const WAIT_CHOICE_HOME: &str = "requirements/mod.rs";
+
+/// Every `.rs` file under `src/`, as (path relative to `src/`, code before `#[cfg(test)]`).
+fn daemon_sources() -> Vec<(String, String)> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    files
+        .into_iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = source.split("#[cfg(test)]").next().unwrap().to_owned();
+            let rel = path.strip_prefix(&src).unwrap().to_string_lossy();
+            (rel.replace('\\', "/"), code)
+        })
+        .collect()
+}
+
+/// The choices offered by the sources under `src/<dir>/`.
+fn offered_in(dir: &str) -> BTreeSet<String> {
+    daemon_sources()
+        .iter()
+        .filter(|(path, _)| path.starts_with(&format!("{dir}/")))
+        .flat_map(|(_, code)| offered_choices(code))
+        .collect()
+}
 
 /// The string literals of the shell's `const NAME: &[&str] = &[…];`.
 fn shell_list(name: &str) -> BTreeSet<String> {
@@ -64,14 +96,23 @@ fn the_shell_takes_every_route_and_choice_tammad_takes() {
 #[test]
 fn tammads_lists_are_the_choices_its_waits_offer() {
     assert_eq!(
-        offered_choices(REQUIREMENTS_POLICY),
+        offered_in("requirements"),
         set(requirements::policy::CHOICES)
     );
-    let devruns: BTreeSet<String> = DEVRUNS_SOURCES
-        .iter()
-        .flat_map(|s| offered_choices(s))
-        .collect();
-    assert_eq!(devruns, set(devruns::RESPOND_CHOICES));
+    assert_eq!(offered_in("devruns"), set(devruns::RESPOND_CHOICES));
+    // Choices are offered only where the reader above looks, and only through
+    // `WaitChoice::new`: a struct literal elsewhere would offer a choice it cannot see.
+    for (path, code) in daemon_sources() {
+        if !(path.starts_with("requirements/") || path.starts_with("devruns/")) {
+            assert!(offered_choices(&code).is_empty(), "{path} offers a choice");
+        }
+        if path != WAIT_CHOICE_HOME {
+            assert!(
+                !code.contains("WaitChoice {"),
+                "{path} builds a WaitChoice as a struct literal; use WaitChoice::new"
+            );
+        }
+    }
 }
 
 #[test]
