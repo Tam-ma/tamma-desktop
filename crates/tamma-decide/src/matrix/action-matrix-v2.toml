@@ -1222,6 +1222,45 @@ where    = ["in"]
 aliases  = ["tool:file_write"]
 
 [[action]]
+id       = "process.stop.own"
+level    = 25
+about    = "Stop a background command or task this run started."
+examples = ["KillShell", "TaskStop"]
+match    = []
+judged   = true                 # a tool fallback: the harness's own stop tool for the run's background commands
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+app      = "process"
+verb     = ["execute"]
+where    = ["in"]
+note     = "Claude Code's KillShell / TaskStop reach only background commands the same session started. Stopping another process is process.kill.other."
+
+[[action]]
+id       = "agent.mode.switch"
+level    = 101
+about    = "The agent enters or leaves plan mode, or switches to another of its modes."
+examples = ["ExitPlanMode", "EnterPlanMode", "ACP session/set_mode"]
+match    = []
+judged   = true                 # a tool fallback: the harness's own mode tools
+traits   = { group = "planning-and-analysis", scope = "run", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["in"]
+note     = "Leaving plan mode is the person's approval of the plan, and another mode can widen what the agent does without asking. 101 so no dial answers it for the person."
+
+[[action]]
+id       = "agent.ask.person"
+level    = 101
+about    = "The agent asks the person a question and waits for the answer."
+examples = ["AskUserQuestion"]
+match    = []
+judged   = true                 # a tool fallback: the harness's own question tool
+traits   = { group = "planning-and-analysis", scope = "run", undo = "easy", affects = "user", cost = "none", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read"]
+where    = ["in"]
+note     = "Claude Code's AskUserQuestion. An approval answers it with no answers, so a dial that allowed it would answer for the person. 101 so a person always sees it."
+
+[[action]]
 id       = "git.stash"
 level    = 25
 about    = "Stash or pop local changes."
