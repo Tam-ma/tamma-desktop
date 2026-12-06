@@ -146,45 +146,51 @@ impl LocalPaths {
     /// itself still finds another user's home in its usual location only as written; reading
     /// it in every decoded layer there is a separate change to `tamma_core`.
     pub(crate) fn scrub(&self, text: &str) -> String {
-        // An escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
-        // `\x2f…`) is read, with the next [`RUN_ON_WORDS`] words so a name with spaces in it
-        // is read whole, in every decoded reading `tamma_core::homes` reads. Where a reading has
-        // a path to rewrite, the last such reading, rewritten, replaces that whole window, so an
-        // escape in a later word of the window is shown decoded.
+        // Each escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
+        // `\x2f…`) is read with the next [`RUN_ON_WORDS`] words, so a name with spaces in it is
+        // read whole. Where a decoded reading of that window has a path to rewrite, every word
+        // of the window is replaced by its own decoded reading, not yet rewritten, unless that
+        // reading has nothing to rewrite while the word as written does: a backslash reading
+        // halves the `\\` of `\\server\<name>`, which only the written form shows as a path.
         let pieces: Vec<&str> = text.split_inclusive(char::is_whitespace).collect();
-        let mut decoded = String::with_capacity(text.len());
-        let mut i = 0;
-        while i < pieces.len() {
-            let mut escaped = false;
-            tamma_core::homes::for_each_decoded(pieces[i].trim_end(), |_| escaped = true);
-            let end = if escaped {
-                window_end(&pieces, i)
-            } else {
-                i + 1
-            };
-            let window = pieces[i..end].concat();
-            let body = window.trim_end();
-            let mut rewritten = None;
-            if escaped {
-                tamma_core::homes::for_each_decoded(body, |plain| {
-                    let scrubbed = self.scrub_plain(plain);
-                    if scrubbed != plain {
-                        rewritten = Some(scrubbed);
-                    }
+        let readings: Vec<Option<String>> = pieces
+            .iter()
+            .map(|piece| {
+                let mut last = None;
+                tamma_core::homes::for_each_decoded(piece.trim_end(), |r| {
+                    last = Some(r.to_owned());
                 });
-            }
-            match rewritten {
-                Some(r) => {
-                    decoded.push_str(&r);
-                    decoded.push_str(&window[body.len()..]);
-                    i = end;
-                }
-                None => {
-                    decoded.push_str(pieces[i]);
-                    i += 1;
-                }
+                last
+            })
+            .collect();
+        let mut decode = vec![false; pieces.len()];
+        for i in (0..pieces.len()).filter(|&i| readings[i].is_some()) {
+            let end = window_end(&pieces, i);
+            let window = pieces[i..end].concat();
+            let mut rewrites = false;
+            tamma_core::homes::for_each_decoded(window.trim_end(), |plain| {
+                rewrites |= self.scrub_plain(plain) != plain;
+            });
+            if rewrites {
+                decode[i..end].fill(true);
             }
         }
+        let decoded: String = pieces
+            .iter()
+            .zip(readings.iter().zip(&decode))
+            .map(|(piece, reading)| {
+                let word = piece.trim_end();
+                match reading {
+                    (Some(r), true)
+                        if self.scrub_plain(r) != *r || self.scrub_plain(word) == word =>
+                    {
+                        format!("{r}{}", &piece[word.len()..])
+                    }
+                    _ => (*piece).to_owned(),
+                }
+            })
+            .collect();
+        // Last, the whole text at once, so a path's run-on is never cut at a window's edge.
         self.scrub_plain(&decoded)
     }
 
@@ -2257,6 +2263,37 @@ mod tests {
                 "{unit:?}: {took:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_path_at_the_edge_of_an_escaped_window_keeps_its_run_on() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let spaced = format!("/Volumes/My Disk/{}", ["Users", "probeuser", "x"].join("/"));
+        let windows = ["C:", "Users", "probeuser Zork", "x"].join("%5C");
+        // The path as the fifth, sixth and seventh word after the escaped one.
+        for fillers in 4..=6 {
+            let w = vec!["w"; fillers].join(" ");
+            for case in [
+                format!("100%25 {w} {spaced}"),
+                format!("%2Fq {w} {windows} today"),
+            ] {
+                let out = paths.scrub(&case);
+                assert!(
+                    !out.contains("probeuser") && !out.contains("Zork"),
+                    "{case} -> {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_keeps_its_double_backslash_beside_an_escaped_word() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let share = ["", "", "fs01", "probeuser", "docs"].join("\\");
+        assert_eq!(
+            paths.scrub(&format!("read %2Fetc%2Fhosts then {share}")),
+            format!("read {OUTSIDE_PROJECT} then {OUTSIDE_PROJECT}")
+        );
     }
 
     #[test]
