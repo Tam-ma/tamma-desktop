@@ -674,8 +674,8 @@ fn spelled_like_a_place(p: &str) -> bool {
 }
 
 /// A leading class that can match a root, a home, a dot or a drive (a negated class can),
-/// then a separator, another class or a name (`[/]etc`, `[.][.]/x`, `[]/]etc`, `[^a]etc`), or
-/// an unclosed one (`[/etc`). A class that a quantifier or nothing follows (`[^/]+`, `[\w.]+`,
+/// then a separator, another class, a name, or a wildcard before a separator (`[/]etc`,
+/// `[.][.]/x`, `[]/]etc`, `[^a]etc`, `[.]*/x`, and `[/]*`), or an unclosed one (`[/etc`). A class that a quantifier or nothing follows (`[^/]+`, `[\w.]+`,
 /// `[\s\S]*`, `[/\\]`) spells no more than one character.
 fn opens_with_a_class_before_a_place(p: &str) -> bool {
     let Some(rest) = p.strip_prefix('[') else {
@@ -693,9 +693,16 @@ fn opens_with_a_class_before_a_place(p: &str) -> bool {
     // A negated class matches almost anything, a separator, `~` and `.` among them.
     let wide = class.starts_with(['^', '!']) || class.contains(['/', '\\', '~', '.', ':']);
     let place_follows = after.is_none_or(|a| {
+        // A wildcard before the next separator (not an escape): `[.]*/x` is `.*/x`.
+        let tail = read_escapes(a);
+        let wildcard_then_separator = tail
+            .find(['/', '\\'])
+            .is_some_and(|end| tail[..end].contains(['*', '?']));
         a.starts_with(|c: char| {
             matches!(c, '/' | '\\' | '[' | '~' | '.' | '_' | '-') || c.is_alphanumeric()
-        })
+        }) || wildcard_then_separator
+            // A class that holds `/`, then a wildcard: `[/]*` is `/*`.
+            || (class.contains('/') && a.starts_with(['*', '?']))
     });
     wide && place_follows
 }
@@ -813,7 +820,7 @@ fn names_a_folder(segment: &str) -> bool {
 
 /// A backslash root, judged by its first part and the names after it:
 /// - `\\.\`, `\\?\` and `\??\` (a device, a long path, the NT prefix);
-/// - `\\server\` then a name, a glob or nothing (a share), and `\name\` the same way (a
+/// - `\\server\` then anything (a share), and `\name\` then a name, a glob or nothing (a
 ///   root folder): a first name holds no regex character (dots, spaces, letters beyond ASCII
 ///   and paired parentheses are fine), as in `\Windows\System32`, `\Users\b\x`, `\etc\*`,
 ///   `\etc\(x)`, `\.ssh\id_rsa`;
@@ -847,8 +854,9 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     } else if first.is_empty() || escaped_punctuation(first) {
         names >= 2
     } else {
-        // A trailing separator names the folder itself: `\etc\`, `\\server\`.
-        glob_next || names >= 1 || later.iter().all(|s| s.is_empty())
+        // `\\server\` is a share whatever follows (`\\fileserver\d`); a trailing separator
+        // names the folder itself (`\etc\`).
+        slashes == 2 || glob_next || names >= 1 || later.iter().all(|s| s.is_empty())
     }
 }
 

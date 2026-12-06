@@ -1163,6 +1163,7 @@ fn an_ordinary_acp_text_query_runs() {
         r"[\w.]+",
         r"[\w.-]+@[\w.-]+",
         r"[\s\S]*",
+        r"[\w.]*\.rs",
         r"[/\\]",
         // Plain relative paths.
         "src/main.rs",
@@ -1300,6 +1301,13 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "[~]/.ssh", "path": "src"}),
         json!({"query": r"[~]\.ssh", "path": "src"}),
         json!({"query": "[^a]etc/passwd", "path": "src"}),
+        // A wildcard after the class, then a separator; a class with `/`, then a wildcard.
+        json!({"query": "[.]*/x", "path": "src"}),
+        json!({"query": r"[.]?\x", "path": "src"}),
+        json!({"query": "[/]*", "path": "src"}),
+        // A share whose name reads like an escape.
+        json!({"query": r"\\fileserver\d", "path": "src"}),
+        json!({"query": r"\\server\.data", "path": "src"}),
         // Two escaped dots are `..`, the parent folder, as a shell reads the escapes.
         json!({"query": r"\.\.", "path": "src"}),
         // `${NAME}\`, seen only as written when the braces cannot be followed.
