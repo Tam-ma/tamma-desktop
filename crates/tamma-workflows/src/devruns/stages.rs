@@ -642,6 +642,14 @@ pub fn prompt(
         }
     }
     if kind == Kind::Coding {
+        // Each step starts a fresh session, so the steps after red are told which files red
+        // froze: they never saw red write them.
+        if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
+            context.push_str(&format!(
+                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged and report coding.red_tests_sha256 over them, sorted by path.\n{}\n",
+                fence("tamma-red-files", &f.red_files.join("\n"))
+            ));
+        }
         if let Some(fix) = &f.debug_fix {
             context.push_str(&format!(
                 "\n### What the debug run changed and how it verified it\n{}\n",
