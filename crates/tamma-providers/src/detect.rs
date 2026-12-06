@@ -2842,7 +2842,8 @@ example   small-model  16K      4K       no        no";
     }
 
     /// Detection on Windows: the app is installed but `agy` isn't, so the result says so (not
-    /// "not found"), with every folder looked in.
+    /// "not found"). Before the app is there it is the short not-found message: where Tamma
+    /// looked goes to the log, not the detail.
     #[cfg(windows)]
     #[test]
     fn windows_detection_says_the_antigravity_app_is_installed_without_agy() {
@@ -2852,9 +2853,10 @@ example   small-model  16K      4K       no        no";
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let before = detect_driver(&DriverKind::Antigravity, None, &env, None, 0, &pids);
         assert!(!before.installed && !before.app_installed);
-        assert!(before
-            .auth_detail
-            .contains("not found in any of the folders"));
+        assert_eq!(
+            before.auth_detail,
+            "`agy` wasn't found on this computer. If it's installed, choose the file."
+        );
         let programs = root.join("local").join("Programs").join("Antigravity");
         std::fs::create_dir_all(&programs).unwrap();
         std::fs::write(programs.join("Antigravity.exe"), b"MZ").unwrap();

@@ -261,19 +261,20 @@ fn a_lookup_entry_holds_no_variable_or_secret() {
     let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
     let home = temp.path().canonicalize().unwrap();
     fake_claude(&home.join(".local/bin"));
+    // Shaped like a key and a token, built here so no scanner reads them as real ones.
     let secrets = [
-        "sk-ant-api03-lookuptestsecretvalue0000000000",
-        "ghp_lookuptestsecretvalue000000000000000",
-        "lookup-test-private-value",
+        ["sk-", "ant-api03-", &"lookuptest".repeat(4)].concat(),
+        ["gh", "p_", &"lookuptest".repeat(4)].concat(),
+        "lookup-test-private-value".to_owned(),
     ];
     let hub = hub_with_env(
         &home,
         vec![
             ("HOME".into(), home.display().to_string()),
             ("PATH".into(), "/usr/bin:/bin".into()),
-            ("ANTHROPIC_API_KEY".into(), secrets[0].into()),
-            ("GITHUB_TOKEN".into(), secrets[1].into()),
-            ("SOME_SETTING".into(), secrets[2].into()),
+            ("ANTHROPIC_API_KEY".into(), secrets[0].clone()),
+            ("GITHUB_TOKEN".into(), secrets[1].clone()),
+            ("SOME_SETTING".into(), secrets[2].clone()),
         ],
     );
     let lines = logged(|| {
@@ -286,8 +287,8 @@ fn a_lookup_entry_holds_no_variable_or_secret() {
         .map(|l| l.to_string())
         .collect();
     assert_eq!(entries.len(), 1, "{lines:?}");
-    for secret in secrets {
-        assert!(!entries[0].contains(secret), "{}", entries[0]);
+    for secret in &secrets {
+        assert!(!entries[0].contains(secret.as_str()), "{}", entries[0]);
     }
     for name in ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "SOME_SETTING"] {
         assert!(!entries[0].contains(name), "{}", entries[0]);
