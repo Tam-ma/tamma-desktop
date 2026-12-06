@@ -1412,6 +1412,22 @@ fn an_agent_turn_never_falls_to_a_weak_model_unasked() {
     assert_eq!(rig.turns("b"), 0);
 }
 
+/// Review of #540 (round 12): a coding turn that did tool work and then ran out of quota,
+/// with only a weak model left, stops and asks; the weak account gets no turn.
+#[test]
+fn a_coder_turn_that_did_work_and_ran_out_never_falls_to_a_weak_model() {
+    let rig = rig_with_opencode_default();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf", &root, "Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(rig.turns("b"), 0);
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+}
+
 /// P0 #1 (v0.1.44: Kimi research turns returned 0 tokens and 2 bytes and counted as done). A
 /// reply that is empty, only whitespace, `{}`, `[]` or `null`, or has nothing else to read (empty code
 /// fences, zero-width characters, JSON of blank strings, an empty think block) is a failed turn. A turn that provably did no

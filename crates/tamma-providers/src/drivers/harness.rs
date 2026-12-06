@@ -177,26 +177,33 @@ pub(crate) fn run_bounded(
 ///
 /// 1. A plan window or credits mean used up: a usage, daily, weekly, session or hour limit,
 ///    "monthly" (as a word), a per-day window, out of usage, out of or insufficient credits, a
-///    credit balance or limit, "add N credits", `insufficient_quota`. A per-day window stays
-///    used up even with a retry in minutes; the error carries that time as its reset.
-/// 2. Otherwise a short retry time ("try again in 20s", "retry in 36.5s", "7m12s"), a
-///    per-minute or per-second window, a concurrency cap, or an exhausted resource
-///    (Gemini's per-minute `RESOURCE_EXHAUSTED`) means rate limited.
+///    credit balance or limit, "add N credits", `insufficient_quota`, or a retry wait of an
+///    hour or more. A per-day window stays used up even with a retry in minutes; the error
+///    carries that time as its reset.
+/// 2. Otherwise a retry wait under an hour ("try again in 20s", "retry in 36.5s", "7m12s",
+///    `"retryDelay": "36s"`), a per-minute or per-second window (as words: "per min", "/ min",
+///    not "per minimum" or `/mingw64`), a concurrency cap, or an exhausted resource (Gemini's
+///    per-minute `RESOURCE_EXHAUSTED`) means rate limited.
 /// 3. Otherwise "quota", "billing" or "credit" (as words) means used up.
-///
-/// A word does not count inside a path, a file name or an identifier (`/srv/billing/`,
-/// `monthly_summary.csv`, `credit_card`, `accredited`).
 /// 4. Otherwise a rate limit, or too many requests, means rate limited.
 /// 5. Otherwise any other "… limit reached" means used up.
+///
+/// A word does not count inside a path, a file name, an identifier or code (`/srv/billing/`,
+/// `monthly_summary.csv`, `credit_card`, `accredited`, `'billing'`; see [`names_word`]).
 ///
 /// [`classify_http`]: crate::drivers::http_api::classify_http
 pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PER_WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     // A wait of an hour or more is as long as the per-day windows: used up.
     const SHORT_WAIT_MS: f64 = 3_600_000.0;
     let wait = crate::limits::retry_wait_ms(t);
     let add_credits = ADD_CREDITS.get_or_init(|| {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
+    });
+    let per_window = PER_WINDOW.get_or_init(|| {
+        regex::Regex::new(r"\bper (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b")
+            .expect("valid pattern")
     });
     let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
     if any(&[
@@ -221,13 +228,10 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     {
         Some(ErrorKind::QuotaExhausted)
     } else if wait.is_some()
+        || per_window.is_match(t)
         || any(&[
-            "per minute",
-            "per min",
+            // Gemini's quota ids: `GenerateRequestsPerMinutePerProjectPerModel`.
             "perminute",
-            "per second",
-            "per sec",
-            "/min",
             "max concurrent",
             "concurrent requests",
             "resource has been exhausted",
@@ -258,6 +262,8 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ),
     ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
     ("Max concurrent requests limit reached", ErrorKind::RateLimited),
+    ("Quota exceeded: 60 requests / min", ErrorKind::RateLimited),
+    ("Quota exceeded: 10 requests per second", ErrorKind::RateLimited),
     (
         "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
         ErrorKind::RateLimited,
@@ -340,6 +346,12 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "?billing=true",
     "C:\\srv\\billing\\ledger.rs",
     "Unknown parameter: 'billing'.",
+    // "per" or "/" before a longer word is not a per-minute or per-second window.
+    "error: spawn /mingw64/bin/git ENOENT",
+    "Error: Cannot find module '/app/node_modules/minimatch/index.js'",
+    "error: failed to read value per section of the config",
+    "error: no permission per secret store entry",
+    "failed to parse per minimum version in lockfile",
 ];
 
 /// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
@@ -553,6 +565,8 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
+    let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
+    let plan_limit = hit_your_limit || t.contains("usage limit");
     // Context overflow first: "You've hit your context limit" is not a plan limit.
     let kind = if t.contains("prompt is too long")
         || t.contains("context length")
@@ -562,15 +576,16 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
+    } else if mentions_model_unavailable(&t) && !plan_limit {
+        // An error about the model is the model's even when it carries a limit word ("retry
+        // in 5s", "your credit is not affected"). Only a plan's own limit wins over it: "usage
+        // limit reached. The model is not available on your plan" is the plan running out.
+        ErrorKind::ModelUnavailable
     } else if let Some(kind) = limit_kind(&t) {
-        // Before the model phrases: "usage limit reached. The model is not available on your
-        // plan" is the plan's limit, not a model this account can never use.
         kind
-    } else if t.contains("hit your") && t.contains("limit") {
+    } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         ErrorKind::QuotaExhausted
-    } else if mentions_model_unavailable(&t) {
-        ErrorKind::ModelUnavailable
     } else if t.contains("429")
         || t.contains("529")
         || t.contains("overloaded")
@@ -1141,6 +1156,28 @@ mod tests {
         .unwrap();
         assert_eq!(result.native_thread_id, None);
         assert_eq!(result.reported_cost_micros, Some(800_000));
+    }
+
+    /// An error about the model is the model's, even when it carries a limit word; only a
+    /// plan-limit message ("hit your limit", "usage limit reached") wins over it.
+    #[test]
+    fn a_model_error_with_a_limit_word_is_the_model_unless_the_plan_ran_out() {
+        for text in [
+            "API Error: 404 model not found: claude-opus-4-1 (retry in 5s)",
+            "There's an issue with the selected model (claude-x). It may not exist or you may not have access to it. Your credit is not affected.",
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::ModelUnavailable, "{text}");
+        }
+        for text in [
+            "Usage limit reached. Claude Opus is not available with the Claude Pro plan.",
+            "You've hit your limit. Claude Opus is not available with the Claude Pro plan.",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -1717,7 +1754,4 @@ mod r11_findings {
             );
         }
     }
-
-    // F3: the `:/`, `.name` and `.word` arms are reached by NOT_LIMITS rows
-    // (`credit://host/path`, `billing.rs`, `.billing`).
 }
