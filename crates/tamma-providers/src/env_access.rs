@@ -800,23 +800,29 @@ fn transcript_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// True when the request reaches agent session transcripts under `home`. Each transcripts
-/// folder is fenced exactly like Tamma's state root ([`state_root_reach_with_home`]): a tool
-/// aimed in it, a search from a folder that holds it, and a shell command that names a path in
-/// it or whose programs open one (wildcards, `$HOME`, relative paths and links included).
-fn transcripts_refused(
+/// What the request does with agent session transcripts under `home`, the strongest over
+/// every transcripts folder. Each is fenced exactly like Tamma's state root
+/// ([`state_root_reach_with_home`]): refused for a tool aimed in it, a search from a folder that
+/// holds it, and a shell command that names a path in it or whose programs open one (wildcards,
+/// `$HOME`, relative paths and links included); asked when Tamma cannot tell. The OS sandbox
+/// denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`), so a verified sandbox
+/// contains what it contains for the state root.
+fn transcripts_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     home: Option<&Path>,
     sandbox_verified: bool,
-) -> bool {
+) -> Reach {
     let Some(home) = home else {
-        return false;
+        return Reach::Clear;
     };
-    transcript_roots(home).iter().any(|root| {
-        state_root_reach_with_home(req, place, root, &[], None, sandbox_verified, Some(home))
-            == Reach::Refuse
-    })
+    transcript_roots(home)
+        .iter()
+        .map(|root| {
+            state_root_reach_with_home(req, place, root, &[], None, sandbox_verified, Some(home))
+        })
+        .max()
+        .unwrap_or(Reach::Clear)
 }
 
 /// What the floor says about this request: a refusal for Tamma's own state or an agent's
@@ -860,7 +866,8 @@ fn verdict_in(
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
-    if transcripts_refused(req, place, home, sandbox_verified) {
+    let transcripts = transcripts_reach(req, place, home, sandbox_verified);
+    if transcripts == Reach::Refuse {
         return Some(Verdict::Transcripts);
     }
     // Without a state root Tamma can't tell what is its own: a person decides.
@@ -872,6 +879,8 @@ fn verdict_in(
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
+    // A reach into the transcripts Tamma cannot tell apart: a person decides.
+    let reach = reach.max(transcripts);
     let floor = command_of(req).and_then(|c| env_floor::live_command_floor(&c, place));
     match (floor, reach) {
         (Some((action, floor @ Floor::Never)), _) => Some(Verdict::Floor(action, floor)),
@@ -981,7 +990,7 @@ mod tests {
             }
         }
         let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
-            transcripts_refused(r, at(cwd, &home), Some(&home), false)
+            transcripts_reach(r, at(cwd, &home), Some(&home), false) == Reach::Refuse
         };
         let named = [
             req(
@@ -1014,6 +1023,29 @@ mod tests {
         // From inside an agent's folder, by a relative path.
         let relative = req("Read", json!({"file_path": "projects/-repo/s.jsonl"}));
         assert!(refused(&relative, Some(&account)));
+        // A command whose reach Tamma cannot tell, run from an agent's folder: a person decides.
+        let opaque = req(
+            "Bash",
+            json!({"command": "python3 -c 'print(open(input()).read())'"}),
+        );
+        assert_eq!(
+            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false),
+            Reach::Ask
+        );
+        // Recursive searches from an agent's folder are refused. A program that may read its
+        // way into the transcripts unseen (`rg` from there) goes to a person: the floor takes
+        // the transcripts' ask even when the state root has nothing to say about it.
+        for cmd in ["grep -r AC- .", "find . -name x"] {
+            let r = req("Bash", json!({ "command": cmd }));
+            assert!(refused(&r, Some(&account)), "{cmd}");
+        }
+        LazyLock::force(&STATE);
+        let unseen = req("Bash", json!({"command": "rg AC-"}));
+        assert!(matches!(
+            verdict_in(Some(&account), &unseen, &[], None, false, Some(&home)),
+            Some(Verdict::Unresolved)
+        ));
+        assert!(verdict_in(Some(&account), &unseen, &[], None, false, None).is_none());
         let other = [
             req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
             req("Bash", json!({"command": "ls /tmp"})),
@@ -1026,7 +1058,7 @@ mod tests {
             assert!(!refused(r, None), "{}", r.input);
         }
         assert!(
-            !transcripts_refused(&named[0], at(None, &home), None, false),
+            transcripts_reach(&named[0], at(None, &home), None, false) == Reach::Clear,
             "no home, no rule"
         );
         // The floor refuses it outright: no person can allow it.
