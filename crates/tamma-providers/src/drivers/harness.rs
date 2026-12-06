@@ -195,29 +195,25 @@ pub(crate) fn run_bounded(
 pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PER_WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static RATE_TEXT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     // A wait of an hour or more is as long as the per-day windows: used up.
     const SHORT_WAIT_MS: f64 = 3_600_000.0;
     let wait = crate::limits::retry_wait_ms(t);
     let add_credits = ADD_CREDITS.get_or_init(|| {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
     });
-    // A window is a count of requests, tokens or calls per minute or second ("60 requests/min",
-    // "20 API calls / minute"), in text that says it is a limit (a rate, a limit, exceeded, a
-    // quota, throttled). A speed ("16.2 tokens per second"), "one value per sec" and a path
-    // (`/opt/min/`) are none.
+    // A window is a refusal stated as a count per minute or second: a refusal word (a limit,
+    // exceeded, above, throttled, a quota), then the count ("Limit: 3 / min", "Exceeded 1
+    // request per second", "limited to 20 API calls / minute", "Throttled: only 1 call per
+    // second"). A speed ("eval rate: 16.2 tokens per second", "a rate of …", "16.2 tokens per
+    // second (limit 4096 tokens)"), "one value per sec" and a path (`/opt/min/`) are none.
     let per_window = PER_WINDOW.get_or_init(|| {
-        regex::Regex::new(
-            r"\b(?:requests|tokens|calls)\s*(?:per (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b)",
-        )
+        regex::Regex::new(concat!(
+            r"\b(?:limit|limited|exceeded|above|throttled|quota)\b[:\s]+(?:(?:to|at|only)\s+)*",
+            r"\d[\d,.]*\s*(?:(?:api\s+)?(?:requests?|tokens|calls?)\s*)?",
+            r"(?:per (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b)",
+        ))
         .expect("valid pattern")
     });
-    let rate_text = RATE_TEXT
-        .get_or_init(|| {
-            regex::Regex::new(r"\b(?:rate|limit\w*|exceeded|quotas?|throttl\w*)\b")
-                .expect("valid pattern")
-        })
-        .is_match(t);
     let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
     if any(&[
         "usage limit",
@@ -241,7 +237,7 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     {
         Some(ErrorKind::QuotaExhausted)
     } else if wait.is_some()
-        || (rate_text && per_window.is_match(t))
+        || per_window.is_match(t)
         || any(&[
             // Gemini's quota ids: `GenerateRequestsPerMinutePerProjectPerModel`.
             "perminute",
@@ -278,7 +274,7 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     // Requests, tokens or calls per minute or second, in text that says it is a limit: each
     // count word and each limit word on its own.
     ("Quota: 60 calls / min", ErrorKind::RateLimited),
-    ("Request rate above 5 calls per second", ErrorKind::RateLimited),
+    ("Request rate above 5 per second", ErrorKind::RateLimited),
     ("Limited to 5 calls per second", ErrorKind::RateLimited),
     ("Exceeded 60 requests per second", ErrorKind::RateLimited),
     ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
@@ -361,6 +357,8 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "GET /items?kind=billing -> 404",
     "failed to load https://app.example/settings?tab=billing",
     "GET /items?section=credit&x=1 -> 404",
+    // "unlimited" is no refusal.
+    "Plan: unlimited 60 requests per minute",
     // A `/min` inside a path is no window, even in text that names a limit.
     "error: failed to open /opt/min/limits.toml",
     "credit://host/path",
@@ -1855,6 +1853,79 @@ mod r14_findings {
         ] {
             let k = classify_text(t).kind;
             if !matches!(k, ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r15_findings {
+    use super::*;
+
+    fn limited(t: &str) -> bool {
+        matches!(
+            classify_text(t).kind,
+            ErrorKind::QuotaExhausted | ErrorKind::RateLimited
+        )
+    }
+
+    // r15: the gate is "a count word per minute/second" plus ONE of rate|limit*|exceeded|
+    // quota|throttl* anywhere in the text. A speed line says "rate" ("eval rate", "a rate of")
+    // as often as it says "tokens per second", so it still passes as a RateLimited, and the
+    // account is put on cooldown for a progress line.
+    #[test]
+    fn r15_a_speed_line_that_says_rate_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "eval rate: 16.20 tokens per second",
+            "Generated 512 tokens in 31.6s, a rate of 16.2 tokens per second",
+            "Generation: 16.2 tokens per second (limit 4096 tokens)",
+            "indexing 40000 tokens/min, rate steady",
+            "Streaming at 32 tokens per second (exceeded estimate)",
+        ] {
+            if limited(t) {
+                bad.push(format!("{t}: {:?}", classify_text(t).kind));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r15: the window count words are plural only, so the same limit with a count of one (a
+    // free tier's "1 request per second", "one call per minute") is Unknown, while "5 requests
+    // per second" is a rate limit.
+    #[test]
+    fn r15_one_request_per_minute_is_a_window_like_five_requests() {
+        let mut bad = Vec::new();
+        for t in [
+            "Limit exceeded: 1 request per minute",
+            "Exceeded 1 request per second",
+            "Throttled: only 1 call per second allowed",
+            "Exceeded 1 request/min",
+        ] {
+            let k = classify_text(t).kind;
+            if k != ErrorKind::RateLimited {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r15: the row the author rewrote from "Request rate above 5 per second" to "... 5 calls
+    // per second" was RateLimited before r14 (a per-second phrase plus the word `rate`) and is
+    // Unknown now: a limit stated as a bare count ("Limit: 3 per minute", OpenAI's "Limit: 3 /
+    // min") has no count word. The rewrite moved the row to the case that passes.
+    #[test]
+    fn r15_the_original_request_rate_row_is_still_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "Request rate above 5 per second",
+            "Limit: 3 per minute",
+            "Limit: 3 / min",
+        ] {
+            let k = classify_text(t).kind;
+            if k != ErrorKind::RateLimited {
                 bad.push(format!("{t}: {k:?}"));
             }
         }

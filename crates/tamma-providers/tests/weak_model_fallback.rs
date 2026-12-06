@@ -722,3 +722,39 @@ fn r14_out_of_quota_and_too_small_on_the_same_account_is_context_too_small() {
         "waits on nobody and is not called too small: {r}"
     );
 }
+
+/// r15: the r14 hang with one account. It runs out (no reset time known) and its window is
+/// then smaller than the next prompt. `too_small` ignores a candidate that has any other
+/// exclusion, so nothing is "too small", nothing is waited on, and the step suspends as
+/// `all_candidates_unavailable` with an empty `waiting_on`: the engine never resumes it, and
+/// the person is told to "redeem a credit" for a prompt this account cannot hold anyway.
+#[test]
+fn r15_one_account_out_of_quota_and_too_small_is_context_too_small() {
+    use tamma_providers::driver::{ErrorKind, ProviderError};
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+        ]}]})))
+        .unwrap();
+    rig.factory
+        .account("claude")
+        .fail_next_turn(ProviderError::new(
+            ErrorKind::QuotaExhausted,
+            "You've hit your usage limit.",
+        ));
+    let first = sized(&rig, "wf-r15-a", 1_000, None);
+    assert_eq!(first["status"], "suspended", "{first}");
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "claude", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    let r = sized(&rig, "wf-r15-b", 50_000, None);
+    assert_eq!(r["status"], "suspended", "{r}");
+    let waiting = r["suspension"]["waiting_on"].as_array().map_or(0, Vec::len);
+    assert!(
+        r["suspension"]["reason"] == "context_too_small" || waiting > 0,
+        "waits on nobody and is not called too small: {r}"
+    );
+}

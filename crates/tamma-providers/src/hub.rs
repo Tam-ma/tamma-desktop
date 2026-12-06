@@ -1994,30 +1994,29 @@ fn suspension(
     proposed: Option<Selection>,
     now: i64,
 ) -> Suspension {
-    let next = decisions.iter().filter_map(|d| d.next_eligible_at_ms).min();
-    // Candidates that could run but for the prompt's size: (needed, window).
-    let too_small: Vec<(u64, u64)> = decisions
-        .iter()
-        .filter(|d| !d.exclusions.is_empty())
-        .filter_map(|d| {
-            d.exclusions.iter().try_fold((0, 0), |_, x| match x {
-                Exclusion::ContextTooSmall {
-                    needed_tokens,
-                    window_tokens,
-                } => Some((*needed_tokens, *window_tokens)),
-                _ => None,
-            })
+    // Candidates whose window is too small for the prompt: (needed, window). Whatever else
+    // keeps them out, coming back would not make the prompt fit.
+    let size = |d: &CandidateDecision| {
+        d.exclusions.iter().find_map(|x| match x {
+            Exclusion::ContextTooSmall {
+                needed_tokens,
+                window_tokens,
+            } => Some((*needed_tokens, *window_tokens)),
+            _ => None,
         })
-        .collect();
-    // An account kept out only by its limits is waited on even with no reset time known (the
-    // engine checks it again and resumes), so the prompt is not too big for every model. One
-    // that is also too small, or denied the role, is no wait.
-    let waited_on = decisions.iter().any(waits_on_reset);
-    let reason = if reason == "all_candidates_unavailable"
-        && next.is_none()
-        && !waited_on
-        && !too_small.is_empty()
-    {
+    };
+    let too_small: Vec<(u64, u64)> = decisions.iter().filter_map(size).collect();
+    // The candidates the prompt fits: their reset times are the retry, and one kept out only by
+    // its limits (never a too-small one) is waited on even with no reset time known (the engine
+    // checks it again and resumes). With none of them coming back, the prompt is too big for
+    // every model.
+    let next = decisions
+        .iter()
+        .filter(|d| size(d).is_none())
+        .filter_map(|d| d.next_eligible_at_ms)
+        .min();
+    let comes_back = next.is_some() || decisions.iter().any(waits_on_reset);
+    let reason = if reason == "all_candidates_unavailable" && !comes_back && !too_small.is_empty() {
         CONTEXT_TOO_SMALL
     } else {
         reason
@@ -11305,5 +11304,108 @@ mod r14_findings {
             vec!["acct-0".to_string(), "acct-2".to_string()]
         );
         assert_eq!(s.next_eligible_at_ms, Some(5_000));
+    }
+}
+
+#[cfg(test)]
+mod r15_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn out(resets_at_ms: Option<i64>) -> Exclusion {
+        Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    fn waits_on_nobody_and_is_not_too_small(s: &Suspension) -> bool {
+        s.reason != CONTEXT_TOO_SMALL && s.waiting_on.is_empty()
+    }
+
+    // r15: `too_small` keeps a candidate only when ALL its exclusions are ContextTooSmall (the
+    // `try_fold` returns None on any other one), so a ranking whose every candidate is out of
+    // quota AND too small (one account, the commonest chain) has an empty `too_small`, no
+    // waited-on candidate, and stays `all_candidates_unavailable` with `waiting_on` empty:
+    // the r14 hang, one candidate over.
+    #[test]
+    fn r15_every_candidate_out_of_quota_and_too_small_is_context_too_small() {
+        for decisions in [
+            vec![decision(0, vec![out(None), small()], None)],
+            vec![
+                decision(0, vec![out(None), small()], None),
+                decision(1, vec![out(None), small()], None),
+            ],
+        ] {
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert!(
+                !waits_on_nobody_and_is_not_too_small(&s),
+                "{} candidates: reason {:?}, waiting_on {:?}: nobody is waited on and the step \
+                 is not called too small",
+                decisions.len(),
+                s.reason,
+                s.waiting_on
+            );
+        }
+    }
+
+    // A candidate the prompt fits that comes back at a known time (its model set aside until
+    // then) is the retry, not a reason to call the prompt too big.
+    #[test]
+    fn a_fitting_model_back_later_is_the_retry_not_too_small() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![Exclusion::ModelUnavailable { until_ms: 7_000 }],
+                Some(7_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(s.next_eligible_at_ms, Some(7_000));
+    }
+
+    // r15: the same with a reset time known. `next` is the min over ALL candidates, including
+    // one that is out of quota and too small, so a reset time on a candidate nobody waits on
+    // keeps `next` Some, the reason stays all_candidates_unavailable, `waiting_on` is empty and
+    // the detail promises "Next eligible retry" for an account the prompt will not fit.
+    #[test]
+    fn r15_a_reset_time_on_a_too_small_account_is_no_wait() {
+        let decisions = vec![
+            decision(0, vec![out(Some(5_000)), small()], Some(5_000)),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            !waits_on_nobody_and_is_not_too_small(&s),
+            "reason {:?}, waiting_on {:?}, next {:?}",
+            s.reason,
+            s.waiting_on,
+            s.next_eligible_at_ms
+        );
     }
 }
