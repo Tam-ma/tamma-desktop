@@ -40,6 +40,7 @@
 
 // The rig wraps each provider in a /bin/sh script, so the e2e itself is Unix-only.
 #[cfg(unix)]
+#[path = "live_failover_handoff/e2e.rs"]
 mod e2e;
 
 fn main() {
