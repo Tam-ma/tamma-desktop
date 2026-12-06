@@ -640,10 +640,33 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
     );
     let quota = command!("quota.read", json!({}));
     let local = call(&mut ipc, "provider.quota.snapshot", json!({})).await;
-    assert_eq!(quota["accounts"], local["accounts"]);
+    // Only the allowlisted fields of each account leave: its id, name, provider, availability
+    // and limit windows, never its credential generation, plan or model list. (The window
+    // fields are pinned in remote_reads.rs; this test account has no windows yet.)
+    let account = &local["accounts"][0];
+    let remote = &quota["accounts"][0];
+    let keys: Vec<&str> = remote
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["instance_id", "projection", "unavailable", "windows"]
+    );
+    assert_eq!(remote["instance_id"], account["instance_id"]);
+    assert_eq!(
+        remote["projection"],
+        json!({
+            "account": account["projection"]["account"],
+            "provider": account["projection"]["provider"],
+        })
+    );
+    assert!(account["credential_generation"].is_number());
     let budget = call(&mut ipc, "provider.budget.status", json!({})).await;
     assert_eq!(quota["cost"]["totals"], budget["totals"]);
-    assert!(quota["cost"].is_object());
+    assert_eq!(quota["cost"].as_object().map(|c| c.len()), Some(1));
 
     let thread = call(&mut ipc, "thread.create", json!({"title": "Export review"})).await;
     let thread_id = &thread["thread_id"];
@@ -665,7 +688,14 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         assert!(messages.iter().any(|m| m["text"] == expected), "{expected}");
     }
     let generation = before["thread"]["generation"].as_u64().unwrap();
+    let after = call(&mut ipc, "thread.get", json!({"thread_id": thread_id})).await;
+    assert_eq!(after["thread"]["generation"], generation + 1);
+    // The remote transcript names the thread and its state, but not its folders or options.
+    assert_eq!(transcript["thread"]["thread_id"], *thread_id);
     assert_eq!(transcript["thread"]["generation"], generation + 1);
+    for local in ["repo_path", "worktree_path", "options"] {
+        assert!(transcript["thread"].get(local).is_none(), "{transcript}");
+    }
 
     let cursor = command!("events.resume", json!({}));
     let initial = command!(
