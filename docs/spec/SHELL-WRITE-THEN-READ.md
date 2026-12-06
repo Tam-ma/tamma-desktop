@@ -2,7 +2,8 @@
 
 **Code:** `crates/tamma-decide/src/matrix/matcher.rs`, the S1 loop in the Bash classifier.
 **Tests:** `crates/tamma-decide/tests/run_private_temp.rs`,
-`crates/tamma-providers/tests/run_private_temp.rs`, `crates/tamma-providers/tests/shell_read_chains.rs`.
+`crates/tamma-providers/tests/run_private_temp.rs`, `crates/tamma-providers/tests/shell_read_chains.rs`,
+`crates/tamma-sandbox/tests/macos.rs`, `crates/tamma-sandbox/tests/linux.rs`.
 
 A shell line can change files and then read them in the same line. The change may have put a
 link where the read looks, so the read may follow it to a file the agent may not read. The rule
@@ -29,21 +30,49 @@ the verified sandbox.
 
 ## Inside the verified sandbox: the confirmed check's redirect
 
-**Pending the owner's ruling (PR #579).** If the ruling is no, this exception is removed.
+**Ruling:** accepted with conditions, PR #579. This is the supervisor's call, not the owner's.
 
-When the line runs inside the verified sandbox (`sandbox_verified`), the confirmed check
-(`test.run`, the project's test or lint command) also does not count as a change, as long as its
-own redirects stay inside the run:
-- every output redirect writes inside the run folder or its temp folder (`$TMPDIR`, or `/tmp` when
-  the private `/tmp` is mounted); `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine;
-- every input redirect is `/dev/null` or `/dev/stdin`.
+When all of these hold, the confirmed check also does not count as a change:
+- The part is the confirmed check (`test.run`, the project's test or lint command).
+- It does not run what the line just wrote. A check after a write in the run counts as running
+  code (above).
+- Every output redirect of that part writes inside the run: the run folder or its scratch folder
+  (`$TMPDIR`, or `/tmp` when the private `/tmp`, a mount of the scratch folder, is there).
+  `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine.
+- Every input redirect is `/dev/null` or `/dev/stdin`.
+- The sandbox is verified for this command (`sandbox_verified`):
+  - the turn's policy passed its check (`verify_turn`);
+  - the agent's binary ran its commands through the wrapper;
+  - no confinement failure has latched;
+  - the command did not turn the sandbox off (`dangerouslyDisableSandbox`).
 
-So `npm test > "$TMPDIR/out.txt" 2>&1; grep -c ok "$TMPDIR/out.txt"` runs. Without the sandbox
-it asks, as before.
+  When the command runs, the wrapper repeats the self-test and spawns it through the probe. The
+  probe checks its own confinement before the command starts. A failure refuses the command and
+  latches the turn unverified.
+- The platform is macOS or Linux, where the confinement below is proven. Elsewhere (Windows) the
+  floor stays, verified or not.
+
+So `npm test > "$TMPDIR/out.txt" 2>&1; grep -c ok "$TMPDIR/out.txt"` runs.
+
+**Without a verified sandbox** the floor stays, and the line asks. When the check's redirect was
+the only change before the floored read, the audit's `<script>` part says why: reason
+`map.s1_sandbox_unverified`, raised by `no_sandbox`. Every other floor keeps
+`map.s1_write_then_read`.
 
 **Why the sandbox matters.** Inside it, the check can write only in the run's folders and cannot
-reach the network. A link it makes can only point at what the sandbox lets the run read, so the
-read after it cannot reach a secret outside the run.
+reach the network. Reads are limited to the read roots, and a link resolves to its target before
+the check. So a link the check makes, or one already in the run, cannot lead the read after it to
+a file outside the run or to a secret.
+
+**Proof.** `tamma-sandbox`, `a_script_written_into_the_run_reads_nothing_outside_even_through_links`
+(`tests/macos.rs`, and `tests/linux.rs` at both levels; CI requires both levels). The confined
+command:
+1. writes a script into the run;
+2. links to a file outside the run, a secret, and the outside folder;
+3. runs the script.
+
+The script reads each one directly and through the links, plus a link placed before the command.
+The OS denies every read, and the script's own read of a file in the run succeeds.
 
 **Still floored with the sandbox on:**
 - other code before the read (`node scripts/x.mjs > "$TMPDIR/x"; grep … "$TMPDIR/x"`);
