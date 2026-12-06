@@ -524,7 +524,7 @@ fn a_chat_request_stays_local_when_tamma_ai_is_on() {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Checking the repository.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
