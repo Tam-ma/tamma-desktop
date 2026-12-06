@@ -53,7 +53,7 @@ pub(crate) fn run_in_fixture(name: &str) -> bool {
         .prefix("tamma-tools-")
         .tempdir()
         .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = tamma_core::process::Cmd::new(std::env::current_exe().unwrap());
     #[cfg(unix)]
     child.env("PATH", bin.path()).env("HOME", home.path());
     for (key, _) in std::env::vars_os() {
@@ -374,7 +374,7 @@ pub(crate) fn run_beside_sidecar(test: &str) -> bool {
     std::fs::hard_link(exe, &runner).unwrap();
     let home = bundle.join("home");
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
-    let out = std::process::Command::new(&runner)
+    let out = tamma_core::process::Cmd::new(&runner)
         .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env(CHILD, test)
         .env("TAMMA_HOME", home.join("state"))

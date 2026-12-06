@@ -58,6 +58,12 @@ pub const SANDBOX_CREATED: &str = "ACT.SANDBOX.CREATED";
 pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
 /// The turn's sandbox was torn down.
 pub const SANDBOX_REMOVED: &str = "ACT.SANDBOX.REMOVED";
+/// Tamma itself started a program (its own git, a check, a dev server, a helper), outside any
+/// agent's tool call. Recorded by [`crate::process::Cmd`] and the git runner.
+pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
+
+/// The act event types Tamma's own acts use ([`crate::act_own`]).
+pub const OWN_TYPES: &[&str] = &[PROCESS_STARTED];
 
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
@@ -86,6 +92,7 @@ pub const ALL_TYPES: &[&str] = &[
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
     SANDBOX_REMOVED,
+    PROCESS_STARTED,
 ];
 
 /// Tag keys every act event carries (`projectId` too, when the turn has one).
@@ -394,7 +401,7 @@ mod tests {
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
-        assert_eq!(ALL_TYPES.len(), 25);
+        assert_eq!(ALL_TYPES.len(), 26);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }

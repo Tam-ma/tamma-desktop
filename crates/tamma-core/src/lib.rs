@@ -12,6 +12,7 @@
 //! * [`spawn_retry`] — starts a program that may be busy being written (Linux `ETXTBSY`).
 
 pub mod act_events;
+pub mod act_own;
 pub mod agent_pids;
 pub mod check_definitions;
 pub mod command;
@@ -22,6 +23,7 @@ pub mod origin;
 pub mod os_keychain;
 pub mod paths;
 pub mod private_dir;
+pub mod process;
 pub mod protocol;
 pub mod redact;
 pub mod seq;

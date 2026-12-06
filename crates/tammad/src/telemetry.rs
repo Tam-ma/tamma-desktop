@@ -78,7 +78,7 @@ fn sample_rss(_pid: u32) -> Sample {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn sample_rss(pid: u32) -> Sample {
-    let out = std::process::Command::new("ps")
+    let out = tamma_core::process::Cmd::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .map_err(|e| ("ps", format!("could not run ps: {}", e.kind())))?;
@@ -93,7 +93,7 @@ fn sample_rss(pid: u32) -> Sample {
 #[cfg(windows)]
 fn sample_rss(pid: u32) -> Sample {
     let filter = format!("PID eq {pid}");
-    let out = std::process::Command::new("tasklist")
+    let out = tamma_core::process::Cmd::new("tasklist")
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .output()
         .map_err(|e| ("tasklist", format!("could not run tasklist: {}", e.kind())))?;

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::{mpsc, Mutex};
 
@@ -689,11 +689,8 @@ fn parent_death_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::Ow
 /// caller closes `read` once the child is spawned and keeps `write`. `None` (the service then
 /// watches the app's pid only) if no pipe can be made.
 #[cfg(unix)]
-fn pass_parent_pipe(
-    cmd: &mut std::process::Command,
-) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+fn pass_parent_pipe(cmd: &mut Cmd) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::process::CommandExt as _;
     let (read, write) = match parent_death_pipe() {
         Ok(ends) => ends,
         Err(e) => {
@@ -707,8 +704,16 @@ fn pass_parent_pipe(
         return None;
     }
     cmd.env(PARENT_PIPE_ENV, fd.to_string());
+    Some((read, write))
+}
+
+/// Unix: keeps `fd` (the pipe's read end) open across the child's `exec`.
+#[cfg(unix)]
+fn keep_open_in_child(cmd: &mut std::process::Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt as _;
     // SAFETY: runs in the forked child before exec and only calls `fcntl`, which is
-    // async-signal-safe. The caller keeps `read` open in this process until after the spawn.
+    // async-signal-safe. The caller keeps the descriptor open in this process until after the
+    // spawn.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -717,7 +722,6 @@ fn pass_parent_pipe(
             Ok(())
         });
     }
-    Some((read, write))
 }
 
 fn spawn_tammad_bin(
@@ -727,7 +731,7 @@ fn spawn_tammad_bin(
 ) -> Result<(std::process::Child, StderrTail, ParentLink), SpawnError> {
     let _ = std::fs::create_dir_all(root);
 
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = tamma_core::process::Cmd::new(bin);
     cmd.arg("run")
         .arg("--desktop-child")
         .arg("--user-session-stdin")
@@ -760,7 +764,6 @@ fn spawn_tammad_bin(
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
@@ -768,10 +771,23 @@ fn spawn_tammad_bin(
 
     // The message never names the binary's path: it is shown as a detail.
     // An update may have just replaced the service binary.
-    let mut child = cmd.spawn_retrying().map_err(|e| SpawnError {
-        code: start_code::LAUNCH_FAILED,
-        message: format!("failed to start the Tamma service: {e}"),
-    })?;
+    #[cfg(unix)]
+    let kept = pipe.as_ref().map(|(read, _)| {
+        use std::os::fd::AsRawFd as _;
+        read.as_raw_fd()
+    });
+    let mut child = cmd
+        .spawn_std(|c| {
+            #[cfg(unix)]
+            if let Some(fd) = kept {
+                keep_open_in_child(c, fd);
+            }
+            tamma_core::spawn_retry::SpawnRetry::spawn_retrying(c)
+        })
+        .map_err(|e| SpawnError {
+            code: start_code::LAUNCH_FAILED,
+            message: format!("failed to start the Tamma service: {e}"),
+        })?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
         let _ = stdin.write_all(secret.as_str().as_bytes());

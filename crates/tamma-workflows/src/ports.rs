@@ -14,10 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1554,7 +1554,9 @@ impl ProcessRunner {
                 }
             }
         };
-        let mut cmd = Command::new(&program);
+        let mut cmd = Cmd::new(&program);
+        // A project check (build, lint, test) the workflow runs.
+        cmd.act_as("test.run");
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()

@@ -124,6 +124,68 @@ These carry `actionId: "model.turn"`, `decision: "auto"`, `decidedBy: "tamma"` a
 | `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's decision |
 | `ACT.SANDBOX.REMOVED` | the turn's sandbox was torn down |
 
+## Tamma's own acts
+
+What Tamma itself does outside an agent's tool call is recorded too: every program it starts,
+including its own git runs (checkpoints, worktrees, merge back, hooks), dev-run checks and
+previews, dependency installs, the agent CLIs it launches, terminals, `ps`/`lsof` probes, and
+the background service the Desktop app starts. The recorder is `crates/tamma-core/src/act_own.rs`.
+Call sites never record by hand; the shared helpers do:
+
+- `tamma_core::process::Cmd` is `std::process::Command` with one difference: `spawn`, `output`,
+  `status`, their `_retrying` forms, `exec` and `spawn_std` (for a process group or `pre_exec`)
+  each record the act before the program starts. Production code has no other way to start a
+  program: `crates/tamma-store/tests/act_sites.rs` fails on a raw `Command::new`.
+- The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.
+- A terminal's PTY records through the same act (`tamma_core::process::started`).
+
+These events carry the fields every act event carries, with `decision: "auto"`,
+`decidedBy: "tamma"`, `actor: "tamma"`, `turnId: null` and `toolCallId: null`. `workflowId` and
+`threadId` (and their tags, with `projectId`) name the run when the thread doing the work is
+scoped to one (`act_own::scope`), else `null`. `level` is the action's level in the shipped
+matrix (`null` for a plumbing id).
+
+### `ACT.PROCESS.STARTED`
+
+| field | meaning |
+|---|---|
+| `program` | The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`). |
+| `subcommand` | Git's subcommand (after `-c`, `-C` and other global options), or the first argument when it is a lower-case word (`gh pr` → `pr`); else `null`. |
+| `argc` | How many arguments it got. The arguments themselves are never recorded: they can carry a prompt, a commit message, a script or a token. |
+| `cwd` | The folder it ran in, shown as paths are (home as `~`, other absolute paths redacted), or `null`. |
+
+The action id: a git subcommand's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
+`git.commit`, `worktree add` → `worktree.create`, `push` → `git.push`, `fetch` → `git.fetch`, …;
+the map is `git_action` in `crates/tamma-core/src/process.rs`, and a test checks every id against
+the matrix). Otherwise the one the call site names (`model.turn` for an agent CLI, `test.run` for
+a project check, `preview.run`, `deps.install`, `human.channel` for a terminal the person opens),
+else `shell.run.local`. The act is recorded before the program runs, so a program that hangs or
+is killed is still recorded; its exit is an outcome, not an act, and stays with the caller's own
+events.
+
+### How own acts reach the store, and what bounds them
+
+- **Never blocking.** `act_own::record` puts the event on a bounded queue (8192) and returns. One
+  writer thread appends queued events to the event store in batches (one transaction each). A
+  full queue drops the event and counts it; the next event written carries `dropped: n`.
+- **No recursion.** The sink (the store's append) runs only on the writer thread, and `record`
+  on that thread returns at once. So the event store's own write path (its SQLite writes, its
+  blob files) never records an act, and recording can never feed itself.
+- **Coalescing.** Each act has a key (program, subcommand and action id). A key passes 10 events
+  one by one per 10-minute window. Past that, the window's acts are folded into one event (the
+  latest one, with `coalesced: n`) written when the window ends, and the storm goes on in a
+  window twice as long with no new burst, up to 24 hours. A quiet window ends the storm. So a
+  poll loop that never stops writes about one event a day; ordinary acts pass one by one. At most
+  4096 keys are tracked; acts on new keys past that are counted (`overflow: n` on the next event).
+- **High-frequency sites this folds**: the checkout reads after each agent tool call (`git status`,
+  `git for-each-ref`, …, `observe.rs`), the run-ports `lsof`/`ps` snapshots, the daemon's memory
+  samples (`ps`/`tasklist`, `telemetry.rs`), the peer checks on each native-host connection
+  (`ps`/`lsof`, `ipc/native.rs`, `ipc/governance.rs`), the Desktop app's service check
+  (`daemon_service.rs`) and the terminal process table (`tamma-pty/src/process.rs`).
+- **Where no store is.** In a process without the event store (the Desktop app, the `tamma` CLI
+  and the `tamma mcp` server it runs for agents), `record` returns without recording until a
+  sink is installed there; see [ACT-SITES.md](ACT-SITES.md).
+
 ## Volume
 
 Act events are bounded so store A can keep them forever:
@@ -183,8 +245,9 @@ the act was done, and limits them to what the repository records:
 - **Outside the checkout.** Files changed outside the turn's working folder aren't read: the
   command line is the record. Ignored files (`.gitignore`) aren't listed.
 - **Tamma's own git acts outside a turn** (workflow commit steps, merge-back, checkpoint restore)
-  aren't observed this way. They keep their own events (`REPO.COMMIT_PUSH.RECORDED`,
-  `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`).
+  aren't observed this way. Each git command Tamma runs is `ACT.PROCESS.STARTED` with the
+  subcommand's action id ([Tamma's own acts](#tammas-own-acts)), and the act keeps its family
+  event (`REPO.COMMIT_PUSH.RECORDED`, `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`).
 
 ## Sandbox: what can't be detected
 

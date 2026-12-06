@@ -474,6 +474,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .await
             .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))??
     };
+    // From here on, every program Tamma starts is an act event in the store.
+    let act_sink = crate::act_sink::install(store.clone());
     let reconcile = store.reconcile_report();
     if reconcile.orphans_removed + reconcile.temp_files_removed > 0
         || !reconcile.required_missing.is_empty()
@@ -856,7 +858,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // Before the first connection is served, so `daemon.status` always knows.
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
-    let task = tokio::spawn(serve(state, listener, lock, config));
+    let task = tokio::spawn(serve(state, listener, lock, act_sink, config));
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,
@@ -1781,6 +1783,7 @@ async fn serve(
     state: Arc<ServerState>,
     mut listener: Listener,
     lock: InstanceLock,
+    act_sink: tamma_core::act_own::SinkGuard,
     config: DaemonConfig,
 ) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
@@ -1848,6 +1851,12 @@ async fn serve(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
+    // Every act recorded so far reaches the store before it closes.
+    let _ = tokio::task::spawn_blocking(move || {
+        tamma_core::act_own::flush();
+        drop(act_sink);
+    })
+    .await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();

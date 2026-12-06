@@ -30,11 +30,11 @@ mod imp {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::{getsid, Pid};
     use std::collections::{HashMap, HashSet};
-    use std::process::Command;
+    use tamma_core::process::Cmd;
 
     /// `(pid, ppid, zombie)` for every process.
     fn process_table() -> Vec<(i32, i32, bool)> {
-        let Ok(out) = Command::new("ps")
+        let Ok(out) = Cmd::new("ps")
             .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "stat="])
             .env("LC_ALL", "C")
             .output()
@@ -128,7 +128,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::process::Command;
+    use tamma_core::process::Cmd;
 
     pub fn tree_members(_leader: u32) -> Vec<u32> {
         Vec::new()
@@ -137,7 +137,7 @@ mod imp {
     pub fn terminate_tree(leader: u32, grace: Duration) {
         let pid = leader.to_string();
         let start = Instant::now();
-        let _ = Command::new("taskkill")
+        let _ = Cmd::new("taskkill")
             .args(["/PID", pid.as_str(), "/T", "/F"])
             .output();
         let _ = grace.checked_sub(start.elapsed());

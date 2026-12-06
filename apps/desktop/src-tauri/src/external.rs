@@ -140,7 +140,7 @@ pub fn launcher_arg(url: &Url) -> String {
 /// Launch the validated target with direct argv (no shell interpolation).
 pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), ExternalError> {
     open_with(target, link, open::that_detached, || {
-        std::process::Command::new("open")
+        tamma_core::process::Cmd::new("open")
             .args(["-a", "Simulator"])
             .spawn()
             .map(|_| ())

@@ -79,7 +79,7 @@ pub fn write_executable(path: &std::path::Path, contents: impl AsRef<[u8]>) -> i
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::Stdio;
-        let mut writer = Command::new("/bin/sh")
+        let mut writer = crate::process::Cmd::new("/bin/sh")
             .args(["-c", "cat > \"$1\"", "sh"])
             .arg(path)
             .stdin(Stdio::piped())

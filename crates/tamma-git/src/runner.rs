@@ -1,7 +1,7 @@
 //! Safe system-Git runner.
 //!
-//! Every Git invocation is a direct `Command::new(git).args(argv)` — never a shell string — with
-//! a scrubbed environment:
+//! Every Git invocation is a direct `Cmd::new(git).args(argv)` — never a shell string — with
+//! a scrubbed environment, and is recorded as `ACT.PROCESS.STARTED` ([`tamma_core::process`]):
 //!
 //! * inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, … are removed so a caller's
 //!   environment can never redirect a command at another repository or index;
@@ -16,9 +16,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 
@@ -183,7 +183,7 @@ impl Git {
 
     /// Uses an explicit binary (verified with `git --version`).
     pub fn with_binary(binary: PathBuf) -> Result<Git> {
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Cmd::new(&binary);
         cmd.arg("--version").env("LC_ALL", "C").stdin(Stdio::null());
         // On Windows, programs git starts by name are never taken from the working folder.
         if cfg!(windows) {
@@ -419,7 +419,7 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = Cmd::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -503,8 +503,10 @@ impl<'a> GitCmd<'a> {
         self
     }
 
-    fn build(&self) -> Command {
-        let mut cmd = Command::new(&self.git.binary);
+    /// The command line. Running it records `ACT.PROCESS.STARTED` with the subcommand's action
+    /// id ([`Cmd`]), so every git run Tamma makes is an act event.
+    fn build(&self) -> Cmd {
+        let mut cmd = Cmd::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
         if let Some(kind) = self.hook_env {
             cmd.env_clear();
@@ -577,7 +579,6 @@ impl<'a> GitCmd<'a> {
         let mut cmd = self.build();
         #[cfg(unix)]
         if self.timeout.is_some() {
-            use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
         let mut child = cmd

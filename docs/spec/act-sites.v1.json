@@ -8,13 +8,6 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/cli_install.rs",
-      "function": "install_macos_with_admin_prompt",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "apps/desktop/src-tauri/src/cli_install.rs",
@@ -27,13 +20,6 @@
       "file": "apps/desktop/src-tauri/src/cli_install.rs",
       "function": "publish_unix_install",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/connectors.rs",
-      "function": "build_gh_command",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -57,13 +43,6 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_link.rs",
-      "function": "spawn_tammad_bin",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
@@ -71,39 +50,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
-      "function": "run_beside_sidecar",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
       "function": "run_in_fixture",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
-      "function": "run_in_fixture",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_service.rs",
-      "function": "ps_field",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/external.rs",
-      "function": "open",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -118,13 +69,6 @@
       "file": "apps/desktop/src-tauri/src/native_consent.rs",
       "function": "read_attestation",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/project_create.rs",
-      "function": "git_command",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -153,13 +97,6 @@
       "file": "apps/desktop/src-tauri/src/project_create.rs",
       "function": "save_root",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/providers.rs",
-      "function": "build_command_no_window",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -624,20 +561,6 @@
       "kind": "durable_state"
     },
     {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-cli/src/desktop.rs",
-      "function": "opener",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-cli/src/session.rs",
-      "function": "daemon_command",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-cli/src/session.rs",
@@ -662,22 +585,8 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-computer-use/src/browser/headless.rs",
-      "function": "spawn",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/browser/headless.rs",
       "function": "spawn_and_wait_cdp",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/browser/headless.rs",
-      "function": "terminate_group",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -727,13 +636,6 @@
       "file": "crates/tamma-computer-use/src/device/platforms.rs",
       "function": "screenshot",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/exec.rs",
-      "function": "run",
-      "kind": "spawn"
     },
     {
       "count": 3,
@@ -915,13 +817,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-connectors/src/service/git_push.rs",
-      "function": "publish",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-connectors/src/service/linear.rs",
       "function": "ingest_node",
       "kind": "durable_state"
@@ -977,13 +872,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-connectors/src/service/publish.rs",
-      "function": "publication_source",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/service/publish.rs",
       "function": "publish_create",
       "kind": "durable_state"
     },
@@ -1009,13 +897,6 @@
       "kind": "durable_state"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/service/stacks.rs",
-      "function": "observe",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-connectors/src/service/stacks.rs",
@@ -1032,27 +913,11 @@
       "kind": "durable_state"
     },
     {
-      "count": 1,
-      "events": [
-        "BRANCH_STACK.STATE.CHANGED"
-      ],
-      "file": "crates/tamma-connectors/src/service/stacks.rs",
-      "function": "stack_create",
-      "kind": "spawn"
-    },
-    {
       "count": 4,
       "events": [],
       "file": "crates/tamma-connectors/src/stack.rs",
       "function": "restack_leg",
       "kind": "fs_write"
-    },
-    {
-      "count": 7,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -1118,25 +983,20 @@
       "kind": "fs_write"
     },
     {
+      "count": 1,
+      "events": [
+        "(recording helper)"
+      ],
+      "file": "crates/tamma-core/src/process.rs",
+      "function": "new",
+      "kind": "spawn"
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-core/src/spawn_retry.rs",
       "function": "write_executable",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/spawn_retry.rs",
-      "function": "write_executable",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/tool_path.rs",
-      "function": "login_shell_path",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -1195,46 +1055,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/attribution.rs",
-      "function": "count",
-      "kind": "spawn"
-    },
-    {
-      "count": 9,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "changed_paths",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-git/src/checkpoint.rs",
       "function": "copy_index",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "integrate",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "pin",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -1251,13 +1076,6 @@
       "kind": "fs_write"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "cow_clone",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/deps.rs",
@@ -1270,13 +1088,6 @@
       "file": "crates/tamma-git/src/deps.rs",
       "function": "create_link",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "probe_binary_major",
-      "kind": "spawn"
     },
     {
       "count": 4,
@@ -1293,109 +1104,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "windows_same_refs_volume",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "worktree_has_manifest_or_lockfile_diff",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "blob_sizes",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "file_hunks",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "raw_entries",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "digest_base",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "git_dirs",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "hooks_dir",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "list",
-      "kind": "spawn"
-    },
-    {
       "count": 3,
       "events": [],
       "file": "crates/tamma-git/src/hygiene.rs",
       "function": "apply",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hygiene.rs",
-      "function": "cmd",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hygiene.rs",
-      "function": "propose",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "head_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "initial_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "isolated",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -1433,62 +1146,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "capture_with",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "git_path",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [
-        "(event via helper)"
-      ],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "new_commits",
-      "kind": "spawn"
-    },
-    {
       "count": 3,
       "events": [],
       "file": "crates/tamma-git/src/registry.rs",
       "function": "save",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "dirs",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "filters_off",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "own_settings",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_lock.rs",
-      "function": "discover",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -1505,95 +1167,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/restore.rs",
-      "function": "restore",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "build",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "configured_identity",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "has_identity",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "head",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "is_ancestor",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "kill_tree",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "ref_exists",
-      "kind": "spawn"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "resolve_commit",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "with_binary",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "hook_path",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/secret_hook.rs",
       "function": "install_for",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "install_for",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -1620,13 +1198,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "staged_secret_names",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
       "function": "write_new",
       "kind": "fs_write"
     },
@@ -1641,22 +1212,8 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-git/src/setup.rs",
-      "function": "shell",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/setup.rs",
       "function": "spawn_deps_install",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/setup.rs",
-      "function": "spawn_deps_install",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -1666,76 +1223,6 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "ensure_on_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "fetch_remote_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "materialize_commit",
-      "kind": "spawn"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "remote_for_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "resolve_oid",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "resolve_tree",
-      "kind": "spawn"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "sync_branch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "ahead_behind",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "branch_pushed",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "commit_child",
-      "kind": "spawn"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
@@ -1743,102 +1230,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "create_checkout",
-      "kind": "spawn"
-    },
-    {
-      "count": 5,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "fast_forward_root",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "fetch_origin_default",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "git_worktrees",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "in_the_way",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "is_dirty",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "land",
-      "kind": "spawn"
-    },
-    {
-      "count": 7,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "merge_back",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "paused_on",
-      "kind": "spawn"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "prune_merged",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "refresh_detached_from_origin",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "remove_inner",
       "kind": "fs_write"
-    },
-    {
-      "count": 10,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "remove_inner",
-      "kind": "spawn"
-    },
-    {
-      "count": 7,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "resume_archived",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -2322,13 +1718,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-providers/src/detect.rs",
-      "function": "build_command_no_window",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-providers/src/drivers/acp.rs",
       "function": "antigravity_launch_env",
       "kind": "fs_write"
@@ -2458,27 +1847,6 @@
       "file": "crates/tamma-providers/src/drivers/antigravity_skills.rs",
       "function": "write_manifest",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/claude.rs",
-      "function": "spawn_peer",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/codex.rs",
-      "function": "launch",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
-      "function": "connect",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -2649,60 +2017,11 @@
       "kind": "fs_write"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "cwd_of_lsof",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "exe_of_lsof",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "process_info_ps",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "snapshot",
-      "kind": "spawn"
-    },
-    {
       "count": 6,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "drop",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "exec_mcp_bypass",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "group_has_other_member",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "group_owned_by_uid",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -2731,13 +2050,6 @@
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "prepare_launcher",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "process_identity",
-      "kind": "spawn"
     },
     {
       "count": 6,
@@ -2783,51 +2095,11 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/shell_git_guard.rs",
-      "function": "check_write",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sign_ins.rs",
-      "function": "macos_item_exists",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-pty/src/process.rs",
-      "function": "process_table",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-pty/src/process.rs",
-      "function": "terminate_tree",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-pty/src/terminal.rs",
       "function": "spawn_with",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/linux/mod.rs",
-      "function": "wrap",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/macos.rs",
-      "function": "wrap",
       "kind": "spawn"
     },
     {
@@ -2843,13 +2115,6 @@
       "file": "crates/tamma-sandbox/src/probe.rs",
       "function": "can_create",
       "kind": "fs_write"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/probe.rs",
-      "function": "start",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -2920,13 +2185,6 @@
       "file": "crates/tamma-sandbox/src/windows/mod.rs",
       "function": "revoke_run",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/windows/mod.rs",
-      "function": "wrap",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -3117,13 +2375,6 @@
       "file": "crates/tamma-saqr/src/store.rs",
       "function": "restrict_file",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-saqr/src/util.rs",
-      "function": "read_computer_name",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -3344,22 +2595,6 @@
     {
       "count": 1,
       "events": [
-        "THREAD.WORKSPACE.READY"
-      ],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "checkout",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "checkout_blocker",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "THREAD.CREATE.COMMITTED",
         "THREAD.DELEGATION.ADMITTED"
@@ -3410,13 +2645,6 @@
       "file": "crates/tamma-threads/src/delegation.rs",
       "function": "thread_panel",
       "kind": "durable_state"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "without_git",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -3620,13 +2848,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/tree.rs",
-      "function": "merge_workspace",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
       "events": [
         "THREAD.RESUME.BLOCKED"
       ],
@@ -3727,20 +2948,6 @@
     {
       "count": 2,
       "events": [],
-      "file": "crates/tamma-workflows/src/check_pin.rs",
-      "function": "at_commit",
-      "kind": "spawn"
-    },
-    {
-      "count": 13,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "base_evidence",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
       "file": "crates/tamma-workflows/src/completion.rs",
       "function": "commit_decision",
       "kind": "durable_state"
@@ -3749,50 +2956,8 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "completion",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "create",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
       "function": "drop",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "drop",
-      "kind": "spawn"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "gate_plan",
-      "kind": "spawn"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "moved_base",
-      "kind": "spawn"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "premerge_check_for",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -3814,13 +2979,6 @@
       "file": "crates/tamma-workflows/src/completion.rs",
       "function": "retract_turn_input",
       "kind": "durable_state"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "standalone_tests",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -3966,13 +3124,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "capture_working_tree",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "clear_readonly",
       "kind": "fs_write"
     },
@@ -3980,36 +3131,8 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "control_plane",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "create_symlink",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "discover",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "filters_off",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "isolated",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -4047,13 +3170,6 @@
       "kind": "fs_write"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "write_tree",
-      "kind": "spawn"
-    },
-    {
       "count": 4,
       "events": [],
       "file": "crates/tamma-workflows/src/design_tools.rs",
@@ -4080,16 +3196,6 @@
     {
       "count": 1,
       "events": [
-        "DEVRUN.AGENT.UNAVAILABLE",
-        "IMPLEMENT.DEPS.FAILED"
-      ],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "devrun_run_stage",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [
         "DEVRUN.RUN.ANSWERED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -4104,13 +3210,6 @@
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "devruns_retry",
       "kind": "durable_state"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "measure_coding",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -4155,13 +3254,6 @@
       "kind": "durable_state"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/test_report.rs",
-      "function": "is_tracked_in_git",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
@@ -4174,20 +3266,6 @@
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "write_atomic_non_unix",
       "kind": "fs_write"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/trusted.rs",
-      "function": "diff_against",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/trusted.rs",
-      "function": "dirty_files",
-      "kind": "spawn"
     },
     {
       "count": 4,
@@ -4254,33 +3332,12 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "cloud_commit",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
       "events": [
         "WORKFLOW.PREMERGE.CHECKED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "cloud_deliver",
       "kind": "durable_state"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "cloud_worktree",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "diff_settle_document",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -4387,23 +3444,6 @@
       "kind": "durable_state"
     },
     {
-      "count": 3,
-      "events": [
-        "IMPLEMENT.AGENT.FAILED",
-        "IMPLEMENT.BOUNDARY.VIOLATION",
-        "IMPLEMENT.DEPS.DECLINED",
-        "IMPLEMENT.DEPS.FAILED",
-        "IMPLEMENT.DEPS.PENDING",
-        "IMPLEMENT.GIT.FAILED",
-        "IMPLEMENT.REPO.MISSING",
-        "IMPLEMENT.WORKSPACE.UNAVAILABLE",
-        "WORKFLOW.WORKTREE.CREATED"
-      ],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "run_implement",
-      "kind": "spawn"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/engine.rs",
@@ -4465,13 +3505,6 @@
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "wait_for_limits",
       "kind": "durable_state"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "without_git",
-      "kind": "spawn"
     },
     {
       "count": 2,
@@ -4574,15 +3607,6 @@
       "file": "crates/tamma-workflows/src/handoff.rs",
       "function": "project_clone_tool",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [
-        "ORC.PROJECT.CLONED"
-      ],
-      "file": "crates/tamma-workflows/src/handoff.rs",
-      "function": "project_clone_tool",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -5016,13 +4040,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-workflows/src/ports.rs",
-      "function": "run_cancellable",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-workflows/src/repo_hygiene.rs",
       "function": "hygiene_apply",
       "kind": "durable_state"
@@ -5390,22 +4407,8 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/visual_verify.rs",
-      "function": "start_preview_command_with_timeout",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/visual_verify.rs",
       "function": "start_static_server",
       "kind": "network"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/visual_verify.rs",
-      "function": "terminate_group",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -5449,34 +4452,6 @@
       "file": "crates/tamma-workflows/src/watch.rs",
       "function": "watch_recover",
       "kind": "durable_state"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/brain_exec.rs",
-      "function": "head_oid",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/brain_exec.rs",
-      "function": "review_diff",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/github_host.rs",
-      "function": "origin",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/handoff_host.rs",
-      "function": "base_or_head",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -5528,32 +4503,11 @@
       "kind": "network"
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/governance.rs",
-      "function": "ps_parents",
-      "kind": "spawn"
-    },
-    {
       "count": 3,
       "events": [],
       "file": "crates/tammad/src/ipc/native.rs",
       "function": "mint",
       "kind": "fs_write"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/native.rs",
-      "function": "peer_executable",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/native.rs",
-      "function": "peer_tampered",
-      "kind": "spawn"
     },
     {
       "count": 1,
@@ -5624,41 +4578,6 @@
       "file": "crates/tammad/src/parent_watch.rs",
       "function": "unpublish_own_pid",
       "kind": "fs_write"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tammad/src/telemetry.rs",
-      "function": "sample_rss",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "github_binding",
-      "kind": "spawn"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "perform",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "skip",
-      "kind": "spawn"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_issues.rs",
-      "function": "project_repo",
-      "kind": "spawn"
     }
   ],
   "version": 1

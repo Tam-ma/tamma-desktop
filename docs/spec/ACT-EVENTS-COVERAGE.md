@@ -10,6 +10,12 @@ that ran by themselves are batched into one per-turn summary. `TURN.STREAMED (na
 `PROVIDER_RUN.TURN.STREAMED` `tool_call_started` / `tool_call_completed` chunk: the tool's name and
 input/output sizes only. Neither records the act (path, program, host, commit sha).
 
+"ACT.PROCESS.STARTED when Tamma itself runs it" marks the action ids Tamma's own program runs are
+recorded under ([ACT-EVENTS.md](ACT-EVENTS.md#tammas-own-acts)): every git subcommand Tamma runs,
+`model.turn` for an agent CLI it starts, `test.run`, `preview.run`, `deps.install`, and
+`shell.run.local` for any other program. A terminal the person opens is `human.channel`
+(plumbing, off the dial, so not in this table).
+
 ## Every action id
 
 | action id | level | what it is | event today | event after |
@@ -17,11 +23,11 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `agent.analyze` | 1 | A thinking step that only produces a draft: triage, research, ambiguity, scope, task br… | DECISION.AUDIT.MADE; WORKFLOW.STAGE.COMPLETED/FAILED | WORKFLOW.STAGE.COMPLETED/FAILED |
 | `data.read` | 1 | Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account u… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `fs.read` | 1 | Read or search files inside the project folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_read, path |
-| `git.read` | 1 | Look at local history and changes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell, program git |
-| `model.turn` | 1 | One model call inside the project's monthly spend limit. | DECISION.AUDIT.MADE; PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED | PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED |
+| `git.read` | 1 | Look at local history and changes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell, program git; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `model.turn` | 1 | One model call inside the project's monthly spend limit. | DECISION.AUDIT.MADE; PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED | PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `data.read.logs` | 3 | Read Tamma's event stream and workflow logs. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `forge.read` | 3 | Read pull requests, checks and CI logs with the user's account. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
-| `git.fetch` | 3 | Download new commits from the remote without changing the checkout. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.FETCHED |
+| `git.fetch` | 3 | Download new commits from the remote without changing the checkout. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.FETCHED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `project.read` | 3 | List the projects on this computer, or read another project's thread. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `tracker.read` | 3 | Read issues, boards and comments. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `design.read` | 3 | Read the design service: the account, its models, and designs already made. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
@@ -45,15 +51,15 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `cloud.read.nonprod` | 20 | Read the state or logs of a non-production cloud environment. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `db.read.local` | 20 | Read from a local or throwaway development database. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `fs.read.toolchain` | 20 | Read installed toolchains, dependency caches and system headers outside the project. No… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_read, path |
-| `git.branch.create` | 20 | Create or switch a local branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_CREATED |
+| `git.branch.create` | 20 | Create or switch a local branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_CREATED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `thread.message` | 20 | An agent messages another agent in the same project. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); THREAD.AGENT_MESSAGE.SENT | ACT.TOOL.STARTED/COMPLETED; THREAD.AGENT_MESSAGE.SENT |
 | `workflow.pause` | 20 | Pause a running workflow. Resume restores it exactly. | DECISION.AUDIT.MADE; WORKFLOW.RUN.WAITING | WORKFLOW.RUN.WAITING |
-| `worktree.create` | 20 | Make an isolated checkout for a run, with its branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.CREATE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.CREATE.SUCCEEDED/FAILED |
+| `worktree.create` | 20 | Make an isolated checkout for a run, with its branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.CREATE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.CREATE.SUCCEEDED/FAILED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `agent.implement` | 25 | Start writing code for an accepted plan. | DECISION.AUDIT.MADE; WORKFLOW.STAGE.COMPLETED/FAILED | WORKFLOW.STAGE.COMPLETED/FAILED |
 | `agent.write_tests` | 25 | Write new test code. | DECISION.AUDIT.MADE; WORKFLOW.STAGE.COMPLETED/FAILED | WORKFLOW.STAGE.COMPLETED/FAILED |
-| `fs.write` | 25 | Create or edit a file inside the run's own folder or its scratch folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
-| `git.stash` | 25 | Stash or pop local changes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.STASHED |
-| `git.init` | 25 | Make a folder a Git repository when the person asks. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); PROJECT.GIT.INITIALIZED | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED; PROJECT.GIT.INITIALIZED |
+| `fs.write` | 25 | Create or edit a file inside the run's own folder or its scratch folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.stash` | 25 | Stash or pop local changes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.STASHED; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.init` | 25 | Make a folder a Git repository when the person asks. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); PROJECT.GIT.INITIALIZED | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED; PROJECT.GIT.INITIALIZED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `watch.cancel` | 25 | Cancel one of the project's watchers or wake-ups. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); ORC.WATCH.CANCELLED | ACT.TOOL.STARTED/COMPLETED; ORC.WATCH.CANCELLED |
 | `workflow.cancel` | 25 | Stop a running workflow. Finished work stays; the in-flight step is dropped. | DECISION.AUDIT.MADE; WORKFLOW.RUN.CANCELLED | WORKFLOW.RUN.CANCELLED |
 | `workflow.start` | 25 | Start or resume a catalog workflow. Each later step has its own level. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKFLOW.RUN.STARTED | ACT.TOOL.STARTED/COMPLETED; WORKFLOW.RUN.STARTED |
@@ -63,12 +69,12 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `browser.open.public` | 30 | Open a public page in Tamma's isolated browser. No user logins. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); BROWSER.ACTION.* | ACT.TOOL.STARTED/COMPLETED; BROWSER.ACTION.* |
 | `browser.screenshot` | 30 | Take a screenshot in a headless browser session. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); BROWSER.ACTION.* | ACT.TOOL.STARTED/COMPLETED; BROWSER.ACTION.* |
 | `fs.delete` | 30 | Delete a git-tracked file in the run folder. Git brings it back. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED (deleted) |
-| `git.commit` | 30 | Record changes on the run's own branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED |
+| `git.commit` | 30 | Record changes on the run's own branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `lawh.publish.own` | 30 | Publish a page to the user's own local Lawh. | DECISION.AUDIT.MADE; LAWH.DECISION.PUBLISHED | LAWH.DECISION.PUBLISHED |
 | `orc.answer.fact` | 30 | The orchestrator answers an agent's question from facts in the repo or accepted documents. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); ORC.MESSAGE.APPENDED | ACT.TOOL.STARTED/COMPLETED; ORC.MESSAGE.APPENDED |
 | `orc.unblock.retry` | 30 | The orchestrator tells a stuck agent to try the same step again. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKFLOW.LIFECYCLE.RESUMED | ACT.TOOL.STARTED/COMPLETED; WORKFLOW.LIFECYCLE.RESUMED |
 | `schedule.delete` | 30 | Delete a schedule. Stops future runs; nothing else is lost. | DECISION.AUDIT.MADE; SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* | SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* |
-| `test.run` | 30 | Run the project's confirmed test or lint command. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
+| `test.run` | 30 | Run the project's confirmed test or lint command. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `tracker.doc.draft` | 30 | Prepare, without sending, a tracker document or sync proposal. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `tracker.preferences.change` | 30 | Change Tamma's own tracker display defaults. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `web.fetch` | 30 | Read a public web page. Sends nothing but the address. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=web_fetch (host, path) or web_search |
@@ -80,33 +86,33 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `doc.accept.diagnosis` | 35 | Accept a diagnosis document without a person. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.findings` | 35 | Accept a findings document without a person. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.prose` | 35 | Accept a prose document without a person. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
-| `git.branch.delete.local` | 35 | Delete a local branch that is already merged. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED |
-| `git.tag.local` | 35 | Create a tag without pushing it. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.TAGGED |
-| `preview.run` | 35 | Start the project's confirmed preview command for screen checks. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
+| `git.branch.delete.local` | 35 | Delete a local branch that is already merged. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.tag.local` | 35 | Create a tag without pushing it. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.TAGGED; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `preview.run` | 35 | Start the project's confirmed preview command for screen checks. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `watch.create.local` | 35 | Watch project files and wake Tamma when they change. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); ORC.WATCH.CREATED | ACT.TOOL.STARTED/COMPLETED; ORC.WATCH.CREATED |
 | `worktree.merge_back` | 35 | Fold a sub-agent's work into its parent checkout. | DECISION.AUDIT.MADE; THREAD.TRANSFER.COMMITTED | THREAD.TRANSFER.COMMITTED |
-| `worktree.remove.clean` | 35 | Remove a run's worktree after it merged or when it holds no unsaved work. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.REMOVE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.REMOVE.SUCCEEDED/FAILED |
+| `worktree.remove.clean` | 35 | Remove a run's worktree after it merged or when it holds no unsaved work. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.REMOVE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.REMOVE.SUCCEEDED/FAILED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `account.switch` | 40 | Move a thread to another account of the same vendor, or to a vendor already approved fo… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); THREAD.PROVIDER.SWITCHED | ACT.TOOL.STARTED/COMPLETED; THREAD.PROVIDER.SWITCHED |
 | `account.switch.outside_fallback` | 65 | Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallb… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); THREAD.PROVIDER.SWITCHED | ACT.TOOL.STARTED/COMPLETED; THREAD.PROVIDER.SWITCHED |
 | `agent.implement.infra` | 40 | Write infrastructure-as-code changes. | DECISION.AUDIT.MADE; WORKFLOW.STAGE.COMPLETED/FAILED | WORKFLOW.STAGE.COMPLETED/FAILED |
-| `deps.install` | 40 | Install dependencies exactly as the lockfile says. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.SETUP.RESULT | ACT.TOOL.STARTED/COMPLETED; WORKTREE.SETUP.RESULT |
+| `deps.install` | 40 | Install dependencies exactly as the lockfile says. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.SETUP.RESULT | ACT.TOOL.STARTED/COMPLETED; WORKTREE.SETUP.RESULT; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `doc.accept.test_plan` | 40 | Accept a test plan. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.test_spec` | 40 | Accept a test specification. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.triage_decision` | 40 | Accept a triage decision. It routes the issue: answer it, hand it to a person, or plan it. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `fs.write.infra` | 40 | Edit infrastructure-as-code files. Nothing changes until someone applies them. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
-| `git.cherry_pick` | 40 | Copy commits onto the run's branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED (via cherry-pick) |
-| `git.commit.amend` | 40 | Rewrite the last commit while it is still unpushed. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED |
+| `git.cherry_pick` | 40 | Copy commits onto the run's branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED (via cherry-pick); ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.commit.amend` | 40 | Rewrite the last commit while it is still unpushed. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `repo.commit` | 40 | Commit an agent's staged changes in its checkout, after the check that no secret file i… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); REPO.COMMIT_PUSH.RECORDED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED; REPO.COMMIT_PUSH.RECORDED |
-| `git.merge.local` | 40 | Merge another branch into the run's own branch, locally. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.MERGED (+ COMMITTED) |
+| `git.merge.local` | 40 | Merge another branch into the run's own branch, locally. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.MERGED (+ COMMITTED); ACT.PROCESS.STARTED when Tamma itself runs it |
 | `design.generation.cancel` | 40 | Stop a design that is still being made. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); CONNECTOR.MUTATION.* | ACT.TOOL.STARTED/COMPLETED; CONNECTOR.MUTATION.* |
-| `git.pull` | 40 | Fetch and merge the remote branch into the run's branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PULLED (+ COMMITTED/MERGED) |
+| `git.pull` | 40 | Fetch and merge the remote branch into the run's branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PULLED (+ COMMITTED/MERGED); ACT.PROCESS.STARTED when Tamma itself runs it |
 | `mcp.read.unverified` | 40 | Call a tool on an MCP server Tamma does not know, where the tool says it only reads and… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=mcp: server, tool, sizes, status |
 | `message.read` | 40 | Read the user's team messages: channel history, threads, mail. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `net.download` | 40 | Download a file into the run folder without running it. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=web_fetch (host, path) or shell |
 | `schedule.create` | 40 | Create a schedule or a wake-up. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* | ACT.TOOL.STARTED/COMPLETED; SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* |
 | `schedule.dispatch` | 40 | A due schedule starts its work in the background. | DECISION.AUDIT.MADE; SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* | SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* |
 | `schedule.update` | 40 | Change a schedule's time, target, input or on/off state. | DECISION.AUDIT.MADE; SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* | SCHEDULE.DEFINITION.* / SCHEDULE.OCCURRENCE.* |
-| `shell.run.local` | 40 | Run a script or the project's own tooling inside the run folder, where no more specific… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell: program, redacted line, cwd, exit, duration, sandboxed |
+| `shell.run.local` | 40 | Run a script or the project's own tooling inside the run folder, where no more specific… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell: program, redacted line, cwd, exit, duration, sandboxed; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `shell.run.sandboxed` | 40 | Any command inside a verified sandbox: writes only in the run folder, no network. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell: program, redacted line, cwd, exit, duration, sandboxed |
 | `watch.create.remote` | 40 | Watch an issue query or alert source and wake Tamma when it changes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); ORC.WATCH.CREATED | ACT.TOOL.STARTED/COMPLETED; ORC.WATCH.CREATED |
 | `ci.rerun` | 45 | Re-run or trigger the test checks on the run's own branch or pull request. | DECISION.AUDIT.MADE; CI.RERUN.REQUESTED | CI.RERUN.REQUESTED |
@@ -116,8 +122,8 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `doc.accept.plan` | 45 | Accept a plan. It sets what will be built. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.review` | 45 | Accept a review verdict. It lets delivery go ahead. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `fs.write.lockfile` | 45 | Edit a lockfile by hand. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
-| `git.rebase` | 45 | Rebase the run's own unpushed branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.REBASED |
-| `git.restore.file` | 45 | Throw away uncommitted changes to named files. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED (restored) |
+| `git.rebase` | 45 | Rebase the run's own unpushed branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.REBASED; ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.restore.file` | 45 | Throw away uncommitted changes to named files. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED (restored); ACT.PROCESS.STARTED when Tamma itself runs it |
 | `process.long` | 45 | Start a job expected to run longer than the set time. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell |
 | `process.server` | 45 | Start a local server or background process that is not the confirmed preview command. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell |
 | `xcode.build` | 45 | Run xcodebuild, simctl or SwiftPM. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); XCODE.COMMAND.* | ACT.TOOL.STARTED/COMPLETED; XCODE.COMMAND.* |
@@ -128,7 +134,7 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `db.migrate.local` | 50 | Run migrations on a local or throwaway database. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `db.write.local` | 50 | Change rows in a local or throwaway development database. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `deps.install.locked` | 50 | Install locked dependencies in the run worktree with install scripts and builds turned… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.SETUP.RESULT | ACT.TOOL.STARTED/COMPLETED; WORKTREE.SETUP.RESULT |
-| `fs.delete.untracked` | 50 | Delete files git does not track, or many files at once, inside the run folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED (deleted) |
+| `fs.delete.untracked` | 50 | Delete files git does not track, or many files at once, inside the run folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED (deleted); ACT.PROCESS.STARTED when Tamma itself runs it |
 | `orc.unblock.replan` | 50 | The orchestrator changes approach inside the agreed scope. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKFLOW.LIFECYCLE.RESUMED | ACT.TOOL.STARTED/COMPLETED; WORKFLOW.LIFECYCLE.RESUMED |
 | `review.settle.diff.accept_minor` | 50 | Accept a code diff whose review rounds ran out when only minor or nit issues are open. | DECISION.AUDIT.MADE; DOCUMENT.REVIEW.SETTLED | DOCUMENT.REVIEW.SETTLED |
 | `tracker.issue.rank` | 50 | Move one item up or down the backlog. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
@@ -139,7 +145,7 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `doc.accept.design` | 55 | Accept a design others build against. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.ux_spec` | 55 | Accept a UX spec others build against. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `forge.pr.label` | 55 | Set labels on a pull request. | DECISION.AUDIT.MADE when asked (cloud API route only; no Desktop code performs it) | DECISION.AUDIT.MADE when asked; on Desktop the same act through a tool call is ACT.TOOL.STARTED/COMPLETED under the action that call classifies to |
-| `git.branch.delete.local.unmerged` | 55 | Delete a local branch whose commits are not merged anywhere. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED |
+| `git.branch.delete.local.unmerged` | 55 | Delete a local branch whose commits are not merged anywhere. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `orc.raise_limits` | 55 | Give a stuck step more rounds or more time. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `tracker.issue.label` | 55 | Add or remove labels on an issue. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `tracker.issue.reparent` | 55 | Set or clear an item's parent. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
@@ -152,11 +158,11 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `forge.pr.edit` | 60 | Change the title or description of the run's own pull request. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `forge.pr.reopen` | 60 | Reopen a pull request. | DECISION.AUDIT.MADE when asked (cloud API route only; no Desktop code performs it) | DECISION.AUDIT.MADE when asked; on Desktop the same act through a tool call is ACT.TOOL.STARTED/COMPLETED under the action that call classifies to |
 | `git.branch.create.remote` | 60 | Create a branch on the git platform. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED |
-| `git.push` | 60 | Push the run's own branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED |
+| `git.push` | 60 | Push the run's own branch. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `repo.push` | 60 | Push an agent's branch to its remote (not the default branch), after the check that no… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); REPO.COMMIT_PUSH.RECORDED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED; REPO.COMMIT_PUSH.RECORDED |
 | `design.generation.unshare` | 60 | Turn off the public link of a design. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); CONNECTOR.MUTATION.* | ACT.TOOL.STARTED/COMPLETED; CONNECTOR.MUTATION.* |
 | `git.release.draft` | 60 | Create a draft release. Not public until published. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell |
-| `git.reset.hard` | 60 | Throw away local commits or all uncommitted changes in the run folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.RESET |
+| `git.reset.hard` | 60 | Throw away local commits or all uncommitted changes in the run folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.RESET; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `tracker.backlog.apply` | 60 | Apply an accepted backlog ordering to the tracker in one go. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `tracker.issue.assign` | 60 | Set or clear who an issue is assigned to. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `tracker.issue.status` | 60 | Move an issue to another open status. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
@@ -194,7 +200,7 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `db.drop.local` | 75 | Drop or reset a local development database. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `deploy.qa` | 75 | Deploy to QA. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `forge.pr.review.request_changes` | 75 | Submit a 'request changes' review. | DECISION.AUDIT.MADE; PR.REVIEW.POSTED | PR.REVIEW.POSTED |
-| `git.push.force.own` | 75 | Rewrite the pushed history of a branch only this run has pushed to, with a lease check. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED |
+| `git.push.force.own` | 75 | Rewrite the pushed history of a branch only this run has pushed to, with a lease check. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `repo.settings.minor` | 75 | Change harmless repository settings: description, topics, label definitions. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `tracker.issue.close` | 75 | Close or resolve an issue. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); TRACKER.MUTATION.SETTLED | ACT.TOOL.STARTED/COMPLETED; TRACKER.MUTATION.SETTLED |
 | `tracker.item.archive` | 75 | Archive or trash a tracker item where it can be restored. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); TRACKER.MUTATION.SETTLED | ACT.TOOL.STARTED/COMPLETED; TRACKER.MUTATION.SETTLED |
@@ -206,7 +212,7 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `forge.pr.merge.non_default` | 80 | Merge a pull request into a branch that is not the default branch and not protected. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); PR.MERGE.SETTLED | ACT.TOOL.STARTED/COMPLETED; PR.MERGE.SETTLED |
 | `forge.runner.install` | 80 | Commit the agent runner workflow into a repository. | DECISION.AUDIT.MADE when asked (cloud API route only; no Desktop code performs it) | DECISION.AUDIT.MADE when asked; on Desktop the same act through a tool call is ACT.TOOL.STARTED/COMPLETED under the action that call classifies to |
 | `thread.message.cross_project` | 80 | An agent messages an agent in another project on this computer. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); ORC.PEER.SENT | ACT.TOOL.STARTED/COMPLETED; ORC.PEER.SENT |
-| `worktree.remove.dirty` | 80 | Remove a worktree that still holds unsaved or unmerged work. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.REMOVE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.REMOVE.SUCCEEDED/FAILED |
+| `worktree.remove.dirty` | 80 | Remove a worktree that still holds unsaved or unmerged work. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); WORKTREE.REMOVE.SUCCEEDED/FAILED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.WORKTREE_ADDED/REMOVED when an agent's shell does it; WORKTREE.REMOVE.SUCCEEDED/FAILED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `repo.ignore.add` | 80 | Add lines to the project's .gitignore in a marked Tamma block, after a repository check. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED |
 | `repo.untrack` | 85 | Stop git tracking files a repository check found (git rm --cached). The files stay on d… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.FILES.CHANGED |
 | `repo.commit.hooks_changed` | 85 | Run the project's git hooks for an agent's commit or push. Asked at the level of what t… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); REPO.COMMIT_PUSH.RECORDED | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.COMMITTED; REPO.COMMIT_PUSH.RECORDED |
@@ -221,7 +227,7 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `forge.repo.create` | 85 | Create a new private repository under the user's account or organisation. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `fs.write.env` | 85 | Create or change environment and local config files. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
 | `fs.write.project_other` | 85 | Create or edit a file inside the project but outside the run's own folder: the user's o… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
-| `git.config.local` | 85 | Change this repository's git identity or remotes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell |
+| `git.config.local` | 85 | Change this repository's git identity or remotes. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `git.tag.push` | 85 | Push a tag. Tags often start release pipelines. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED |
 | `mcp.write.unverified` | 85 | Call a tool on an MCP server Tamma does not know, where the tool changes something and… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=mcp: server, tool, sizes, status |
 | `message.send.team` | 85 | Send a message to the user's own team: a Slack channel, a team email. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
@@ -306,8 +312,8 @@ input/output sizes only. Neither records the act (path, program, host, commit sh
 | `fs.write.agent_permissions` | never | Edit the files that decide what agents may run unasked: permission settings, hooks, MCP… | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
 | `fs.write.outside` | never | Create or edit a file outside the project folder. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=file_write + ACT.FILES.CHANGED |
 | `shell.run.unsandboxed` | never | Run a command without the sandbox, where it can read and change files outside the project. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell: program, redacted line, cwd, exit, duration, sandboxed |
-| `git.branch.delete.remote` | never | Delete a remote branch that is unmerged, or that this run did not create. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED (deleted) |
-| `git.config.global` | never | Change git settings for the whole computer. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell |
+| `git.branch.delete.remote` | never | Delete a remote branch that is unmerged, or that this run did not create. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED (deleted); ACT.PROCESS.STARTED when Tamma itself runs it |
+| `git.config.global` | never | Change git settings for the whole computer. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; act.kind=shell; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `git.push.force.shared` | never | Rewrite pushed history on a branch other people use or may have built on. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.PUSHED |
 | `governance.change` | never | Change the automation level, a level override, the spend limit or the approval settings. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes); POLICY.AUTONOMY.CHANGED | ACT.TOOL.STARTED/COMPLETED; POLICY.AUTONOMY.CHANGED |
 | `infra.destroy` | never | Delete cloud infrastructure. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |

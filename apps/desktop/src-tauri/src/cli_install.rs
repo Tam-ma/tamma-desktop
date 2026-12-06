@@ -440,7 +440,7 @@ fn install_macos_with_admin_prompt(
     let shell_cmd = build_macos_admin_shell_script(source, dest)?;
     let escaped_apple = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("do shell script \"{escaped_apple}\" with administrator privileges");
-    let out = std::process::Command::new("osascript")
+    let out = tamma_core::process::Cmd::new("osascript")
         .args(["-e", &script])
         .stdin(std::process::Stdio::null())
         .output()

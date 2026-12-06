@@ -4,7 +4,6 @@ use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use tamma_core::spawn_retry::SpawnRetry as _;
 
 use std::sync::Arc;
 use tamma_decide::{
@@ -3516,7 +3515,7 @@ fn build_git_preflight_command(
     cwd: &Path,
     args: &[&str],
     base_env: impl IntoIterator<Item = (String, String)>,
-) -> Option<std::process::Command> {
+) -> Option<tamma_core::process::Cmd> {
     let mut env: Vec<(String, String)> = base_env
         .into_iter()
         .filter(|(k, _)| {

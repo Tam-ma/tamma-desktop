@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -924,15 +924,14 @@ pub fn build_command_no_window(
     program: &str,
     args: &[String],
     env: &[(String, String)],
-) -> std::io::Result<Command> {
+) -> std::io::Result<Cmd> {
     let (resolved, args) = launch_target(program, args, env, cfg!(windows))?;
     // Rust's Windows launcher wraps .cmd/.bat with cmd /d /c and escapes the
     // entire command tail, including paths containing spaces.
-    let mut cmd = Command::new(resolved);
+    let mut cmd = Cmd::new(resolved);
     cmd.args(args);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
         // A caller that clears the environment sets it again ([`run_probe_command`],
         // `LaunchEnv`).

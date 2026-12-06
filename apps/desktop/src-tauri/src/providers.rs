@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tamma_core::process::Cmd;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -372,12 +373,11 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-fn build_command_no_window(program: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(program);
+fn build_command_no_window(program: &Path, args: &[&str]) -> Cmd {
+    let mut cmd = Cmd::new(program);
     cmd.args(args);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
     }
     cmd

@@ -13,8 +13,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use crate::daemon_link::Link;
 use crate::daemon_ops::{self, ConnectorSecretInput, DaemonOp};
@@ -53,13 +54,15 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
 /// Runs `cmd` with a hard deadline, draining stdout and stderr on background threads so large
 /// output cannot deadlock pipes, and killing + reaping the child on timeout.
 pub fn run_command_with_timeout(
-    cmd: &mut Command,
+    cmd: &mut Cmd,
     timeout: Duration,
 ) -> Result<Output, CommandRunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.group_spawn().map_err(CommandRunError::Spawn)?;
+    let mut child = cmd
+        .spawn_std(|c| c.group_spawn())
+        .map_err(CommandRunError::Spawn)?;
 
     let stdout_pipe = child.inner().stdout.take();
     let stderr_pipe = child.inner().stderr.take();
@@ -207,8 +210,8 @@ pub fn parse_gh_auth_status(output: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
-fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -> Command {
-    let mut cmd = Command::new(gh_bin);
+fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -> Cmd {
+    let mut cmd = Cmd::new(gh_bin);
     cmd.args(args);
     // Programs gh starts by name (git, a credential helper) come only from usable folders.
     let path = tamma_core::tool_path::current_path().or_else(|| {
@@ -223,7 +226,6 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
         // Programs gh starts by name (git, a browser helper) never come from the working folder.
@@ -400,6 +402,7 @@ pub async fn connector_connect_gh_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tamma_core::process::Cmd as Command;
 
     #[test]
     fn parses_modern_and_legacy_gh_auth_status() {

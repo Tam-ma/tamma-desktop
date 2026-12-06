@@ -10,6 +10,7 @@
 
 #![deny(unsafe_code)]
 
+mod act_sink;
 mod brain_devruns;
 mod brain_exec;
 mod brain_requirements;
