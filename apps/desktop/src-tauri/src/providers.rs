@@ -520,6 +520,26 @@ fn read_stream(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Str
     })
 }
 
+/// `program --version`, run again once with the daemon's longer limit when it timed out on
+/// the program's first start (the antivirus scan of a fresh download), as the daemon's check
+/// does ([`tamma_core::first_start`]).
+fn run_version_probe(
+    program: &Path,
+    env: &[(String, String)],
+    first: Duration,
+) -> std::io::Result<Captured> {
+    let out = run_probe(program, &["--version"], env, first)?;
+    if !out.timed_out || !tamma_core::first_start::retry_slow_start(program) {
+        return Ok(out);
+    }
+    run_probe(
+        program,
+        &["--version"],
+        env,
+        tamma_core::first_start::FIRST_START_TIMEOUT,
+    )
+}
+
 fn run_probe(
     program: &Path,
     args: &[&str],
@@ -833,7 +853,7 @@ pub fn detect_driver_in_env(
     };
 
     let path_str = resolved_path.to_string_lossy().into_owned();
-    let version_out = run_probe(&resolved_path, &["--version"], env, VERSION_TIMEOUT);
+    let version_out = run_version_probe(&resolved_path, env, VERSION_TIMEOUT);
     let outcome = match &version_out {
         Ok(out) if out.timed_out => "spawn failed: `--version` timed out".to_owned(),
         Ok(out) if !out.success => format!("found; `--version` exited with {:?}", out.code),

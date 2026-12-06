@@ -551,3 +551,30 @@ fn windows_claude_installed_by_ci_is_found_and_run() {
     let tried = entry["fields"]["tried"].as_array().expect("an array");
     assert_eq!(tried.last().unwrap()["result"], "found", "{entry}");
 }
+
+/// A program whose first start waits longer than the first try allows (the antivirus scan of
+/// a fresh download): Desktop's own check runs it again once and reads its version.
+#[cfg(unix)]
+#[test]
+fn a_version_check_that_times_out_on_a_first_start_is_tried_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let warm = dir.path().join("warm");
+    let cold = dir.path().join("cold");
+    program(
+        &cold,
+        &format!(
+            // The marker first: a first try stopped before it would make the retry the slow one.
+            "if [ ! -e '{w}' ]; then : > '{w}'; echo run >> '{r}'; exec sleep 5; fi\necho run >> '{r}'\necho 1.2.3",
+            r = runs.display(),
+            w = warm.display()
+        ),
+    );
+    let out = run_version_probe(&cold, &[], Duration::from_secs(1)).unwrap();
+    assert!(!out.timed_out);
+    assert_eq!(
+        parse_cli_version(&out.stdout, &out.stderr, out.success).as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+}

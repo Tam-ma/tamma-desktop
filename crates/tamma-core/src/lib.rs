@@ -16,6 +16,7 @@ pub mod check_definitions;
 pub mod command;
 pub mod error;
 pub mod event;
+pub mod first_start;
 pub mod homes;
 pub mod lookup_log;
 pub mod origin;

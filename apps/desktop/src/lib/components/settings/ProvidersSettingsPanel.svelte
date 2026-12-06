@@ -24,7 +24,7 @@
   import { t } from "../../i18n/i18n.svelte";
   import { refreshTools, TOOLS_REFRESHED_EVENT } from "./providers/toolRefresh";
   import type { AccountHome } from "../../ipc/daemon-ops";
-  import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
+  import { getDriverMeta, type ProviderDriverKind, ALL_CLI_DRIVERS } from "./providers/providerDriverMeta";
   import {
     resolveSelectedInstanceId,
     sortProviderInstances,
@@ -103,7 +103,7 @@
   const existingIds = $derived(new Set(providerSettingsStore.instances.map((i) => i.instanceId)));
   const checkedLabel = $derived(formatRelativeChecked(lastCheckedAtMs, nowTick));
   const detectedOnMachine = $derived(
-    FEATURED_DRIVERS.map((meta) => ({
+    ALL_CLI_DRIVERS.map((meta) => ({
       meta,
       detection: providerSettingsStore.detectionsByDriver[meta.driverKind],
     })).filter((entry) => entry.detection?.installed),
@@ -116,12 +116,14 @@
     return () => clearInterval(id);
   });
 
-  async function detectForInstance(inst: ProviderInstance): Promise<void> {
+  /** Detects `inst`'s tool; with `strict` (after Install) a check that fails throws. */
+  async function detectForInstance(inst: ProviderInstance, opts: { strict?: boolean } = {}): Promise<void> {
     const det = await probeProviderCli({
       instanceId: inst.instanceId,
       driver: inst.driver,
       binary: inst.binaryPath,
       daemonOnline: !daemonOffline,
+      strict: opts.strict ?? false,
     });
     if (det) {
       providerSettingsStore.setInstanceDetection(inst.instanceId, det);
@@ -129,9 +131,9 @@
     }
   }
 
-  async function detectFeaturedDrivers(): Promise<void> {
+  async function detectAllDrivers(): Promise<void> {
     const results = await probeAllDrivers(
-      FEATURED_DRIVERS.map((d) => d.driverKind),
+      ALL_CLI_DRIVERS.map((d) => d.driverKind),
       !daemonOffline,
     );
     for (const det of results) {
@@ -174,7 +176,7 @@
       if (current.length > 0) {
         await Promise.all(current.map((inst) => detectForInstance(inst)));
       } else {
-        await detectFeaturedDrivers();
+        await detectAllDrivers();
       }
       if (lastCheckedAtMs === null) {
         lastCheckedAtMs = Date.now();
@@ -513,7 +515,7 @@
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
           onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}
           onUpdateBinaryPath={(binary) => updateInstance(selectedInstance, { binary })}
-          onRefreshDetection={() => detectForInstance(selectedInstance)}
+          onRefreshDetection={(opts) => detectForInstance(selectedInstance, opts)}
           onRefreshModels={() => refreshModels(selectedInstance)}
           onModelPrefsChange={(patch) => handleModelPrefsChange(selectedInstance.instanceId, patch)}
           onRemove={() => removeInstance(selectedInstance)}

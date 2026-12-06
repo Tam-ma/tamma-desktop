@@ -1,14 +1,16 @@
 <!--
   @component
   What a person sees when Tamma can't find a provider's command-line tool: what is missing
-  (or that only its desktop app is installed), a link to the tool's official install steps (from the reviewed table in `providerDriverMeta`, never from
-  the network), and "Choose the file…" for a tool installed somewhere unusual. "Detect", beside
-  it, checks again after installing. Where Tamma looked goes to the log (`provider lookup`),
-  not here.
+  (or that only its desktop app is installed), a link to the tool's official install steps (from
+  the reviewed table in `providerDriverMeta`, never from the network), **Install** where the
+  provider has an official scriptable install here ([`ProviderInstall`]), and "Choose the file…"
+  for a tool installed somewhere unusual. "Detect", beside it, checks again after installing.
+  Where Tamma looked goes to the log (`provider lookup`), not here.
 -->
 <script lang="ts">
   import { i18n } from "../../../i18n/i18n.svelte";
   import { openExternal } from "../../../shell/open-external";
+  import ProviderInstall from "./ProviderInstall.svelte";
   import { installDocsFor } from "./providerDriverMeta";
   import type { ProviderDetection } from "./providerStatus";
 
@@ -19,9 +21,11 @@
     disabled?: boolean;
     /** "Choose the file…" (person-only); hidden when not given. */
     onChooseFile?: () => void;
+    /** Detects the tool again after **Install**; Install is hidden when not given. */
+    onInstalled?: () => Promise<void>;
   }
 
-  let { detection, toolLabel, disabled = false, onChooseFile }: Props = $props();
+  let { detection, toolLabel, disabled = false, onChooseFile, onInstalled }: Props = $props();
 
   const docs = $derived(installDocsFor(detection.driver));
   let docsError = $state<string | null>(null);
@@ -65,5 +69,8 @@
       </button>
     {/if}
   </div>
+  {#if onInstalled}
+    <ProviderInstall driver={detection.driver} {toolLabel} {disabled} {onInstalled} />
+  {/if}
   {#if docsError}<p class="text-xs text-danger">{docsError}</p>{/if}
 </div>

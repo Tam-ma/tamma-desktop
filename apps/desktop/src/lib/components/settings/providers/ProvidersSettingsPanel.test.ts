@@ -588,7 +588,7 @@ describe("ProvidersSettingsPanel", () => {
     expect(screen.queryByTestId("inherited-folder-notice")).toBeNull();
   });
 
-  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools under Show more", async () => {
+  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools further down the list", async () => {
     vi.mocked(loadInheritedFolders).mockResolvedValueOnce([
       { variable: "QWEN_HOME", folder: "~/.qwen_other", defaultFolder: "~/.qwen" },
       { variable: "PI_CODING_AGENT_DIR", folder: "~/pi_other", defaultFolder: "~/.pi/agent" },
@@ -758,6 +758,55 @@ describe("ProvidersSettingsPanel", () => {
         }),
       ),
     );
+  });
+
+  it("after Install on an account card, a check that fails says so, and never says not found", async () => {
+    daemonInstances = [
+      {
+        instance_id: "gemini-main",
+        driver: "gemini",
+        display_name: "Gemini Main",
+        enabled: true,
+        accent_color: null,
+        config: {},
+        models: ["gemini-2.5-pro"],
+        state: "active",
+        config_generation: 1,
+      },
+    ];
+    const base = vi.mocked(daemon.request).getMockImplementation()!;
+    let installed = false;
+    vi.mocked(daemon.request).mockImplementation(async (method, params) => {
+      const op = (params as { op?: Record<string, unknown> } | undefined)?.op ?? {};
+      switch (op["op"]) {
+        case "provider_cli_install_plan":
+          return {
+            driver: "gemini",
+            command: "npm install -g @google/gemini-cli",
+            argv: ["/usr/local/bin/npm", "install", "-g", "@google/gemini-cli"],
+            npm: true,
+            governance: { decision: "run" },
+          };
+        case "provider_cli_install":
+          daemonCalls.push(op);
+          installed = true;
+          return { terminal: { terminal_id: "t-install", epoch: "e1" } };
+        case "pty_list":
+          return { terminals: [{ terminal_id: "t-install", epoch: "e1", exit: installed ? { code: 0 } : null }] };
+        case "provider_detect":
+          // The account's check after Install fails (the strict probe), and only then.
+          if (installed && op["instance_id"] === "gemini-main") throw new Error("detection crashed");
+          return base(method, params);
+        default:
+          return base(method, params);
+      }
+    });
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-editor-gemini-main");
+    await userEvent.click(await screen.findByTestId("provider-install-btn"));
+    expect(await screen.findByTestId("provider-install-error")).toHaveTextContent("Tamma couldn't look for Gemini again: detection crashed");
+    expect(screen.getByTestId("provider-install-after")).not.toHaveTextContent("can't find");
+    expect(daemonCalls.filter((c) => c["op"] === "provider_cli_install")).toHaveLength(1);
   });
 
   it("reads the tool PATH again on Check again, before checking each tool", async () => {
