@@ -661,16 +661,18 @@ fn pi_needs_node_22_19_and_says_what_it_found() {
     // Gemini names no minimum, so its Node isn't checked.
     let gemini = recipe(&DriverKind::Gemini, Platform::Linux).unwrap();
     assert_eq!(gemini.node_shortfall(&env, |_| panic!("not read")), None);
-    // Without npm, that is what is missing, and Node isn't read. npm is also looked for in
-    // this computer's usual install folders (`/usr/local/bin`, Homebrew), which an empty `PATH`
-    // can't hide, so this holds only where none of them has npm (the macOS runners do).
+    // Without npm, that is what is missing, and Node isn't read. On macOS and Linux npm is also
+    // looked for in fixed folders (`/usr/local/bin`, Homebrew) that an empty `PATH` can't hide;
+    // Windows resolution reads only this environment, so nothing on the test computer leaks in.
     let empty = tempfile::tempdir().unwrap();
-    let none = env_for(Platform::Linux, empty.path());
-    if tamma_providers::detect::resolve_executable_in_env("npm", &none, false).is_none() {
-        assert_eq!(pi.node_shortfall(&none, |_| panic!("not read")), None);
-        let plan = InstallPlan::new(pi, pi.launch(&none), false, None);
-        assert_eq!(plan.missing, Some(Missing::Npm));
-    }
+    let none = env_for(Platform::Windows, empty.path());
+    let pi_windows = recipe(&DriverKind::Pi, Platform::Windows).unwrap();
+    assert_eq!(
+        pi_windows.node_shortfall(&none, |_| panic!("not read")),
+        None
+    );
+    let plan = InstallPlan::new(pi_windows, pi_windows.launch(&none), false, None);
+    assert_eq!(plan.missing, Some(Missing::Npm));
 }
 
 /// `PATH` with `first` before `second`, in the platform's separator.
