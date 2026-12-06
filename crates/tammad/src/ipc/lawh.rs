@@ -21,7 +21,7 @@ use super::rpc::RpcError;
 use super::transport::Peer;
 
 /// Store principal for Lawh-runtime appends.
-pub(crate) const STORE_PRINCIPAL: &str = "tammad.lawh";
+pub(crate) const STORE_PRINCIPAL: &str = tamma_workflows::tasks::LAWH_PRINCIPAL;
 
 pub(crate) fn handles(method: &str) -> bool {
     Lawh::handles(method)
@@ -98,21 +98,16 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_lawh::EventSink {
 /// The `task.respond` call for a gate answered in Lawh.
 fn respond_params(r: &GateResume) -> Value {
     let mut params = json!({
-            "task_id": r.task_id,
+        "task_id": r.task_id,
         "expected_revision": r.task_revision,
         "command_id": r.command_id(),
         "response": r.response,
     });
-    // Lawh answers carry no text, so the note is Tamma's wording, never the person's reply.
+    // Lawh answers carry no text, so the note is Tamma's wording. The daemon marks it as
+    // Tamma's because it is sent as `STORE_PRINCIPAL`, never from a field in these params.
     match r.response.as_str() {
-        "request_revision" => {
-            params["feedback"] = json!("Revision requested in Lawh");
-            params["system_note"] = json!(true);
-        }
-        "reject" => {
-            params["reason"] = json!("Rejected in Lawh");
-            params["system_note"] = json!(true);
-        }
+        "request_revision" => params["feedback"] = json!("Revision requested in Lawh"),
+        "reject" => params["reason"] = json!("Rejected in Lawh"),
         _ => {}
     }
     params
@@ -242,14 +237,14 @@ mod tests {
     }
 
     #[test]
-    fn a_lawh_answer_marks_its_note_as_tammas() {
+    fn a_lawh_answer_sends_tammas_note_without_a_wire_marker() {
         let revise = respond_params(&gate_answer("request_revision"));
         assert_eq!(revise["feedback"], "Revision requested in Lawh");
-        assert_eq!(revise["system_note"], true);
+        assert_eq!(revise.get("system_note"), None);
 
         let reject = respond_params(&gate_answer("reject"));
         assert_eq!(reject["reason"], "Rejected in Lawh");
-        assert_eq!(reject["system_note"], true);
+        assert_eq!(reject.get("system_note"), None);
 
         let accept = respond_params(&gate_answer("accept"));
         assert_eq!(

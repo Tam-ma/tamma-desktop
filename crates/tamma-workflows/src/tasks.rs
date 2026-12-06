@@ -671,11 +671,11 @@ pub(crate) struct RespondParams {
     /// A help request's chosen option (`option_{n}`), with `response: accept`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
-    /// `feedback` and `reason` are Tamma's own wording, not the person's (an answer given
-    /// in Lawh carries no text). Recorded on the response so no surface shows it as theirs.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub system_note: bool,
 }
+
+/// The principal Lawh answers gates as (`tammad`'s own Lawh bridge). Transport-derived
+/// principals are `local-uid:*` or a remote device's, so no IPC caller can claim it.
+pub const LAWH_PRINCIPAL: &str = "tammad.lawh";
 
 /// The task kinds a caller without Tamma Desktop's session (the benchmark kit's `tamma
 /// unattended approvals`) may answer: workflow gates (push, pull request, merge and other
@@ -1037,7 +1037,10 @@ impl Workflows {
                 "by": principal,
                 "task_revision": task.revision,
             });
-            if p.system_note {
+            // An answer given in Lawh carries no text, so any `feedback` or `reason` on it is
+            // Tamma's wording. Marked from the principal, never the payload, so no caller can
+            // hide a person's own words as Tamma's.
+            if principal == LAWH_PRINCIPAL && (p.feedback.is_some() || p.reason.is_some()) {
                 decision["system_note"] = json!(true);
             }
             if confirm_commands {

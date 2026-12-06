@@ -24,9 +24,9 @@ export function decidedRowLabel(decision: LawhDecision): string | null {
   return choice ? i18n.t("decision.decidedChoice", { choice }) : i18n.t("decision.closed");
 }
 
-/** The locked choice, as the card named it, or `null` while the decision is open. */
+/** The locked choice of a decided decision, as the card named it, or `null` if it has none. */
 function decidedChoiceLabel(decision: LawhDecision): string | null {
-  if (decision.status !== "decided" || !decision.lockedOption) return null;
+  if (!decision.lockedOption) return null;
   const option = decision.options.find((o) => o.id === decision.lockedOption);
   return option ? optionLabel(decision, option) : null;
 }
