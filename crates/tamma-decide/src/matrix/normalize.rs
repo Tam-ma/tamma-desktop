@@ -1134,8 +1134,8 @@ struct State {
     next_and: bool,
     /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
     cd_chain: bool,
-    /// Set after an unconditional literal `cd` into a folder that exists and can be listed:
-    /// the part right after its `&&` runs as surely as the `cd` did.
+    /// Set after a literal `cd` that is the line's first part, outside any branch, into a folder
+    /// that exists and can be entered: the part right after its `&&` runs as surely as the `cd`.
     sure_cd: bool,
     /// Set when the word being expanded took a value with a line break (written as a space).
     newline_value: bool,
@@ -1160,11 +1160,15 @@ impl State {
             };
             // Only what the `&&` chain after it runs is known to run there.
             self.cd_chain = true;
+            // Sure only as the line's first part (nothing before it can remove, move or lock the
+            // folder) into a folder that is there and can be entered: looking up `.` in it
+            // needs search permission, as `cd` does; listing it needs only read.
             self.sure_cd = self.cond == 0
-                && self
-                    .cwd
-                    .as_deref()
-                    .is_some_and(|d| std::fs::read_dir(d).is_ok());
+                && parts.is_empty()
+                && self.cwd.as_deref().is_some_and(|d| {
+                    std::fs::read_dir(d).is_ok()
+                        && std::fs::symlink_metadata(Path::new(d).join(".")).is_ok()
+                });
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
             .map(|w| w.trim_matches(['\'', '"']))

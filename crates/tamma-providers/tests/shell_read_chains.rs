@@ -1057,3 +1057,27 @@ fn the_v0144_opaque_read_lines_run_and_their_twins_ask() {
         }
     }
 }
+
+/// A patch diff needs a clean index: with a secret staged, `git diff <rev>` (or `--cached`)
+/// would print it, so each asks.
+#[test]
+fn a_patch_diff_with_a_secret_staged_asks() {
+    let run = Run::new("dirtyindex");
+    std::fs::write(run.worktree.join(".env"), "TOKEN=x\n").unwrap();
+    git(&run.worktree, &["add", "-f", ".env"]);
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..run.policy(CHECKS)
+    };
+    for policy in [&edits, &run.policy(CHECKS)] {
+        for line in [
+            "cd '{WT}' && git diff {SHA} -- README.md",
+            "cd '{WT}' && git diff HEAD~1 -- README.md",
+            "cd '{WT}' && git diff --cached {SHA} -- README.md",
+        ] {
+            let line = run.fill(line);
+            let (action, asks) = run.decide(policy, &bash(&line));
+            assert!(asks, "{line}: {action}");
+        }
+    }
+}
