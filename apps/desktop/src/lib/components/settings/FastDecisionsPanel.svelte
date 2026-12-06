@@ -7,6 +7,7 @@
   every view fits one window without a long scroll.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import {
     ACTIVE_DECISION_MODES,
@@ -578,13 +579,12 @@
 
       {#if keyPresent !== true || replacingKey}
         <form class="flex items-center gap-2" onsubmit={(e) => void saveKey(e)}>
-          <input
+          <input {...plainText}
             type="password"
             class="field h-8 flex-1 text-xs"
             placeholder={keyPresent === true ? "Enter a new key to replace the saved one" : "Paste your TypeSafe API key"}
             aria-label="TypeSafe API key"
             autocomplete="off"
-            spellcheck="false"
             bind:value={keyDraft}
             disabled={keyBusy !== null}
             data-testid="fast-decisions-key-input"
@@ -753,7 +753,7 @@
                 </ul>
               {/if}
               <form class="grid grid-cols-4 gap-1.5" onsubmit={(e) => void saveRolePair(e)}>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Role (e.g. coder)"
@@ -762,7 +762,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-role-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Small model"
@@ -771,7 +771,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-small-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Large model"
