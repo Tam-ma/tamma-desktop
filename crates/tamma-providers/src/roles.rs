@@ -12,7 +12,9 @@
 //! Reviews add one rule ([`ReviewerIndependence`]): the reviewer is the first entry from a
 //! different provider than the author, else a different model from the same provider, else
 //! the same model in a fresh session that sees none of the author's conversation. A review
-//! never blocks because a second provider is missing.
+//! never blocks because a second provider is missing. A review that ran on a weak model
+//! records [`ReviewerIndependence::WeakFallback`] whatever its company: independence is never
+//! bought with a weak model.
 
 use serde::{Deserialize, Serialize};
 
@@ -518,6 +520,9 @@ pub enum ReviewerIndependence {
     CrossModel,
     /// The same model, in a fresh session holding none of the author's conversation.
     FreshSession,
+    /// The reviewer's entry stands [`Standing::Weak`]: a small or local model nobody ranked by
+    /// name. Recorded whatever the company, so it never counts as independent review.
+    WeakFallback,
 }
 
 impl ReviewerIndependence {
@@ -526,6 +531,7 @@ impl ReviewerIndependence {
             ReviewerIndependence::CrossProvider => "cross_provider",
             ReviewerIndependence::CrossModel => "cross_model",
             ReviewerIndependence::FreshSession => "fresh_session",
+            ReviewerIndependence::WeakFallback => "weak_fallback",
         }
     }
 }

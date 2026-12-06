@@ -358,7 +358,8 @@ pub struct AgentOutput {
     /// The turn's models by kind; only `models.reported` is the model that ran.
     #[serde(flatten)]
     pub models: TurnModels,
-    /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
+    /// For a review: `cross_provider`, `cross_model`, `fresh_session` or `weak_fallback` (the
+    /// reviewer ran on a weak model, whatever its company).
     #[serde(default)]
     pub reviewer_independence: Option<String>,
     /// For a review: which kind of model the independence was judged on: `reported` (the

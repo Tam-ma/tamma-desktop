@@ -1117,6 +1117,8 @@ struct Episode {
     outcome: Outcome,
     /// The entry this ranking's previous turn went to, before this one.
     ran_before: Option<Selection>,
+    /// Where each entry of the chain stands, by [`Selection::position`].
+    standing: Vec<Standing>,
 }
 
 impl Episode {
@@ -2045,7 +2047,11 @@ fn suspension(
             _ => None,
         })
     };
-    let too_small: Vec<(u64, u64)> = decisions.iter().filter_map(size).collect();
+    // The most any too-small candidate needed, and the largest window among them.
+    let too_small = decisions
+        .iter()
+        .filter_map(size)
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     // A candidate kept out only by what passes on its own (a used up window, a tripped circuit,
     // a model set aside for a while) gives the retry time, and one that a person can also clear
     // (a sign-in, a budget raise) still holds the prompt. A too-small one is neither. With none
@@ -2060,8 +2066,10 @@ fn suspension(
     let recoverable = decisions
         .iter()
         .any(|d| d.exclusions.iter().all(|x| passes(x) || person_clears(x)));
-    let reason = if reason == "all_candidates_unavailable" && !recoverable && !too_small.is_empty()
-    {
+    // Too small for every model that could run it: the sizes travel with the reason.
+    let too_small_for_all =
+        too_small.filter(|_| reason == "all_candidates_unavailable" && !recoverable);
+    let reason = if too_small_for_all.is_some() {
         CONTEXT_TOO_SMALL
     } else {
         reason
@@ -2082,47 +2090,46 @@ fn suspension(
             )
         })
         .collect();
-    let lead = match reason {
-        "approval_required" => format!(
-            "Switching is set to ask first in chain `{chain_id}`; approve {} with an explicit switch.",
-            proposed
-                .as_ref()
-                .map(|p| format!("`{}`", p.instance_id))
-                .unwrap_or_else(|| "a target".into())
-        ),
-        SWITCH_OFFERED => format!(
-            "The current account in chain `{chain_id}` is out of usage; switch to {} to continue.",
-            proposed
-                .as_ref()
-                .map(|p| format!("`{}`", p.instance_id))
-                .unwrap_or_else(|| "the next account".into())
-        ),
-        WEAKER_MODEL_ONLY => format!(
-            "Only a much weaker model is left in chain `{chain_id}`: {}. Tamma will not use it \
-             without you. To let it do this work, rank it by name for this role in Settings → \
-             Agents → Roles; or wait for a stronger account to come back, then try again.",
-            proposed
-                .as_ref()
-                .map(|p| if p.model.is_empty() {
-                    format!("`{}` on its default model", p.instance_id)
-                } else {
-                    format!("`{}` on `{}`", p.instance_id, p.model)
-                })
-                .unwrap_or_else(|| "a weak model".into())
-        ),
-        CONTEXT_TOO_SMALL => {
-            let needed = too_small.iter().map(|t| t.0).max().unwrap_or_default();
-            let largest = too_small.iter().map(|t| t.1).max().unwrap_or_default();
-            format!(
-                "The prompt needs about {needed} tokens but the largest available model in chain \
-                 `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model \
-                 by name in Settings → Agents → Roles."
-            )
+    let lead = if let Some((needed, largest)) = too_small_for_all {
+        format!(
+            "The prompt needs about {needed} tokens but the largest available model in chain \
+             `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model by \
+             name in Settings → Agents → Roles."
+        )
+    } else {
+        match reason {
+            "approval_required" => format!(
+                "Switching is set to ask first in chain `{chain_id}`; approve {} with an explicit switch.",
+                proposed
+                    .as_ref()
+                    .map(|p| format!("`{}`", p.instance_id))
+                    .unwrap_or_else(|| "a target".into())
+            ),
+            SWITCH_OFFERED => format!(
+                "The current account in chain `{chain_id}` is out of usage; switch to {} to continue.",
+                proposed
+                    .as_ref()
+                    .map(|p| format!("`{}`", p.instance_id))
+                    .unwrap_or_else(|| "the next account".into())
+            ),
+            WEAKER_MODEL_ONLY => format!(
+                "Only a much weaker model is left in chain `{chain_id}`: {}. Tamma will not use it \
+                 without you. To let it do this work, rank it by name for this role in Settings → \
+                 Agents → Roles; or wait for a stronger account to come back, then try again.",
+                proposed
+                    .as_ref()
+                    .map(|p| if p.model.is_empty() {
+                        format!("`{}` on its default model", p.instance_id)
+                    } else {
+                        format!("`{}` on `{}`", p.instance_id, p.model)
+                    })
+                    .unwrap_or_else(|| "a weak model".into())
+            ),
+            "pinned_never_switch" => format!(
+                "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
+            ),
+            _ => format!("All candidates in chain `{chain_id}` are unavailable."),
         }
-        "pinned_never_switch" => format!(
-            "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
-        ),
-        _ => format!("All candidates in chain `{chain_id}` are unavailable."),
     };
     let action = if reason == CONTEXT_TOO_SMALL {
         ""
@@ -2687,8 +2694,11 @@ impl HubState {
             .map(|i| self.account_event(ev::QUOTA_UPDATED, i, now, json!({})))
     }
 
-    /// A threshold can favor another company or a paid key. Within a company, only the
-    /// first runnable subscription account participates in that comparison.
+    /// A threshold can favor another company or a paid key. A company's subscription accounts
+    /// are compared together, in ranking order, at the place of its first runnable one: an
+    /// account past its threshold ranks behind every same-company account under it, and only
+    /// after those does the ranking fall to another company. An account near its limit takes
+    /// no work while a sibling has room.
     ///
     /// A threshold never trades a model for a weaker one ([`Standing`], by position in
     /// `standing`): an eligible candidate is passed over when an account that can still run,
@@ -2700,18 +2710,28 @@ impl HubState {
         standing: &[Standing],
         staying: Option<Standing>,
     ) -> Option<&'a CandidateDecision> {
-        let mut accounts = BTreeMap::new();
-        let mut floor = staying;
-        for candidate in candidates.filter(|d| d.hard_eligible()) {
-            let inst = self.registry.get(&candidate.instance_id)?;
-            if inst.billing == Billing::Subscription {
-                let first = accounts
-                    .entry(inst.driver.vendor())
-                    .or_insert(&inst.instance_id);
-                if *first != &inst.instance_id {
-                    continue;
-                }
+        let runnable: Vec<(&CandidateDecision, &ProviderInstance)> = candidates
+            .filter(|d| d.hard_eligible())
+            .map(|d| self.registry.get(&d.instance_id).map(|inst| (d, inst)))
+            .collect::<Option<_>>()?;
+        let subscription = |inst: &ProviderInstance| inst.billing == Billing::Subscription;
+        // Each company's subscription candidates, in ranking order.
+        let mut companies: BTreeMap<_, Vec<&CandidateDecision>> = BTreeMap::new();
+        for (d, inst) in runnable.iter().filter(|(_, inst)| subscription(inst)) {
+            companies.entry(inst.driver.vendor()).or_default().push(d);
+        }
+        // The visiting order: each company's accounts all come in at its first place. One past
+        // its threshold is not eligible, so it only keeps the tier floor for the rest.
+        let mut order: Vec<&CandidateDecision> = Vec::new();
+        for (d, inst) in &runnable {
+            if !subscription(inst) {
+                order.push(d);
+            } else if let Some(group) = companies.remove(&inst.driver.vendor()) {
+                order.extend(group);
             }
+        }
+        let mut floor = staying;
+        for candidate in order {
             let stands = standing[candidate.position];
             if candidate.eligible && floor.is_none_or(|f| stands <= f) {
                 return Some(candidate);
@@ -2819,11 +2839,12 @@ impl HubState {
         resolved: &str,
         reported: Option<&str>,
         spec: &TurnSpec,
+        weak: bool,
     ) -> Option<crate::roles::IndependenceCheck> {
         if spec.review_authors.is_empty() {
             return None;
         }
-        Some(crate::roles::check_independence(
+        let check = crate::roles::check_independence(
             &self.registry,
             account,
             resolved,
@@ -2831,7 +2852,17 @@ impl HubState {
             &spec.review_authors,
             &spec.review_author_models,
             &spec.review_author_reported_models,
-        ))
+        );
+        // A weak reviewer is weak whatever its company: independence is never bought with a
+        // weak model, so this comes before the company comparison.
+        Some(if weak {
+            crate::roles::IndependenceCheck {
+                independence: crate::roles::ReviewerIndependence::WeakFallback,
+                ..check
+            }
+        } else {
+            check
+        })
     }
 
     /// For a review: whether the selected reviewer runs a model Tamma suggests
@@ -3315,6 +3346,7 @@ impl HubState {
                 decisions,
                 outcome,
                 ran_before,
+                standing,
             });
         }
         let route = self
@@ -3392,6 +3424,7 @@ impl HubState {
             decisions,
             outcome,
             ran_before,
+            standing,
         })
     }
 
@@ -3790,6 +3823,9 @@ struct Dispatch {
     person_wait_ms: u64,
     /// Why routing passed over the accounts ranked ahead of the selected one.
     fallback_reason: Option<String>,
+    /// The selected entry stands [`Standing::Weak`]: a review on it records
+    /// [`crate::roles::ReviewerIndependence::WeakFallback`].
+    weak: bool,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -7910,6 +7946,7 @@ impl ProviderHub {
                 }
                 self.emit(events);
                 let fallback_reason = fallback_reason(&e.decisions, selection.position);
+                let weak = e.standing.get(selection.position) == Some(&Standing::Weak);
                 Dispatch {
                     ctx,
                     driver,
@@ -7923,6 +7960,7 @@ impl ProviderHub {
                     started: std::time::Instant::now(),
                     person_wait_ms: 0,
                     fallback_reason,
+                    weak,
                     sandbox_candidate,
                 }
             };
@@ -8509,6 +8547,7 @@ impl ProviderHub {
             models.resolved.as_deref().unwrap_or_default(),
             models.reported.as_deref(),
             spec,
+            d.weak,
         );
         if let Some(review) = review {
             completed.payload["reviewer_independence"] = json!(review.independence);
@@ -11307,6 +11346,29 @@ mod r14_findings {
             needed_tokens: 50_000,
             window_tokens: 16_000,
         }
+    }
+
+    // r19 U3: the sizes travel with the reason. Across several too-small candidates the words
+    // give the most any needed and the largest window, wherever in the ranking they are.
+    #[test]
+    fn r19_too_small_words_give_the_most_needed_and_the_largest_window() {
+        let sized = |needed_tokens, window_tokens| Exclusion::ContextTooSmall {
+            needed_tokens,
+            window_tokens,
+        };
+        let decisions = vec![
+            decision(0, vec![sized(40_000, 16_000)], None),
+            decision(1, vec![sized(60_000, 32_000)], None),
+            decision(2, vec![sized(50_000, 8_000)], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, CONTEXT_TOO_SMALL);
+        assert!(
+            s.detail.starts_with("The prompt needs about 60000 tokens")
+                && s.detail.contains("in chain `c` holds 32000:"),
+            "{}",
+            s.detail
+        );
     }
 
     // r14: `waited_on` is "any candidate has a QuotaExhausted exclusion", but the engine only

@@ -582,7 +582,7 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
     );
     let mut total = 0f64;
     for p in part.captures_iter(&c[1]) {
-        let v: f64 = p[1].parse().ok()?;
+        let v = decimal(&p[1]);
         let unit = p[2].to_ascii_lowercase();
         total += v * match unit.as_bytes().first() {
             Some(b'd') => 86_400_000.0,
@@ -593,6 +593,15 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
     }
     // A wait too long for f64 is infinite: a long wait, not a missing one.
     (total > 0.0).then_some(total)
+}
+
+/// The value of `digits[.digits]` (the only shape [`DURATION`] captures), read without a
+/// fallible parse. Fraction digits past the 15th add nothing an f64 can hold.
+fn decimal(text: &str) -> f64 {
+    let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+    let frac = &frac[..frac.len().min(15)];
+    let digits = |d: &str| d.bytes().fold(0f64, |n, b| n * 10.0 + f64::from(b - b'0'));
+    digits(int) + digits(frac) / 10f64.powi(frac.len() as i32)
 }
 
 /// How long an error asks to wait before a retry, in milliseconds: "try again in 20s",
@@ -882,6 +891,17 @@ pub fn recheck_due(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decimals_are_read_whole_fractional_and_past_f64_digits() {
+        assert_eq!(super::decimal("20"), 20.0);
+        assert_eq!(super::decimal("36.5"), 36.5);
+        // Hundreds of fraction digits would overflow both halves of the division to
+        // infinity; only the first 15 count.
+        let long = format!("1.{}", "9".repeat(400));
+        let v = super::decimal(&long);
+        assert!(v.is_finite() && (v - 2.0).abs() < 1e-12, "{v}");
+    }
+
     use super::*;
 
     const NOW: i64 = 1_764_630_000_000; // 2025-12-01T23:00:00Z

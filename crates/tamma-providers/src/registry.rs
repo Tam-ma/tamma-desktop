@@ -578,15 +578,16 @@ impl Registry {
             let current = inst.config.get("context_tokens").cloned();
             let next = (window > 0).then(|| Value::from(window));
             if current != next {
-                if !inst.config.is_object() {
-                    inst.config = serde_json::json!({});
-                }
-                if let Some(obj) = inst.config.as_object_mut() {
-                    match next {
-                        Some(v) => obj.insert("context_tokens".into(), v),
-                        None => obj.remove("context_tokens"),
-                    };
-                }
+                // A config that is not an object starts over as one.
+                let mut obj = match std::mem::take(&mut inst.config) {
+                    Value::Object(obj) => obj,
+                    _ => serde_json::Map::new(),
+                };
+                match next {
+                    Some(v) => obj.insert("context_tokens".into(), v),
+                    None => obj.remove("context_tokens"),
+                };
+                inst.config = Value::Object(obj);
                 changed = true;
             }
         }
@@ -915,5 +916,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(same.config_generation, 3);
+    }
+
+    #[test]
+    fn a_window_on_a_config_that_is_not_an_object_starts_one() {
+        let mut r = Registry::default();
+        r.create(spec("claude-work", "claudeAgent"), 1).unwrap();
+        r.get_mut("claude-work").unwrap().config = Value::from("not an object");
+        let updated = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                context_tokens: Some(32_768),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            updated.config,
+            serde_json::json!({ "context_tokens": 32_768 })
+        );
     }
 }

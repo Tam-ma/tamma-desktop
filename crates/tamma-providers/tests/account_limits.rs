@@ -215,6 +215,9 @@ fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     // e.g. "Your quota will reset in the next cycle": no time in the message.
     rig.factory.account("a").fail_next_turn(out_of_usage(None));
     rig.turn("wf-1", false);
@@ -229,6 +232,9 @@ fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
     unnamed.window_kind = Some(WindowKind::Other);
     rig.factory.account("a").fail_next_turn(unnamed);
@@ -243,10 +249,18 @@ fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     let mut guessed = out_of_usage(Some(T0 + 30 * MIN));
     guessed.reset_source = Some(tamma_providers::limits::ResetSource::Estimated);
     rig.factory.account("a").fail_next_turn(guessed);
     rig.turn("wf-1", false);
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        1,
+        "`a` took the turn"
+    );
     let a = &rig.hub.limits_view()["accounts"][0];
     assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
     assert_eq!(a["resetSource"], "exact");
@@ -254,8 +268,8 @@ fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
 
 #[test]
 fn nearly_used_up_accounts_are_avoided_for_long_tasks_only_when_another_can_run() {
-    // Another company's account (same-company accounts are never balanced, only switched on
-    // real exhaustion).
+    // Another company's account (a same-company account under its threshold comes first:
+    // `a_nearly_used_up_account_gives_long_tasks_to_a_sibling_with_room`).
     let rig = Rig::with(&[("a", "claude"), ("b", "anthropicApi")]);
     rig.reads("a", 92.0, T0 + HOUR);
     rig.hub.probe("a").unwrap();
@@ -463,14 +477,18 @@ fn an_account_never_checked_is_read_quietly_before_any_retry() {
     );
 }
 
+/// An account past its threshold ranks behind a same-company account under it (supervisor's
+/// call): a nearly used up account takes no long work while a sibling has room.
 #[test]
-fn same_company_accounts_are_not_balanced_for_long_tasks() {
+fn a_nearly_used_up_account_gives_long_tasks_to_a_sibling_with_room() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 92.0, T0 + HOUR);
+    rig.reads("b", 25.0, T0 + HOUR);
     rig.hub.probe("a").unwrap();
+    rig.hub.probe("b").unwrap();
     let r = rig.turn("long", true);
-    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
-    assert_eq!(rig.factory.account("b").counters().turns, 0);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.factory.account("a").counters().turns, 0);
 }
 
 #[test]

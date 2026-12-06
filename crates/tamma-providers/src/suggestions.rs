@@ -457,12 +457,12 @@ fn local_endpoint(account: &ProviderInstance) -> bool {
         return false;
     };
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |end| &rest[..end]);
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if let Some(v6) = host.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
+        v6.split_once(']').map_or(v6, |(h, _)| h)
     } else {
-        host.split(':').next().unwrap_or_default()
+        host.split_once(':').map_or(host, |(h, _)| h)
     }
     .to_ascii_lowercase();
     host == "localhost"
@@ -941,8 +941,14 @@ mod tests {
     fn local_endpoints_are_read_from_the_base_url() {
         for (url, local) in [
             ("http://localhost:11434/v1", true),
+            // No path, query or fragment: the whole rest is the authority.
+            ("http://localhost:11434", true),
+            ("http://localhost?x=1", true),
             ("http://user@box.local/v1", true),
             ("http://[::1]:8080", true),
+            // An IPv6 host with no closing bracket is read up to the end.
+            ("http://[::1", true),
+            // No port: the whole host.
             ("http://0.0.0.0", true),
             ("http://192.168.1.4:8080/v1", true),
             ("https://api.openai.com/v1", false),

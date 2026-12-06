@@ -2179,3 +2179,21 @@ mod r18_findings {
         );
     }
 }
+
+#[cfg(test)]
+mod r19_findings {
+    use super::*;
+
+    // r19 accepted miss (shepherd's call), pinned as the PR body states it: a per-minute window
+    // that names a quota with no refusal next to it is used up, through `names_quota`, so the
+    // account waits for a quota reset instead of a minute.
+    #[test]
+    fn r19_a_per_minute_window_naming_a_quota_is_used_up() {
+        for t in [
+            "60 requests per minute quota",
+            "60 requests per minute quota exceeded",
+        ] {
+            assert_eq!(limit_kind(t), Some(ErrorKind::QuotaExhausted), "{t}");
+        }
+    }
+}

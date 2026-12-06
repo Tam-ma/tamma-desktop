@@ -824,6 +824,18 @@ impl SettleTurn {
     }
 }
 
+/// The least independent of a panel's reviewers, most independent first: another company,
+/// another model, a fresh session, then a weak model (which never counts as independent).
+fn least_independent<'a>(classes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    const ORDER: [&str; 4] = [
+        "cross_provider",
+        "cross_model",
+        "fresh_session",
+        "weak_fallback",
+    ];
+    classes.max_by_key(|c| ORDER.iter().position(|x| x == c))
+}
+
 /// A review panel's independence basis: `reported` or `resolved` when every reviewer's check
 /// used that kind, `mixed` when they differ or one was mixed.
 fn panel_basis<'a>(mut bases: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -2478,11 +2490,11 @@ impl Workflows {
             let mut review_event =
                 json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id, "reviewer_routes": reviewer_routes});
             // The least independent reviewer used (metadata only).
-            if let Some(weakest) = reviewer_routes
-                .iter()
-                .filter_map(|r| r["reviewer_independence"].as_str())
-                .max_by_key(|c| ["cross_provider", "cross_model", "fresh_session"].iter().position(|x| x == c))
-            {
+            if let Some(weakest) = least_independent(
+                reviewer_routes
+                    .iter()
+                    .filter_map(|r| r["reviewer_independence"].as_str()),
+            ) {
                 review_event["reviewer_independence"] = json!(weakest);
             }
             // Which kind of model the checks compared (metadata only).
@@ -4167,6 +4179,19 @@ mod tests {
             review_title(&author_unreported),
             "Review by Claude, which may have run on the author's model"
         );
+    }
+
+    #[test]
+    fn a_weak_fallback_is_a_panels_least_independent_reviewer() {
+        assert_eq!(
+            least_independent(["weak_fallback", "cross_provider", "fresh_session"].into_iter()),
+            Some("weak_fallback")
+        );
+        assert_eq!(
+            least_independent(["cross_provider", "cross_model"].into_iter()),
+            Some("cross_model")
+        );
+        assert_eq!(least_independent(std::iter::empty()), None);
     }
 
     #[test]
