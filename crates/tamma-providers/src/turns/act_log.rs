@@ -5,7 +5,10 @@
 //! call that may change something, the checkout is read once ([`RepoSnapshot`]) and compared with
 //! the previous read: files and git acts become `ACT.FILES.CHANGED` and `ACT.GIT.*`, attributed to
 //! that tool call. The turn's end reads it once more, so a turn that is cut off still records
-//! what it changed. Session, MCP, plugin and sandbox facts the turn exposes are recorded too.
+//! what it changed. A read that fails is recorded as one, never as nothing changed: a call whose
+//! changes couldn't be read gets an empty, truncated `ACT.FILES.CHANGED`, and a turn whose first
+//! read found no checkout or failed says so on its `ACT.SESSION.ENDED` (`checkout`). Session,
+//! MCP, plugin and sandbox facts the turn exposes are recorded too.
 //!
 //! The action id is the one Tamma's gate uses ([`crate::approvals::ReadPolicy::classify_decision`]
 //! through [`decision_meta`]); the decision is the gate's answer for that call, or `auto` with
@@ -18,7 +21,8 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 use tamma_core::act_events::{self as act, Decision};
-use tamma_git::observe::{RepoChange, RepoSnapshot};
+use tamma_git::observe::{self, RepoChange, RepoSnapshot};
+use tamma_git::Git;
 
 use super::{decision_meta, now_ms, LiveTurn, LiveTurnStatus};
 use crate::driver::{ApprovalRequest, McpServerSpec};
@@ -127,7 +131,11 @@ pub(super) struct ActState {
     gate_order: VecDeque<String>,
     /// An answer was dropped from `gates`: a call with none on record may have had one.
     gates_evicted: bool,
+    /// The last read of the checkout; `None` until one succeeds.
     snapshot: Option<RepoSnapshot>,
+    /// Why the turn's first read has no snapshot: `none` (no checkout at the turn's folder) or
+    /// `unreadable` (git couldn't read it). `None` when it read.
+    checkout: Option<&'static str>,
     calls: u32,
     observations: u32,
     observations_skipped: u32,
@@ -380,8 +388,14 @@ impl LiveTurn {
 
     /// The turn started: the checkout's first read, before any tool runs.
     pub(super) fn act_begin(&self) {
-        let snapshot = self.act_capture(None);
-        self.lock().act.snapshot = snapshot;
+        let (snapshot, checkout) = match self.act_capture(None) {
+            Read::Snapshot(snapshot, _) => (Some(*snapshot), None),
+            Read::NoCheckout => (None, Some("none")),
+            Read::Failed => (None, Some("unreadable")),
+        };
+        let mut st = self.lock();
+        st.act.snapshot = snapshot;
+        st.act.checkout = checkout;
     }
 
     /// The MCP servers Tamma configured for the turn: names and program only.
@@ -711,13 +725,14 @@ impl LiveTurn {
             );
         }
         self.act_observe(None, ("model.turn", 1, Decision::Auto, "tamma"));
-        let (calls, sandbox, skipped, unchanged) = {
+        let (calls, sandbox, skipped, unchanged, checkout) = {
             let mut st = self.lock();
             (
                 st.act.calls,
                 st.act.sandbox_created,
                 st.act.observations_skipped,
                 std::mem::take(&mut st.act.unchanged),
+                st.act.checkout,
             )
         };
         let mut body = Map::new();
@@ -731,47 +746,58 @@ impl LiveTurn {
         if sandbox {
             body.insert("sandboxRemoved".into(), json!(true));
         }
+        if let Some(checkout) = checkout {
+            body.insert("checkout".into(), json!(checkout));
+        }
         if !unchanged.is_empty() {
             body.insert("unchanged".into(), json!(unchanged));
         }
         self.act_fact(act::SESSION_ENDED, body);
     }
 
-    fn act_capture(&self, before: Option<&RepoSnapshot>) -> Option<RepoSnapshot> {
-        let git = tamma_git::Git::system().ok()?;
-        match before {
+    /// Reads the checkout: again from `before`'s folders, or found from the turn's folder.
+    fn act_capture(&self, before: Option<&RepoSnapshot>) -> Read {
+        let root = match (before, self.cwd.as_deref()) {
+            (Some(b), _) => b.root(),
+            (None, Some(cwd)) if observe::in_checkout(cwd) => cwd,
+            (None, _) => return Read::NoCheckout,
+        };
+        let Ok(git) = Git::system() else {
+            return Read::Failed;
+        };
+        let snapshot = match before {
             Some(b) => b.recapture(&git),
-            None => RepoSnapshot::capture(&git, self.cwd.as_deref()?),
-        }
+            None => RepoSnapshot::capture(&git, root),
+        };
+        snapshot.map_or(Read::Failed, |s| Read::Snapshot(Box::new(s), git))
     }
 
-    /// Reads the checkout and records what changed since the last read.
+    /// Reads the checkout and records what changed since the last read. With no last read (the
+    /// turn's first failed), this read becomes the first: what the call changed is unknown.
     fn act_observe(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
-        let Some(before) = self.lock().act.snapshot.take() else {
+        let before = self.lock().act.snapshot.take();
+        let (after, git) = match self.act_capture(before.as_ref()) {
+            Read::NoCheckout => return,
+            Read::Snapshot(after, git) => (*after, git),
+            Read::Failed => {
+                // Timed out, too many refs, its git folders replaced: what changed is read with
+                // the next read.
+                self.lock().act.snapshot = before;
+                self.act_unread(tool_call_id, gate);
+                return;
+            }
+        };
+        let Some(before) = before else {
+            // The turn's first read that worked: what this call changed is unknown.
+            self.lock().act.snapshot = Some(after);
+            self.act_unread(tool_call_id, gate);
             return;
         };
-        let Some(after) = self.act_capture(Some(&before)) else {
-            // The checkout couldn't be read (timed out, too many refs, its git folders
-            // replaced): say so; what changed is read with the next read.
+        let Some(changes) = after.changes_since(&before, &git) else {
             self.lock().act.snapshot = Some(before);
-            let mut body = Map::new();
-            body.insert("files".into(), json!([]));
-            body.insert("count".into(), Value::Null);
-            body.insert("more".into(), json!(0));
-            body.insert("truncated".into(), json!(true));
-            let (aid, level, decision, by) = gate;
-            body.insert("toolActionId".into(), json!(aid));
-            self.act_emit(
-                act::FILES_CHANGED,
-                tool_call_id,
-                GateFields::Full("fs.write", level, decision, by),
-                body,
-            );
+            self.act_unread(tool_call_id, gate);
             return;
         };
-        let changes = tamma_git::Git::system()
-            .map(|git| after.changes_since(&before, &git))
-            .unwrap_or_default();
         let root = after.root().to_path_buf();
         let truncated = after.truncated;
         self.lock().act.snapshot = Some(after);
@@ -790,6 +816,33 @@ impl LiveTurn {
             );
         }
     }
+
+    /// What a call changed couldn't be read: an empty, truncated `ACT.FILES.CHANGED` says so.
+    fn act_unread(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
+        let mut body = Map::new();
+        body.insert("files".into(), json!([]));
+        body.insert("count".into(), Value::Null);
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(true));
+        let (aid, level, decision, by) = gate;
+        body.insert("toolActionId".into(), json!(aid));
+        self.act_emit(
+            act::FILES_CHANGED,
+            tool_call_id,
+            GateFields::Full("fs.write", level, decision, by),
+            body,
+        );
+    }
+}
+
+/// One read of the turn's checkout.
+enum Read {
+    /// It read, with the git that read it.
+    Snapshot(Box<RepoSnapshot>, Git),
+    /// The turn's folder is in no checkout (or the turn has no folder): nothing to read.
+    NoCheckout,
+    /// Git couldn't read it, or refused to.
+    Failed,
 }
 
 /// One observed change as an act event: type, action id and body.

@@ -75,6 +75,13 @@ untrusted:
   `git status` output is capped at 8 MiB and `git for-each-ref` at 4 MiB. Only the new part of a
   reflog is read, at most its last 1 MiB. A read that is cut or fails records the marker below,
   never a silent nothing.
+- The turn's first read, before any tool runs, is what later reads compare with. When it finds
+  no checkout at the turn's folder (or the turn has none), `ACT.SESSION.ENDED` carries
+  `checkout: "none"` and calls record no file or git act. When the folder is in a checkout that
+  git can't read (or refuses), it carries `checkout: "unreadable"`; each later call reads again,
+  and every call before a read works records the unread marker. The first read that works
+  becomes the one later reads compare with, so its own call's changes stay unknown and it
+  records the marker too.
 - A turn reads its checkout after at most 400 tool calls. Later calls record `observed: false`,
   and `ACT.SESSION.ENDED` counts them in `observationsSkipped`. The turn's end still reads once.
 
@@ -241,8 +248,9 @@ At most one per tool call. `files`: `[{path, kind, from?}]`, where `kind` is `cr
 `modified`, `deleted`, `renamed` (with `from`) or `restored` (back to its committed state). At
 most 50 entries; `count` is the total and `more` how many were left out. `truncated` means
 `git status` output was larger than 8 MiB. When the checkout can't be read after a call (a
-refused or changed git folder, a timeout, a failed command), the event is still recorded with
-`files: []`, `count: null`, `more: 0` and `truncated: true`. `actionId` is `fs.write`, or `fs.delete` when every
+refused or changed git folder, a timeout, a failed command, or no read yet to compare with
+because the turn's first failed), the event is still recorded with `files: []`, `count: null`,
+`more: 0` and `truncated: true`. `actionId` is `fs.write`, or `fs.delete` when every
 change is a deletion. Files committed in the same tool call are named by the commit instead.
 
 ### `ACT.GIT.*`
@@ -270,7 +278,7 @@ These carry `toolCallId: null` and no gate fields.
 | type | fields |
 |---|---|
 | `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role` |
-| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below) |
+| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below), `checkout` when the turn's first read had nothing to compare with: `none` (no checkout at the turn's folder) or `unreadable` (git couldn't read it; see "Who emits them") |
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
