@@ -462,29 +462,67 @@ const THREAD_LIST: Shape = Fields(&[(
     ])),
 )]);
 
-/// `thread.read`: the transcript (messages and output text), the attempts that say how long and
-/// on which model a turn ran, the sub-threads, and the thread's state and last failure. A
-/// thread's context entries, notices, approvals, cleanup outcomes, attempt hand-offs, folder,
-/// worktree and options stay on this computer.
+/// `thread.read`, as pinned by the mobile fixture (`thread_read_reply.json`, which the Android
+/// decoder tests read): the thread's state, ids and counts, the transcript, every output with
+/// its kind and the text or verdict in its payload, the attempts and the sub-threads. The
+/// thread's folder, worktree folder and options, attempt hand-offs, and the thread's context
+/// entries (context-store references), notices, approvals and cleanup outcomes stay on this
+/// computer. Output text and review findings are [`Shape::Prose`].
 const THREAD_READ: Shape = Fields(&[
     (
         "thread",
         Fields(&[
             ("thread_id", Scalar),
+            ("parent_thread_id", Scalar),
+            ("root_thread_id", Scalar),
+            ("root_workflow_id", Scalar),
+            ("project_id", Scalar),
+            ("kind", Scalar),
+            ("role_id", Scalar),
+            ("title", Scalar),
+            ("task", Scalar),
+            ("summary", Scalar),
+            ("provider_instance_id", Scalar),
+            ("model_id", Scalar),
+            ("target_instance_id", Scalar),
+            ("workspace_mode", Scalar),
+            ("workspace_state", Scalar),
+            ("base_ref", Scalar),
+            ("worktree_id", Scalar),
+            ("branch", Scalar),
             ("work_state", Scalar),
+            ("status", Scalar),
             ("autonomy_level", Scalar),
+            ("depth", Scalar),
+            ("generation", Scalar),
+            ("cancel_fenced", Scalar),
+            ("requires_approval", Scalar),
+            ("panel_id", Scalar),
+            ("family", Scalar),
+            ("fork_of", Scalar),
+            ("fork_point", Scalar),
+            ("turns", Scalar),
+            ("tokens", Scalar),
             ("last_error", Prose),
+            ("created_at", Scalar),
             ("updated_at", Scalar),
         ]),
     ),
     (
         "messages",
         List(&Fields(&[
+            ("thread_id", Scalar),
             ("message_id", Scalar),
             ("ordinal", Scalar),
+            ("kind", Scalar),
             ("state", Scalar),
             ("mode", Scalar),
+            ("hop", Scalar),
             ("sender_kind", Scalar),
+            ("sender_thread_id", Scalar),
+            ("sender_attempt_id", Scalar),
+            ("sender_thread_title", Scalar),
+            ("body", Scalar),
             ("text", Scalar),
             ("created_at", Scalar),
         ])),
@@ -494,22 +532,22 @@ const THREAD_READ: Shape = Fields(&[
         List(&Fields(&[
             ("output_id", Scalar),
             ("attempt_id", Scalar),
+            ("kind", Scalar),
             ("created_at", Scalar),
-            (
-                "payload",
-                Either(
-                    &Fields(&[("text", Scalar), ("summary", Scalar), ("message", Scalar)]),
-                    &Scalar,
-                ),
-            ),
+            ("payload", Either(&OUTPUT_PAYLOAD, &Prose)),
         ])),
     ),
     (
         "attempts",
         List(&Fields(&[
             ("attempt_id", Scalar),
+            ("ordinal", Scalar),
+            ("generation", Scalar),
+            ("state", Scalar),
             ("model_id", Scalar),
             ("provider_instance_id", Scalar),
+            ("switched_from", Scalar),
+            ("tokens", Scalar),
             ("started_at", Scalar),
             ("finished_at", Scalar),
         ])),
@@ -520,6 +558,27 @@ const THREAD_READ: Shape = Fields(&[
             ("thread_id", Scalar),
             ("role_id", Scalar),
             ("work_state", Scalar),
+        ])),
+    ),
+]);
+
+/// An output's payload: a summary's text, or a review's verdict and findings. A finding is
+/// whatever the agent wrote, so only these named fields of it leave, its prose path-rewritten.
+const OUTPUT_PAYLOAD: Shape = Fields(&[
+    ("text", Prose),
+    ("summary", Prose),
+    ("message", Prose),
+    ("verdict", Scalar),
+    (
+        "findings",
+        List(&Fields(&[
+            ("id", Scalar),
+            ("severity", Scalar),
+            ("title", Prose),
+            ("description", Prose),
+            ("message", Prose),
+            ("file", Prose),
+            ("line", Scalar),
         ])),
     ),
 ]);
@@ -822,7 +881,7 @@ mod tests {
                 "thread.read",
                 json!({
                     "thread": {"thread_id": "t-1", "work_state": "failed", "repo_path": repo(),
-                               "worktree_path": worktree(), "options": act(), "task": COMMAND,
+                               "worktree_path": worktree(), "options": act(), "task": "Fix the login page",
                                "last_error": format!(
                                    "auth failed {tok} in {}/src/lib.rs, log at {}/tmp/x.log, see /etc/hosts",
                                    repo(), home()),
@@ -832,12 +891,16 @@ mod tests {
                                   "body": "Hello", "sender_thread_id": "t-9",
                                   "sender_attempt_id": "a-9", "hop": 1}],
                     "attempts": [{"attempt_id": "a-1", "model_id": "opus",
-                                  "handoff": act(), "switched_from": HOST, "tokens": 5}],
+                                  "handoff": act(), "switched_from": "work-old", "tokens": 5}],
                     "notices": [{"notice_id": 1, "payload": act()}],
                     "context": [{"entry_id": 1, "kind": "ref", "payload": {"ref": CTX}}],
                     "outputs": [{"output_id": 3, "kind": "act", "payload": act()},
                                 {"output_id": 4, "payload": {"text": "Done", "detail": act()}},
-                                {"output_id": 5, "payload": "Plain"}],
+                                {"output_id": 5, "payload": "Plain"},
+                                {"output_id": 6, "kind": "review", "payload": {
+                                    "verdict": "approve", "notes": act(),
+                                    "findings": [{"severity": "minor", "patch": COMMAND,
+                                                  "description": format!("{}/src/lib.rs leaks", repo())}]}}],
                     "approvals": [{"approval_id": "ap-1", "question": COMMAND}],
                     "cleanup": [{"cancel_id": "c-1", "detail": act()}],
                 }),
@@ -1094,19 +1157,22 @@ mod tests {
         let read = out("thread.read");
         assert_eq!(
             read["thread"],
-            json!({"thread_id": "t-1", "work_state": "failed",
+            json!({"thread_id": "t-1", "work_state": "failed", "task": "Fix the login page",
                    "last_error": "auth failed [REDACTED] in src/lib.rs, log at ~/tmp/x.log, see <outside project>",
                    "autonomy_level": 40})
         );
         assert_eq!(
             read["messages"],
-            json!([{"message_id": "m-1", "state": "delivered", "text": "Hello"}])
+            json!([{"message_id": "m-1", "state": "delivered", "text": "Hello", "body": "Hello",
+                    "sender_thread_id": "t-9", "sender_attempt_id": "a-9", "hop": 1}])
         );
         assert_eq!(
             read["outputs"],
-            json!([{"output_id": 3, "payload": {}},
+            json!([{"output_id": 3, "kind": "act", "payload": {}},
                    {"output_id": 4, "payload": {"text": "Done"}},
-                   {"output_id": 5, "payload": "Plain"}])
+                   {"output_id": 5, "payload": "Plain"},
+                   {"output_id": 6, "kind": "review", "payload": {"verdict": "approve",
+                    "findings": [{"severity": "minor", "description": "src/lib.rs leaks"}]}}])
         );
         assert_eq!(read["children"][0]["role_id"], "coder");
         for local in ["notices", "context", "approvals", "cleanup"] {

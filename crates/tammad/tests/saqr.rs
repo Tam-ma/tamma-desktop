@@ -689,12 +689,12 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
     let generation = before["thread"]["generation"].as_u64().unwrap();
     let after = call(&mut ipc, "thread.get", json!({"thread_id": thread_id})).await;
     assert_eq!(after["thread"]["generation"], generation + 1);
-    // The remote transcript names the thread but not its local-only fields.
+    // The remote transcript names the thread and its state, but not its folders or options.
     assert_eq!(transcript["thread"]["thread_id"], *thread_id);
-    assert!(
-        transcript["thread"].get("generation").is_none(),
-        "{transcript}"
-    );
+    assert_eq!(transcript["thread"]["generation"], generation + 1);
+    for local in ["repo_path", "worktree_path", "options"] {
+        assert!(transcript["thread"].get(local).is_none(), "{transcript}");
+    }
 
     let cursor = command!("events.resume", json!({}));
     let initial = command!(
