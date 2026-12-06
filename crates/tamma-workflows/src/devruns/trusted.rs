@@ -1166,6 +1166,21 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
 }
 
 /// Whether a path names a test file (by the common layouts and names).
+/// The test files git tracks in `root`, sorted.
+pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
+    let Ok(out) = git.cmd(root).args(["ls-files", "-z"]).run() else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .filter(|p| !p.is_empty() && is_test_path(p))
+        .collect();
+    files.sort();
+    files
+}
+
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.contains("/tests/")

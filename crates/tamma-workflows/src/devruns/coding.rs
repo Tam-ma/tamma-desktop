@@ -79,6 +79,9 @@ pub const REVISION_LABEL: &str = "tamma:revision";
 
 /// Green's note when Tamma has no hash of the red test files to compare (it hashes them after
 /// every red, green and refactor step; the agent never computes one).
+/// Verify or self-review changed the red tests: they check the work, so nothing after green
+/// may change them.
+pub const RED_TESTS_CHANGED_LATE_NOTE: &str = "The red tests changed after green, and only green may change them, with a reason a reviewer accepts. Restore them and make the code pass them.";
 pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files after this step, so it cannot tell whether they were edited. Keep the red tests in their files and run the tests again.";
 
 /// The checklist items each stage's receipt must cover, with evidence.
@@ -653,7 +656,7 @@ impl State {
                         next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
                     RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
-                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason and the run output as a test_report document."), true, "no_run_evidence"),
+                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report fail_reason and the run output as a test_report document."), true, "no_run_evidence"),
                     RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
                 }
             }
@@ -747,6 +750,18 @@ impl State {
                 }
                 next.refactor_done = true;
                 next.go(VERIFY)
+            }
+            VERIFY | SELF_REVIEW
+                if self.red_tests_sha256.is_some()
+                    && c.red_tests_sha256 != self.red_tests_sha256 =>
+            {
+                next.revise(
+                    &stage,
+                    GREEN,
+                    Some(RED_TESTS_CHANGED_LATE_NOTE),
+                    true,
+                    "red_tests_edited",
+                )
             }
             VERIFY => {
                 // Tamma could not run the tests: the attempt says so, never that they failed.
@@ -1206,9 +1221,9 @@ impl State {
         match self.stage.as_str() {
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.tests_written, coding.tests_failed (counted from the run output, never from what you wrote), coding.fail_reason (assertion | missing_code | test_error | environment) and the run output as a test_report document. Do not report tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.fail_reason (assertion | missing_code | test_error | environment) and the run output as a test_report document. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
-                    g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests; report coding.tests_written 0 and give the existing tests that cover the change as the acceptance evidence.");
+                    g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
                 g
             }
@@ -1324,6 +1339,71 @@ mod tests {
         s
     }
 
+    /// What the driver records on every step after red: Tamma's hash of the red tests.
+    fn hashed() -> CodingReceipt {
+        CodingReceipt {
+            red_tests_sha256: Some(SHA.into()),
+            ..CodingReceipt::default()
+        }
+    }
+
+    fn at_verify() -> State {
+        let s = at_green().advance(Some(&green(true, SHA)), 0);
+        let s = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                ..ok(REFACTOR, hashed())
+            }),
+            0,
+        );
+        assert_eq!(s.stage, VERIFY);
+        s
+    }
+
+    /// Verify and self-review may not change the red tests either: a weakened red test could
+    /// make the run pass (a reviewer's probe replaced one at verify and the run completed).
+    #[test]
+    fn verify_or_self_review_that_change_the_red_tests_go_back_to_green() {
+        let changed = CodingReceipt {
+            red_tests_sha256: Some(SHA2.into()),
+            ..CodingReceipt::default()
+        };
+        let s = at_verify().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..ok(VERIFY, changed.clone())
+            }),
+            0,
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(s.failures[GREEN], ["verify:red_tests_edited"]);
+        assert!(
+            s.brief().contains(RED_TESTS_CHANGED_LATE_NOTE),
+            "{}",
+            s.brief()
+        );
+
+        let at_review = at_verify().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..ok(VERIFY, hashed())
+            }),
+            0,
+        );
+        assert_eq!(at_review.stage, SELF_REVIEW);
+        let s = at_review.advance(
+            Some(&StepReceipt {
+                review_approved: Some(true),
+                ..ok(SELF_REVIEW, changed)
+            }),
+            0,
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(s.failures[SELF_REVIEW], ["red_tests_edited"]);
+    }
+
     #[test]
     fn the_full_tdd_path_completes_with_the_result() {
         let s = at_green().advance(Some(&green(true, SHA)), 0);
@@ -1346,7 +1426,7 @@ mod tests {
             Some(&StepReceipt {
                 tests_passed: Some(true),
                 lint_passed: Some(true),
-                ..ok(VERIFY, CodingReceipt::default())
+                ..ok(VERIFY, hashed())
             }),
             0,
         );
@@ -1354,7 +1434,7 @@ mod tests {
         let s = s.advance(
             Some(&StepReceipt {
                 review_approved: Some(true),
-                ..ok(SELF_REVIEW, CodingReceipt::default())
+                ..ok(SELF_REVIEW, hashed())
             }),
             0,
         );

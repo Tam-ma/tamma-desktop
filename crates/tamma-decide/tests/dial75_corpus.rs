@@ -613,3 +613,57 @@ fn reading_and_hashing_test_files_in_the_run_folder_stays_in_the_folder() {
         );
     }
 }
+
+/// The other side: a test-file read that leaves the run folder, directly or through a symlink
+/// inside it, still asks at dial 75.
+#[test]
+fn reading_a_test_file_outside_the_run_folder_still_asks() {
+    let cmds: Vec<String> = [
+        "cat {OUTSIDE}/test/sort.test.js",
+        "cat test/sort.test.js {HOME}/notes.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(!in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level > 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_a_test_file_through_a_symlink_out_of_the_run_folder_still_asks() {
+    let cmds: Vec<String> = [
+        "cat test/linked.test.js",
+        "cat test/sort.test.js test/linked.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let target = run.home.join("secret.test.js");
+    std::fs::write(&target, "x\n").unwrap();
+    let link = run.worktree.join("test/linked.test.js");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(!in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level > 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
+}

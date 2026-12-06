@@ -2027,6 +2027,14 @@ impl Workflows {
                 if let Some(note) = trusted::refusal_note(&rc) {
                     facts.notes = Some(note);
                 }
+                if facts.red_files.is_empty() {
+                    // Red changed no file (a revision whose findings change no behaviour): the
+                    // existing tests are the acceptance evidence, so they are what later steps
+                    // must leave unchanged.
+                    facts.red_files = git
+                        .map(|g| trusted::tracked_test_files(g, root))
+                        .unwrap_or_default();
+                }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written();
@@ -2085,10 +2093,9 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
+                // Every step after red is checked against the red tests it was given.
                 let c = receipt.coding.get_or_insert_with(Default::default);
-                if stage != coding::VERIFY && stage != coding::SELF_REVIEW {
-                    c.red_tests_sha256 = red_hash(facts);
-                }
+                c.red_tests_sha256 = red_hash(facts);
                 match stage {
                     coding::GREEN => {
                         stages::set_check(receipt, facts, stage, "red_tests_pass", passed, &output)

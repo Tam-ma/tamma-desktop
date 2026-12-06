@@ -3376,6 +3376,132 @@ fn the_coding_summary_names_the_lint_command_the_run_checked_with() {
     }
 }
 
+fn verify_reply() -> Value {
+    json!({"status": "succeeded", "checks": [
+        {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+        {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+        {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+        {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+        {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+        {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+    ]})
+}
+
+/// A reviewer's probe: verify replaced the red test with a weakened copy and the run still
+/// completed, showing the original hash. Tamma now hashes the red tests after verify and
+/// self-review too, and sends the run back to green when they changed.
+#[test]
+fn a_verify_that_weakens_a_red_test_goes_back_to_green() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    let code = [(
+        "src/greet.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )];
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &code,
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        &[("tests/greet_test.rs", "#[test]\nfn greets() {}\n")],
+    );
+    // Green puts the red test back; the rest of the run goes as usual.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(greens.len(), 2, "verify's edit sent the run back to green");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        "{}",
+        greens[1]
+    );
+    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    buf.extend_from_slice(RED_TEST.as_bytes());
+    buf.push(0);
+    assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
+}
+
+/// A revision whose findings change no behaviour writes no red tests: the existing tests are
+/// its acceptance evidence, so Tamma hashes them, and a green that edits one is sent back.
+#[test]
+fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/greet_test.rs"), RED_TEST).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "tests"]);
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", "#[test]\nfn greets() {}\n")],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    let mut spec = coding_spec(&f);
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(greens.len(), 2, "the edited existing test sent green back");
+    assert!(
+        greens[1].contains("The red tests were edited"),
+        "{}",
+        greens[1]
+    );
+}
+
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
 /// and neither does the hand-off.
 #[test]
