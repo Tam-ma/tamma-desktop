@@ -341,6 +341,8 @@ impl LiveTurn {
         if !dropped.is_empty() {
             body.insert("dropped".into(), json!(dropped));
         }
+        // What a reader fills back in ([`act::envelope`]) isn't stored.
+        act::slim(event_type, &mut body, Some(self.act_thread()));
         let event = ProviderEvent::new(event_type, Value::Object(body))
             .tag(act::TAG_THREAD, self.act_thread());
         (self.store)(event);
@@ -558,13 +560,8 @@ impl LiveTurn {
         let tool_name = act::name_of(name);
         let mut body = act_of(&req, self.cwd.as_deref());
         body.insert("toolName".into(), json!(tool_name));
-        // The stage and step the call ran in, when the turn has them (a workflow's turn), for
-        // timing: ids only. COMPLETED pairs with this event on `turnId` and `toolCallId`.
-        for (key, id) in [("stageId", &self.stage_id), ("phase", &self.phase)] {
-            if let Some(id) = id.as_deref().and_then(act::name_of) {
-                body.insert(key.into(), json!(id));
-            }
-        }
+        // COMPLETED pairs with this event on `turnId` and `toolCallId`.
+        self.act_place(&mut body);
         body.insert("inputBytes".into(), json!(bytes_of(input)));
         // A harness that names no call reports `""`: such a call has no id to pair or look up
         // by, so it is recorded with `toolCallId: null` and kept out of the open calls.
@@ -601,7 +598,18 @@ impl LiveTurn {
         );
     }
 
-    /// `ACT.TOOL.COMPLETED`, then what the call changed in the checkout.
+    /// The stage and phase a call ran in, when the turn has them (a workflow's turn), for
+    /// timing: ids only.
+    fn act_place(&self, body: &mut Map<String, Value>) {
+        for (key, id) in [("stageId", &self.stage_id), ("phase", &self.phase)] {
+            if let Some(id) = id.as_deref().and_then(act::name_of) {
+                body.insert(key.into(), json!(id));
+            }
+        }
+    }
+
+    /// `ACT.TOOL.COMPLETED`, carrying the files the call changed (`changed`), then the other
+    /// acts it caused in the checkout.
     pub(super) fn act_tool_completed(
         &self,
         call_id: &str,
@@ -641,8 +649,10 @@ impl LiveTurn {
         };
         let mut body = Map::new();
         if open.is_none() {
-            // No start was recorded: this event is the only one naming the call.
+            // No start was recorded: this event is the only one naming the call, so it also
+            // says where the call ran.
             body.insert("toolName".into(), Value::Null);
+            self.act_place(&mut body);
         }
         body.insert(
             "status".into(),
@@ -665,6 +675,17 @@ impl LiveTurn {
             json!(self.sandbox.is_verified() && !sandbox_off),
         );
         body.insert("observed".into(), json!(observe));
+        let gate_of_call = (action_id.as_str(), level, decision, by);
+        let mut caused = if observe == Some(true) {
+            self.act_read()
+        } else {
+            Vec::new()
+        };
+        // The call's own file changes are part of its completion, not an event of their own
+        // that would repeat its ids and gate fields.
+        if let Some(i) = caused.iter().position(|c| c.folds()) {
+            body.insert("changed".into(), caused.remove(i).folded());
+        }
         let fields = if open.is_some() {
             GateFields::Decision(decision)
         } else {
@@ -683,9 +704,7 @@ impl LiveTurn {
                 body,
             );
         }
-        if observe == Some(true) {
-            self.act_observe(id, (&action_id, level, decision, by));
-        }
+        self.act_emit_caused(id, gate_of_call, caused);
     }
 
     /// The turn ended (completed, failed or cut off): open calls are closed as `cut_off`, the
@@ -772,66 +791,72 @@ impl LiveTurn {
         snapshot.map_or(Read::Failed, |s| Read::Snapshot(Box::new(s), git))
     }
 
-    /// Reads the checkout and records what changed since the last read. With no last read (the
-    /// turn's first failed), this read becomes the first: what the call changed is unknown.
+    /// Reads the checkout and records what changed since the last read.
     fn act_observe(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
+        let caused = self.act_read();
+        self.act_emit_caused(tool_call_id, gate, caused);
+    }
+
+    /// Reads the checkout: the acts since the last read, as events to record. With no last read
+    /// (the turn's first failed), this read becomes the first: what the call changed is unknown.
+    fn act_read(&self) -> Vec<Caused> {
         let before = self.lock().act.snapshot.take();
         let (after, git) = match self.act_capture(before.as_ref()) {
-            Read::NoCheckout => return,
+            Read::NoCheckout => return Vec::new(),
             Read::Snapshot(after, git) => (*after, git),
             Read::Failed => {
                 // Timed out, too many refs, its git folders replaced: what changed is read with
                 // the next read.
                 self.lock().act.snapshot = before;
-                self.act_unread(tool_call_id, gate);
-                return;
+                return vec![Caused::unread()];
             }
         };
         let Some(before) = before else {
             // The turn's first read that worked: what this call changed is unknown.
             self.lock().act.snapshot = Some(after);
-            self.act_unread(tool_call_id, gate);
-            return;
+            return vec![Caused::unread()];
         };
         let Some(changes) = after.changes_since(&before, &git) else {
             self.lock().act.snapshot = Some(before);
-            self.act_unread(tool_call_id, gate);
-            return;
+            return vec![Caused::unread()];
         };
         let root = after.root().to_path_buf();
         let truncated = after.truncated;
         self.lock().act.snapshot = Some(after);
+        changes
+            .into_iter()
+            .map(|change| {
+                let (event_type, action_id, body) = change_event(change, &root, truncated);
+                Caused {
+                    event_type,
+                    action_id,
+                    body,
+                    unread: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Records the acts a read found, each naming the call's action in `toolActionId`.
+    fn act_emit_caused(
+        &self,
+        tool_call_id: Option<&str>,
+        gate: (&str, u8, Decision, &str),
+        caused: Vec<Caused>,
+    ) {
         let (_, level, decision, by) = gate;
-        for change in changes {
-            let (event_type, action_id, body) = change_event(change, &root, truncated);
+        for c in caused {
             // The act's own action id; the tool call's stays in `toolActionId`.
-            let mut body = body;
+            let mut body = c.body;
             body.insert("toolActionId".into(), json!(gate.0));
-            let action_id = action_id.unwrap_or(gate.0);
+            let action_id = c.action_id.unwrap_or(gate.0);
             self.act_emit(
-                event_type,
+                c.event_type,
                 tool_call_id,
                 GateFields::Full(action_id, level, decision, by),
                 body,
             );
         }
-    }
-
-    /// What a call changed couldn't be read: an empty, truncated `ACT.FILES.CHANGED` says so.
-    fn act_unread(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
-        let mut body = Map::new();
-        body.insert("files".into(), json!([]));
-        body.insert("count".into(), Value::Null);
-        body.insert("more".into(), json!(0));
-        body.insert("truncated".into(), json!(true));
-        let (aid, level, decision, by) = gate;
-        body.insert("toolActionId".into(), json!(aid));
-        self.act_emit(
-            act::FILES_CHANGED,
-            tool_call_id,
-            GateFields::Full("fs.write", level, decision, by),
-            body,
-        );
     }
 }
 
@@ -843,6 +868,53 @@ enum Read {
     NoCheckout,
     /// Git couldn't read it, or refused to.
     Failed,
+}
+
+/// One act a checkout read found, before it is recorded.
+struct Caused {
+    event_type: &'static str,
+    /// The act's own action id; `None` keeps the tool call's.
+    action_id: Option<&'static str>,
+    body: Map<String, Value>,
+    /// The checkout couldn't be read: nothing is known about what changed.
+    unread: bool,
+}
+
+impl Caused {
+    /// The checkout couldn't be read (or had no read to compare with): an empty, truncated
+    /// `ACT.FILES.CHANGED`, never folded into a completion.
+    fn unread() -> Caused {
+        let mut body = Map::new();
+        body.insert("files".into(), json!([]));
+        body.insert("count".into(), Value::Null);
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(true));
+        Caused {
+            event_type: act::FILES_CHANGED,
+            action_id: Some("fs.write"),
+            body,
+            unread: true,
+        }
+    }
+
+    /// Whether this is a file change a tool call's completion carries itself.
+    fn folds(&self) -> bool {
+        self.event_type == act::FILES_CHANGED && !self.unread
+    }
+
+    /// The file change as its call's completion carries it (`changed`): the files, with `more`
+    /// and `truncated` only when set. The total is the files plus `more`, and the action is
+    /// `fs.delete` when every file is deleted, else `fs.write`, so neither is stored.
+    fn folded(self) -> Value {
+        let mut m = self.body;
+        m.remove("count");
+        m.retain(|k, v| match k.as_str() {
+            "more" => v.as_u64() != Some(0),
+            "truncated" => *v != Value::Bool(false),
+            _ => true,
+        });
+        Value::Object(m)
+    }
 }
 
 /// One observed change as an act event: type, action id and body.
