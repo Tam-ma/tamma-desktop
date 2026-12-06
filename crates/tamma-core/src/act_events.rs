@@ -621,10 +621,14 @@ fn shown_word(text: &str) -> String {
         return "<arg>".into();
     }
     // A login shows its host, and an scp-style path (`host:path`) its host only. A word with
-    // more than one `@` can't be split safely (a password may hold one): it is hidden.
+    // more than one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding
+    // `@`), can't be split safely: it is hidden.
     let host = match text.matches('@').count() {
         0 => text,
-        1 => text.split_once('@').map_or(text, |(_, host)| host),
+        1 => match text.split_once('@') {
+            Some((login, host)) if !login.contains(':') => host,
+            _ => return "<arg>".into(),
+        },
         _ => return "<arg>".into(),
     };
     let login = if host.len() < text.len() {
@@ -1324,7 +1328,7 @@ mod tests {
                 format!("python app.py --prompt 'write a poem' {pw}"),
                 "python app.py --prompt <arg> <arg>",
             ),
-            (format!("ssh '{cred}@h.example'"), "ssh <arg>@h.example"),
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>"),
             // Every other program: option names only.
             (
                 format!("redis-cli -h cache.internal -a {pw} GET k"),
@@ -1538,6 +1542,11 @@ mod tests {
             (
                 format!("git clone host:{pw} && ssh host:{pw}"),
                 "git clone host:<arg> && ssh host:<arg>",
+            ),
+            // A `:` before the `@`: a password or a path holding `@`, hidden whole.
+            (
+                format!("git clone h:/repo@{pw} && ls zq:{pw}@host.example"),
+                "git clone <arg> && ls <arg>",
             ),
             // A login or URL is no program: nothing after it is read as its arguments.
             (

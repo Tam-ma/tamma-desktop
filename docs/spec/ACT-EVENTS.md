@@ -179,8 +179,8 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 
   An argument after an option that may have taken it as its value is not shown. A login is
   hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`, `host:<arg>`) and
-  another user's home (`~name/…` is `<arg>`). A word with more than one `@` is `<arg>`: a
-  password may hold one.
+  another user's home (`~name/…` is `<arg>`). A word with more than one `@`, or with a `:` before its
+  `@` (`user:password@host`, or a path holding `@`), is `<arg>`.
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
