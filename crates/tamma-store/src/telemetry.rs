@@ -103,15 +103,6 @@ pub struct EventFamily {
     pub payload_bytes: u64,
 }
 
-/// Live blobs by retention class.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobUsage {
-    pub required_count: u64,
-    pub required_bytes: u64,
-    pub expendable_count: u64,
-    pub expendable_bytes: u64,
-}
-
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_SAMPLES: usize = 4096;
 

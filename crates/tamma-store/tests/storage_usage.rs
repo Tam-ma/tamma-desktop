@@ -1,12 +1,11 @@
-//! The Storage page's reads of the event store and the blob index, and the one clear the
-//! store offers: evicting expendable blobs. Events and required blobs have no delete path.
+//! The Storage page's read of the event store: counts, growth and the breakdown by family.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::*;
 use serde_json::json;
-use tamma_store::{AppendRequest, BlobLookup, Retention};
+use tamma_store::AppendRequest;
 
 #[test]
 fn event_stats_count_growth_and_families() {
@@ -44,34 +43,4 @@ fn event_stats_count_growth_and_families() {
         stats.since[0].payload_bytes,
         stats.families.iter().map(|f| f.payload_bytes).sum::<u64>()
     );
-}
-
-#[test]
-fn evicting_expendable_blobs_keeps_required_ones() {
-    let fx = Fixture::new();
-    let store = fx.open();
-    let keep = store
-        .put_blob(b"durable document", Retention::Required)
-        .unwrap();
-    let drop1 = store
-        .put_blob(b"render cache one", Retention::Expendable)
-        .unwrap();
-    let drop2 = store
-        .put_blob(b"render cache two!", Retention::Expendable)
-        .unwrap();
-    let usage = store.blob_usage().unwrap();
-    assert_eq!((usage.required_count, usage.required_bytes), (1, 16));
-    assert_eq!((usage.expendable_count, usage.expendable_bytes), (2, 33));
-
-    assert_eq!(store.evict_expendable_blobs().unwrap(), (2, 33));
-    assert_eq!(store.get_blob(&drop1.digest).unwrap(), BlobLookup::Expired);
-    assert_eq!(store.get_blob(&drop2.digest).unwrap(), BlobLookup::Expired);
-    assert_eq!(
-        store.get_blob(&keep.digest).unwrap(),
-        BlobLookup::Present(b"durable document".to_vec())
-    );
-    let usage = store.blob_usage().unwrap();
-    assert_eq!((usage.required_count, usage.expendable_count), (1, 0));
-    // Nothing left to evict.
-    assert_eq!(store.evict_expendable_blobs().unwrap(), (0, 0));
 }

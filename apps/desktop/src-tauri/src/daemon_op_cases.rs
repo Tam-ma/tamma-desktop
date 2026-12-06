@@ -214,7 +214,7 @@ cases! {
     StorageReport "storage_report" => "storage.report", "{}";
     StorageRefresh "storage_refresh" => "storage.refresh", "{}";
     StorageClearPreview "storage_clear_preview" => "storage.clear.preview", r#"{"section":"logs","row":"old_logs"}"#;
-    StorageClear "storage_clear" => "storage.clear", r#"{"section":"worktrees","row":"worktree:wt-1"}"#;
+    StorageClear "storage_clear" => "storage.clear", r#"{"section":"worktrees","row":"worktree:wt-1","token":"0a1b2c"}"#;
     GovernanceTutorialStatus "governance_tutorial_status" => "governance.tutorial.status", "{}";
     GovernanceTutorialLevels "governance_tutorial_levels" => "governance.tutorial.levels", "{}";
     GovernanceTutorialComplete "governance_tutorial_complete" => "governance.tutorial.complete", r#"{"version":1,"level":50,"ticks":[{"screen":1,"statement":"understood","at":"now"}]}"#;

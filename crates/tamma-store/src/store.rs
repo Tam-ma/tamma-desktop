@@ -22,7 +22,7 @@ use crate::migrations;
 use crate::projection;
 use crate::query::{self, EventPage, EventQuery, Snapshot, SyncResponse};
 use crate::telemetry::{
-    BlobUsage, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats, StatsState,
+    CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats, StatsState,
     StoreTelemetry,
 };
 
@@ -647,71 +647,6 @@ impl Store {
                 .then(b.events.cmp(&a.events))
         });
         Ok(stats)
-    }
-
-    /// Live (not evicted) blobs by retention class.
-    pub fn blob_usage(&self) -> Result<BlobUsage> {
-        self.read(|c| {
-            let mut usage = BlobUsage::default();
-            let mut stmt = c.prepare(
-                "SELECT retention_class, COUNT(*), COALESCE(SUM(size), 0) FROM blobs
-                 WHERE evicted_at IS NULL GROUP BY retention_class",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (class, count, bytes) = row?;
-                let (count, bytes) = (
-                    u64::try_from(count).unwrap_or(0),
-                    u64::try_from(bytes).unwrap_or(0),
-                );
-                if class == Retention::Required.as_str() {
-                    (usage.required_count, usage.required_bytes) = (count, bytes);
-                } else {
-                    (usage.expendable_count, usage.expendable_bytes) = (count, bytes);
-                }
-            }
-            Ok(usage)
-        })
-    }
-
-    /// Evicts every live expendable blob (logs, scrollback, render caches) and unlinks its
-    /// file, returning how many and how many bytes. Required blobs are never touched; an
-    /// evicted blob reads as [`BlobLookup::Expired`], as after an LRU eviction.
-    pub fn evict_expendable_blobs(&self) -> Result<(u64, u64)> {
-        let files = self.inner.blobs.clone();
-        self.on_writer(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let victims: Vec<(String, i64)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT digest, size FROM blobs
-                     WHERE retention_class = 'expendable' AND evicted_at IS NULL",
-                )?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<std::result::Result<_, _>>()?;
-                rows
-            };
-            tx.execute(
-                "UPDATE blobs SET evicted_at = ?1
-                 WHERE retention_class = 'expendable' AND evicted_at IS NULL",
-                [tamma_core::now_rfc3339()],
-            )?;
-            tx.commit()?;
-            let mut bytes = 0u64;
-            for (digest, size) in &victims {
-                bytes += u64::try_from(*size).unwrap_or(0);
-                if let Err(e) = files.remove(digest) {
-                    tracing::warn!(digest = %digest, error = %e, "failed to unlink evicted blob");
-                }
-            }
-            Ok((victims.len() as u64, bytes))
-        })
     }
 
     fn sidecar_bytes(&self, suffix: &str) -> u64 {

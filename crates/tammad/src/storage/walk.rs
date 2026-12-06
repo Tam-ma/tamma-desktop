@@ -38,21 +38,25 @@ fn disk_bytes(meta: &std::fs::Metadata) -> u64 {
         use std::os::unix::fs::MetadataExt;
         meta.blocks().saturating_mul(512)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         meta.len()
     }
 }
 
+/// The identity of a file with more than one hard link (device and inode), so the walk counts
+/// it once. `None` for a file with a single link.
 #[cfg(unix)]
-fn inode(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn inode(meta: &std::fs::Metadata, _path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-fn inode(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
+/// The same on Windows, where the link count and file index come from the file's handle:
+/// (volume serial, file index).
+#[cfg(windows)]
+fn inode(_meta: &std::fs::Metadata, path: &Path) -> Option<(u64, u64)> {
+    win::file_id(path)
 }
 
 /// The size of `path` (a file, a folder, or nothing). A missing path is empty; entries that
@@ -66,8 +70,8 @@ pub(crate) fn usage_all(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Usage,
     let mut seen = HashSet::new();
     let mut total = Usage::default();
     let mut stack: Vec<PathBuf> = Vec::new();
-    let mut count = |meta: &std::fs::Metadata, total: &mut Usage| {
-        if inode(meta).is_some_and(|key| !seen.insert(key)) {
+    let mut count = |meta: &std::fs::Metadata, path: &Path, total: &mut Usage| {
+        if inode(meta, path).is_some_and(|key| !seen.insert(key)) {
             return;
         }
         total.add(Usage {
@@ -78,7 +82,7 @@ pub(crate) fn usage_all(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Usage,
     for path in paths {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_dir() => stack.push(path.clone()),
-            Ok(meta) => count(&meta, &mut total),
+            Ok(meta) => count(&meta, path, &mut total),
             Err(_) => {}
         }
     }
@@ -98,7 +102,7 @@ pub(crate) fn usage_all(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Usage,
             if meta.is_dir() {
                 stack.push(entry.path());
             } else {
-                count(&meta, &mut total);
+                count(&meta, &entry.path(), &mut total);
             }
         }
     }
@@ -140,8 +144,8 @@ fn refused(path: &Path, why: &str) -> std::io::Error {
 /// through it. With `whole`, `path` itself must be a real folder too (it gets emptied, not
 /// removed). A missing segment is fine: there is nothing below it to reach.
 ///
-/// This gives a clear refusal up front; on Unix the removal itself also walks down through held
-/// folder handles that refuse links ([`at`]), so a swap after this check can't redirect it.
+/// This gives a clear refusal up front; the removal itself also goes through held folder
+/// handles that refuse links ([`at`]), so a swap after this check can't redirect it.
 pub(crate) fn check_inside(root: &Path, path: &Path, whole: bool) -> std::io::Result<()> {
     let (mut parts, name) = parts_below(root, path)?;
     if whole {
@@ -290,42 +294,186 @@ mod at {
     }
 }
 
-/// Elsewhere (Windows), the up-front [`check_inside`] is the guard; `remove_dir_all` removes
-/// links inside as links and never follows them.
-#[cfg(not(unix))]
+/// Removal on Windows, through held folders. Every folder from `root` down to the target is
+/// opened and held, with reading shared but not writing or deleting, so while the clear runs
+/// none of them can be renamed, removed, or turned into a junction. Each is opened as itself
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused when it is a link or junction. Inside, every
+/// folder is held the same way while it is emptied; a link or junction found inside is removed
+/// as itself and never entered.
+#[cfg(windows)]
 mod at {
+    use std::fs::File;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
-    pub(super) fn remove(_root: &Path, path: &Path) -> std::io::Result<()> {
+    use super::win::{DIRECTORY, OPEN_AS_ITSELF, REPARSE_POINT};
+
+    /// Reading may be shared; writing and deleting may not.
+    const SHARE_READ: u32 = 0x1;
+
+    fn is_link(attrs: u32) -> bool {
+        attrs & REPARSE_POINT != 0
+    }
+
+    /// Holds the folder at `path`. `None` when it is missing; refused when it is a link, a
+    /// junction or a file. `follow` opens what a link points at (only for `root`, which the
+    /// person may have placed behind a link).
+    fn hold(path: &Path, follow: bool) -> std::io::Result<Option<File>> {
+        let flags = if follow {
+            super::win::BACKUP_SEMANTICS
+        } else {
+            OPEN_AS_ITSELF
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let attrs = file.metadata()?.file_attributes();
+        if is_link(attrs) || attrs & DIRECTORY == 0 {
+            return Err(super::refused(
+                path,
+                "a folder on the way is a link or a file",
+            ));
+        }
+        Ok(Some(file))
+    }
+
+    /// Holds `root` and each of `parts` below it, in order. `None` when a part is missing.
+    pub(super) fn hold_below(
+        root: &Path,
+        parts: &[&std::ffi::OsStr],
+    ) -> std::io::Result<Option<Vec<File>>> {
+        let Some(first) = hold(root, true)? else {
+            return Ok(None);
+        };
+        let mut held = vec![first];
+        let mut at = root.to_path_buf();
+        for part in parts {
+            at.push(part);
+            match hold(&at, false)? {
+                Some(f) => held.push(f),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(held))
+    }
+
+    /// Removes `path`, whose parent is held: a link or junction as itself, a folder by emptying
+    /// it while held and then removing it, a file directly.
+    fn remove_entry(path: &Path) -> std::io::Result<()> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if meta.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
+        let attrs = meta.file_attributes();
+        let folder = attrs & DIRECTORY != 0;
+        if is_link(attrs) {
+            return if folder {
+                std::fs::remove_dir(path)
+            } else {
+                std::fs::remove_file(path)
+            };
         }
+        if !folder {
+            return std::fs::remove_file(path);
+        }
+        {
+            let Some(_held) = hold(path, false)? else {
+                return Ok(());
+            };
+            empty_held(path)?;
+        }
+        std::fs::remove_dir(path)
     }
 
-    pub(super) fn empty(root: &Path, dir: &Path) -> std::io::Result<()> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        for entry in entries.flatten() {
-            remove(root, &entry.path())?;
+    fn empty_held(dir: &Path) -> std::io::Result<()> {
+        let names: Vec<_> = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        for path in names {
+            remove_entry(&path)?;
         }
         Ok(())
     }
 
-    pub(super) fn truncate(_root: &Path, path: &Path) -> std::io::Result<()> {
-        std::fs::OpenOptions::new()
+    pub(super) fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
+        let (above, _) = super::parts_below(root, path)?;
+        match hold_below(root, &above)? {
+            Some(_held) => remove_entry(path),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn empty(root: &Path, dir: &Path) -> std::io::Result<()> {
+        let (mut parts, name) = super::parts_below(root, dir)?;
+        parts.push(name);
+        match hold_below(root, &parts)? {
+            Some(_held) => empty_held(dir),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn truncate(root: &Path, path: &Path) -> std::io::Result<()> {
+        let (above, _) = super::parts_below(root, path)?;
+        let Some(_held) = hold_below(root, &above)? else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let file = std::fs::OpenOptions::new()
             .write(true)
-            .open(path)?
-            .set_len(0)
+            .custom_flags(OPEN_AS_ITSELF)
+            .open(path)?;
+        if is_link(file.metadata()?.file_attributes()) {
+            return Err(super::refused(path, "a link"));
+        }
+        file.set_len(0)
+    }
+}
+
+/// The Windows calls the walk needs: flags, and a file's identity from its handle.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    /// Opens folders as well as files.
+    pub(super) const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// Opens a link or junction as itself, never what it points at.
+    pub(super) const OPEN_AS_ITSELF: u32 = BACKUP_SEMANTICS | 0x0020_0000;
+    pub(super) const DIRECTORY: u32 = 0x10;
+    pub(super) const REPARSE_POINT: u32 = 0x400;
+
+    /// `(volume serial, file index)` of a file with more than one hard link.
+    pub(super) fn file_id(path: &Path) -> Option<(u64, u64)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(0x7)
+            .custom_flags(OPEN_AS_ITSELF)
+            .open(path)
+            .ok()?;
+        // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value of a plain C struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the whole call (`file` lives to the end of this
+        // function) and `info` is a valid, writable struct of the expected type.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0 && info.nNumberOfLinks > 1).then(|| {
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        })
     }
 }
 
@@ -403,5 +551,84 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         assert!(locked.join("f").exists());
+    }
+}
+
+/// The same guarantees on Windows, with junctions (which need no special rights to make).
+#[cfg(test)]
+#[cfg(windows)]
+mod windows_tests {
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    use super::{at, check_inside};
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::fs::write(root.join("real/sub/f"), b"x").unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("sub/f"), b"keep").unwrap();
+        std::fs::write(outside.join("log"), b"keep").unwrap();
+        junction(&root.join("link"), &outside);
+        (dir, root, outside)
+    }
+
+    fn kept(outside: &Path) {
+        assert_eq!(std::fs::read(outside.join("sub/f")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(outside.join("log")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_clear_never_reaches_through_a_junction() {
+        let (_dir, root, outside) = tree();
+        assert!(check_inside(&root, &root.join("link/sub"), false).is_err());
+        assert!(check_inside(&root, &root.join("link"), true).is_err());
+        // The removal itself refuses too, as if the junction appeared after the check.
+        assert!(at::remove(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty(&root, &root.join("link")).is_err());
+        assert!(at::truncate(&root, &root.join("link/log")).is_err());
+        kept(&outside);
+
+        // A junction inside a folder being removed goes as itself; what it points at stays.
+        junction(&root.join("real/inner"), &outside);
+        at::remove(&root, &root.join("real")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("real")).is_err());
+        kept(&outside);
+
+        // A junction that is itself the thing to go is removed as itself.
+        at::remove(&root, &root.join("link")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("link")).is_err());
+        kept(&outside);
+    }
+
+    #[test]
+    fn a_held_folder_cannot_be_moved_or_replaced_during_a_clear() {
+        let (_dir, root, _outside) = tree();
+        let held = at::hold_below(&root, &[OsStr::new("real")])
+            .unwrap()
+            .unwrap();
+        assert!(std::fs::rename(root.join("real"), root.join("moved")).is_err());
+        assert!(std::fs::remove_dir_all(root.join("real")).is_err());
+        drop(held);
+        std::fs::rename(root.join("real"), root.join("moved")).unwrap();
+        // A missing folder on the way holds nothing and clears nothing.
+        assert!(at::hold_below(&root, &[OsStr::new("gone")])
+            .unwrap()
+            .is_none());
+        at::remove(&root, &root.join("gone/x")).unwrap();
     }
 }

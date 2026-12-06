@@ -113,8 +113,8 @@ it("shows the total, every section and the event store's kept-forever note", asy
 it("asks before clearing, showing what goes and how much, and clears only on confirm", async () => {
   const ops = serve((op) => {
     if (op.op === "storage_report") return { report: report(), measuring: false };
-    if (op.op === "storage_clear_preview") return { section: "logs", row: "old_logs", kind: "old_logs", action: "storage.clear.logs", paths: ["/state/logs/a.1", "/state/logs/b.1"], bytes: 100 * MIB, files: 7 };
-    if (op.op === "storage_clear") return { bytes_freed: 100 * MIB, items_removed: 2 };
+    if (op.op === "storage_clear_preview") return { token: "p-1", section: "logs", row: "old_logs", kind: "old_logs", action: "storage.clear.logs", paths: ["/state/logs/a.1", "/state/logs/b.1"], bytes: 100 * MIB, files: 7 };
+    if (op.op === "storage_clear") return { bytes_freed: 100 * MIB, items_removed: 2, items_failed: 0 };
     throw new Error(`unexpected ${op.op}`);
   });
   render(StoragePanel);
@@ -135,7 +135,30 @@ it("asks before clearing, showing what goes and how much, and clears only on con
   await fireEvent.click(within(row).getByTestId("storage-clear"));
   await fireEvent.click(await within(row).findByTestId("storage-confirm-go"));
   expect(await within(row).findByTestId("storage-freed")).toHaveTextContent("Freed 100 MB.");
-  expect(ops.filter((o) => o.op === "storage_clear")).toEqual([{ op: "storage_clear", section: "logs", row: "old_logs" }]);
+  // The clear names the preview that was shown.
+  expect(ops.filter((o) => o.op === "storage_clear")).toEqual([{ op: "storage_clear", section: "logs", row: "old_logs", token: "p-1" }]);
+});
+
+it("says what couldn't be removed, and asks for a fresh preview when one is out of date", async () => {
+  let answer: () => unknown = () => ({ bytes_freed: 3 * MIB, items_removed: 1, items_failed: 2 });
+  serve((op) => {
+    if (op.op === "storage_report") return { report: report(), measuring: false };
+    if (op.op === "storage_clear_preview") return { token: "p-2", paths: ["/state/logs/a.1"], bytes: 5 * MIB, files: 3 };
+    if (op.op === "storage_clear") return answer();
+    throw new Error(`unexpected ${op.op}`);
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-logs/old_logs");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  await fireEvent.click(await within(row).findByTestId("storage-confirm-go"));
+  expect(await within(row).findByTestId("storage-freed")).toHaveTextContent("Freed 3.0 MB. 2 items couldn't be removed and are still there.");
+
+  answer = () => {
+    throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
+  };
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  await fireEvent.click(await within(row).findByTestId("storage-confirm-go"));
+  expect(await within(row).findByTestId("storage-clear-error")).toHaveTextContent("This preview is out of date.");
 });
 
 it("says so when nothing can go, and explains a refusal", async () => {
@@ -298,7 +321,7 @@ it("keeps the newest Clear in view: a slower answer for another row is ignored",
   await fireEvent.click(within(wt).getByTestId("storage-clear"));
   answers[6]!.done(plan(["/state/wt"]));
   await within(wt).findByTestId("storage-confirm");
-  answers[5]!.done({ bytes_freed: MIB, items_removed: 1 });
+  answers[5]!.done({ bytes_freed: MIB, items_removed: 1, items_failed: 0 });
   expect(await within(logs).findByTestId("storage-freed")).toHaveTextContent("Freed 1.0 MB.");
   expect(within(wt).getByTestId("storage-confirm")).toBeVisible();
   // …and a failed one does not take it over either.

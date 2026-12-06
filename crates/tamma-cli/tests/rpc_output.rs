@@ -644,14 +644,35 @@ async fn storage_lists_sizes_and_clears_one_row_after_its_preview() {
     let (exit, text) = invoke_sequence(
         &["storage", "clear", "logs", "old_logs", "--yes"],
         vec![
-            ("storage.clear.preview", target.clone(),
-             json!({"action": "storage.clear.logs", "paths": ["/x/logs/tammad.jsonl.1"], "bytes": 2048, "files": 1})),
-            ("storage.clear", target, json!({"action": "storage.clear.logs", "bytes_freed": 2048, "items_removed": 1})),
+            ("storage.clear.preview", target,
+             json!({"token": "t-1", "action": "storage.clear.logs", "paths": ["/x/logs/tammad.jsonl.1"], "bytes": 2048, "files": 1})),
+            // The clear names the preview it confirms.
+            ("storage.clear", json!({"section": "logs", "row": "old_logs", "token": "t-1"}),
+             json!({"action": "storage.clear.logs", "bytes_freed": 2048, "items_removed": 1, "items_failed": 0, "errors": []})),
         ],
     )
     .await;
     assert_eq!(exit, 0);
     assert!(text.contains("storage.clear.logs: freed 2.0 KB"), "{text}");
+    assert!(!text.contains("couldn't"), "{text}");
+
+    // Items that couldn't be removed are named.
+    let (exit, text) = invoke_sequence(
+        &["storage", "clear", "evidence", "run_evidence", "--yes"],
+        vec![
+            ("storage.clear.preview", json!({"section": "evidence", "row": "run_evidence"}),
+             json!({"token": "t-2", "action": "storage.clear.evidence", "paths": ["/a", "/b"], "bytes": 4096, "files": 2})),
+            ("storage.clear", json!({"section": "evidence", "row": "run_evidence", "token": "t-2"}),
+             json!({"action": "storage.clear.evidence", "bytes_freed": 2048, "items_removed": 1, "items_failed": 1, "errors": ["/b: permission denied"]})),
+        ],
+    )
+    .await;
+    assert_eq!(exit, 0);
+    assert!(
+        text.contains("freed 2.0 KB; 1 couldn't be removed:"),
+        "{text}"
+    );
+    assert!(text.contains("/b: permission denied"), "{text}");
 }
 
 #[tokio::test]

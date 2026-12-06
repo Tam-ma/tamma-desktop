@@ -4,35 +4,36 @@
 //! | Section | Paths (under the state root `R`) |
 //! |---|---|
 //! | `event_store` | `R/tamma.db` (+ `-wal`, `-shm`), [`tamma_core::StateRoot::db_path`] |
-//! | `blobs` | `R/blobs` (index in `tamma.db`), `R/workflows/artifacts`, `R/workflows/designs` |
+//! | `blobs` | `R/blobs`, `R/workflows/artifacts`, `R/workflows/designs` |
 //! | `checkpoints` | `refs/tamma/cp/*` in each project's own Git repository |
 //! | `worktrees` | `R/worktrees/<repo>/<run>` ([`tamma_git::WorkspaceConfig::for_state_root`]) |
 //! | `scratch` | `R/worktrees/scratch`, `R/worktrees/.tmp`, `R/workflows/runs/*/tmp`, `R/workflows/design-snapshots`, `R/threads/scratch`, `R/connectors/tmp` |
 //! | `sandbox` | `R/sandbox/launchers`, `R/sandbox/self-test-*` |
 //! | `logs` | `R/logs`, `R/worktrees/setup-logs`, `R/native/xcode-logs` |
-//! | `render_cache` | `R/workflows/runs/*/evidence` (rebuilt from the store when a run needs it) |
+//! | `evidence` | `R/workflows/runs/*/evidence` (nothing rebuilds it once removed) |
 //! | `provider_tools` | `R/providers/<account>` (the account's private home for its tool) |
 //! | `databases` | the other stores' databases and folders, all kept |
 //! | `context_store` | planned |
+//!
+//! An entry may be cleared only when its owner is known to be finished: a run in a terminal
+//! state, an ended thread, or no agent running. Entries no record owns are measured and kept.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use tamma_store::Store;
 
 use super::walk::{self, Cancelled, Usage};
 use super::{
-    not_clearable, ClearError, ClearPlan, Freed, Row, Section, SectionReport, SectionStatus,
+    not_clearable, ClearError, ClearPlan, Clearing, Freed, Held, Row, Section, SectionReport,
+    SectionStatus,
 };
 
-/// An entry nobody has written to for this long, and that no known run owns, is left over.
-pub(crate) const QUIET: Duration = Duration::from_secs(15 * 60);
-
-/// The finished runs (see `Workflows::finished_run_ids`). A run not listed counts as active.
+/// The finished runs (see `Workflows::finished_run_ids`) or ended threads. One not listed
+/// counts as still going.
 pub(crate) type FinishedRuns = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 /// Whether any provider, agent or runner process Tamma started is alive.
 pub(crate) type AgentsBusy = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -44,6 +45,7 @@ pub(crate) struct Locations {
     pub store: Store,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub finished: FinishedRuns,
+    pub ended_threads: FinishedRuns,
     pub agents_busy: AgentsBusy,
 }
 
@@ -90,7 +92,7 @@ pub(crate) fn shipped_sections(loc: &Locations) -> Vec<Arc<dyn Section>> {
         Arc::new(Folders::scratch(l())),
         Arc::new(Folders::sandbox(l())),
         Arc::new(Folders::logs(l())),
-        Arc::new(Folders::render_cache(l())),
+        Arc::new(Folders::evidence(l())),
         Arc::new(ProviderTools(l())),
         Arc::new(Databases(l())),
         Arc::new(ContextStore),
@@ -115,26 +117,6 @@ fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// When anything under `path` last changed: the newest file time inside a folder (an empty
-/// folder's own time), or the file's own time.
-fn newest_change(path: &Path) -> Option<SystemTime> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_dir() {
-        return meta.modified().ok();
-    }
-    let kids = children(path);
-    if kids.is_empty() {
-        return meta.modified().ok();
-    }
-    kids.iter().filter_map(|k| newest_change(k)).max()
-}
-
-fn quiet(path: &Path) -> bool {
-    newest_change(path)
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age >= QUIET)
 }
 
 // ── event store ────────────────────────────────────────────────────────────────────────────
@@ -197,13 +179,11 @@ impl Section for EventStore {
     }
 }
 
-// ── blobs ──────────────────────────────────────────────────────────────────────────────────
+// ── attachments and artifacts ──────────────────────────────────────────────────────────────
 
-/// Attachments and artifacts: required blobs are kept, expendable ones may be cleared.
+/// Attachments (the blob store), run artifacts and designs. All kept: nothing clears them.
 #[derive(Debug)]
 struct Blobs(Arc<Locations>);
-
-const CLEAR_BLOBS: &str = "storage.clear.blobs";
 
 impl Section for Blobs {
     fn id(&self) -> &'static str {
@@ -212,32 +192,14 @@ impl Section for Blobs {
 
     fn measure(&self, cancel: &AtomicBool) -> Result<SectionReport, Cancelled> {
         let blobs = self.0.root.join("blobs");
-        let usage = self.0.store.blob_usage().unwrap_or_default();
         let artifacts = self.0.at(&["workflows", "artifacts"]);
         let designs = self.0.at(&["workflows", "designs"]);
         Ok(SectionReport::measured(
             self.id(),
             vec![
-                Row::new(
-                    "required",
-                    "blobs_required",
-                    Usage {
-                        bytes: usage.required_bytes,
-                        files: usage.required_count,
-                    },
-                )
-                .at(&blobs)
-                .durable(),
-                Row::new(
-                    "expendable",
-                    "blobs_expendable",
-                    Usage {
-                        bytes: usage.expendable_bytes,
-                        files: usage.expendable_count,
-                    },
-                )
-                .at(&blobs)
-                .clearable(CLEAR_BLOBS),
+                Row::new("attachments", "attachments", walk::usage(&blobs, cancel)?)
+                    .at(&blobs)
+                    .durable(),
                 Row::new(
                     "artifacts",
                     "run_artifacts",
@@ -250,35 +212,6 @@ impl Section for Blobs {
                     .durable(),
             ],
         ))
-    }
-
-    fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
-        if row != "expendable" {
-            return Err(not_clearable(self.id(), row));
-        }
-        let usage = self
-            .0
-            .store
-            .blob_usage()
-            .map_err(|e| ClearError::Failed(e.to_string()))?;
-        Ok(ClearPlan {
-            section: self.id(),
-            row: row.to_owned(),
-            kind: "blobs_expendable",
-            action: CLEAR_BLOBS,
-            paths: vec![self.0.root.join("blobs").display().to_string()],
-            bytes: usage.expendable_bytes,
-            files: usage.expendable_count,
-        })
-    }
-
-    fn clear(&self, _plan: &ClearPlan) -> Result<Freed, ClearError> {
-        let (items, bytes) = self
-            .0
-            .store
-            .evict_expendable_blobs()
-            .map_err(|e| ClearError::Failed(e.to_string()))?;
-        Ok(Freed { bytes, items })
     }
 }
 
@@ -321,23 +254,23 @@ impl Section for Checkpoints {
             r.status = SectionStatus::Unavailable;
             return Ok(r);
         };
-        // One row per project: the checkpoints of its worktrees and what only they hold.
-        let mut repos: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
-        for rec in self.0.worktree_records().values() {
-            let count = ws.checkpoints(&rec.worktree_id).len() as u64;
-            let entry = repos
-                .entry(rec.repo_id.clone())
-                .or_insert_with(|| (rec.repo_common_dir.clone(), 0));
-            entry.1 += count;
-        }
+        // One row per project: its checkpoints (those kept after a worktree's checkout was
+        // removed included) and what only they hold.
+        let mut repos: BTreeMap<PathBuf, u64> = self
+            .0
+            .worktree_records()
+            .into_values()
+            .map(|rec| (rec.repo_common_dir, 0))
+            .collect();
+        repos.extend(ws.checkpoint_counts());
         let mut rows = Vec::new();
-        for (repo_id, (dir, count)) in repos {
+        for (dir, count) in repos {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(Cancelled);
             }
             let bytes = checkpoint_bytes(ws, &dir);
             let mut row = Row::new(
-                format!("repo:{repo_id}"),
+                format!("repo:{}", dir.display()),
                 "checkpoints",
                 Usage {
                     bytes: bytes.unwrap_or(0),
@@ -419,11 +352,18 @@ impl Section for Worktrees {
         Ok(SectionReport::measured(self.id(), rows))
     }
 
+    fn clearing(&self) -> Option<&dyn Clearing> {
+        Some(self)
+    }
+}
+
+impl Clearing for Worktrees {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
-        let (_, rec) = self.finished(row)?;
+        let (_, rec) = self.finished(row, &(self.0.finished)())?;
         let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
-            section: self.id(),
+            token: String::new(),
+            section: "worktrees",
             row: row.to_owned(),
             kind: "worktree",
             action: CLEAR_WORKTREE,
@@ -433,25 +373,27 @@ impl Section for Worktrees {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan) -> Result<Freed, ClearError> {
-        // Checked again: the run must still be finished.
-        let (ws, rec) = self.finished(&plan.row)?;
-        // The workspace refuses a checkout with uncommitted changes and keeps a branch that
-        // carries commits, so clearing never loses work.
-        ws.remove(&rec.worktree_id, &tamma_git::RemoveOptions::default())
-            .map_err(|e| ClearError::Failed(e.to_string()))?;
-        Ok(Freed {
-            bytes: plan.bytes,
-            items: 1,
-        })
+    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
+        // Checked again with no run able to start or resume: the run must still be finished.
+        let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
+        let mut freed = Freed::default();
+        let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
+        // Only the checkout goes: a checkout with uncommitted changes is refused, and the run
+        // branch and every checkpoint are kept, so no commit and no undo point is lost.
+        match ws.remove_checkout_only(&rec.worktree_id) {
+            Ok(_) => freed.removed(usage.bytes),
+            Err(e) => freed.failed(e.to_string()),
+        }
+        Ok(freed)
     }
 }
 
 impl Worktrees {
-    /// The worktree a row names, only when its run is finished.
+    /// The worktree a row names, only when its run is in `finished`.
     fn finished(
         &self,
         row: &str,
+        finished: &HashSet<String>,
     ) -> Result<(&Arc<tamma_git::Workspace>, tamma_git::WorktreeRecord), ClearError> {
         let id = row
             .strip_prefix("worktree:")
@@ -466,7 +408,7 @@ impl Worktrees {
             .worktree_records()
             .remove(id)
             .ok_or_else(|| ClearError::Unknown(format!("no worktree `{id}`")))?;
-        if !(self.0.finished)().contains(&rec.workflow_id) {
+        if !finished.contains(&rec.workflow_id) {
             return Err(ClearError::Active(format!(
                 "worktree `{id}` belongs to a run that is still active; it is kept"
             )));
@@ -475,27 +417,48 @@ impl Worktrees {
     }
 }
 
-// ── folders: scratch, sandbox, logs, render cache ──────────────────────────────────────────
+// ── folders: scratch, sandbox, logs, run evidence ──────────────────────────────────────────
 
-/// When an entry may go.
+/// Who owns an entry, which says when it may go.
 #[derive(Debug, Clone)]
 enum Rule {
-    /// It belongs to this run: it may go once the run is finished.
+    /// This run: once it is finished.
     Run(String),
-    /// No known run owns it: it may go once nothing has written to it for [`QUIET`].
-    Quiet,
-    /// It may go while no provider or agent process is running.
+    /// This thread: once it has ended.
+    Thread(String),
+    /// Any provider or agent process: while none runs.
     AgentsIdle,
-    /// Always (an old log generation).
+    /// Nothing still writes it (an old log generation): always.
     Always,
     /// The live log: emptied in place, never removed.
     Truncate,
+    /// No record says who owns it or when it is done with it: kept.
+    Kept,
 }
 
 #[derive(Debug, Clone)]
 struct Entry {
     path: PathBuf,
     rule: Rule,
+}
+
+/// What may go right now (outside the gates, for a preview) or while held (for the clear).
+struct Now<'a> {
+    finished_runs: &'a HashSet<String>,
+    ended_threads: &'a HashSet<String>,
+    agents_idle: bool,
+}
+
+impl Rule {
+    fn may_go(&self, now: &Now<'_>) -> bool {
+        match self {
+            Rule::Run(id) => now.finished_runs.contains(id),
+            Rule::Thread(id) => now.ended_threads.contains(id),
+            Rule::AgentsIdle => now.agents_idle,
+            Rule::Always | Rule::Truncate => true,
+            Rule::Kept => false,
+        }
+    }
 }
 
 /// Lists a row's entries now.
@@ -518,13 +481,15 @@ impl std::fmt::Debug for FolderRow {
     }
 }
 
-/// A section of plain folders whose entries are cleared by rule.
+/// A section of plain folders whose entries are cleared by owner.
 #[derive(Debug)]
 struct Folders {
     id: &'static str,
     action: &'static str,
     loc: Arc<Locations>,
     rows: Vec<FolderRow>,
+    /// Rows shown for their size only: nothing records who owns their entries.
+    kept: Vec<FolderRow>,
 }
 
 /// Every child of `dir`, each under `rule`.
@@ -553,7 +518,7 @@ fn per_run(loc: &Locations, leaf: &str) -> Vec<Entry> {
 }
 
 /// Children of a worktree-keyed folder (`<worktree_id>` or `<worktree_id>.log`), owned by the
-/// worktree's run when it is registered.
+/// worktree's run while it is registered (kept otherwise).
 fn per_worktree(loc: &Locations, dir: PathBuf, suffix: &str) -> Vec<Entry> {
     let records = loc.worktree_records();
     children(&dir)
@@ -563,7 +528,7 @@ fn per_worktree(loc: &Locations, dir: PathBuf, suffix: &str) -> Vec<Entry> {
             let id = name.strip_suffix(suffix).unwrap_or(&name);
             let rule = records
                 .get(id)
-                .map_or(Rule::Quiet, |r| Rule::Run(r.workflow_id.clone()));
+                .map_or(Rule::Kept, |r| Rule::Run(r.workflow_id.clone()));
             Entry { path, rule }
         })
         .collect()
@@ -582,6 +547,12 @@ impl Folders {
             shown,
             entries: Box::new(entries),
         }
+    }
+
+    /// A row of `dir`'s children, shown for its size only.
+    fn kept_row(id: &'static str, kind: &'static str, dir: PathBuf) -> FolderRow {
+        let listed = dir.clone();
+        Folders::row(id, kind, dir, move |_| all_in(listed.clone(), Rule::Kept))
     }
 
     fn scratch(loc: Arc<Locations>) -> Self {
@@ -611,65 +582,75 @@ impl Folders {
                             let name = name_of(&path);
                             let rule = name
                                 .rsplit_once('.')
-                                .map_or(Rule::Quiet, |(wf, _)| Rule::Run(wf.to_owned()));
+                                .map_or(Rule::Kept, |(wf, _)| Rule::Run(wf.to_owned()));
                             Entry { path, rule }
                         })
                         .collect()
                 },
             ),
+            // `R/threads/scratch/<thread>`: a scratch child thread's working folder.
             Folders::row(
                 "thread_scratch",
                 "thread_scratch",
                 loc.at(&["threads", "scratch"]),
-                |l| all_in(l.at(&["threads", "scratch"]), Rule::Quiet),
+                |l| {
+                    children(&l.at(&["threads", "scratch"]))
+                        .into_iter()
+                        .map(|path| Entry {
+                            rule: Rule::Thread(name_of(&path)),
+                            path,
+                        })
+                        .collect()
+                },
             ),
-            Folders::row(
+        ];
+        // A branch stack's restack scratch and a worktree being made: nothing records which
+        // operation owns an entry or when it ends, so they are only measured.
+        let kept = vec![
+            Folders::kept_row(
                 "connector_temp",
                 "connector_temp",
                 loc.at(&["connectors", "tmp"]),
-                |l| all_in(l.at(&["connectors", "tmp"]), Rule::Quiet),
             ),
-            Folders::row("worktree_temp", "worktree_temp", wt.join(".tmp"), |l| {
-                all_in(l.worktrees_root().join(".tmp"), Rule::Quiet)
-            }),
+            Folders::kept_row("worktree_temp", "worktree_temp", wt.join(".tmp")),
         ];
         Folders {
             id: "scratch",
             action: "storage.clear.scratch",
             loc,
             rows,
+            kept,
         }
     }
 
     fn sandbox(loc: Arc<Locations>) -> Self {
-        let rows = vec![
-            Folders::row(
-                "launchers",
-                "sandbox_launchers",
-                loc.at(&["sandbox", "launchers"]),
-                |l| all_in(l.at(&["sandbox", "launchers"]), Rule::AgentsIdle),
-            ),
-            Folders::row(
-                "self_tests",
-                "sandbox_self_tests",
-                loc.at(&["sandbox"]),
-                |l| {
-                    children(&l.at(&["sandbox"]))
-                        .into_iter()
-                        .filter(|p| name_of(p).starts_with("self-test-"))
-                        .map(|path| Entry {
-                            path,
-                            rule: Rule::Quiet,
-                        })
-                        .collect()
-                },
-            ),
-        ];
+        let rows = vec![Folders::row(
+            "launchers",
+            "sandbox_launchers",
+            loc.at(&["sandbox", "launchers"]),
+            |l| all_in(l.at(&["sandbox", "launchers"]), Rule::AgentsIdle),
+        )];
+        let kept = vec![Folders::row(
+            "self_tests",
+            "sandbox_self_tests",
+            loc.at(&["sandbox"]),
+            |l| {
+                children(&l.at(&["sandbox"]))
+                    .into_iter()
+                    .filter(|p| name_of(p).starts_with("self-test-"))
+                    .map(|path| Entry {
+                        path,
+                        rule: Rule::Kept,
+                    })
+                    .collect()
+            },
+        )];
         Folders {
             id: "sandbox",
             action: "storage.clear.sandbox",
             loc,
             rows,
+            kept,
         }
     }
 
@@ -707,22 +688,23 @@ impl Folders {
                 loc.worktrees_root().join("setup-logs"),
                 |l| per_worktree(l, l.worktrees_root().join("setup-logs"), ".log"),
             ),
-            Folders::row(
-                "xcode_logs",
-                "xcode_logs",
-                loc.at(&["native", "xcode-logs"]),
-                |l| all_in(l.at(&["native", "xcode-logs"]), Rule::Quiet),
-            ),
         ];
+        // Xcode build logs: nothing records which build is still writing one.
+        let kept = vec![Folders::kept_row(
+            "xcode_logs",
+            "xcode_logs",
+            loc.at(&["native", "xcode-logs"]),
+        )];
         Folders {
             id: "logs",
             action: "storage.clear.logs",
             loc,
             rows,
+            kept,
         }
     }
 
-    fn render_cache(loc: Arc<Locations>) -> Self {
+    fn evidence(loc: Arc<Locations>) -> Self {
         let rows = vec![Folders::row(
             "run_evidence",
             "run_evidence",
@@ -730,23 +712,18 @@ impl Folders {
             |l| per_run(l, "evidence"),
         )];
         Folders {
-            id: "render_cache",
-            action: "storage.clear.render_cache",
+            id: "evidence",
+            action: "storage.clear.evidence",
             loc,
             rows,
-        }
-    }
-
-    fn may_go(&self, entry: &Entry, finished: &HashSet<String>) -> bool {
-        match &entry.rule {
-            Rule::Run(id) => finished.contains(id),
-            Rule::Quiet => quiet(&entry.path),
-            Rule::AgentsIdle => !(self.loc.agents_busy)(),
-            Rule::Always | Rule::Truncate => true,
+            kept: Vec::new(),
         }
     }
 
     fn find(&self, row: &str) -> Result<&FolderRow, ClearError> {
+        if self.kept.iter().any(|r| r.id == row) {
+            return Err(not_clearable(self.id, row));
+        }
         self.rows
             .iter()
             .find(|r| r.id == row)
@@ -760,29 +737,46 @@ impl Section for Folders {
     }
 
     fn measure(&self, cancel: &AtomicBool) -> Result<SectionReport, Cancelled> {
-        let mut rows = Vec::with_capacity(self.rows.len());
-        for r in &self.rows {
-            let entries = (r.entries)(&self.loc);
-            let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
-            rows.push(
-                Row::new(r.id, r.kind, usage_of(&paths, cancel)?)
-                    .at(&r.shown)
-                    .clearable(self.action),
-            );
+        let mut rows = Vec::with_capacity(self.rows.len() + self.kept.len());
+        for (r, clearable) in self
+            .rows
+            .iter()
+            .map(|r| (r, true))
+            .chain(self.kept.iter().map(|r| (r, false)))
+        {
+            let paths: Vec<PathBuf> = (r.entries)(&self.loc).into_iter().map(|e| e.path).collect();
+            let row = Row::new(r.id, r.kind, usage_of(&paths, cancel)?).at(&r.shown);
+            rows.push(if clearable {
+                row.clearable(self.action)
+            } else {
+                row.noted("owner_unknown")
+            });
         }
         Ok(SectionReport::measured(self.id, rows))
     }
 
+    fn clearing(&self) -> Option<&dyn Clearing> {
+        Some(self)
+    }
+}
+
+impl Clearing for Folders {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
         let r = self.find(row)?;
-        let finished = (self.loc.finished)();
-        let going: Vec<Entry> = (r.entries)(&self.loc)
+        let (runs, threads) = ((self.loc.finished)(), (self.loc.ended_threads)());
+        let now = Now {
+            finished_runs: &runs,
+            ended_threads: &threads,
+            agents_idle: !(self.loc.agents_busy)(),
+        };
+        let paths: Vec<PathBuf> = (r.entries)(&self.loc)
             .into_iter()
-            .filter(|e| self.may_go(e, &finished))
+            .filter(|e| e.rule.may_go(&now))
+            .map(|e| e.path)
             .collect();
-        let paths: Vec<PathBuf> = going.iter().map(|e| e.path.clone()).collect();
         let usage = usage_of(&paths, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
+            token: String::new(),
             section: self.id,
             row: row.to_owned(),
             kind: r.kind,
@@ -793,24 +787,29 @@ impl Section for Folders {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
         let r = self.find(&plan.row)?;
-        let finished = (self.loc.finished)();
+        let now = Now {
+            finished_runs: held.finished_runs,
+            ended_threads: held.ended_threads,
+            agents_idle: held.agents_idle,
+        };
         let mut freed = Freed::default();
-        // Only what the plan named, and only while its rule still lets it go.
-        let named: HashSet<&str> = plan.paths.iter().map(String::as_str).collect();
+        // Only what the preview listed, and only while its owner still lets it go.
+        let previewed: HashSet<&str> = plan.paths.iter().map(String::as_str).collect();
         for e in (r.entries)(&self.loc) {
             let shown = e.path.display().to_string();
-            if !named.contains(shown.as_str()) || !self.may_go(&e, &finished) {
+            if !previewed.contains(shown.as_str()) || !e.rule.may_go(&now) {
                 continue;
             }
             let gone = match e.rule {
                 Rule::Truncate => walk::truncate(&self.loc.root, &e.path),
                 _ => walk::remove(&self.loc.root, &e.path),
+            };
+            match gone {
+                Ok(usage) => freed.removed(usage.bytes),
+                Err(err) => freed.failed(format!("{shown}: {err}")),
             }
-            .map_err(|err| ClearError::Failed(format!("{shown}: {err}")))?;
-            freed.bytes = freed.bytes.saturating_add(gone.bytes);
-            freed.items += 1;
         }
         Ok(freed)
     }
@@ -878,6 +877,20 @@ impl Section for ProviderTools {
         Ok(SectionReport::measured(self.id(), rows))
     }
 
+    fn clearing(&self) -> Option<&dyn Clearing> {
+        Some(self)
+    }
+}
+
+/// Refused while an agent runs: its tool may be using the cache.
+fn agents_running() -> ClearError {
+    ClearError::Active(
+        "an agent is running; its tool may be using this cache. Try again when no work is running"
+            .into(),
+    )
+}
+
+impl Clearing for ProviderTools {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
         let Some(name) = row.strip_prefix("cache:") else {
             return Err(if row.starts_with("account:") {
@@ -892,13 +905,12 @@ impl Section for ProviderTools {
             .find(|a| name_of(a) == name)
             .ok_or_else(|| ClearError::Unknown(format!("no provider account `{name}`")))?;
         if (self.0.agents_busy)() {
-            return Err(ClearError::Active(
-                "an agent is running; its tool may be using this cache. Try again when no work is running".into(),
-            ));
+            return Err(agents_running());
         }
         let dirs = Self::cache_dirs(&account);
         let usage = usage_of(&dirs, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
+            token: String::new(),
             section: self.id(),
             row: row.to_owned(),
             kind: "provider_cache",
@@ -909,14 +921,21 @@ impl Section for ProviderTools {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
+        // Checked again with launches held: an agent may have started since the preview.
+        if !held.agents_idle {
+            return Err(agents_running());
+        }
         let mut freed = Freed::default();
         for dir in &plan.paths {
             // The folders stay (the tool expects them); only what is inside goes.
-            let gone = walk::empty(&self.0.root, Path::new(dir))
-                .map_err(|e| ClearError::Failed(format!("{dir}: {e}")))?;
-            freed.bytes = freed.bytes.saturating_add(gone.bytes);
-            freed.items = freed.items.saturating_add(gone.files);
+            match walk::empty(&self.0.root, Path::new(dir)) {
+                Ok(gone) => {
+                    freed.bytes = freed.bytes.saturating_add(gone.bytes);
+                    freed.items = freed.items.saturating_add(gone.files);
+                }
+                Err(e) => freed.failed(format!("{dir}: {e}")),
+            }
         }
         Ok(freed)
     }

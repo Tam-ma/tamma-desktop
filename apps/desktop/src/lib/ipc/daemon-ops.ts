@@ -47,7 +47,8 @@ export type DaemonOp =
   | { op: "storage_report" }
   | { op: "storage_refresh" }
   | { op: "storage_clear_preview"; section: string; row: string }
-  | { op: "storage_clear"; section: string; row: string }
+  /** `token` names the preview the person confirmed: only what it listed may go. */
+  | { op: "storage_clear"; section: string; row: string; token: string }
   // The automation tutorial: nothing runs by itself until it is finished.
   | { op: "governance_tutorial_status" }
   | { op: "governance_tutorial_levels" }

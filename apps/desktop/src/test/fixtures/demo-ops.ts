@@ -646,10 +646,11 @@ export class DemoOps {
         return { measuring: true };
       case "storage_clear_preview":
         if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
-        return { section: op.section, row: op.row, kind: op.row, action: "storage.clear.logs", paths: ["~/.tamma/logs/tammad.jsonl.1"], bytes: 16 * MIB, files: 1 };
+        return { token: "demo-preview", section: op.section, row: op.row, kind: op.row, action: "storage.clear.logs", paths: ["~/.tamma/logs/tammad.jsonl.1"], bytes: 16 * MIB, files: 1 };
       case "storage_clear":
         if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
-        return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1 };
+        if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
+        return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }

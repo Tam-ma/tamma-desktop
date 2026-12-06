@@ -774,6 +774,18 @@ impl Workflows {
         })
     }
 
+    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
+    /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
+    /// back into this service from it.
+    pub fn with_finished_runs<T>(
+        &self,
+        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
+    ) -> T {
+        let conn = lock(&self.conn);
+        f(&crate::evidence::finished_ids(&conn))
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)

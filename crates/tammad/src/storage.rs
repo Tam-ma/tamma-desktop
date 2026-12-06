@@ -9,13 +9,20 @@
 //! refresh or the daemon stopping) and stops walking within a few hundred entries.
 //!
 //! Durable data has no clear path at all: the event store (Tamma's long-term memory, kept
-//! forever; its tables are append-only by database triggers), required blobs and an active
-//! run's worktree. A section that offers nothing to clear answers every clear with
+//! forever; its tables are append-only by database triggers), attachments and an active run's
+//! worktree. A section that offers nothing to clear answers every clear with
 //! `STORAGE.NOT_CLEARABLE`.
+//!
+//! A clear is two steps. The preview lists exactly what would go and returns a token; the clear
+//! names that token and removes only those items, and only those still allowed to go at that
+//! moment (anything newly eligible needs a new preview). The check and the delete run inside
+//! [`Gates`]: no run, thread or agent can start between them. A clear goes on past an item it
+//! can't remove and records [`CLEARED_EVENT`] with what was freed and how many items failed.
 //!
 //! Another store plugs in by implementing [`Section`] and calling [`Storage::register`]: the
 //! page and the CLI render any section from its rows.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,6 +42,14 @@ pub(crate) const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// The act-only event a clear records: what was cleared and how much was freed, never contents.
 pub(crate) const CLEARED_EVENT: &str = "STORAGE.CLEAR.COMPLETED";
+
+/// A preview can be confirmed for this long; after that the clear asks for a new one.
+pub(crate) const PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+/// Previews remembered at once (the oldest is forgotten first).
+const PREVIEWS_KEPT: usize = 32;
+/// A launch registers its process right after its pre-launch step; a clear that needs no agent
+/// running also waits this long after the last launch (see `LaunchHold::idle`).
+pub(crate) const LAUNCH_SETTLE: Duration = Duration::from_secs(30);
 
 /// One line on the page: a folder, a file or a group of them.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -153,6 +168,8 @@ impl SectionReport {
 /// What a clear will remove, shown before it runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct ClearPlan {
+    /// Names this preview when the clear is confirmed (set by [`Storage::plan`]).
+    pub token: String,
     pub section: &'static str,
     pub row: String,
     /// The row's kind (`logs`, `worktree`, …): what an event says was cleared.
@@ -164,11 +181,26 @@ pub(crate) struct ClearPlan {
     pub files: u64,
 }
 
-/// What a clear removed.
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+/// What a clear removed, and what it couldn't.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Freed {
     pub bytes: u64,
     pub items: u64,
+    pub failed: u64,
+    /// Why items failed (local only: never in an event, which carries only the count).
+    pub errors: Vec<String>,
+}
+
+impl Freed {
+    pub(crate) fn removed(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.items += 1;
+    }
+
+    pub(crate) fn failed(&mut self, why: String) {
+        self.failed += 1;
+        self.errors.push(why);
+    }
 }
 
 /// Why a clear was refused.
@@ -180,6 +212,8 @@ pub(crate) enum ClearError {
     NotClearable(String),
     /// The row belongs to something still running (an active run's worktree).
     Active(String),
+    /// The preview's token is unknown, expired or for another row: preview again.
+    PreviewExpired(String),
     Failed(String),
 }
 
@@ -189,6 +223,7 @@ impl ClearError {
             ClearError::Unknown(_) => "STORAGE.UNKNOWN_TARGET",
             ClearError::NotClearable(_) => "STORAGE.NOT_CLEARABLE",
             ClearError::Active(_) => "STORAGE.ACTIVE",
+            ClearError::PreviewExpired(_) => "STORAGE.PREVIEW_EXPIRED",
             ClearError::Failed(_) => "STORAGE.CLEAR_FAILED",
         }
     }
@@ -198,6 +233,7 @@ impl ClearError {
             ClearError::Unknown(m)
             | ClearError::NotClearable(m)
             | ClearError::Active(m)
+            | ClearError::PreviewExpired(m)
             | ClearError::Failed(m) => m,
         }
     }
@@ -210,14 +246,83 @@ pub(crate) trait Section: Send + Sync + std::fmt::Debug {
     /// Measures every row. Walks check `cancel` and stop early when it is set.
     fn measure(&self, cancel: &AtomicBool) -> Result<SectionReport, Cancelled>;
 
-    /// What clearing `row` would remove. Sections with nothing to clear keep the default.
-    fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
-        Err(not_clearable(self.id(), row))
+    /// How this section's expendable rows are cleared; `None` when everything in it is kept.
+    fn clearing(&self) -> Option<&dyn Clearing> {
+        None
     }
+}
 
-    /// Clears what `plan` named, checking again that it may go.
-    fn clear(&self, plan: &ClearPlan) -> Result<Freed, ClearError> {
-        Err(not_clearable(self.id(), &plan.row))
+/// Clearing a section's expendable rows.
+pub(crate) trait Clearing: Send + Sync {
+    /// What clearing `row` would remove now.
+    fn plan(&self, row: &str) -> Result<ClearPlan, ClearError>;
+
+    /// Removes the items `plan` (this section's preview) listed that may still go under `held`,
+    /// going on past any that fail.
+    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError>;
+}
+
+/// What may go, read while [`Gates`] hold everything still: no run, thread or agent can start
+/// until the clear returns.
+#[derive(Debug)]
+pub(crate) struct Held<'a> {
+    pub finished_runs: &'a HashSet<String>,
+    pub ended_threads: &'a HashSet<String>,
+    /// No provider or agent process runs, and none started within [`LAUNCH_SETTLE`].
+    pub agents_idle: bool,
+}
+
+/// Runs a closure with a set read under a lock that keeps the set from changing.
+pub(crate) type HoldFn = Arc<dyn Fn(&mut dyn FnMut(&HashSet<String>)) + Send + Sync>;
+
+/// The barriers a clear runs inside: the workflows database (no run starts, resumes or
+/// finishes), the threads database (no thread changes state) and the launch hold (no agent
+/// starts).
+#[derive(Clone)]
+pub(crate) struct Gates {
+    pub hold_runs: HoldFn,
+    pub hold_threads: HoldFn,
+    pub agents: tamma_core::agent_pids::AgentPidRegistry,
+    pub launch_settle: Duration,
+}
+
+impl std::fmt::Debug for Gates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gates").finish_non_exhaustive()
+    }
+}
+
+impl Default for Gates {
+    /// Nothing finished and nothing ended; agents from a registry of its own.
+    fn default() -> Self {
+        let none: HoldFn = Arc::new(|f| f(&HashSet::new()));
+        Gates {
+            hold_runs: none.clone(),
+            hold_threads: none,
+            agents: tamma_core::agent_pids::AgentPidRegistry::new(),
+            launch_settle: LAUNCH_SETTLE,
+        }
+    }
+}
+
+impl Gates {
+    /// Runs `clear` inside every barrier, in a fixed order (runs, threads, launches).
+    fn hold(
+        &self,
+        clear: impl Fn(&Held<'_>) -> Result<Freed, ClearError>,
+    ) -> Result<Freed, ClearError> {
+        let mut out = Err(ClearError::Failed("the clear did not run".into()));
+        (self.hold_runs)(&mut |runs| {
+            (self.hold_threads)(&mut |threads| {
+                let launches = self.agents.hold_launches();
+                out = clear(&Held {
+                    finished_runs: runs,
+                    ended_threads: threads,
+                    agents_idle: launches.idle(self.launch_settle),
+                });
+            });
+        });
+        out
     }
 }
 
@@ -246,11 +351,13 @@ struct Cache {
     generation: u64,
 }
 
-/// The registry of sections and the cached report.
+/// The registry of sections, the cached report and the open previews.
 #[derive(Debug, Default)]
 pub(crate) struct Storage {
     sections: Mutex<Vec<Arc<dyn Section>>>,
     cache: Mutex<Cache>,
+    gates: Gates,
+    previews: Mutex<HashMap<String, (ClearPlan, Instant)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -261,26 +368,54 @@ impl Storage {
     /// The shipped sections over the daemon's own state root, store, workspace and workflows.
     pub(crate) fn for_state(state: &crate::ipc::router::ServerState) -> Arc<Self> {
         let workflows = state.workflows.clone();
+        let threads = state.threads.clone();
         let agent_pids = state.agent_pids.clone();
+        let (w, t) = (workflows.clone(), threads.clone());
+        // Without the workflows or threads database nothing is known to be finished: nothing
+        // a run or thread owns can be cleared.
+        let gates = Gates {
+            hold_runs: Arc::new(move |f| match &w {
+                Some(w) => w.with_finished_runs(|runs| f(runs)),
+                None => f(&HashSet::new()),
+            }),
+            hold_threads: Arc::new(move |f| match &t {
+                Some(t) => t.with_ended_threads(|ended| f(ended)),
+                None => f(&HashSet::new()),
+            }),
+            agents: agent_pids.clone(),
+            launch_settle: LAUNCH_SETTLE,
+        };
         let loc = Locations {
             root: state.state_root.path().to_path_buf(),
             store: state.store.clone(),
             workspace: state.workspace.clone(),
-            // Without the workflows database no run is known to be finished: nothing that a
-            // run owns can be cleared.
             finished: Arc::new(move || {
                 workflows
                     .as_ref()
                     .map(|w| w.finished_run_ids())
                     .unwrap_or_default()
             }),
+            ended_threads: Arc::new(move || {
+                threads
+                    .as_ref()
+                    .map(|t| t.with_ended_threads(Clone::clone))
+                    .unwrap_or_default()
+            }),
             agents_busy: Arc::new(move || !agent_pids.snapshot().is_empty()),
         };
-        let storage = Arc::new(Storage::default());
+        let storage = Arc::new(Storage::with_gates(gates));
         for section in shipped_sections(&loc) {
             storage.register(section);
         }
         storage
+    }
+
+    /// No sections yet, clearing inside `gates`.
+    pub(crate) fn with_gates(gates: Gates) -> Self {
+        Storage {
+            gates,
+            ..Storage::default()
+        }
     }
 
     /// Adds a section (another store's), replacing one with the same id.
@@ -355,15 +490,18 @@ impl Storage {
         };
         let this = self.clone();
         spawn(Box::new(move || {
-            let result = this.measure(&flag);
-            let mut cache = lock(&this.cache);
-            if cache.generation != generation {
-                return;
+            // Marks the measurement done however it ends, a panic included.
+            let done = Finished {
+                storage: this.clone(),
+                generation,
+            };
+            if let Ok(report) = this.measure(&flag) {
+                let mut cache = lock(&this.cache);
+                if cache.generation == generation {
+                    cache.report = Some((report, Instant::now()));
+                }
             }
-            cache.running = None;
-            if let Ok(report) = result {
-                cache.report = Some((report, Instant::now()));
-            }
+            drop(done);
         }));
         true
     }
@@ -377,56 +515,144 @@ impl Storage {
         cache.generation += 1;
     }
 
-    /// What clearing `section/row` would remove.
+    /// What clearing `section/row` would remove, remembered under its token so the clear can
+    /// name it.
     pub(crate) fn plan(&self, section: &str, row: &str) -> Result<ClearPlan, ClearError> {
-        self.section(section)
-            .ok_or_else(|| ClearError::Unknown(format!("no storage section `{section}`")))?
-            .plan(row)
+        let s = self
+            .section(section)
+            .ok_or_else(|| ClearError::Unknown(format!("no storage section `{section}`")))?;
+        let mut plan = s
+            .clearing()
+            .ok_or_else(|| not_clearable(section, row))?
+            .plan(row)?;
+        plan.token = uuid::Uuid::new_v4().simple().to_string();
+        let mut previews = lock(&self.previews);
+        previews.retain(|_, (_, at)| at.elapsed() < PREVIEW_TTL);
+        if previews.len() >= PREVIEWS_KEPT {
+            let oldest = previews
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(token, _)| token.clone());
+            previews.retain(|token, _| Some(token) != oldest.as_ref());
+        }
+        previews.insert(plan.token.clone(), (plan.clone(), Instant::now()));
+        Ok(plan)
     }
 
-    /// Clears `section/row`, records the act-only [`CLEARED_EVENT`] (by `person` or `policy`)
-    /// and starts a fresh measurement through `spawn`.
+    /// Clears what the preview `token` listed for `section/row`, records the act-only
+    /// [`CLEARED_EVENT`] (by `person` or `policy`) and starts a fresh measurement through
+    /// `spawn`. The event is recorded whenever the clear ran, failures included.
     pub(crate) fn clear_and_record(
         self: &Arc<Self>,
         store: &tamma_store::Store,
         section: &str,
         row: &str,
+        token: &str,
         by: &str,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     ) -> Result<Value, ClearError> {
-        let (plan, freed) = self.clear(section, row)?;
-        crate::ipc::record_event(store, CLEARED_EVENT, cleared_payload(&plan, freed, by), &[]);
+        let (plan, freed) = self.clear(section, row, token)?;
+        crate::ipc::record_event(
+            store,
+            CLEARED_EVENT,
+            cleared_payload(&plan, &freed, by),
+            &[],
+        );
         self.start(true, spawn);
+        if freed.items == 0 && freed.failed > 0 {
+            return Err(ClearError::Failed(freed.errors.join("; ")));
+        }
         Ok(json!({
             "action": plan.action,
             "section": plan.section,
             "row": plan.row,
             "bytes_freed": freed.bytes,
             "items_removed": freed.items,
+            "items_failed": freed.failed,
+            "errors": freed.errors,
         }))
     }
 
-    /// Clears `section/row`. The plan is made again here, so a clear removes what is there
-    /// now, under the same rules as its preview.
-    fn clear(&self, section: &str, row: &str) -> Result<(ClearPlan, Freed), ClearError> {
-        let s = self
-            .section(section)
-            .ok_or_else(|| ClearError::Unknown(format!("no storage section `{section}`")))?;
-        let plan = s.plan(row)?;
-        let freed = s.clear(&plan)?;
-        Ok((plan, freed))
+    /// The action of the open preview `token` for `section/row`, without using it up (the
+    /// caller checks it may run that action before clearing).
+    pub(crate) fn previewed_action(
+        &self,
+        section: &str,
+        row: &str,
+        token: &str,
+    ) -> Result<&'static str, ClearError> {
+        match lock(&self.previews).get(token) {
+            Some((plan, at))
+                if at.elapsed() < PREVIEW_TTL && plan.section == section && plan.row == row =>
+            {
+                Ok(plan.action)
+            }
+            _ => Err(expired(section, row)),
+        }
+    }
+
+    /// Clears what the preview `token` listed, inside the [`Gates`]. A token is used once.
+    fn clear(
+        &self,
+        section: &str,
+        row: &str,
+        token: &str,
+    ) -> Result<(ClearPlan, Freed), ClearError> {
+        let preview = {
+            let mut previews = lock(&self.previews);
+            let plan = match previews.get(token) {
+                Some((plan, at))
+                    if at.elapsed() < PREVIEW_TTL && plan.section == section && plan.row == row =>
+                {
+                    plan.clone()
+                }
+                _ => return Err(expired(section, row)),
+            };
+            previews.remove(token);
+            plan
+        };
+        // The section may have been replaced since the preview (another store registering).
+        let s = self.section(section);
+        let clearing = s
+            .as_deref()
+            .and_then(|s| s.clearing())
+            .ok_or_else(|| not_clearable(section, row))?;
+        let freed = self.gates.hold(|held| clearing.clear(&preview, held))?;
+        Ok((preview, freed))
+    }
+}
+
+fn expired(section: &str, row: &str) -> ClearError {
+    ClearError::PreviewExpired(format!(
+        "no current preview for `{section}/{row}`; preview it again"
+    ))
+}
+
+/// Marks a measurement done when dropped, unless a newer one replaced it.
+struct Finished {
+    storage: Arc<Storage>,
+    generation: u64,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let mut cache = lock(&self.storage.cache);
+        if cache.generation == self.generation {
+            cache.running = None;
+        }
     }
 }
 
 /// The act-only payload of [`CLEARED_EVENT`]: the action, the section and row kind, and
-/// counts. Never a path or a file's contents.
-fn cleared_payload(plan: &ClearPlan, freed: Freed, by: &str) -> Value {
+/// counts. Never a path, a reason or a file's contents.
+fn cleared_payload(plan: &ClearPlan, freed: &Freed, by: &str) -> Value {
     json!({
         "action": plan.action,
         "section": plan.section,
         "kind": plan.kind,
         "bytes_freed": freed.bytes,
         "items_removed": freed.items,
+        "items_failed": freed.failed,
         "by": by,
     })
 }

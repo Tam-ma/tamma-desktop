@@ -43,37 +43,31 @@
       "locked": false
     },
     {
-      "about": "Clear finished runs' evidence folders, which Tamma rebuilds from its store when a run needs them.",
-      "id": "storage.clear.render_cache",
-      "level": 15,
+      "about": "Remove finished runs' evidence folders (screenshots, test output). Nothing rebuilds them; the run's history in the event store is kept.",
+      "id": "storage.clear.evidence",
+      "level": 35,
       "locked": false
     },
     {
-      "about": "Clear expendable blobs (logs, scrollback and render caches). Required blobs are never touched.",
-      "id": "storage.clear.blobs",
-      "level": 25,
-      "locked": false
-    },
-    {
-      "about": "Clear Tamma's logs: empty the service log, remove older logs and finished runs' setup logs.",
+      "about": "Clear Tamma's logs: empty the service log, remove older logs and finished runs' worktree setup logs.",
       "id": "storage.clear.logs",
       "level": 30,
       "locked": false
     },
     {
-      "about": "Clear scratch and temporary folders that belong to finished runs or that nothing has used for 15 minutes.",
+      "about": "Clear scratch and temporary folders that belong to finished runs or ended threads.",
       "id": "storage.clear.scratch",
       "level": 35,
       "locked": false
     },
     {
-      "about": "Clear the command sandbox's leftover launch files (while no agent runs) and old self-test folders.",
+      "about": "Clear the command sandbox's leftover launch files while no agent runs.",
       "id": "storage.clear.sandbox",
       "level": 35,
       "locked": false
     },
     {
-      "about": "Remove a finished run's worktree. One with uncommitted changes is refused, and a branch with commits is kept.",
+      "about": "Remove a finished run's worktree checkout. One with uncommitted changes is refused; its branch and checkpoints are always kept.",
       "id": "storage.clear.worktree",
       "level": 35,
       "locked": false

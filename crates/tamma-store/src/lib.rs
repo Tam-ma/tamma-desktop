@@ -29,6 +29,6 @@ pub use store::{
     StoreDiagnostics, Synchronous,
 };
 pub use telemetry::{
-    AppendStats, BlobUsage, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats,
+    AppendStats, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats,
     StoreTelemetry,
 };

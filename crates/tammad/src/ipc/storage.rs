@@ -5,8 +5,8 @@
 //! |---|---|
 //! | `storage.report` | The last measured report and whether a measurement is running. Never measures on the call: it starts a background measurement when there is none or it is stale. |
 //! | `storage.refresh` | Starts a new background measurement (replacing a running one). |
-//! | `storage.clear.preview` | `{section, row}`: what clearing that row will remove and how much. |
-//! | `storage.clear` | `{section, row}`: clears it and records `STORAGE.CLEAR.COMPLETED`. |
+//! | `storage.clear.preview` | `{section, row}`: what clearing that row will remove and how much, with a `token` for the clear. |
+//! | `storage.clear` | `{section, row, token}`: clears what that preview listed (and still may go) and records `STORAGE.CLEAR.COMPLETED`, also when some items fail. |
 //!
 //! Governance. Reading sizes is the `storage.read` action (level 1). Each clear is its own
 //! action (`storage.clear.logs`, `storage.clear.worktree`, …) in the action matrix. Agents may
@@ -59,6 +59,15 @@ struct Target {
     row: String,
 }
 
+/// A clear names the preview it confirms: only what that preview listed may go.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmed {
+    section: String,
+    row: String,
+    token: String,
+}
+
 /// Runs a background measurement on a blocking thread.
 fn spawn_blocking(job: Box<dyn FnOnce() + Send>) {
     tokio::task::spawn_blocking(job);
@@ -67,7 +76,9 @@ fn spawn_blocking(job: Box<dyn FnOnce() + Send>) {
 fn clear_error(e: &ClearError) -> RpcError {
     let code = match e {
         ClearError::Unknown(_) => ErrorCode::NotFound,
-        ClearError::NotClearable(_) | ClearError::Active(_) => ErrorCode::Conflict,
+        ClearError::NotClearable(_) | ClearError::Active(_) | ClearError::PreviewExpired(_) => {
+            ErrorCode::Conflict
+        }
         ClearError::Failed(_) => ErrorCode::Internal,
     };
     RpcError::new(code, e.message().to_owned()).with_data(json!({"code": e.code()}))
@@ -130,16 +141,15 @@ pub(crate) async fn dispatch(
             .await
         }
         Method::Clear => {
-            let t: Target = params(raw)?;
-            let probe = storage.clone();
-            let (section, row) = (t.section.clone(), t.row.clone());
-            let plan =
-                blocking(move || probe.plan(&section, &row).map_err(|e| clear_error(&e))).await?;
-            let by = clearer(state, peer, plan.action)?;
+            let t: Confirmed = params(raw)?;
+            let action = storage
+                .previewed_action(&t.section, &t.row, &t.token)
+                .map_err(|e| clear_error(&e))?;
+            let by = clearer(state, peer, action)?;
             let store = state.store.clone();
             blocking(move || {
                 storage
-                    .clear_and_record(&store, &t.section, &t.row, by, spawn_blocking)
+                    .clear_and_record(&store, &t.section, &t.row, &t.token, by, spawn_blocking)
                     .map_err(|e| clear_error(&e))
             })
             .await
@@ -196,6 +206,20 @@ mod tests {
         Some(json!({"section": "logs", "row": "old_logs"}))
     }
 
+    /// Previews `target` as `who` and returns the clear's params, confirming that preview.
+    async fn confirmed(
+        state: &Arc<ServerState>,
+        who: &Peer,
+        target: Option<Value>,
+    ) -> Option<Value> {
+        let mut t = target.unwrap();
+        let preview = dispatch(state, who, Method::Preview, Some(t.clone()))
+            .await
+            .unwrap();
+        t["token"] = preview["token"].clone();
+        Some(t)
+    }
+
     fn cleared(state: &ServerState) -> Vec<Value> {
         let page = state
             .store
@@ -245,12 +269,35 @@ mod tests {
         assert_eq!(preview["paths"][0], log.display().to_string());
         assert!(log.exists(), "a preview removes nothing");
 
-        let out = dispatch(&state, &desktop, Method::Clear, target())
+        // A clear names the preview it confirms.
+        let unconfirmed = dispatch(&state, &desktop, Method::Clear, target())
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed.code, ErrorCode::InvalidParams.code());
+        let mut stale = target().unwrap();
+        stale["token"] = json!("not-a-preview");
+        let stale = dispatch(&state, &desktop, Method::Clear, Some(stale))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict.code());
+        assert_eq!(stale.data.unwrap()["code"], "STORAGE.PREVIEW_EXPIRED");
+        assert!(log.exists());
+
+        let mut confirm = target().unwrap();
+        confirm["token"] = preview["token"].clone();
+        let out = dispatch(&state, &desktop, Method::Clear, Some(confirm.clone()))
             .await
             .unwrap();
         assert_eq!(out["action"], "storage.clear.logs");
+        assert_eq!(out["items_removed"], 1);
+        assert_eq!(out["items_failed"], 0);
         assert!(!log.exists());
         assert_eq!(cleared(&state)[0]["by"], "person");
+        // A preview confirms one clear.
+        let again = dispatch(&state, &desktop, Method::Clear, Some(confirm))
+            .await
+            .unwrap_err();
+        assert_eq!(again.data.unwrap()["code"], "STORAGE.PREVIEW_EXPIRED");
 
         let bad = dispatch(
             &state,
@@ -264,7 +311,7 @@ mod tests {
         let kept = dispatch(
             &state,
             &desktop,
-            Method::Clear,
+            Method::Preview,
             Some(json!({"section": "event_store", "row": "database"})),
         )
         .await
@@ -273,7 +320,7 @@ mod tests {
         let unknown = dispatch(
             &state,
             &desktop,
-            Method::Clear,
+            Method::Preview,
             Some(json!({"section": "nope", "row": "x"})),
         )
         .await
@@ -289,20 +336,22 @@ mod tests {
 
         // Without the workflows service the policy can't automate anything.
         let state = Arc::new(fx().state);
-        let err = dispatch(
+        let daemon_log = confirmed(
             &state,
             &cli,
-            Method::Clear,
             Some(json!({"section": "logs", "row": "daemon_log"})),
         )
-        .await
-        .unwrap_err();
+        .await;
+        let err = dispatch(&state, &cli, Method::Clear, daemon_log)
+            .await
+            .unwrap_err();
         assert_eq!(err.data.unwrap()["code"], CODE_NEEDS_PERSON);
 
-        // Below the action's level (30): the person decides.
+        // Below the action's level (30): the person decides, and the preview stays usable.
         f.state.workflows = Some(workflows(&f.state, 20));
         let state = Arc::new(f.state);
-        let err = dispatch(&state, &cli, Method::Clear, target())
+        let confirm = confirmed(&state, &cli, target()).await;
+        let err = dispatch(&state, &cli, Method::Clear, confirm.clone())
             .await
             .unwrap_err();
         assert_eq!(err.data.as_ref().unwrap()["code"], CODE_NEEDS_PERSON);
@@ -317,7 +366,7 @@ mod tests {
             .unwrap()
             .governance_dial_set(json!({"value": 30}), "desktop")
             .unwrap();
-        dispatch(&state, &cli, Method::Clear, target())
+        dispatch(&state, &cli, Method::Clear, confirm)
             .await
             .unwrap();
         assert!(!log.exists());
@@ -340,6 +389,18 @@ mod tests {
         enforce_if_required(&f.state, &unknown, "storage.report", None)
             .await
             .unwrap();
+        // An agent's own process (here: this test, registered as one) is refused even when it
+        // holds the Desktop session.
+        let me = std::process::id();
+        let _agent = f.state.agent_pids.register(me);
+        let agent = Peer {
+            pid: Some(me),
+            ..peer(UserSessionKind::DesktopCapability)
+        };
+        let err = enforce_if_required(&f.state, &agent, "storage.clear", target().as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], CODE_AGENT_FORBIDDEN);
         // Only the daemon writes `STORAGE.*` events.
         let forged = json!({"events": [{"type": "STORAGE.CLEAR.COMPLETED", "payload": {}}]});
         assert!(required_action("command.submit", Some(&forged)).is_some());

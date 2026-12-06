@@ -724,10 +724,12 @@ pub enum DaemonOp {
         section: String,
         row: String,
     },
-    /// The person clears one expendable row after seeing its preview.
+    /// The person clears one expendable row after seeing its preview: `token` names that
+    /// preview, so only what it listed may go.
     StorageClear {
         section: String,
         row: String,
+        token: String,
     },
     /// Whether the automation tutorial is finished (nothing runs by itself until it is).
     GovernanceTutorialStatus,
@@ -2853,9 +2855,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("row".into(), json!(id("row", row)?));
             "storage.clear.preview"
         }
-        DaemonOp::StorageClear { section, row } => {
+        DaemonOp::StorageClear {
+            section,
+            row,
+            token,
+        } => {
             m.insert("section".into(), json!(id("section", section)?));
             m.insert("row".into(), json!(id("row", row)?));
+            m.insert("token".into(), json!(id("token", token)?));
             "storage.clear"
         }
         DaemonOp::GovernanceHostsList { project_id } => {
@@ -4735,7 +4742,7 @@ mod tests {
                 "storage.clear.preview",
             ),
             (
-                json!({"op":"storage_clear","section":"worktrees","row":"worktree:wt-1"}),
+                json!({"op":"storage_clear","section":"worktrees","row":"worktree:wt-1","token":"0a1b2c"}),
                 "storage.clear",
             ),
             (

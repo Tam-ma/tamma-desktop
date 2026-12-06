@@ -67,6 +67,8 @@ export interface StorageState {
 }
 
 export interface ClearPlan {
+  /** Names this preview: the clear sends it back, and only what the preview listed may go. */
+  token: string;
   section: string;
   row: string;
   kind: string;
@@ -79,6 +81,8 @@ export interface ClearPlan {
 export interface Cleared {
   bytesFreed: number;
   itemsRemoved: number;
+  /** Items that couldn't be removed (they are still there). */
+  itemsFailed: number;
 }
 
 const STATUSES: readonly SectionStatus[] = ["measured", "planned", "unavailable"];
@@ -161,6 +165,7 @@ export function parseStorageState(raw: unknown): StorageState {
 export function parseClearPlan(raw: unknown): ClearPlan {
   const v = obj(raw);
   return {
+    token: s(v["token"]),
     section: s(v["section"]),
     row: s(v["row"]),
     kind: s(v["kind"]),
@@ -173,7 +178,7 @@ export function parseClearPlan(raw: unknown): ClearPlan {
 
 export function parseCleared(raw: unknown): Cleared {
   const v = obj(raw);
-  return { bytesFreed: n(v["bytes_freed"]), itemsRemoved: n(v["items_removed"]) };
+  return { bytesFreed: n(v["bytes_freed"]), itemsRemoved: n(v["items_removed"]), itemsFailed: n(v["items_failed"]) };
 }
 
 /** Rows in their report order, gathered under their group (rows without one come first). */

@@ -1008,6 +1008,23 @@ pub(crate) fn format_storage_human(v: &Value) -> String {
     out
 }
 
+/// What a clear freed, and what it couldn't remove.
+pub(crate) fn format_cleared_human(v: &Value) -> String {
+    let mut out = format!(
+        "{}: freed {}",
+        format::clean(v["action"].as_str().unwrap_or("")),
+        human_bytes(v["bytes_freed"].as_u64().unwrap_or(0))
+    );
+    let failed = v["items_failed"].as_u64().unwrap_or(0);
+    if failed > 0 {
+        out.push_str(&format!("; {failed} couldn't be removed:"));
+        for e in array(v, "errors") {
+            out.push_str(&format!("\n  {}", format::clean(e.as_str().unwrap_or(""))));
+        }
+    }
+    out
+}
+
 pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<Outcome, CliError> {
     let mut s = ctx.session().await?;
     require(&s, STORAGE_FEATURE, "`tamma storage`")?;
@@ -1058,13 +1075,18 @@ pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<O
                     ));
                 }
             }
-            let v = s.client.call("storage.clear", target).await?;
-            let human = format!(
-                "{}: freed {}",
-                format::clean(v["action"].as_str().unwrap_or("")),
-                human_bytes(v["bytes_freed"].as_u64().unwrap_or(0))
-            );
-            Ok(Outcome::ok("storage.clear", v, human))
+            // The clear confirms this preview: only what it listed may go.
+            let confirmed = json!({
+                "section": section,
+                "row": row,
+                "token": plan["token"].as_str().unwrap_or(""),
+            });
+            let v = s.client.call("storage.clear", confirmed).await?;
+            Ok(Outcome::ok(
+                "storage.clear",
+                v.clone(),
+                format_cleared_human(&v),
+            ))
         }
     }
 }

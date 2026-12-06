@@ -4,7 +4,7 @@
   top. Sizes are measured in the background and cached; the page shows the last measurement
   at once and polls while a new one runs, so it never waits on a walk of big folders.
   Expendable rows offer Clear: the preview of what goes (and how much) is shown first, and only
-  the confirmation runs it. Kept rows (the event store, kept attachments, worktrees of running
+  the confirmation runs it, naming that preview so nothing it didn't list is removed. Kept rows (the event store, kept attachments, worktrees of running
   work) have no Clear button.
 -->
 <script lang="ts">
@@ -48,7 +48,7 @@
     error: string | null;
   }
   let pending = $state<Pending | null>(null);
-  let freed = $state<{ key: string; bytes: number } | null>(null);
+  let freed = $state<{ key: string; bytes: number; failed: number } | null>(null);
 
   const size = (bytes: number) => formatWorktreeSize(bytes) ?? "0 B";
   const count = (value: number) => new Intl.NumberFormat(i18n.locale === "ar" ? "ar-u-nu-latn" : "en-US").format(value);
@@ -103,6 +103,7 @@
     const code = toTransportError(e).code;
     if (code === "STORAGE.ACTIVE") return i18n.t("storage.error.active");
     if (code === "STORAGE.NOT_CLEARABLE") return i18n.t("storage.error.notClearable");
+    if (code === "STORAGE.PREVIEW_EXPIRED") return i18n.t("storage.error.expired");
     return i18n.t("storage.error.clear");
   }
 
@@ -118,13 +119,14 @@
     }
   }
 
-  async function confirm(section: string, row: string, shown: Pending): Promise<void> {
+  async function confirm(section: string, row: string, shown: Pending, plan: ClearPlan): Promise<void> {
     const key = shown.key;
     pending = { ...shown, busy: "clearing", error: null };
     try {
-      const done = parseCleared(await daemon.call({ op: "storage_clear", section, row }));
+      // The token binds the clear to this preview: only what it listed may go.
+      const done = parseCleared(await daemon.call({ op: "storage_clear", section, row, token: plan.token }));
       if (pending?.key === key) pending = null;
-      freed = { key, bytes: done.bytesFreed };
+      freed = { key, bytes: done.bytesFreed, failed: done.itemsFailed };
       // The clear starts a new measurement; follow it.
       view = view ? { ...view, measuring: true } : view;
       schedule();
@@ -292,7 +294,11 @@
                 </div>
 
                 {#if freed?.key === key}
-                  <p class="text-ok" role="status" data-testid="storage-freed">{i18n.t("storage.cleared", { size: size(freed.bytes) })}</p>
+                  {#if freed.failed > 0}
+                    <p class="text-warn" role="status" data-testid="storage-freed">{i18n.t("storage.clearedPartly", { size: size(freed.bytes), count: count(freed.failed) })}</p>
+                  {:else}
+                    <p class="text-ok" role="status" data-testid="storage-freed">{i18n.t("storage.cleared", { size: size(freed.bytes) })}</p>
+                  {/if}
                 {/if}
 
                 {#if pending?.key === key && pending.busy !== "checking"}
@@ -326,7 +332,7 @@
                           class="btn btn-sm btn-danger"
                           disabled={pending.busy === "clearing"}
                           data-testid="storage-confirm-go"
-                          onclick={() => void confirm(section.id, row.id, shown)}
+                          onclick={() => void confirm(section.id, row.id, shown, plan)}
                         >
                           {pending.busy === "clearing" ? i18n.t("storage.clearing") : i18n.t("storage.confirm.go", { size: size(plan.bytes) })}
                         </button>

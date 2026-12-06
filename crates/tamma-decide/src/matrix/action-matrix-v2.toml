@@ -591,22 +591,10 @@ where    = ["tamma"]
 note     = "Sizes are measured in the background and cached; reading never walks folders."
 
 [[action]]
-id       = "storage.clear.render_cache"
-level    = 15
-about    = "Clear finished runs' evidence folders, which Tamma rebuilds from its store when a run needs them."
-examples = ["Settings → Storage → Render caches → Clear"]
-match    = []
-judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
-traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
-app      = "tamma"
-verb     = ["delete"]
-where    = ["tamma"]
-
-[[action]]
-id       = "storage.clear.blobs"
-level    = 25
-about    = "Clear expendable blobs (logs, scrollback and render caches). Required blobs are never touched."
-examples = ["Settings → Storage → Attachments and artifacts → Clear"]
+id       = "storage.clear.evidence"
+level    = 35
+about    = "Remove finished runs' evidence folders (screenshots, test output). Nothing rebuilds them; the run's history in the event store is kept."
+examples = ["Settings → Storage → Run evidence → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
 traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
@@ -617,7 +605,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.logs"
 level    = 30
-about    = "Clear Tamma's logs: empty the service log, remove older logs and finished runs' setup logs."
+about    = "Clear Tamma's logs: empty the service log, remove older logs and finished runs' worktree setup logs."
 examples = ["Settings → Storage → Logs → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
@@ -629,7 +617,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.scratch"
 level    = 35
-about    = "Clear scratch and temporary folders that belong to finished runs or that nothing has used for 15 minutes."
+about    = "Clear scratch and temporary folders that belong to finished runs or ended threads."
 examples = ["Settings → Storage → Scratch and temporary files → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
@@ -641,7 +629,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.sandbox"
 level    = 35
-about    = "Clear the command sandbox's leftover launch files (while no agent runs) and old self-test folders."
+about    = "Clear the command sandbox's leftover launch files while no agent runs."
 examples = ["Settings → Storage → Sandbox → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
@@ -653,7 +641,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.worktree"
 level    = 35
-about    = "Remove a finished run's worktree. One with uncommitted changes is refused, and a branch with commits is kept."
+about    = "Remove a finished run's worktree checkout. One with uncommitted changes is refused; its branch and checkpoints are always kept."
 examples = ["Settings → Storage → Worktrees → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target

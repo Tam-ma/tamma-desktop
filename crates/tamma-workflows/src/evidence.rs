@@ -599,25 +599,7 @@ impl Workflows {
     /// debugging or coding runs that are done. A run that isn't listed may still be running
     /// (or isn't a workflow at all), so callers must treat it as active.
     pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
-        self.read(|c| {
-            let mut ids = std::collections::HashSet::new();
-            let mut stmt = c.prepare(
-                "SELECT workflow_id FROM workflows
-                 WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
-            )?;
-            for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                ids.insert(id?);
-            }
-            if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'") {
-                if let Ok(rows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
-                    for id in rows.flatten() {
-                        ids.insert(id);
-                    }
-                }
-            }
-            Ok(ids)
-        })
-        .unwrap_or_default()
+        self.read(|c| Ok(finished_ids(c))).unwrap_or_default()
     }
 
     /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
@@ -684,6 +666,26 @@ impl Workflows {
         }
         self.run_evidence(workflow_id)
     }
+}
+
+/// The finished runs in `c` (see [`Workflows::finished_run_ids`]); empty when they can't be
+/// read, so nothing a run owns is treated as finished.
+pub(crate) fn finished_ids(c: &Connection) -> std::collections::HashSet<String> {
+    let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut ids = std::collections::HashSet::new();
+        let mut stmt = c.prepare(
+            "SELECT workflow_id FROM workflows
+             WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
+        )?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+        if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'") {
+            ids.extend(dstmt.query_map([], |r| r.get::<_, String>(0))?.flatten());
+        }
+        Ok(ids)
+    };
+    read().unwrap_or_default()
 }
 
 #[cfg(test)]
