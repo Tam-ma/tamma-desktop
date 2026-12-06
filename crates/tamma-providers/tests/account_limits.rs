@@ -637,23 +637,26 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
 
 /// The log lines written while `f` runs on this thread.
 ///
-/// One process-wide subscriber writes every line into the emitting thread's capture buffer,
-/// if that thread has one. A scoped subscriber (`with_default`) is not enough here: while it
-/// is the only one registered, `tracing` works out a log line's interest from whichever
-/// thread reaches that line first. A parallel test reaching it first, with no subscriber of
-/// its own, marks the line "never", and it is then skipped on this thread too.
+/// One process-wide subscriber writes the lines of a thread that is capturing into that
+/// thread's buffer, and skips every other thread's. A scoped subscriber (`with_default`) is
+/// not enough here: while it is the only one registered, `tracing` works out a log line's
+/// interest from whichever thread reaches that line first. A parallel test reaching it first,
+/// with no subscriber of its own, marks the line "never", and it is then skipped on this
+/// thread too.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     thread_local! {
         static CAPTURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
     }
-    /// Appends to this thread's capture buffer, if it has one.
+    /// Appends to this thread's capture buffer: the filter below writes only a capturing
+    /// thread's lines.
     struct ThreadBuffer;
     impl std::io::Write for ThreadBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             CAPTURE.with_borrow_mut(|capture| {
-                if let Some(buffer) = capture {
-                    buffer.extend_from_slice(bytes);
-                }
+                capture
+                    .as_mut()
+                    .expect("only a capturing thread's lines are written")
+                    .extend_from_slice(bytes);
             });
             Ok(bytes.len())
         }
@@ -663,10 +666,21 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     }
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(|| ThreadBuffer)
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        use tracing_subscriber::Layer as _;
+        // Decided per event, never cached per line (as `filter_fn` would, again from whichever
+        // thread reaches the line first): only a capturing thread formats anything.
+        let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| {
+            CAPTURE.with_borrow(Option::is_some)
+        });
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadBuffer)
+                    .with_filter(capturing),
+            )
             .init();
     });
     CAPTURE.set(Some(Vec::new()));
