@@ -14,6 +14,7 @@ mod native;
 pub(crate) mod providers;
 pub mod router;
 pub mod rpc;
+mod run_timing;
 mod saqr;
 mod secret_hooks;
 mod terminal;

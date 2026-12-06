@@ -1,0 +1,180 @@
+/**
+ * "How the time went" on the run's completion card (`workflow.timing`): read
+ * only when opened, every bucket named, waits and repairs listed with their
+ * cause, each turn's account and model shown, wrong role labels flagged, and
+ * numbers kept left-to-right in the Arabic view.
+ */
+import { cleanup, render, screen, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import { daemon } from "../../stores/daemon.svelte";
+import { fmtClock, fmtDuration, fmtShare, fmtTokenCount, modelLabel, parseRunTiming } from "../../usage/run-timing";
+import RunTimingPanel from "../canvas/RunTimingPanel.svelte";
+
+const zero = { agent_ms: 0, tools_ms: 0, person_ms: 0, repair_ms: 0, tamma_ms: 0, unexplained_ms: 0 };
+
+const timing = {
+  workflow_id: "wf-42",
+  status: "completed",
+  started_at_ms: Date.UTC(2026, 11, 6, 6, 53, 6),
+  ended_at_ms: Date.UTC(2026, 11, 6, 7, 46, 59),
+  wall_ms: 3_233_000,
+  buckets: { agent_ms: 1_264_000, tools_ms: 0, person_ms: 1_817_000, repair_ms: 131_000, tamma_ms: 17_000, unexplained_ms: 4_000 },
+  person: { tool_approvals: 13, tool_approval_ms: 1_470_000, cards: 5, card_ms: 347_000 },
+  tools_separable: false,
+  phases: [
+    {
+      kind: "stage",
+      id: "implement",
+      title: "Implement",
+      agent: "implementer",
+      started_at_ms: Date.UTC(2026, 11, 6, 7, 5, 8),
+      ended_at_ms: Date.UTC(2026, 11, 6, 7, 42, 5),
+      wall_ms: 2_217_000,
+      buckets: { ...zero, agent_ms: 724_000, person_ms: 1_484_000, tamma_ms: 9_000 },
+      turns: 8,
+      auto_allowed_tool_calls: 45,
+      steps: [{ id: "red_review", started_at_ms: Date.UTC(2026, 11, 6, 7, 29, 24), ended_at_ms: 0, wall_ms: 18_000, buckets: { ...zero, agent_ms: 18_000 } }],
+    },
+    { kind: "stage", id: "merge", title: null, agent: null, actor: "tamma", started_at_ms: 0, ended_at_ms: 0, wall_ms: 1_000, buckets: { ...zero, tamma_ms: 1_000 }, turns: 0, auto_allowed_tool_calls: 0, steps: [] },
+    { kind: "stage", id: "push", title: "Push changes", agent: "forge", started_at_ms: 0, ended_at_ms: 0, wall_ms: 2_000, buckets: { ...zero, tamma_ms: 2_000 }, turns: 0, auto_allowed_tool_calls: 0, steps: [] },
+  ],
+  delays: [
+    { kind: "tool_approval", phase: "implement", step: "green", started_at_ms: 0, ms: 165_000, cause: "fs.read.secrets: action always requires human approval", answered_by: "person" },
+    { kind: "repair", phase: "plan", step: null, started_at_ms: 0, ms: 37_000, cause: "PLAN.ACCEPTANCE_TEST_UNNAMED", answered_by: null },
+  ],
+  turns: [
+    {
+      index: 13, turn_id: "t13", phase: "plan", step: null, sub_thread: "Review", agent: "reviewer", role: "reviewer", work_role: "reviewer", routing_role: "reviewer_cross",
+      inputs_role: "reviewer", role_flag: null, account: "claude", provider: "claude", requested_model: "sonnet", actual_model: "claude-sonnet-5-5",
+      resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
+      cost_usd: "0.141507", started_at_ms: 0, ms: 51_000, repair: null,
+    },
+    {
+      index: 4, turn_id: "t4", phase: "requirements", step: "assess", sub_thread: null, agent: null, role: "planner", work_role: "architect",
+      inputs_role: "product_owner", role_flag: "contradicts_inputs", account: "claude-a", provider: "claude", requested_model: "claude-opus-5-5",
+      actual_model: "claude-opus-5-5", resumed: true, fell_back: true, fallback_reason: "claude-b: quota_exhausted", tokens: { input: 4, cache_read: null, cache_write: 14_300, output: 2_100 },
+      cost_usd: "0.122311", started_at_ms: 0, ms: 27_000, repair: "FINDINGS.RANKING_UNSTABLE",
+    },
+  ],
+  notes: [
+    { code: "no_tool_events", detail: "no ACT.TOOL events" },
+    { code: "future_code", detail: "a note this build does not know" },
+  ],
+};
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  i18n.setLocale("en");
+  i18n.setExperimental([]);
+});
+
+describe("run timing model", () => {
+  it("reads untrusted JSON field by field", () => {
+    const t = parseRunTiming(timing);
+    expect(t.person.toolApprovals).toBe(13);
+    expect(t.phases[0]!.steps[0]!.id).toBe("red_review");
+    expect(t.turns[1]!.tokens.cacheRead).toBeNull();
+    expect(t.turns[1]!.resumed).toBe(true);
+    const empty = parseRunTiming("nonsense");
+    expect(empty.phases).toEqual([]);
+    expect(empty.buckets.agentMs).toBe(0);
+    expect(empty.toolsSeparable).toBe(false);
+  });
+
+  it("formats lengths, clock times, shares, tokens and models plainly", () => {
+    expect(fmtDuration(0)).toBe("–");
+    expect(fmtDuration(400)).toBe("<1s");
+    expect(fmtDuration(65_000)).toBe("1m 05s");
+    expect(fmtDuration(3_840_000)).toBe("1h 04m");
+    expect(fmtClock(Date.UTC(2026, 11, 6, 6, 53, 6))).toBe("06:53:06");
+    expect(fmtShare(1, 3)).toBe("33%");
+    expect(fmtShare(1, 0)).toBe("–");
+    expect(fmtTokenCount(3_945_142)).toBe("3.9M");
+    expect(fmtTokenCount(2_713)).toBe("2.7K");
+    expect(fmtTokenCount(8)).toBe("8");
+    expect(fmtTokenCount(null)).toBe("?");
+    const [review, req] = parseRunTiming(timing).turns;
+    expect(modelLabel(review!)).toBe("sonnet → claude-sonnet-5-5");
+    expect(modelLabel(req!)).toBe("claude-opus-5-5");
+    expect(modelLabel({ ...req!, requestedModel: null, actualModel: null })).toBe("–");
+  });
+});
+
+describe("how the time went", () => {
+  it("reads the run's timing only when opened and names every bucket, delay and turn", async () => {
+    const req = vi.spyOn(daemon, "request").mockResolvedValue(timing as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    expect(req).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByText("How the time went"));
+    expect(req).toHaveBeenCalledWith("daemon_call", { op: { op: "workflow_timing", workflow_id: "wf-42" } });
+
+    const buckets = await screen.findByTestId("run-timing-buckets");
+    expect(buckets.textContent).toContain("53m 53s");
+    expect(within(buckets).getByText("Waiting on you")).toBeTruthy();
+    expect(buckets.textContent).toContain("30m 17s");
+    expect(buckets.textContent).toContain("13 tool approvals");
+    expect(buckets.textContent).toContain("5 questions, cards and gates");
+    expect(buckets.textContent).toContain("Counted in agent time");
+    expect(buckets.querySelector('[data-bucket="unexplainedMs"]')!.textContent).toContain("4s");
+
+    const phases = screen.getByTestId("run-timing-phases");
+    expect(phases.querySelector('[data-phase="implement"]')!.textContent).toContain("implementer");
+    expect(phases.querySelector('[data-step="red_review"]')!.textContent).toContain("18s");
+    expect(phases.querySelector('[data-phase="push"]')!.textContent).toContain("Tamma");
+    expect(phases.querySelector('[data-phase="merge"]')!.textContent).toContain("tamma");
+
+    const delays = screen.getByTestId("run-timing-delays");
+    const approval = delays.querySelector('[data-delay="tool_approval"]')!;
+    expect(approval.textContent).toContain("Tool approval");
+    expect(approval.textContent).toContain("implement/green");
+    expect(approval.textContent).toContain("2m 45s");
+    expect(approval.textContent).toContain("You");
+    expect(approval.textContent).toContain("fs.read.secrets");
+    expect(delays.querySelector('[data-delay="repair"]')!.textContent).toContain("Repair round");
+
+    const turns = screen.getByTestId("run-timing-turns");
+    const review = turns.querySelector('[data-turn="13"]')!;
+    expect(review.textContent).toContain("sonnet → claude-sonnet-5-5");
+    expect(review.textContent).toContain("claude · claude");
+    expect(review.textContent).toContain("reviewer/reviewer via reviewer_cross");
+    expect(review.textContent).toContain("New");
+    expect(review.textContent).toContain("$0.141507");
+    const req4 = turns.querySelector('[data-turn="4"]')!;
+    expect(req4.textContent).toContain("Resumed");
+    expect(req4.textContent).toContain("claude-b: quota_exhausted");
+    expect(req4.textContent).toContain("4 / ? / 14.3K / 2.1K");
+    expect(within(req4 as HTMLElement).getByTestId("run-timing-role-flag").textContent).toContain("product_owner");
+    expect(turns.textContent).toContain("FINDINGS.RANKING_UNSTABLE");
+
+    const notes = screen.getByTestId("run-timing-notes");
+    expect(notes.textContent).toContain("tool time is counted in agent time");
+    expect(notes.textContent).toContain("a note this build does not know");
+  });
+
+  it("keeps numbers, ids and causes left-to-right in the Arabic view", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    vi.spyOn(daemon, "request").mockResolvedValue(timing as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("أين ذهب الوقت"));
+    const buckets = await screen.findByTestId("run-timing-buckets");
+    expect(within(buckets).getByText("انتظار ردّك")).toBeTruthy();
+    const person = buckets.querySelector('[data-bucket="personMs"]')!;
+    expect([...person.querySelectorAll("td")].every((td) => td.getAttribute("dir") === "ltr")).toBe(true);
+    const approval = screen.getByTestId("run-timing-delays").querySelector('[data-delay="tool_approval"]')!;
+    const cause = [...approval.querySelectorAll("bdi")].find((el) => el.textContent?.includes("fs.read.secrets"));
+    expect(cause?.getAttribute("dir")).toBe("ltr");
+    const model = [...screen.getByTestId("run-timing-turns").querySelectorAll("bdi")].find((el) => el.textContent?.includes("claude-sonnet-5-5"));
+    expect(model?.getAttribute("dir")).toBe("ltr");
+  });
+
+  it("says so when the timing can't be read", async () => {
+    vi.spyOn(daemon, "request").mockRejectedValue(new Error("down"));
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("How the time went"));
+    expect((await screen.findByTestId("run-timing-failed")).textContent).toContain("couldn't be read");
+  });
+});

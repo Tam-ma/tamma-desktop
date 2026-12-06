@@ -67,6 +67,9 @@ pub enum Command {
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
+    /// Where a run's time went: phases and steps, waits, repairs, delays, and each turn's
+    /// agent, account and model (read-only, from the event store).
+    Timing(TimingArgs),
     /// Export selected decision batches as a local, anonymized evaluation corpus.
     ExportDecisions {
         /// Private JSON index of consenting operations and their labels.
@@ -625,6 +628,12 @@ pub struct ReplayArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Args)]
+pub struct TimingArgs {
+    /// Workflow (run) id.
+    pub workflow_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StartMode {
     /// Interactive ratatui TUI.
@@ -1169,6 +1178,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["replay"]).is_err());
+        match parse(&["timing", "wf-1"]).unwrap().command {
+            Some(Command::Timing(t)) => assert_eq!(t.workflow_id, "wf-1"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["timing"]).is_err());
         let cli = parse(&["inbox", "--state", "all"]).unwrap();
         assert!(
             matches!(cli.command, Some(Command::Inbox(InboxArgs { ref state, action: None })) if state == "all")
