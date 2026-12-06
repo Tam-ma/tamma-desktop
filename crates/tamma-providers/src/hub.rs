@@ -5179,6 +5179,17 @@ impl ProviderHub {
 
     /// `provider.routing.chain.set`.
     pub fn set_chain(&self, spec: ChainSetSpec) -> Result<Value, HubError> {
+        self.write_chains(spec, |_, _| {})
+    }
+
+    /// Saves `spec` as [`Self::set_chain`] does, after `also` has changed the same new routing
+    /// config: under one lock and in one save, so nothing reads or writes the rankings between
+    /// the two.
+    fn write_chains(
+        &self,
+        spec: ChainSetSpec,
+        also: impl FnOnce(&Inner, &mut crate::chains::ChainConfig),
+    ) -> Result<Value, HubError> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let chain_id = spec.chain.id.clone();
@@ -5197,6 +5208,7 @@ impl ProviderHub {
             ids.push(chain.id.clone());
             updated.upsert(chain, None, None, &inner.state.registry)?;
         }
+        also(inner, &mut updated);
         let revision = updated.revision;
         let previous = std::mem::replace(&mut inner.state.chains, updated);
         if let Err(error) = self.save(inner) {
@@ -5777,46 +5789,50 @@ impl ProviderHub {
             }
         }
         let first = chains.remove(0);
-        let saved = self.set_chain(ChainSetSpec {
-            chain: first,
-            additional_chains: chains,
-            tiers: None,
-            expected_revision: spec.expected_revision,
-        })?;
         // The person has now chosen their roles: the setup notice has done its job, and every
         // account they could choose from counts as offered (left out on purpose stays out).
         // One they could not choose yet (not signed in, disabled, set aside for its sign-in)
         // is offered once it can be: it was never left out.
-        let mut inner = self.lock();
-        let choosable: Vec<String> = inner
-            .state
-            .registry
-            .list(false)
-            .into_iter()
-            .filter(|i| {
-                i.admissible()
-                    && (i.billing != Billing::Subscription || Self::known_signed_in(&inner, i))
-            })
-            .map(|i| i.instance_id.fold_key())
-            .collect();
-        let inner = &mut *inner;
-        let chains = &mut inner.state.chains;
-        chains.roles_setup_notice.clear();
-        chains.roles_setup_unused_projects.clear();
-        for ranking in &spec.roles {
-            let chosen = ranking.entries.iter().filter_map(|e| {
-                ProviderInstanceId::parse(&e.instance_id)
-                    .ok()
-                    .map(|id| id.fold_key())
-            });
-            chains
-                .role_offers
-                .entry(ranking.role.clone())
-                .or_default()
-                .extend(choosable.iter().cloned().chain(chosen));
-        }
-        self.save(inner)?;
-        Ok(saved)
+        //
+        // Recorded with the rankings, under the same lock: a role saved without its offers
+        // would be seen for the first time by an account appended meanwhile (a sign-in check
+        // or a catalog refresh finishing), which counts every account there as offered.
+        self.write_chains(
+            ChainSetSpec {
+                chain: first,
+                additional_chains: chains,
+                tiers: None,
+                expected_revision: spec.expected_revision,
+            },
+            |inner, config| {
+                let choosable: Vec<String> = inner
+                    .state
+                    .registry
+                    .list(false)
+                    .into_iter()
+                    .filter(|i| {
+                        i.admissible()
+                            && (i.billing != Billing::Subscription
+                                || Self::known_signed_in(inner, i))
+                    })
+                    .map(|i| i.instance_id.fold_key())
+                    .collect();
+                config.roles_setup_notice.clear();
+                config.roles_setup_unused_projects.clear();
+                for ranking in &spec.roles {
+                    let chosen = ranking.entries.iter().filter_map(|e| {
+                        ProviderInstanceId::parse(&e.instance_id)
+                            .ok()
+                            .map(|id| id.fold_key())
+                    });
+                    config
+                        .role_offers
+                        .entry(ranking.role.clone())
+                        .or_default()
+                        .extend(choosable.iter().cloned().chain(chosen));
+                }
+            },
+        )
     }
 
     pub fn effective_chain(&self, spec: RouteSpec) -> Value {
@@ -9581,12 +9597,11 @@ mod own_sign_in_tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let agy = home.join("agy");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &agy,
             "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(
@@ -9714,7 +9729,7 @@ mod own_sign_in_tests {
         let home = temp.path().canonicalize().unwrap();
         let agy = home.join("agy");
         let runs = home.join("runs.log");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &agy,
             format!(
                 "#!/bin/sh\necho \"${{{DISABLE_AUTO_UPDATE_ENV}:-unset}} $*\" >> '{}'\n\
@@ -9724,7 +9739,6 @@ mod own_sign_in_tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(

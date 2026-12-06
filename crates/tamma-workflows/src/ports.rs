@@ -17,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1128,11 +1129,17 @@ pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
     route: Mutex<Option<(String, Option<String>)>>,
+    failures: Mutex<VecDeque<PortError>>,
 }
 
 impl ScriptedImplementer {
     pub fn new() -> Arc<Self> {
         Arc::new(ScriptedImplementer::default())
+    }
+
+    /// The next implement turn fails with `error`, whatever its phase.
+    pub fn fail_next(&self, error: PortError) {
+        lock(&self.failures).push_back(error);
     }
 
     pub fn on(&self, phase: ImplementPhase, files: &[(&str, &str)]) {
@@ -1174,6 +1181,9 @@ pub fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
 impl Implementer for ScriptedImplementer {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         lock(&self.calls).push(req.clone());
+        if let Some(error) = lock(&self.failures).pop_front() {
+            return Err(error);
+        }
         let (instance_id, model) = lock(&self.route).clone().unwrap_or_else(|| {
             (
                 "scripted-implementer".into(),
@@ -1589,7 +1599,7 @@ impl ProcessRunner {
                 full_output: None,
             };
         }
-        let child = cmd.spawn();
+        let child = cmd.spawn_retrying();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
