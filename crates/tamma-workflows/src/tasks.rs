@@ -881,6 +881,17 @@ impl Workflows {
                 }
                 _ => {}
             }
+            // The person's reply in their own words ("PATCH in scope") adds what it asks for
+            // to their request, and the approved requirements gain a criterion for it.
+            if p.response == TaskResponse::RequestRevision && crate::done_gates::by_person(principal) {
+                let feedback = p.feedback.as_deref().filter(|f| !f.trim().is_empty());
+                if let Some(feedback) = feedback {
+                    if crate::asked::load(tx, &task.workflow_id)?.is_some() {
+                        let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                        crate::asked::add_reply(tx, &wf, &task.task_id, feedback)?;
+                    }
+                }
+            }
             if task.kind == "governance_change" && !principal.starts_with("local-uid:") {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,

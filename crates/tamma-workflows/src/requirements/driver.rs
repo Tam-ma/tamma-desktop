@@ -582,6 +582,11 @@ pub(crate) fn approved_requirements(
     let run_id = gate["run_id"].as_str().ok_or_else(missing)?;
     let data = store::data(conn, run_id).map_err(|_| missing())?;
     let document = data.document.ok_or_else(missing)?;
+    // With what the person added on a card since they approved it.
+    let document = match crate::asked::load(conn, &wf.workflow_id)? {
+        Some(ledger) => crate::asked::amend(&document, &ledger),
+        None => document,
+    };
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
     let answers = super::stages::qa_text(&data.questions, &data.answers);
     let mut settled = crate::open_points::settled(conn, &wf.workflow_id)?;

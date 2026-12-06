@@ -19,6 +19,11 @@
 //! requirements say instead. Until they answer the item stays asked; kept, it stays asked
 //! for good; dropped, no later step or check asks for it.
 //!
+//! The person can add to their request later: their reply in their own words on a card after
+//! the requirements were approved ("PATCH is in scope") is added as items traced to that card,
+//! and the approved requirements gain a criterion for each one ([`amend`]), so the plan names
+//! the new criteria instead of being refused for criteria the requirements lack.
+//!
 //! The words stay on this computer (kept with the run, see [`crate::inputs::keep`]); events
 //! carry ids, sources and counts.
 
@@ -58,6 +63,10 @@ pub enum SourceKind {
     Message,
     /// The person's answer to a requirements question.
     Answer,
+    /// The person's reply in their own words on a card after the requirements were approved
+    /// (a plan that needs their input, say): what it asks for is added to the request, and
+    /// the approved requirements gain a criterion for it (see [`amend`]).
+    Reply,
 }
 
 /// One message or answer of the person's, with its id.
@@ -117,6 +126,7 @@ impl Item {
         match self.kind {
             SourceKind::Message => "your message",
             SourceKind::Answer => "your answer",
+            SourceKind::Reply => "your reply on card",
         }
     }
 
@@ -192,6 +202,7 @@ pub fn build(sources: &[Source]) -> Ledger {
                 .into_iter()
                 .filter(|u| !defers(u))
                 .collect(),
+            SourceKind::Reply => reply_units(&s.text),
         };
         for quote in units {
             let key = normal(&quote);
@@ -319,6 +330,39 @@ fn defers(sentence: &str) -> bool {
         "your call",
     ];
     DEFERS.iter().any(|d| s.contains(d))
+}
+
+/// The items of a reply on a card: its sentences (but "I don't know"), when one of them asks
+/// for something to be built ("PATCH is in scope", "also fix …"); none when the reply only
+/// says how to fix the document ("split task 3"), which is not part of the request.
+fn reply_units(text: &str) -> Vec<String> {
+    const ASKS: &[&str] = &[
+        "in scope",
+        "include",
+        "add",
+        "also",
+        "build",
+        "implement",
+        "support",
+        "deliver",
+        "need",
+        "must",
+        "should",
+        "want",
+        "fix",
+        "keep",
+        "make sure",
+    ];
+    let units: Vec<String> = sentences(text).into_iter().filter(|u| !defers(u)).collect();
+    let asks = units.iter().any(|u| {
+        let words = format!(" {} ", normal(u));
+        ASKS.iter().any(|a| words.contains(&format!(" {a}")))
+    });
+    if asks {
+        units
+    } else {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -842,6 +886,136 @@ pub(crate) fn store(
     Ok(ledger)
 }
 
+/// The next free item id.
+fn next_id(ledger: &Ledger) -> String {
+    let max = ledger
+        .items
+        .iter()
+        .filter_map(|i| i.id.strip_prefix("ASK-")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("ASK-{}", max + 1)
+}
+
+/// Adds what the person's reply on `card` asks for to a work run's asked items, each traced
+/// to the card and quoted (see [`SourceKind::Reply`]). Nothing when the requirements built
+/// no list for the run. The new item ids.
+pub(crate) fn add_reply(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    card: &str,
+    text: &str,
+) -> Result<Vec<String>> {
+    let Some(mut ledger) = load(conn, &wf.workflow_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut added = Vec::new();
+    for quote in reply_units(text) {
+        let key = normal(&quote);
+        if key.is_empty() || ledger.items.iter().any(|i| normal(&i.quote) == key) {
+            continue;
+        }
+        let id = next_id(&ledger);
+        ledger.items.push(Item {
+            id: id.clone(),
+            source: card.to_owned(),
+            kind: SourceKind::Reply,
+            quote,
+            proposed_drop: None,
+            decision: None,
+        });
+        added.push(id);
+    }
+    if added.is_empty() {
+        return Ok(added);
+    }
+    crate::inputs::keep(
+        conn,
+        SCOPE,
+        &wf.workflow_id,
+        &serde_json::to_value(&ledger)?,
+    )?;
+    ev(
+        "REQUIREMENTS.ASKED.ADDED",
+        json!({
+            "workflowId": wf.workflow_id,
+            "projectId": wf.project_id,
+            "taskId": card,
+            "added": added,
+            "count": ledger.items.len(),
+            "live": ledger.live().len(),
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(conn)?;
+    Ok(added)
+}
+
+/// The approved requirements `document` with a criterion for each live item the person added
+/// on a card after approving it that no criterion delivers yet, numbered after the document's
+/// own (`AC-7: <their words> … [asks ASK-20]`). Every later step and check reads the
+/// requirements through this, so a plan can name the new criteria instead of being refused
+/// for criteria the requirements lack.
+pub(crate) fn amend(document: &str, ledger: &Ledger) -> String {
+    let criteria = criteria_asks(document);
+    let delivered: BTreeSet<&str> = criteria.values().flatten().map(String::as_str).collect();
+    let added: Vec<&Item> = ledger
+        .live()
+        .into_iter()
+        .filter(|i| i.kind == SourceKind::Reply && !delivered.contains(i.id.as_str()))
+        .collect();
+    if added.is_empty() {
+        return document.to_owned();
+    }
+    let mut n = criteria
+        .keys()
+        .filter_map(|id| {
+            id.trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse::<usize>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<String> = added
+        .iter()
+        .map(|i| {
+            n += 1;
+            format!(
+                "- AC-{n}: {} (added by the person on card {} after approval) [asks {}]",
+                i.quote.replace('\n', " "),
+                i.source,
+                i.id
+            )
+        })
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    let mut placed = false;
+    for line in document.lines() {
+        if let Some(heading) = line.trim().strip_prefix("## ") {
+            if inside && !placed {
+                while out.last().is_some_and(|l| l.trim().is_empty()) {
+                    out.pop();
+                }
+                out.extend(lines.iter().cloned());
+                out.push(String::new());
+                placed = true;
+            }
+            inside = heading.trim().eq_ignore_ascii_case("acceptance criteria");
+        }
+        out.push(line.to_owned());
+    }
+    if !placed {
+        if !inside {
+            out.push(String::new());
+            out.push("## Acceptance criteria".to_owned());
+        }
+        out.extend(lines);
+    }
+    out.join("\n")
+}
+
 fn decide(conn: &Connection, wf: &WorkflowRow, item_id: &str, decision: Decision) -> Result<()> {
     let mut ledger = load(conn, &wf.workflow_id)?.unwrap_or_default();
     let Some(item) = ledger.items.iter_mut().find(|i| i.id == item_id) else {
@@ -1058,5 +1232,61 @@ mod tests {
                 "RRULE in the feed."
             ]
         );
+    }
+
+    fn with_reply(text: &str) -> Ledger {
+        let mut l = build(&[message("m1", "Export invoices as CSV.")]);
+        for quote in reply_units(text) {
+            let id = next_id(&l);
+            l.items.push(Item {
+                id,
+                source: "task-1".into(),
+                kind: SourceKind::Reply,
+                quote,
+                proposed_drop: None,
+                decision: None,
+            });
+        }
+        l
+    }
+
+    #[test]
+    fn a_reply_that_only_says_how_to_fix_the_plan_asks_for_nothing() {
+        assert!(reply_units("Split task 3 into two. Rename TC-2.").is_empty());
+        assert_eq!(
+            reply_units("PDF is in scope. It answers 200. I don't know the rest."),
+            vec!["PDF is in scope.", "It answers 200."]
+        );
+    }
+
+    #[test]
+    fn the_requirements_gain_a_criterion_for_each_added_item_where_their_criteria_are() {
+        let l = with_reply("Also export as PDF.");
+        let line = "- AC-3: Also export as PDF. (added by the person on card task-1 after approval) [asks ASK-2]";
+        // In the middle of the document: at the end of the criteria, before the next section.
+        let doc = "# R\n\n## Acceptance criteria\n- AC-1: CSV. [asks ASK-1]\n- AC-2: Fast.\n\n## Out of scope\n- Import\n";
+        assert_eq!(
+            amend(doc, &l),
+            format!("# R\n\n## Acceptance criteria\n- AC-1: CSV. [asks ASK-1]\n- AC-2: Fast.\n{line}\n\n## Out of scope\n- Import")
+        );
+        // The criteria last.
+        let doc = "## Acceptance criteria\n- AC-1: CSV. [asks ASK-1]\n- AC-2: Fast.";
+        assert_eq!(amend(doc, &l), format!("{doc}\n{line}"));
+        // No criteria section: one is added.
+        assert_eq!(
+            amend("# R", &l),
+            "# R\n\n## Acceptance criteria\n- AC-1: Also export as PDF. (added by the person on card task-1 after approval) [asks ASK-2]"
+        );
+        // Once a criterion delivers it, or the person dropped it, nothing is added.
+        let delivered = "## Acceptance criteria\n- AC-1: CSV and PDF. [asks ASK-1, ASK-2]";
+        assert_eq!(amend(delivered, &l), delivered);
+        let mut dropped = l.clone();
+        dropped.items[1].decision = Some(Decision {
+            outcome: Outcome::Dropped,
+            by: "local:test".into(),
+            card: "bm".into(),
+            at: String::new(),
+        });
+        assert_eq!(amend("# R", &dropped), "# R");
     }
 }

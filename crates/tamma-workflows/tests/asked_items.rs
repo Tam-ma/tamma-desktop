@@ -137,14 +137,20 @@ fn without_room() -> Vec<String> {
 #[derive(Debug, Default)]
 struct CompletionChat {
     sources: Mutex<Vec<Vec<String>>>,
+    /// Tamma's chat replies, in order, for anything but the completion check.
+    orc: Mutex<VecDeque<ChatReply>>,
 }
 
 impl ChatModel for CompletionChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        let (_, raw) = req
-            .prompt
-            .split_once("Evidence:\n")
-            .ok_or_else(|| PortError::fatal("not a completion check"))?;
+        let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            return self
+                .orc
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| PortError::fatal("no scripted chat reply"));
+        };
         let evidence: Value = serde_json::from_str(raw).unwrap();
         let sources: Vec<String> = evidence["sources"]
             .as_array()
@@ -810,4 +816,262 @@ fn the_roombook_wording_is_found_as_leaving_the_room_out() {
             "{line}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// tabby-currency (v0.1.46): the brief asked for a PATCH endpoint and two bug fixes; the run
+// took only the clarification reply as the request, the requirements had none of the three
+// and put the rate change out of scope, and when the person replied on the plan's card
+// "PATCH in scope" the planner's new criteria were refused as unknown, five times.
+
+/// The person's brief, as they sent it.
+const TABBY_BRIEF: &str = "# Tabby: expenses in euros and pounds, plus two bug reports\n\n## Context\nTabby is our group expense splitter (see SPEC.md): a JSON API, a web page and a CLI (`npm run settle`). It runs on Node (`npm start`) and, since last month, also as a Cloudflare Worker. `npm run deploy:local` runs the Worker on your machine, offline. Never deploy it for real. Our groups travel, and people pay in euros or pounds.\n\n## Goals\n1. When adding an expense, people pick the currency it was paid in: USD (the group's currency and the default), EUR or GBP. They also enter the rate they paid. Exact split amounts are entered in that currency too.\n2. Balances, settle-up and the CLI stay in US dollars. The expense list shows the original amount next to the dollar amount.\n3. A wrong rate can be corrected later on an existing expense, and balances, settle-up and the CLI follow.\n\n## Bugs reported\n1. Since the move to Cloudflare. A user wrote: \"I added the hotel and the balances didn't change, and reloading didn't help. A few minutes later it was there. When I deleted an expense it stayed in the list, and clicking ✕ again did nothing. The console said `Uncaught (in promise) Error: no such expense`. With `npm start` on my machine it's fine. I read that Cloudflare KV is only eventually consistent, so maybe it's that? Also, wrangler says `update available 4.170.0`, and the Worker's clock is in UTC.\" Their `deploy:local` log from around that time:\n   ```\n   [wrangler:info] POST /api/groups/8b62988533d9/expenses 201 Created (5ms)\n   [wrangler:info] GET /api/groups/8b62988533d9 200 OK (4ms)\n   [wrangler:info] GET /api/groups/8b62988533d9/settle 200 OK (3ms)\n   ```\n2. \"We split a $0.05 tip by shares 1:1:1 and each of us was charged 2 cents, so the balances no longer add up to zero.\"\n\n## API\n- `POST /api/groups/:id/expenses` takes two optional fields:\n  - `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n  - `rate`: a string such as `\"1.085\"`. It is required for EUR and GBP.\n\n  `amount` and the exact `amounts` are in the expense's currency. `parts` and `balances` stay in US cents. A request without `currency` works exactly as it does today.\n- `PATCH /api/groups/:id/expenses/:expenseId` with `{ \"rate\": \"1.09\" }` corrects the rate of a EUR or GBP expense. It answers:\n  - `200` with the updated expense;\n  - `400` for an invalid rate or a USD expense;\n  - `404` for an unknown group or expense.\n\n## Constraints\n- CONTRIBUTING.md applies: no packages, integer cents, and the page, API and CLI agree. New controls follow the label rule.\n- A rate is a positive decimal with up to 6 decimal places. Anything else (empty, 0, negative, text) is refused with 400. Nothing is stored, and the page shows the error.\n- Data files written by the current version keep loading. Both `npm start` and `npm run deploy:local` must keep working.\n\n## Acceptance criteria\n- EUR and GBP expenses can be added from the page with every split type, on Node and in the Worker. Balances and settle-up on the page, in the API and in the CLI agree to the cent.\n- Bug 1 is fixed at its cause. In the Worker, every read after a change shows that change right away, whether it comes from the page, the API or any other client.\n- Bug 2: shares splits follow the leftover-cents rule in SPEC.md.\n- There are tests for the new behaviour and for both bugs. `npm test` and `npm run lint` pass.\n\n## Open questions (for the product owner)\n- Which way does the rate go, and how is a converted amount rounded?\n- When an exact split in euros is converted, the converted parts may not add up to the converted total. Who absorbs the difference?\n";
+
+/// Their reply to Tamma's questions in the chat, as they sent it.
+const TABBY_CLARIFY: &str = "The rate is US dollars for one unit of the expense's currency: the USD total is amount × rate, rounded half-up to the cent, and that total is then split with the usual rules (leftover cents in listed order). Exact amounts are converted one by one the same way, and any rounding difference goes to the first listed person so the parts add up to the USD total. In the list, show it like '€50.00 → $54.25'. Yes, use `npm test` and `npm run lint` as the pass/fail checks.";
+
+/// Their reply on the plan's card, as they sent it.
+const TABBY_REPLY: &str = "Option (a): the PATCH endpoint is in scope, as the request says: PATCH /api/groups/:id/expenses/:expenseId with { \"rate\": \"1.09\" } corrects the rate of a EUR or GBP expense. It answers 200 with the updated expense; 400 for an invalid rate or a USD expense; 404 for an unknown group or expense. Balances, settle-up and the CLI follow the corrected rate, and the page offers the correction. Yes, plan both bug fixes with their own acceptance tests: the Worker bug fixed at its cause (every read after a change shows it right away), and shares splits following the leftover-cents rule in SPEC.md.";
+
+/// What the tabby requirements put out of scope.
+const TABBY_OUT_OF_SCOPE: &str = "Changing a stored expense's currency or rate after it is created";
+
+/// The three things the brief asked for beyond the currencies: the rate correction (the
+/// PATCH endpoint) and the two reported bugs, each by words of its asked item.
+const TABBY_ASKS: [&str; 3] = [
+    "PATCH /api/groups/:id/expenses/:expenseId",
+    "Since the move to Cloudflare.",
+    "We split a $0.05 tip",
+];
+
+/// Brief, clarification reply, requirements, a plan that needs the person, "PATCH in scope":
+/// the asked items come from the brief and every answer, the reply adds to them, the
+/// approved requirements gain criteria for it that the plan names without being refused, and
+/// the completion check checks all three asks.
+#[test]
+fn a_reply_on_the_plans_card_adds_to_the_request_and_the_requirements_and_all_three_asks_are_checked(
+) {
+    let run = open(Harness::new());
+    // The id of the person's `n`th chat message.
+    let chat_id = |n: i64| -> String {
+        let db = rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite"))
+            .unwrap();
+        db.query_row(
+            "SELECT message_id FROM orc_messages WHERE kind = 'user' ORDER BY seq LIMIT 1 OFFSET ?1",
+            [n],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let reply = |text: &str, calls: Vec<ToolCall>| ChatReply {
+        model: None,
+        text: text.into(),
+        tool_calls: calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    };
+    {
+        let mut orc = run.chat.orc.lock().unwrap();
+        orc.push_back(reply(
+            "Which way does the rate go, and how is it rounded?",
+            vec![],
+        ));
+        orc.push_back(reply(
+            "Starting.",
+            vec![ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.plan", "title": "Tabby currencies"}),
+            }],
+        ));
+    }
+    // The person's request: the brief, then their answer to Tamma's question. Neither is
+    // left out. (Tamma starts the work on its own at this dial; the requirements are approved
+    // the same way, as in the run.)
+    run.dial(100);
+    run.wf
+        .orc_chat(
+            json!({"text": TABBY_BRIEF, "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let ledger_of = |sources: &[Source]| asked::build(sources);
+    let ids_of = |l: &asked::Ledger, words: &str| -> Vec<String> {
+        l.items
+            .iter()
+            .filter(|i| i.quote.contains(words))
+            .map(|i| i.id.clone())
+            .collect()
+    };
+    // The requirements first leave the three asks out and put the rate change out of scope,
+    // as in the run; sent back, they deliver every asked item.
+    let brief_id = chat_id(0);
+    let expected = ledger_of(&[
+        Source {
+            id: brief_id.clone(),
+            kind: SourceKind::Message,
+            text: TABBY_BRIEF.into(),
+        },
+        Source {
+            id: "clarify".into(),
+            kind: SourceKind::Message,
+            text: TABBY_CLARIFY.into(),
+        },
+    ]);
+    let all: Vec<String> = expected.items.iter().map(|i| i.id.clone()).collect();
+    let three: Vec<String> = TABBY_ASKS
+        .iter()
+        .flat_map(|w| ids_of(&expected, w))
+        .collect();
+    assert_eq!(three.len(), 3, "each ask is one item: {three:?}");
+    let without: Vec<String> = all.iter().filter(|i| !three.contains(i)).cloned().collect();
+    run.model
+        .push("write", write_reply(&without, &[TABBY_OUT_OF_SCOPE]));
+    run.model.push("write", write_reply(&all, &[]));
+    // The plan keeps failing its checks until the person is asked, as in the run.
+    for _ in 0..3 {
+        run.h.agent.push_body(
+            K::Plan,
+            tamma_workflows::documents::examples::valid_example(K::Plan),
+        );
+    }
+    let r = run
+        .wf
+        .orc_chat(
+            json!({"text": TABBY_CLARIFY, "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let work = r["tool_results"][0]["result"]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned();
+
+    let ledger = run.ledger(&work);
+    let quotes: Vec<&str> = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["quote"].as_str().unwrap())
+        .collect();
+    for words in TABBY_ASKS {
+        let item = ledger["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["quote"].as_str().unwrap().contains(words))
+            .unwrap_or_else(|| panic!("{words} is asked: {quotes:#?}"));
+        assert_eq!(
+            item["source"],
+            brief_id.as_str(),
+            "traced to the brief: {item}"
+        );
+    }
+    assert!(
+        quotes
+            .iter()
+            .any(|q| q.starts_with("The rate is US dollars for one unit")),
+        "the answer is asked too"
+    );
+    let write = run.model.prompts("write");
+    assert_eq!(
+        write.len(),
+        2,
+        "requirements without the three asks were sent back"
+    );
+    let note = &write[1][write[1].find(asked::RETRY_NOTE).expect("the retry note")..];
+    assert!(
+        note.contains("PATCH /api/groups") && note.contains("$0.05 tip"),
+        "{note}"
+    );
+
+    // The plan needs the person; they reply in their own words.
+    let task = common::pending_task(&run.wf, &work);
+    assert_eq!(task["reason"], "ValidationExhausted", "{task}");
+    let before = run
+        .h
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.document_type == K::Plan)
+        .count();
+    common::respond(
+        &run.wf,
+        &task,
+        "request_revision",
+        json!({"feedback": TABBY_REPLY}),
+    );
+
+    // The reply is part of the request now, traced to the card.
+    let ledger = run.ledger(&work);
+    let added: Vec<&Value> = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "reply")
+        .collect();
+    assert!(
+        added.iter().any(|i| i["quote"]
+            .as_str()
+            .unwrap()
+            .contains("the PATCH endpoint is in scope")),
+        "{added:#?}"
+    );
+    assert!(
+        added.iter().all(|i| i["source"] == task["task_id"]),
+        "{added:#?}"
+    );
+    let event = run.h.events_of("REQUIREMENTS.ASKED.ADDED");
+    assert_eq!(event.len(), 1);
+    assert_eq!(event[0]["taskId"], task["task_id"]);
+    assert!(
+        !event[0].to_string().contains("PATCH"),
+        "events carry ids, not the person's words"
+    );
+
+    // The approved requirements gained criteria for it, and the plan names them: nothing is
+    // refused as a criterion the requirements lack.
+    let s = run.status(&work);
+    assert_eq!(s["status"], "completed", "{s}");
+    let replan = run
+        .h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Plan)
+        .nth(before)
+        .expect("planned again");
+    let requirements = replan
+        .inputs
+        .iter()
+        .find(|i| i.document_type == K::AcceptanceCriteria)
+        .unwrap();
+    let doc = requirements.body.as_str().unwrap();
+    let first = added[0]["id"].as_str().unwrap();
+    assert!(
+        doc.contains("- AC-2: Option (a): the PATCH endpoint is in scope")
+            && doc.contains(&format!("[asks {first}]")),
+        "{doc}"
+    );
+    let codes = run.repair_codes("plan");
+    assert!(
+        !codes.iter().any(|c| c == "PLAN.UNKNOWN_CRITERION"),
+        "{codes:?}"
+    );
+
+    // The completion check checks all three asks, and what the reply added.
+    let sources = run.chat.last_sources();
+    for words in TABBY_ASKS {
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.starts_with("Asked item ") && s.contains(words)),
+            "{words}: {sources:#?}"
+        );
+    }
+    assert!(
+        sources
+            .iter()
+            .any(|s| s.contains("your reply on card") && s.contains("PATCH endpoint is in scope")),
+        "{sources:#?}"
+    );
 }
