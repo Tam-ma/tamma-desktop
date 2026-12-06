@@ -356,6 +356,7 @@ Return a JSON object with:
             review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),

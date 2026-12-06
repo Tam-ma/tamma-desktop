@@ -1481,6 +1481,56 @@ fn a_reviewer_removed_mid_turn_records_no_review() {
     assert!(of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED").is_empty());
 }
 
+/// A workflow step's prompt carries all its inputs: on a route whose session already holds
+/// earlier steps, a turn that asks for a fresh session starts one with none of their
+/// conversation, so its own inputs are never compacted away under theirs. A follow-up that
+/// names the session the fresh turn made still resumes it.
+#[test]
+fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let only = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "architect", "entries": only}, {"role": "developer", "entries": only}
+    ]})))
+    .unwrap();
+    let wf = "wf-steps";
+    let fresh = |role: &str, input: &str| {
+        let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+            "workflow_id": wf, "run_id": wf, "role": role, "task": "step", "input": input
+        }));
+        s.fresh_session = true;
+        hub.run_turn(s).unwrap()
+    };
+    let planned = fresh("planner", "plan it");
+    let planner_session = planned["native_thread_id"].as_str().unwrap().to_owned();
+    let built = fresh("implementer", "build it");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert!(request.native_thread_id.is_none(), "fresh session");
+    assert!(
+        request.handoff.is_none(),
+        "no handoff of the planner's turn"
+    );
+    assert!(!request.input.contains("plan it"), "{}", request.input);
+    let built_session = built["native_thread_id"].as_str().unwrap().to_owned();
+    assert_ne!(built_session, planner_session);
+
+    // The implementer's report follow-up names the session it made and resumes it.
+    let mut follow_up: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "implementer", "task": "report",
+        "input": "report"
+    }));
+    follow_up.required_session = Some(("claude-1".into(), built_session.clone()));
+    let out = hub.run_turn(follow_up).unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert_eq!(
+        request.native_thread_id.as_deref(),
+        Some(built_session.as_str())
+    );
+}
+
 #[test]
 fn the_local_test_server_off_switch_is_kept_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
