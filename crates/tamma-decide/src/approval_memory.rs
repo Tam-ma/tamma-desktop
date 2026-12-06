@@ -43,7 +43,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::decision::{DecisionKind, DecisionRequest, ReasonCode};
-use crate::matrix::SHELL_OPAQUE;
 
 /// Bumped whenever what goes into a key changes, so old entries stop matching.
 pub const KEY_VERSION: u8 = 2;
@@ -106,6 +105,9 @@ pub enum NotRememberable {
     /// A part no command-map entry reads (`shell.run` with a `map.*` reason): only its program
     /// and argument count are known, so `node /tmp/a.js` can't be told from `node a.js`.
     Unmapped,
+    /// A wildcard, `.` or `..`, or a folder, as an argument: it stands for every file it
+    /// matches or holds, so `rm -r *` or `git restore .` must not share a key with one file.
+    WideArgument,
 }
 
 impl NotRememberable {
@@ -124,6 +126,7 @@ impl NotRememberable {
             Self::UnreadOption => "unread_option",
             Self::Prefixed => "prefixed",
             Self::Unmapped => "unmapped",
+            Self::WideArgument => "wide_argument",
         }
     }
 }
@@ -163,6 +166,15 @@ pub fn escalation_is_rememberable(
 /// The reason prefix of a part no command-map entry reads (`map.unlisted_option`, …).
 const UNMAPPED_REASON: &str = "map.";
 
+/// A word that names many files: a wildcard, or the current or parent folder.
+pub fn names_many(word: &str) -> bool {
+    word.contains(['*', '?', '['])
+        || word
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .all(|s| s == "." || s == "..")
+}
+
 /// What the command map writes for an option it could not read safely.
 const UNREAD_OPTION: &str = "<other>";
 
@@ -183,20 +195,28 @@ fn reaches_a_named_target(action_id: &str) -> bool {
 /// The key of a request memory may answer: the rules' escalation first
 /// ([`escalation_is_rememberable`], with the reason the deterministic rules gave), then the
 /// shape ([`shape_key`]).
+///
+/// `folder` is the working folder relative to the run's (or scratch) folder, empty for its top:
+/// `npm test` or `make` reads the folder it runs in, so each folder is its own key.
 pub fn rememberable_key(
     req: &DecisionRequest,
     cwd: CwdClass,
+    folder: &str,
     rules_reason: ReasonCode,
 ) -> Result<ShapeKey, NotRememberable> {
     escalation_is_rememberable(rules_reason, req)?;
-    shape_key(req, cwd)
+    shape_key(req, cwd, folder)
 }
 
 /// The key, and the guard on the shape alone: `Err` when this request's shape can't be trusted
 /// to stand for the next request of the same shape. The rules' always-ask and guard reasons
 /// (level 101, unknown, a scope guard, a policy that names the person, a refusal) are
 /// [`escalation_is_rememberable`]'s; [`rememberable_key`] checks both.
-pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRememberable> {
+pub fn shape_key(
+    req: &DecisionRequest,
+    cwd: CwdClass,
+    folder: &str,
+) -> Result<ShapeKey, NotRememberable> {
     if req.kind != DecisionKind::ToolApproval {
         return Err(NotRememberable::NotToolApproval);
     }
@@ -235,11 +255,14 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         if p.raised_by.is_some() {
             return Err(NotRememberable::RaisedBy);
         }
-        if p.reason == SHELL_OPAQUE || p.action_id == SHELL_OPAQUE || p.command.starts_with('<') {
+        if p.command.starts_with('<') {
             return Err(NotRememberable::Opaque);
         }
         if p.prefixed {
             return Err(NotRememberable::Prefixed);
+        }
+        if p.positionals.iter().any(|w| names_many(w)) {
+            return Err(NotRememberable::WideArgument);
         }
         if p.reason.starts_with(UNMAPPED_REASON) {
             return Err(NotRememberable::Unmapped);
@@ -258,6 +281,7 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         "action": primary.action_id,
         "level": primary.level,
         "cwd": cwd.as_str(),
+        "folder": folder,
         "read_only_turn": read_only_turn,
         "shape": crate::matrix::shape_key(&primary.action_id, &req.action.parts),
         "part_levels": levels,
@@ -265,12 +289,12 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Ok(ShapeKey {
         key: format!("v{KEY_VERSION}:{}", hex::encode(digest)),
-        shape: describe(req, cwd, read_only_turn),
+        shape: describe(req, cwd, folder, read_only_turn),
         action_id: primary.action_id.clone(),
     })
 }
 
-fn describe(req: &DecisionRequest, cwd: CwdClass, read_only_turn: bool) -> String {
+fn describe(req: &DecisionRequest, cwd: CwdClass, folder: &str, read_only_turn: bool) -> String {
     let mut out = if req.action.parts.is_empty() {
         req.action.primary.action_id.clone()
     } else {
@@ -303,8 +327,11 @@ fn describe(req: &DecisionRequest, cwd: CwdClass, read_only_turn: bool) -> Strin
             .collect::<Vec<_>>()
             .join(" · ")
     };
-    if cwd != CwdClass::Run {
-        out.push_str(&format!(" (in {})", cwd.as_str()));
+    match (cwd, folder) {
+        (CwdClass::Run, "") => {}
+        (CwdClass::Run, f) => out.push_str(&format!(" (in {f})")),
+        (c, "") => out.push_str(&format!(" (in {})", c.as_str())),
+        (c, f) => out.push_str(&format!(" (in {}/{f})", c.as_str())),
     }
     if read_only_turn {
         out.push_str(" (read-only step)");

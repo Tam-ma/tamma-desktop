@@ -142,6 +142,19 @@ fn turn_with(
     engine: Arc<dyn DecisionEngine>,
     dial: u8,
 ) -> Turn {
+    turn_in_step(project, memory, choose, engine, dial, true)
+}
+
+/// [`turn_with`] for a step that may change the checkout (`worktree_edits`) or, with `false`, a
+/// read-only step.
+fn turn_in_step(
+    project: &str,
+    memory: ApprovalMemory,
+    choose: Option<fn(&str) -> ApprovalChoice>,
+    engine: Arc<dyn DecisionEngine>,
+    dial: u8,
+    worktree_edits: bool,
+) -> Turn {
     let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
     let keep = stored.clone();
     let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -187,6 +200,7 @@ fn turn_with(
     spec.approval_policy = crate::approvals::ReadPolicy {
         memory,
         dial,
+        worktree_edits,
         ..policy()
     };
     let (live, exec) = registry
@@ -482,7 +496,7 @@ fn an_orchestrator_entry_is_audited_as_its_own() {
         decision: MemoryDecision::Allow,
         source: MemorySource::Orchestrator,
     };
-    let audit = remembered_audit(0, &decision_req, &r);
+    let audit = remembered_audit(0, &decision_req, &r, None);
     assert_eq!(audit.decider, DeciderKind::Rules);
     let payload = audit.to_payload();
     assert_eq!(payload["remembered"]["source"], "orchestrator");
@@ -834,4 +848,52 @@ fn remembering_one_rm_never_answers_another() {
     ask(&t, &bash("f", "rm -f x"));
     ask(&t, &bash("rf2", "rm -rf x"));
     assert_eq!(t.cards.lock().unwrap().len(), 5);
+}
+
+/// Round 2 of the #581 review, finding 3. Owner rule: every approval is recorded with why it
+/// asked. A request a person was asked about carries its reason on `DECISION.APPROVAL.REQUESTED`
+/// (`read_only_step`: the step may not change the checkout). The request a remembered decision
+/// answers puts no card up, so no such event exists, and its `DECISION.AUDIT.MADE` carries the
+/// reason `remembered_decision` in place of the rules' own reason. For a read-only step's
+/// out-of-scope command the level is within the dial (`touch` is 25, the dial is 75), so nothing
+/// in the record says why it would have asked.
+#[test]
+fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
+    let rows = Arc::new(Rows::default());
+    let t = turn_in_step(
+        "p1",
+        project_memory(&rows, "p1"),
+        Some(always_allow),
+        Arc::new(tamma_decide::RulesEngine),
+        75,
+        false,
+    );
+    // The first ask is a card; the person says "always allow".
+    assert_eq!(ask(&t, &bash("first", "touch a")), ApprovalDecision::AllowOnce);
+    assert_eq!(t.cards.lock().unwrap().len(), 1, "the first one asks");
+    let asked: Vec<Value> = t
+        .stored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_type"] == "DECISION.APPROVAL.REQUESTED")
+        .map(|e| e["payload"].clone())
+        .collect();
+    assert!(
+        asked.iter().any(|a| a["reasonCode"] == "read_only_step"),
+        "control: the card records why it asked: {asked:#?}"
+    );
+    // The second is answered from memory, with no card.
+    assert_eq!(ask(&t, &bash("second", "touch b")), ApprovalDecision::AllowOnce);
+    assert_eq!(t.cards.lock().unwrap().len(), 1, "the second is remembered");
+    let remembered: Vec<Value> = audits(&t)
+        .into_iter()
+        .filter(|a| a["reasonCode"] == "remembered_decision")
+        .collect();
+    assert_eq!(remembered.len(), 1, "{remembered:#?}");
+    assert!(
+        remembered[0].to_string().contains("read_only_step"),
+        "the remembered answer does not say why it would have asked: {}",
+        remembered[0]
+    );
 }

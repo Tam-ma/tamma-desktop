@@ -642,6 +642,12 @@ pub struct PartDecision {
     /// ([`crate::approval_memory::shape_key`]). Never serialized, so events stay as they were.
     #[serde(skip)]
     pub prefixed: bool,
+    /// The part's positional words as written (after the program and subcommand; an option's
+    /// value counts too). Values, so kept in memory only for the remembered-decision guard,
+    /// which refuses a wildcard, `.`, `..` or a folder ([`crate::approval_memory`]); never
+    /// serialized.
+    #[serde(skip)]
+    pub positionals: Vec<String>,
 }
 
 /// The normalised shape of a request, one key both the approval request and a remembered
@@ -5337,6 +5343,7 @@ fn classify_bash(
                 options: Vec::new(),
                 arg_kinds: Vec::new(),
                 prefixed: false,
+                positionals: Vec::new(),
             }];
             return cls;
         }
@@ -5364,6 +5371,7 @@ fn classify_bash(
             options: Vec::new(),
             arg_kinds: Vec::new(),
             prefixed: false,
+            positionals: Vec::new(),
         }];
         return cls;
     }
@@ -5401,6 +5409,7 @@ fn classify_bash(
             options: Vec::new(),
             arg_kinds: Vec::new(),
             prefixed: false,
+            positionals: Vec::new(),
         }];
         return cls;
     }
@@ -5445,6 +5454,7 @@ fn classify_bash(
                             options: Vec::new(),
                             arg_kinds: Vec::new(),
                             prefixed: false,
+                            positionals: Vec::new(),
                         });
                     }
                     continue;
@@ -5555,6 +5565,7 @@ fn classify_bash(
             options: Vec::new(),
             arg_kinds: Vec::new(),
             prefixed: false,
+            positionals: Vec::new(),
         });
     }
     whole.part_decisions = parts;
@@ -6095,6 +6106,7 @@ fn redirect_parts(
             options: Vec::new(),
             arg_kinds: Vec::new(),
             prefixed: false,
+            positionals: Vec::new(),
         });
     }
 }
@@ -6191,6 +6203,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             cls.level,
         )
     });
+    let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
         && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
@@ -6253,7 +6266,26 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             || stripped.stripped_wrapper
             || stripped.elevated
             || stripped.chdir_override.is_some(),
+        positionals: positional_words(&stripped.argv, shape_subcommand_given),
     }
+}
+
+/// The words [`build_command_shape`] counts as `positional`, as written: after the program
+/// (and its subcommand, when the shape names one), every word that is not an option, and every
+/// word after `--`.
+fn positional_words(argv: &[String], has_subcommand: bool) -> Vec<String> {
+    let mut after_dd = false;
+    argv.iter()
+        .skip(if has_subcommand { 2 } else { 1 })
+        .filter(|tok| {
+            if !after_dd && *tok == "--" {
+                after_dd = true;
+                return false;
+            }
+            after_dd || !tok.starts_with('-') || *tok == "-"
+        })
+        .cloned()
+        .collect()
 }
 
 /// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against

@@ -438,7 +438,12 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
 
 /// The audit of a request answered from a remembered decision: the rules' view of the action,
 /// with the remembered outcome and the entry's id.
-fn remembered_audit(dial: u8, decision_req: &DecisionRequest, r: &Remembered) -> AuditEvent {
+fn remembered_audit(
+    dial: u8,
+    decision_req: &DecisionRequest,
+    r: &Remembered,
+    ask_reason: Option<AskReason>,
+) -> AuditEvent {
     let mut audit = DecisionModule::with_rules(dial)
         .decide_with_audit(decision_req)
         .1;
@@ -460,6 +465,7 @@ fn remembered_audit(dial: u8, decision_req: &DecisionRequest, r: &Remembered) ->
         MemorySource::Orchestrator => DeciderKind::Rules,
     };
     audit.remembered = Some(r.clone());
+    audit.ask_reason = ask_reason.map(|a| a.code().to_owned());
     audit
 }
 
@@ -982,7 +988,7 @@ impl LiveTurn {
                 entry.2 = entry.2.max(delay_ms.unwrap_or(0));
             } else {
                 let audit = if let Some(r) = &meta.remembered {
-                    remembered_audit(self.policy.dial, &decision_req, r)
+                    remembered_audit(self.policy.dial, &decision_req, r, ask_reason)
                 } else if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
                     if !decision_req.action.all_entries().any(|e| e.refused) {
@@ -1606,6 +1612,7 @@ impl ApprovalHandler for RegistryApprovals {
                     count: 1,
                     remembered: None,
                     remembered_as: None,
+                    ask_reason: None,
                     delay_ms: None,
                 };
                 self.turn.emit_decision_audit(&audit, Some(&req.request_id));

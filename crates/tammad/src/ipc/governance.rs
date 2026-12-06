@@ -618,8 +618,13 @@ fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
 fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
     state.unattended_origin
         && match method {
+            // Once only: "Always allow / refuse this in this project" is the person's alone,
+            // from Tamma Desktop, since it answers every later request of that shape.
+            "provider.turn.approval.respond" => matches!(
+                raw.and_then(|v| v.get("decision")).and_then(Value::as_str),
+                Some("allow_once" | "deny")
+            ),
             "brain.run.respond"
-            | "provider.turn.approval.respond"
             | "task.respond"
             | "requirements.respond"
             | "requirements.route"
@@ -1987,6 +1992,58 @@ mod tests {
             assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN));
         }
         assert!(!unattended_open(&state));
+    }
+
+    /// In a folder of unattended origin a plain client may answer a tool approval once, never
+    /// "always": a remembered decision answers every later request of its shape, so only the
+    /// person, from Tamma Desktop, may make one.
+    #[tokio::test]
+    async fn an_unattended_client_answers_a_tool_approval_once_and_never_always() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        state.unattended_origin = true;
+        let peer = |user_session| Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(std::process::id()),
+            consent_surface: false,
+            user_session,
+        };
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+        let answer = |decision: &str| {
+            json!({"turn_id": "t", "request_id": "r", "decision": decision})
+        };
+        let method = "provider.turn.approval.respond";
+        for decision in ["allow_once", "deny"] {
+            enforce_if_required(&state, &peer(UserSessionKind::None), method, Some(&answer(decision)))
+                .await
+                .unwrap_or_else(|e| panic!("{decision}: {e:?}"));
+        }
+        for decision in ["allow_always", "deny_always"] {
+            let err = enforce_if_required(
+                &state,
+                &peer(UserSessionKind::None),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .expect_err("only Tamma Desktop remembers");
+            assert_eq!(code(err).as_deref(), Some(CODE_USER_SESSION_REQUIRED), "{decision}");
+            enforce_if_required(
+                &state,
+                &peer(UserSessionKind::DesktopCapability),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("Desktop, {decision}: {e:?}"));
+        }
     }
 
     /// #247: in a folder of unattended origin a plain client (never an agent) may approve

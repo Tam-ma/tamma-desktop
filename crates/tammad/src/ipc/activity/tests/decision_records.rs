@@ -108,7 +108,6 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         NoLegalChoice,
         BaselineIllegal,
         DeciderTightened,
-        DeciderEscalated,
         DeciderRefused,
         DeciderOverrodeLooser,
         DeciderOverrodeInvalid,
@@ -165,7 +164,6 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             NoLegalChoice => "no automatic choice is allowed at your automation level",
             BaselineIllegal => "the standard choice is not allowed at your automation level",
             DeciderTightened => "Tamma chose a more careful option",
-            DeciderEscalated => "Tamma asked you to decide",
             DeciderRefused => "Tamma refused this action",
             DeciderOverrodeLooser => "Tamma kept the more careful standard choice",
             DeciderOverrodeInvalid => {

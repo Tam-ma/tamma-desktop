@@ -812,7 +812,6 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
             "the standard choice is not allowed at your automation level".into()
         }
         Some(ReasonCode::DeciderTightened) => "Tamma chose a more careful option".into(),
-        Some(ReasonCode::DeciderEscalated) => "Tamma asked you to decide".into(),
         Some(ReasonCode::DeciderRefused) => "Tamma refused this action".into(),
         Some(ReasonCode::DeciderOverrodeLooser) => {
             "Tamma kept the more careful standard choice".into()

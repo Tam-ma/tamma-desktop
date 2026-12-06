@@ -1293,11 +1293,27 @@ impl ReadPolicy {
         // the dial (or a read-only step's out-of-scope command) may be answered from memory.
         let (_, rules) = tamma_decide::decision::DecisionModule::with_rules(self.dial)
             .decide_with_audit(decision_req);
-        tamma_decide::approval_memory::rememberable_key(
+        let (cwd, folder, here) = self.cwd_place(root, req);
+        let key = tamma_decide::approval_memory::rememberable_key(
             decision_req,
-            self.cwd_class(root, req),
+            cwd,
+            folder.as_deref().unwrap_or(""),
             rules.reason.code(),
-        )
+        )?;
+        // A folder as an argument stands for every file in it (`rm -r src`, `git add sub`):
+        // only the disk says which words are folders.
+        if let Some(here) = here {
+            if decision_req
+                .action
+                .parts
+                .iter()
+                .flat_map(|p| &p.positionals)
+                .any(|w| here.join(w).is_dir())
+            {
+                return Err(tamma_decide::approval_memory::NotRememberable::WideArgument);
+            }
+        }
+        Ok(key)
     }
 
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
@@ -1323,36 +1339,51 @@ impl ReadPolicy {
         )
     }
 
-    /// Where a request runs: the run's folder (the default), its scratch folder, or outside.
-    fn cwd_class(
+    /// Where a request runs: the run's folder (the default), its scratch folder, or outside;
+    /// and, inside the run or scratch folder, the working folder relative to its top (`None`
+    /// for the top itself), with `/` between its parts; and the folder itself.
+    fn cwd_place(
         &self,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> tamma_decide::approval_memory::CwdClass {
+    ) -> (
+        tamma_decide::approval_memory::CwdClass,
+        Option<String>,
+        Option<PathBuf>,
+    ) {
         use tamma_decide::approval_memory::CwdClass;
         let req = &*crate::tool_actions::canonical(req);
         let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
-            return CwdClass::Outside;
+            return (CwdClass::Outside, None, None);
         };
         let cwd = match req.input.get("cwd") {
-            None | Some(serde_json::Value::Null) => return CwdClass::Run,
+            None | Some(serde_json::Value::Null) => return (CwdClass::Run, None, Some(root)),
             Some(v) => match v.as_str() {
                 Some(s) => tamma_core::paths::canonicalize(root.join(s)).ok(),
                 None => None,
             },
         };
         let Some(cwd) = cwd else {
-            return CwdClass::Outside;
+            return (CwdClass::Outside, None, None);
         };
-        if self
+        let relative = |top: &Path| {
+            let parts: Vec<String> = cwd
+                .strip_prefix(top)
+                .ok()?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("/"))
+        };
+        if let Some(scratch) = self
             .validated_scratch(&root)
-            .is_some_and(|s| cwd.starts_with(s))
+            .filter(|s| cwd.starts_with(s))
         {
-            CwdClass::Scratch
+            (CwdClass::Scratch, relative(&scratch), Some(cwd))
         } else if cwd.starts_with(&root) {
-            CwdClass::Run
+            (CwdClass::Run, relative(&root), Some(cwd))
         } else {
-            CwdClass::Outside
+            (CwdClass::Outside, None, None)
         }
     }
 
@@ -5658,6 +5689,118 @@ mod tests {
         }
     }
 
+    /// Round 2 of the #581 review: keys of real requests in a git repo with a sandbox that is
+    /// verified, so `npm test` and the other sandboxed runs are rememberable. A request is the
+    /// shell command, and the `cwd` it runs in when it names one.
+    fn review_r2_keys(
+        requests: &[(&str, Option<&str>)],
+    ) -> Vec<
+        Result<
+            tamma_decide::approval_memory::ShapeKey,
+            tamma_decide::approval_memory::NotRememberable,
+        >,
+    > {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let git = |a: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(a)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {a:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "a@b.c"]);
+        git(&["config", "user.name", "x"]);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a", "b", "a.js", "sub/c"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
+        std::fs::write(d.join("sub/package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
+        std::fs::write(d.join("Makefile"), "all:\n\ttrue\n").unwrap();
+        std::fs::write(d.join("sub/Makefile"), "all:\n\ttrue\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "i"]);
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            private_tmp_mounted: true,
+            ..ReadPolicy::default()
+        };
+        requests
+            .iter()
+            .map(|(command, cwd)| {
+                let mut input = json!({ "command": command });
+                if let Some(cwd) = cwd {
+                    input["cwd"] = json!(cwd);
+                }
+                let r = ApprovalRequest {
+                    request_id: "id".into(),
+                    tool_name: "Bash".into(),
+                    input,
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                };
+                policy.memory_key_of(Some(d), &r)
+            })
+            .collect()
+    }
+
+    /// Round 2, finding 1: the key counts a wildcard or a bare `.` as one argument, so a card
+    /// that offers to remember `rm -r <1 arg>` (made from `rm -r build`) also answers
+    /// `rm -r *`, and `git restore a` answers `git restore .`, which throws away every
+    /// uncommitted change in the project. A glob is not one argument: it is every file it
+    /// matches, and the card says "1 arg".
+    #[test]
+    fn review581r2_a_wildcard_or_dot_argument_never_shares_a_key_with_one_named_file() {
+        let mut widened = Vec::new();
+        for (one, many) in [
+            ("rm -r a", "rm -r *"),
+            ("rm -r a", "rm -r b*"),
+            ("rm a", "rm *"),
+            ("git restore a", "git restore ."),
+            ("git add a", "git add ."),
+            ("git rm a", "git rm *"),
+            ("sed -i s/a/b/ a", "sed -i s/a/b/ *"),
+            ("cp a b", "cp * sub"),
+            ("mv a b", "mv * sub"),
+        ] {
+            let k = review_r2_keys(&[(one, None), (many, None)]);
+            assert!(k[0].is_ok(), "control: `{one}` is rememberable: {:?}", k[0]);
+            if matches!((&k[0], &k[1]), (Ok(x), Ok(y)) if x.key == y.key) {
+                widened.push(format!(
+                    "remembering `{one}` (`{}`) would answer `{many}`",
+                    k[0].as_ref().map(|k| k.shape.as_str()).unwrap_or_default()
+                ));
+            }
+        }
+        assert!(widened.is_empty(), "{widened:#?}");
+    }
+
+    /// Round 2, finding 2: where the command runs is `run` for the run folder and for every
+    /// folder inside it. `npm test`, `make` and `node a.js` read the package, makefile or
+    /// script of the folder they run in, and the pinned project checks (`check_review`) read
+    /// only the root's. So an "always allow" for `npm test` made at the root also answers
+    /// `npm test` in `sub/`, whose `package.json` the agent may have just written.
+    #[test]
+    fn review581r2_a_folder_inside_the_run_is_not_the_run_folder() {
+        let mut widened = Vec::new();
+        for command in ["npm test", "make", "node a.js", "cargo test"] {
+            let k = review_r2_keys(&[(command, None), (command, Some("sub"))]);
+            assert!(k[0].is_ok(), "control: `{command}`: {:?}", k[0]);
+            if matches!((&k[0], &k[1]), (Ok(x), Ok(y)) if x.key == y.key) {
+                widened.push(format!(
+                    "`{command}` remembered at the run folder also answers it in `sub`"
+                ));
+            }
+        }
+        assert!(widened.is_empty(), "{widened:#?}");
+    }
+
     /// A variable or wrapper the map reads past (`LC_ALL=C`, `timeout 5`, `env`, `nice`) keeps
     /// the plain command's action, but its value is not in the shape: such a part is never
     /// remembered, while the plain command is.
@@ -5718,6 +5861,9 @@ mod tests {
             "psql -h review581-qa -c 'update t set a=1'",
             "mysql -h review581-qa",
             "redis-cli -h review581-qa set a b",
+            "mongosh --host review581-qa --eval 'db.t.drop()'",
+            "mariadb -h review581-qa -e 'drop table t'",
+            "sqlite3 review581-qa 'drop table t'",
         ] {
             let r = ApprovalRequest {
                 request_id: "id".into(),
@@ -9407,6 +9553,7 @@ mod ask_reasons {
             options: Vec::new(),
             arg_kinds: Vec::new(),
             prefixed: false,
+            positionals: Vec::new(),
         };
         assert_eq!(
             ask_reason_of(&entry(85), None, &[raised], None, None, 75),

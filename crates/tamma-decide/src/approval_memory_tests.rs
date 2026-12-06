@@ -25,6 +25,7 @@ fn part(
         options: options.iter().map(|s| (*s).to_owned()).collect(),
         arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
         prefixed: false,
+        positionals: Vec::new(),
     }
 }
 
@@ -70,11 +71,11 @@ fn rules_reason(req: &DecisionRequest) -> ReasonCode {
 }
 
 fn ok(req: &DecisionRequest) -> ShapeKey {
-    rememberable_key(req, CwdClass::Run, rules_reason(req)).expect("rememberable")
+    rememberable_key(req, CwdClass::Run, "", rules_reason(req)).expect("rememberable")
 }
 
 fn refused_because(req: &DecisionRequest) -> NotRememberable {
-    rememberable_key(req, CwdClass::Run, rules_reason(req)).expect_err("must not be remembered")
+    rememberable_key(req, CwdClass::Run, "", rules_reason(req)).expect_err("must not be remembered")
 }
 
 #[test]
@@ -104,7 +105,7 @@ fn options_kinds_actions_cwd_and_step_kind_change_the_key() {
     other_action.action.parts[0].action_id = "test.run".into();
     assert_ne!(ok(&other_action).key, base);
 
-    let scratch = shape_key(&shell(), CwdClass::Scratch).unwrap();
+    let scratch = shape_key(&shell(), CwdClass::Scratch, "").unwrap();
     assert_ne!(scratch.key, base);
     assert!(scratch.shape.ends_with("(in scratch)"));
 
@@ -155,10 +156,7 @@ fn unknown_tools_and_actions_are_never_remembered() {
 }
 
 #[test]
-fn opaque_shell_is_never_remembered() {
-    let mut part = shell();
-    part.action.parts[1].reason = SHELL_OPAQUE.into();
-    assert_eq!(refused_because(&part), NotRememberable::Opaque);
+fn a_placeholder_command_is_never_remembered() {
     for placeholder in ["<grammar_rejected>", "<script>", "<other>", "<unread>"] {
         let mut p = shell();
         p.action.parts[0].command = placeholder.into();
@@ -201,6 +199,36 @@ fn forced_refused_and_out_of_scope_entries_are_never_remembered() {
     let mut scope = shell();
     scope.action.primary = scope.action.primary.clone().with_out_of_scope(true);
     assert_eq!(refused_because(&scope), NotRememberable::GuardNeedsPerson);
+}
+
+/// A wildcard, `.` or `..` stands for every file it matches: `rm -r *` must not share a key
+/// with `rm -r a`.
+#[test]
+fn a_wildcard_or_dot_argument_is_never_remembered() {
+    let with = |words: &[&str]| {
+        let mut req = shell();
+        req.action.parts[0].positionals = words.iter().map(|w| (*w).to_owned()).collect();
+        req
+    };
+    ok(&with(&["a", "sub/b.js", "-"]));
+    for word in ["*", "b*", "a?", "[ab]", ".", "..", "./", "../..", "sub/*.js"] {
+        assert_eq!(
+            refused_because(&with(&[word])),
+            NotRememberable::WideArgument,
+            "{word}"
+        );
+    }
+}
+
+/// `npm test` in `sub` reads `sub/package.json`: each working folder is its own key.
+#[test]
+fn the_working_folder_is_in_the_key() {
+    let at = |folder| {
+        rememberable_key(&shell(), CwdClass::Run, folder, rules_reason(&shell())).unwrap()
+    };
+    assert_ne!(at("").key, at("sub").key);
+    assert_ne!(at("sub").key, at("sub/deeper").key);
+    assert!(at("sub").shape.ends_with("(in sub)"), "{}", at("sub").shape);
 }
 
 /// `FOO=1 ls` and `PATH=/tmp ls` read as the same `ls`: the variable's value is not in the
@@ -291,7 +319,7 @@ fn nothing_that_reaches_a_host_is_remembered() {
 fn nothing_outside_the_project_is_remembered() {
     ok(&shell());
     assert_eq!(
-        shape_key(&shell(), CwdClass::Outside).unwrap_err(),
+        shape_key(&shell(), CwdClass::Outside, "").unwrap_err(),
         NotRememberable::OutsideProject
     );
     for action in ["fs.read.outside", "fs.write.outside", "fs.delete.outside"] {
@@ -364,10 +392,7 @@ fn memory_answers_only_an_ask_above_the_dial() {
         ),
         (ReasonCode::OutOfScope, NotRememberable::GuardNeedsPerson),
         (ReasonCode::WithinDial, NotRememberable::GuardNeedsPerson),
-        (
-            ReasonCode::DeciderEscalated,
-            NotRememberable::GuardNeedsPerson,
-        ),
+        (ReasonCode::NoLegalChoice, NotRememberable::GuardNeedsPerson),
         (ReasonCode::AlwaysHuman, NotRememberable::AlwaysAsk),
         (ReasonCode::UnknownAction, NotRememberable::UnknownAction),
         (ReasonCode::ActionMissing, NotRememberable::ActionMissing),

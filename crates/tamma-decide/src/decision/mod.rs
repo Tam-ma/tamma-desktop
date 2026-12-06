@@ -163,7 +163,6 @@ pub enum ReasonCode {
     NoLegalChoice,
     BaselineIllegal,
     DeciderTightened,
-    DeciderEscalated,
     DeciderRefused,
     DeciderOverrodeLooser,
     DeciderOverrodeInvalid,
@@ -204,7 +203,6 @@ impl ReasonCode {
             Self::NoLegalChoice => "no legal automated choice at current dial",
             Self::BaselineIllegal => "baseline choice is not legal at current dial",
             Self::DeciderTightened => "decider selected a more restrictive option",
-            Self::DeciderEscalated => "decider escalated to human approval",
             Self::DeciderRefused => "decider refused action",
             Self::DeciderOverrodeLooser => "overrode looser decider choice; kept baseline",
             Self::DeciderOverrodeInvalid => "overrode invalid decider choice; kept baseline",
@@ -1236,6 +1234,10 @@ pub struct AuditEvent {
     /// The entry a person's "Always …" answer stored for the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remembered_as: Option<String>,
+    /// Why a request a remembered decision answered would have asked (the gate's closed ask
+    /// code, such as `dial` or `read_only_step`), kept beside `remembered_decision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_reason: Option<String>,
     /// How long an automated answer took, from the request reaching Tamma to the decision
     /// (the slowest one, for a per-turn read-only summary). `None` when a person answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1350,6 +1352,7 @@ impl AuditEvent {
             count: 1,
             remembered: None,
             remembered_as: None,
+            ask_reason: None,
             delay_ms: None,
         }
     }
@@ -1383,6 +1386,7 @@ impl AuditEvent {
             count,
             remembered: None,
             remembered_as: None,
+            ask_reason: None,
             delay_ms: None,
             shape: None,
             net_target: None,
@@ -1450,6 +1454,9 @@ impl AuditEvent {
         }
         if let Some(id) = &self.remembered_as {
             obj["rememberedAs"] = serde_json::Value::String(id.clone());
+        }
+        if let Some(code) = &self.ask_reason {
+            obj["askReason"] = serde_json::Value::String(code.clone());
         }
         if let Some(ms) = self.delay_ms {
             obj["delayMs"] = ms.into();
