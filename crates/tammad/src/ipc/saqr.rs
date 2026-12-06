@@ -486,16 +486,7 @@ impl CommandExecutor for StoreExecutor {
         let reply = self.dispatch(c, principal.as_str())?;
         let paths = super::remote_reads::LocalPaths::local(self.project_folders());
         let result = super::remote_reads::remote_reply(&c.method, reply, &paths);
-        if !matches!(
-            c.method.as_str(),
-            "orc.prompt"
-                | "orc.steer"
-                | "orc.stop"
-                | "task.respond"
-                | "peer.message.deliver"
-                | "peer.message.reply"
-                | "peer.message.ack"
-        ) {
+        if !super::remote_reads::is_write(&c.method) {
             return Ok(result);
         }
         let ty = EventType::parse("REMOTE.COMMAND.ACCEPTED")

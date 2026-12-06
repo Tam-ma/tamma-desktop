@@ -1,25 +1,29 @@
-//! The field allowlist for every remote read (MOBILE-REMOTE §5, MULTI-DEVICE-SYNC §4).
+//! The field allowlist for every remote reply (MOBILE-REMOTE §5, MULTI-DEVICE-SYNC §4).
 //!
-//! A paired device's read reply is rebuilt from named fields only: [`remote_reply`] walks the
-//! local read model by the method's [`Shape`] and copies nothing it does not name. A local
-//! path, a command line, a context-store reference or a credential in any other field of the
-//! row, projection or payload stays on this computer, whatever a later change adds to the
-//! local read model. Every kept string is also passed through [`tamma_core::redact::redact`],
-//! so a token pasted into a title or message reaches the device as `[REDACTED]`. Free text
-//! that explains a failure or a decision (a thread's last error, a card's reason, a check's
-//! reason, a review issue) is [`Shape::Prose`]: before that redaction, [`LocalPaths`] makes each
-//! path in it relative to its project, so neither the home folder nor the user name leaves.
+//! A paired device's reply, to a read or to a write, is rebuilt from named fields only:
+//! [`remote_reply`] walks the local reply by the method's [`Shape`] and copies nothing it does
+//! not name. A local path, a command line, a context-store reference or a credential in any
+//! other field of the row, projection or payload stays on this computer, whatever a later
+//! change adds to the local model. Because the executor projects a reply before `tamma_saqr`
+//! stores it as the command's receipt, `command.status` replays only the projection.
 //!
-//! [`REMOTE_READS`] names the shape of each remote read method, and `NOT_REMOTE_READS` (test only) names
-//! every other remote method and why it has none. A test checks the two lists against the
-//! Saqr gateway's [`tamma_saqr::allowlist::REMOTE_METHODS`], so a new remote method cannot
-//! ship without a decision here.
+//! Every kept string is redacted: a credential becomes `[REDACTED]` and a context-store
+//! reference becomes [`CONTEXT_REFERENCE`]. Free text that explains a failure or a decision (a
+//! thread's last error, a card's summary and reason, a check's reason, a review issue) is
+//! [`Shape::Prose`]: before that redaction, [`LocalPaths`] makes each path in it relative to
+//! its project, so neither the home folder nor the user name leaves.
+//!
+//! [`REMOTE_REPLIES`] names the kind and shape of every method the daemon answers, and a write's
+//! shape is a small acknowledgement. `ANSWERED_BY_SAQR` (test only) names the methods
+//! `tamma_saqr` answers itself. A test checks the two lists against the Saqr gateway's
+//! [`tamma_saqr::allowlist::REMOTE_METHODS`], so a new remote method cannot ship without a
+//! decision here, and a method in neither list gets an empty reply.
 
 use serde_json::{Map, Value};
 use tamma_core::homes::{Homes, Rules};
 
 /// How one value of a remote reply is copied.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Shape {
     /// A JSON scalar (null, boolean, number or string), with strings redacted. An object or
     /// a list in its place is left out.
@@ -40,6 +44,32 @@ pub(crate) enum Shape {
 }
 
 use Shape::{Either, Fields, Keyed, List, Prose, Scalar};
+
+/// What a context-store reference (`ctx:v1:…`) in kept text becomes.
+pub(crate) const CONTEXT_REFERENCE: &str = "[context]";
+
+/// A kept string as a remote receives it: credentials redacted and each context-store
+/// reference (`ctx:v1:` and the id characters after it) replaced by
+/// [`CONTEXT_REFERENCE`].
+fn redact(text: &str) -> String {
+    const PREFIX: &str = "ctx:v1:";
+    let text = tamma_core::redact::redact(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(PREFIX) {
+        out.push_str(&rest[..at]);
+        out.push_str(CONTEXT_REFERENCE);
+        let after = &rest[at + PREFIX.len()..];
+        let body = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_./:+=".contains(c)))
+            .unwrap_or(after.len());
+        // Sentence punctuation after a reference is not part of it.
+        let body = after[..body].trim_end_matches(['.', ':']).len();
+        rest = &after[body..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// What [`Shape::Prose`] replaces a path outside every project and every home folder with.
 pub(crate) const OUTSIDE_PROJECT: &str = "<outside project>";
@@ -236,11 +266,9 @@ fn outside_paths(text: &str) -> String {
 pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Option<Value> {
     let project = |v: &Value, s: &Shape| project(v, s, paths);
     match (shape, value) {
-        (Scalar, Value::String(s)) => Some(Value::String(tamma_core::redact::redact(s))),
+        (Scalar, Value::String(s)) => Some(Value::String(redact(s))),
         (Scalar, Value::Null | Value::Bool(_) | Value::Number(_)) => Some(value.clone()),
-        (Prose, Value::String(s)) => {
-            Some(Value::String(tamma_core::redact::redact(&paths.scrub(s))))
-        }
+        (Prose, Value::String(s)) => Some(Value::String(redact(&paths.scrub(s)))),
         (Prose, Value::Null) => Some(Value::Null),
         (List(item), Value::Array(items)) => Some(Value::Array(
             items.iter().filter_map(|v| project(v, item)).collect(),
@@ -259,7 +287,7 @@ pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Optio
                 .filter_map(|(key, v)| {
                     let v = project(v, entry)?;
                     let empty = v.as_object().is_some_and(Map::is_empty);
-                    (!empty).then(|| (tamma_core::redact::redact(key), v))
+                    (!empty).then(|| (redact(key), v))
                 })
                 .collect(),
         )),
@@ -268,65 +296,133 @@ pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Optio
     }
 }
 
-/// What a paired device receives for a `method` reply: the reply projected through the
-/// method's allowlist, with [`Shape::Prose`] paths made relative to `paths` and the folders
-/// the reply itself names, or the reply as is for a method that is not a remote read.
-pub(crate) fn remote_reply(method: &str, reply: Value, paths: &LocalPaths) -> Value {
-    match REMOTE_READS.iter().find(|(m, _)| *m == method) {
-        Some((_, shape)) => project(&reply, shape, &paths.with_reply_roots(&reply))
-            .unwrap_or_else(|| Value::Object(Map::new())),
-        None => reply,
-    }
+/// What a remote method's reply is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A read of a local read model.
+    Read,
+    /// A write: its reply is an acknowledgement built from ids and states, and the executor
+    /// records it as a `REMOTE.COMMAND.ACCEPTED` command.
+    Write,
 }
 
-/// Remote methods that are not reads of a local read model, and why they need no shape here.
-/// Only a test reads it: it is the record that each such method was decided on.
+/// What a paired device receives for a `method` reply: the reply projected through the
+/// method's allowlist, with [`Shape::Prose`] paths made relative to `paths` and the folders
+/// the reply itself names. A method with no allowlist gets an empty object: nothing leaves
+/// without a decision here.
+pub(crate) fn remote_reply(method: &str, reply: Value, paths: &LocalPaths) -> Value {
+    REMOTE_REPLIES
+        .iter()
+        .find(|(m, _, _)| *m == method)
+        .and_then(|(_, _, shape)| project(&reply, shape, &paths.with_reply_roots(&reply)))
+        .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+/// Whether `method` is a remote write, committed as a `REMOTE.COMMAND.ACCEPTED` command.
+pub(crate) fn is_write(method: &str) -> bool {
+    REMOTE_REPLIES
+        .iter()
+        .any(|(m, kind, _)| *m == method && *kind == Kind::Write)
+}
+
+/// Remote methods `tamma_saqr` answers itself, never through the daemon's executor, so no
+/// reply of theirs passes [`remote_reply`]. Only a test reads it: it is the record that each
+/// was decided on.
 #[cfg(test)]
-pub(crate) const NOT_REMOTE_READS: &[(&str, &str)] = &[
-    (
-        "orc.prompt",
-        "write; reply stripped by without_local_proposals",
-    ),
-    ("orc.steer", "write; delivery receipt only"),
-    ("orc.stop", "write; delivery receipt only"),
-    (
-        "task.respond",
-        "write; reply stripped by without_local_task_details",
-    ),
+pub(crate) const ANSWERED_BY_SAQR: &[(&str, &str)] = &[
     (
         "device.list",
-        "answered inside tamma_saqr from its own named device fields",
+        "tamma_saqr's own device rows; follow-up: give it a field allowlist",
     ),
     (
         "command.status",
-        "answered inside tamma_saqr from stored receipts of remote replies",
-    ),
-    (
-        "peer.message.deliver",
-        "desktop peer of the same account, not a read",
-    ),
-    (
-        "peer.message.reply",
-        "desktop peer of the same account, not a read",
-    ),
-    (
-        "peer.message.ack",
-        "desktop peer of the same account, not a read",
+        "the stored receipts of earlier replies, each already projected here",
     ),
 ];
 
-/// Every remote read method and the only fields of its reply that leave this computer.
-pub(crate) const REMOTE_READS: &[(&str, &Shape)] = &[
-    ("remote.ping", &PING),
-    ("events.resume", &EVENTS_RESUME),
-    ("thread.list", &THREAD_LIST),
-    ("thread.read", &THREAD_READ),
-    ("inbox.list", &INBOX_LIST),
-    ("workflow.list", &WORKFLOW_LIST),
-    ("workflow.read", &WORKFLOW_READ),
-    ("diff.read", &DIFF_READ),
-    ("quota.read", &QUOTA_READ),
+/// Every remote method the daemon answers, whether it is a read or a write, and the only
+/// fields of its reply that leave this computer.
+pub(crate) const REMOTE_REPLIES: &[(&str, Kind, &Shape)] = &[
+    ("remote.ping", Kind::Read, &PING),
+    ("events.resume", Kind::Read, &EVENTS_RESUME),
+    ("thread.list", Kind::Read, &THREAD_LIST),
+    ("thread.read", Kind::Read, &THREAD_READ),
+    ("inbox.list", Kind::Read, &INBOX_LIST),
+    ("workflow.list", Kind::Read, &WORKFLOW_LIST),
+    ("workflow.read", Kind::Read, &WORKFLOW_READ),
+    ("diff.read", Kind::Read, &DIFF_READ),
+    ("quota.read", Kind::Read, &QUOTA_READ),
+    ("orc.prompt", Kind::Write, &PROMPT_ACK),
+    ("orc.steer", Kind::Write, &DELIVERY_ACK),
+    ("orc.stop", Kind::Write, &DELIVERY_ACK),
+    ("task.respond", Kind::Write, &TASK_ACK),
+    ("peer.message.deliver", Kind::Write, &PEER_ACK),
+    ("peer.message.reply", Kind::Write, &PEER_ACK),
+    ("peer.message.ack", Kind::Write, &PEER_ACK),
 ];
+
+/// What a thread delivery (`orc.steer`, `orc.stop`, and `orc.prompt` to a thread) reports:
+/// ids, the mode and outcome, and the thread's state. Neither app reads more than the
+/// envelope of a write.
+const DELIVERY_FIELDS: [(&str, Shape); 8] = [
+    ("thread_id", Scalar),
+    ("message_id", Scalar),
+    ("mode", Scalar),
+    ("requested_mode", Scalar),
+    ("delivered", Scalar),
+    ("outcome", Scalar),
+    ("work_state", Scalar),
+    ("state", Scalar),
+];
+
+const DELIVERY_ACK: Shape = Fields(&DELIVERY_FIELDS);
+
+/// `orc.prompt`: a thread delivery, or a chat turn's message and reply ids. The reply text,
+/// the tools the Orchestrator ran and their results (runs, documents, inbox), its proposals
+/// and its state stay on this computer.
+const PROMPT_ACK: Shape = Fields(&[
+    DELIVERY_FIELDS[0],
+    DELIVERY_FIELDS[1],
+    DELIVERY_FIELDS[2],
+    DELIVERY_FIELDS[3],
+    DELIVERY_FIELDS[4],
+    DELIVERY_FIELDS[5],
+    DELIVERY_FIELDS[6],
+    DELIVERY_FIELDS[7],
+    ("reply_id", Scalar),
+    ("replayed", Scalar),
+]);
+
+/// `task.respond`: the answered card's id, kind, state, revision and who resolved it, and
+/// whether its run resumed.
+const TASK_ACK: Shape = Fields(&[
+    (
+        "task",
+        Fields(&[
+            ("task_id", Scalar),
+            ("kind", Scalar),
+            ("state", Scalar),
+            ("revision", Scalar),
+            ("resolved_by", Scalar),
+        ]),
+    ),
+    ("resumed", Scalar),
+]);
+
+/// A desktop peer's `peer.message.*`: the message id and its delivery state. The sending
+/// computer reads only the receipt's time; message text, replies, metadata and computer and
+/// device names stay here.
+const PEER_ACK: Shape = Fields(&[
+    ("message_id", Scalar),
+    ("project_id", Scalar),
+    ("to_project_id", Scalar),
+    ("state", Scalar),
+    ("acked", Scalar),
+    ("acked_at", Scalar),
+    ("replied_at", Scalar),
+    ("duplicate", Scalar),
+    ("replayed", Scalar),
+]);
 
 const PING: Shape = Fields(&[("ok", Scalar)]);
 
@@ -442,7 +538,7 @@ const INBOX_LIST: Shape = Fields(&[
             ("workflow_id", Scalar),
             ("project_id", Scalar),
             ("title", Scalar),
-            ("summary", Scalar),
+            ("summary", Prose),
             ("action_key", Scalar),
             ("reason", Prose),
             ("severity", Scalar),
@@ -458,6 +554,16 @@ const INBOX_LIST: Shape = Fields(&[
                     ("kind", Scalar),
                     ("revision", Scalar),
                     ("failed_checks", List(&Scalar)),
+                    // Android's vote buttons and dial on an agent's question card.
+                    (
+                        "options",
+                        List(&Fields(&[
+                            ("id", Scalar),
+                            ("label", Scalar),
+                            ("recommended", Scalar),
+                        ])),
+                    ),
+                    ("dial", Scalar),
                     ("needs_confirmation", Scalar),
                     ("confirm_completion", Scalar),
                 ]),
@@ -747,6 +853,14 @@ mod tests {
                     "subject": {"kind": "diff", "revision": "abc", "candidates": [COMMAND],
                                 "lint_candidates": [COMMAND], "open": [path()], "repo": path()},
                     "response": act(), "options": [{"id": "x", "label": COMMAND}],
+                }, {
+                    "task_id": "k-2", "kind": "help", "project_id": "p-1", "revision": 1,
+                    "title": "Coder needs your help", "summary": format!("Which of {CTX}?"),
+                    "subject": {"kind": "help", "id": "h-1", "question": path(),
+                                "correlation_key": CTX, "owner_key": HOST, "role": "coder",
+                                "level": 3, "dial": 40,
+                                "options": [{"id": "a", "label": "Keep it", "recommended": true,
+                                             "detail": act()}]},
                 }]}),
             ),
             (
@@ -811,6 +925,59 @@ mod tests {
                              "budgets": [act()], "reservations": [act()]},
                 }),
             ),
+            (
+                // A chat turn: the Orchestrator's reply, and the raw results of the tools it ran.
+                "orc.prompt",
+                json!({
+                    "message_id": "m-1", "reply_id": "m-2", "replayed": false,
+                    "reply": format!("I read {}", path()),
+                    "tool_results": [{"tool": "workflow.status",
+                                      "result": {"graph": [act()], "escalation": act(),
+                                                 "coding": {"run_id": "r-1"}}},
+                                     {"tool": "document.lineage", "result": {"text": CTX}}],
+                    "orc": {"cwd": path(), "state": act()}, "proposal": act(),
+                }),
+            ),
+            (
+                "orc.steer",
+                json!({"thread_id": "t-1", "message_id": "m-3", "mode": "steer",
+                       "delivered": true, "work_state": "working", "sender": act(),
+                       "text": COMMAND}),
+            ),
+            (
+                "orc.stop",
+                json!({"thread_id": "t-1", "mode": "interrupt", "outcome": "restarted",
+                       "generation": 3, "superseded_attempts": 1, "message_id": null,
+                       "detail": act()}),
+            ),
+            (
+                "task.respond",
+                json!({"resumed": true, "task": {
+                    "task_id": "k-1", "kind": "action", "state": "resolved", "revision": 3,
+                    "resolved_by": "device:d-1", "title": format!("Approve {tok}"),
+                    "subject": {"candidates": [COMMAND], "open": [path()]},
+                    "response": act(), "bookmark_id": CTX,
+                }}),
+            ),
+            (
+                "peer.message.deliver",
+                json!({"message_id": "pm-1", "to_project_id": "p-2", "acked": true,
+                       "acked_at": "2026-12-06T00:00:00Z", "state": "delivered",
+                       "reply": format!("see {}", path()), "replied_at": null,
+                       "duplicate": false}),
+            ),
+            (
+                "peer.message.reply",
+                json!({"message_id": "pm-1", "from_computer": HOST, "to_computer": HOST,
+                       "to_device_id": CTX, "state": "replied", "reply": COMMAND,
+                       "reply_metadata": act(), "retry_count": 0, "replayed": false}),
+            ),
+            (
+                "peer.message.ack",
+                json!({"message_id": "pm-1", "from_project_id": "p-1", "remote": act(),
+                       "state": "acked", "acked": true, "timed_out": false,
+                       "reply": tok, "replayed": true}),
+            ),
         ]
     }
 
@@ -850,12 +1017,12 @@ mod tests {
             })*
 
             #[test]
-            fn every_remote_read_has_a_leak_test() {
+            fn every_remote_reply_has_a_leak_test() {
                 let tested: BTreeSet<&str> = [$($method),*].into_iter().collect();
                 let fixtures: BTreeSet<&str> = local_replies().iter().map(|(m, _)| *m).collect();
-                let listed: BTreeSet<&str> = REMOTE_READS.iter().map(|(m, _)| *m).collect();
-                assert_eq!(tested, listed, "every remote read needs a leak test here");
-                assert_eq!(fixtures, listed, "every remote read needs a leak fixture here");
+                let listed: BTreeSet<&str> = REMOTE_REPLIES.iter().map(|(m, _, _)| *m).collect();
+                assert_eq!(tested, listed, "every remote reply needs a leak test here");
+                assert_eq!(fixtures, listed, "every remote reply needs a leak fixture here");
             }
         };
     }
@@ -870,26 +1037,44 @@ mod tests {
         workflow_read_leaks_nothing_local => "workflow.read",
         diff_read_leaks_nothing_local => "diff.read",
         quota_read_leaks_nothing_local => "quota.read",
+        orc_prompt_leaks_nothing_local => "orc.prompt",
+        orc_steer_leaks_nothing_local => "orc.steer",
+        orc_stop_leaks_nothing_local => "orc.stop",
+        task_respond_leaks_nothing_local => "task.respond",
+        peer_message_deliver_leaks_nothing_local => "peer.message.deliver",
+        peer_message_reply_leaks_nothing_local => "peer.message.reply",
+        peer_message_ack_leaks_nothing_local => "peer.message.ack",
     }
 
     #[test]
-    fn every_remote_method_is_a_shaped_read_or_named_as_not_a_read() {
-        let gateway: Vec<&str> = tamma_saqr::allowlist::REMOTE_METHODS
+    fn every_remote_method_has_a_reply_shape_or_is_answered_by_saqr() {
+        let gateway: BTreeSet<&str> = tamma_saqr::allowlist::REMOTE_METHODS
             .iter()
             .map(|(m, _)| *m)
             .collect();
-        let reads: Vec<&str> = REMOTE_READS.iter().map(|(m, _)| *m).collect();
-        let others: Vec<&str> = NOT_REMOTE_READS.iter().map(|(m, _)| *m).collect();
-        let mut decided: Vec<&str> = reads.iter().chain(&others).copied().collect();
+        let mut decided: Vec<&str> = REMOTE_REPLIES
+            .iter()
+            .map(|(m, _, _)| *m)
+            .chain(ANSWERED_BY_SAQR.iter().map(|(m, _)| *m))
+            .collect();
         decided.sort_unstable();
         let unique: BTreeSet<&str> = decided.iter().copied().collect();
         assert_eq!(unique.len(), decided.len(), "a method is listed twice");
-        let gateway: BTreeSet<&str> = gateway.into_iter().collect();
         assert_eq!(
             gateway, unique,
-            "each remote method needs a field allowlist in REMOTE_READS, or a reason in \
-             NOT_REMOTE_READS"
+            "each remote method needs a kind and field allowlist in REMOTE_REPLIES, or a \
+             reason in ANSWERED_BY_SAQR"
         );
+    }
+
+    #[test]
+    fn a_method_that_can_be_held_offline_is_a_write_with_an_acknowledgement() {
+        for (method, delivery) in tamma_saqr::allowlist::REMOTE_METHODS {
+            if *delivery == tamma_saqr::allowlist::Delivery::Holdable {
+                assert!(is_write(method), "{method}");
+            }
+        }
+        assert!(!is_write("thread.read") && !is_write("device.list"));
     }
 
     #[test]
@@ -934,6 +1119,13 @@ mod tests {
             json!({"kind": "diff", "revision": "abc"})
         );
         assert_eq!(inbox["tasks"][0]["revision"], 2);
+        // Android's vote buttons and dial on an agent's question card.
+        assert_eq!(
+            inbox["tasks"][1]["subject"],
+            json!({"kind": "help", "dial": 40,
+                   "options": [{"id": "a", "label": "Keep it", "recommended": true}]})
+        );
+        assert_eq!(inbox["tasks"][1]["summary"], "Which of [context]?");
         // Outside every known project: under the home folder, then outside it.
         assert_eq!(
             inbox["tasks"][0]["reason"],
@@ -997,9 +1189,75 @@ mod tests {
     }
 
     #[test]
-    fn a_method_that_is_not_a_read_passes_through_unchanged() {
-        let local = json!({"work_state": "working", "mode": "steer"});
-        assert_eq!(reply("orc.steer", local.clone()), local);
+    fn a_method_with_no_allowlist_gets_an_empty_reply() {
+        let local = json!({"work_state": "working", "cwd": path()});
+        assert_eq!(reply("device.list", local.clone()), json!({}));
+        assert_eq!(reply("thread.delete", local), json!({}));
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_kind_is_left_out() {
+        let none = LocalPaths::new(Vec::new(), &[]);
+        let object = json!({"path": path()});
+        // A scalar never carries an object or a list.
+        assert_eq!(project(&object, &Scalar, &none), None);
+        assert_eq!(project(&json!([path()]), &Scalar, &none), None);
+        // A list is only a list, and its items of the wrong kind drop out.
+        assert_eq!(project(&object, &List(&Scalar), &none), None);
+        assert_eq!(
+            project(&json!(["a", {"p": path()}, 2]), &List(&Scalar), &none),
+            Some(json!(["a", 2]))
+        );
+        // Neither side of an `Either` matches a list.
+        let payload = Either(&Fields(&[("text", Scalar)]), &Scalar);
+        assert_eq!(project(&json!([path()]), &payload, &none), None);
+        let out = reply(
+            "thread.read",
+            json!({"outputs": [{"output_id": 1, "payload": [path()]}]}),
+        );
+        assert_eq!(out, json!({"outputs": [{"output_id": 1}]}));
+    }
+
+    #[test]
+    fn a_context_reference_in_kept_text_is_replaced() {
+        assert_eq!(
+            redact(&format!("see {CTX}, and ({CTX}) then ctx:v1:. Or {CTX}?")),
+            "see [context], and ([context]) then [context]. Or [context]?"
+        );
+        let out = reply(
+            "thread.list",
+            json!({"threads": [{"thread_id": "t-1", "title": format!("From {CTX} today")}]}),
+        );
+        assert_eq!(out["threads"][0]["title"], "From [context] today");
+    }
+
+    #[test]
+    fn a_write_reply_is_its_acknowledgement() {
+        let replies: std::collections::HashMap<_, _> = local_replies().into_iter().collect();
+        let out = |m: &str| reply(m, replies[m].clone());
+        assert_eq!(
+            out("orc.prompt"),
+            json!({"message_id": "m-1", "reply_id": "m-2", "replayed": false})
+        );
+        assert_eq!(
+            out("orc.steer"),
+            json!({"thread_id": "t-1", "message_id": "m-3", "mode": "steer",
+                   "delivered": true, "work_state": "working"})
+        );
+        assert_eq!(
+            out("orc.stop"),
+            json!({"thread_id": "t-1", "mode": "interrupt", "outcome": "restarted",
+                   "message_id": null})
+        );
+        assert_eq!(
+            out("task.respond"),
+            json!({"resumed": true, "task": {"task_id": "k-1", "kind": "action",
+                   "state": "resolved", "revision": 3, "resolved_by": "device:d-1"}})
+        );
+        assert_eq!(
+            out("peer.message.ack"),
+            json!({"message_id": "pm-1", "state": "acked", "acked": true, "replayed": true})
+        );
     }
 
     #[test]

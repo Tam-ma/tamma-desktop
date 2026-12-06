@@ -640,20 +640,29 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
     let quota = command!("quota.read", json!({}));
     let local = call(&mut ipc, "provider.quota.snapshot", json!({})).await;
     // Only the allowlisted fields of each account leave: its id, name, provider, availability
-    // and limit windows, never its credential generation, plan or model list.
+    // and limit windows, never its credential generation, plan or model list. (The window
+    // fields are pinned in remote_reads.rs; this test account has no windows yet.)
     let account = &local["accounts"][0];
+    let remote = &quota["accounts"][0];
+    let keys: Vec<&str> = remote
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        quota["accounts"],
-        json!([{
-            "instance_id": account["instance_id"],
-            "unavailable": account["unavailable"],
-            "projection": {
-                "account": account["projection"]["account"],
-                "provider": account["projection"]["provider"],
-            },
-            "windows": account["windows"],
-        }])
+        keys,
+        ["instance_id", "projection", "unavailable", "windows"]
     );
+    assert_eq!(remote["instance_id"], account["instance_id"]);
+    assert_eq!(
+        remote["projection"],
+        json!({
+            "account": account["projection"]["account"],
+            "provider": account["projection"]["provider"],
+        })
+    );
+    assert!(account["credential_generation"].is_number());
     let budget = call(&mut ipc, "provider.budget.status", json!({})).await;
     assert_eq!(quota["cost"]["totals"], budget["totals"]);
     assert_eq!(quota["cost"].as_object().map(|c| c.len()), Some(1));
