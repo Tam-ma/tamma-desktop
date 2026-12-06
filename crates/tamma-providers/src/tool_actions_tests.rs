@@ -1368,6 +1368,10 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\Users\dev+test", "path": "src"}),
         // `.*` marks a regex only after an escape letter: this is a glob.
         json!({"query": r"\Users\a.*\Documents\b", "path": "src"}),
+        // A `|` marks a regex only after an escape letter, and never inside an extglob group.
+        json!({"query": r"\Users\x|y\bob\b", "path": "src"}),
+        json!({"query": r"\Users\bob@(x|y)", "path": "src"}),
+        json!({"query": r"\Users\b@(x|y)\Documents\b", "path": "src"}),
         // Secret names from the shared list, and a Windows trailing dot.
         json!({"query": r"\Users\.htpasswd", "path": "src"}),
         json!({"query": r"\Users\.envrc", "path": "src"}),

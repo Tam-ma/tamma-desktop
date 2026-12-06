@@ -903,16 +903,17 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
     // A regex operator after an escape letter: a lone escape then an operator no glob uses
-    // (`\s+`, `\d{4}`), or a `|` (no Windows name holds one) or `.*` (`\b|`, `\b.*`). Then the
+    // (`\s+`, `\d{4}`), or a `|` or `.*` (`\b|`, `\bar|baz`, `\b.*`); never inside an extglob
+    // group, which is glob syntax (`\Users\bob@(x|y)`). Then the
     // parts are a regex, and a `\bWord\b` in it (a part that opens with an escape letter, then
     // a lone escape) is a word, not a folder: `\bTODO\b|\bFIXME\b`. A glob wildcard makes no
     // regex (`\Users\b*\Documents`), and neither does a name that may hold `(`, `+` or `{`
     // (`\Users\bob (old)`, `\Users\dev+test`).
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
     let operator = |s: &str| {
-        (lone_escape(s) && s.contains(REGEX_OPERATORS))
-            || s.contains('|')
-            || (escape_letter(s) && s.contains(".*"))
+        !EXTGLOB_OPENERS.iter().any(|g| s.contains(g))
+            && ((lone_escape(s) && s.contains(REGEX_OPERATORS))
+                || (escape_letter(s) && (s.contains('|') || s.contains(".*"))))
     };
     let regex = later.iter().any(|s| operator(s));
     let word = |i: usize| {
