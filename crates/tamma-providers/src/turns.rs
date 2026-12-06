@@ -2816,6 +2816,17 @@ mod tests {
             // An ACP harness's free-text title, and one holding a token: never a name.
             request("titled", "Run the build for the release", json!({})),
             request("token-titled", &format!("upload-{token}"), json!({})),
+            // A token as the program or the subcommand: never in the shape key.
+            request(
+                "token-program",
+                "Bash",
+                json!({"command": format!("{token} --help")}),
+            ),
+            request(
+                "token-subcommand",
+                "Bash",
+                json!({"command": format!("git {}", token.to_ascii_lowercase())}),
+            ),
         ] {
             exec.sink.on_event(TurnEvent::ApprovalRequested(req));
         }
@@ -2837,6 +2848,7 @@ mod tests {
             assert!(r["level"].is_number(), "{r}");
             let text = r.to_string();
             assert!(!text.contains(&token), "{text}");
+            assert!(!text.contains(&token.to_ascii_lowercase()), "{text}");
             assert!(!text.contains("FILE BODY"), "{text}");
             assert!(
                 !text.contains(&*home.to_string_lossy()),

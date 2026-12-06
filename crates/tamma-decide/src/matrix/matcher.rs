@@ -627,7 +627,9 @@ pub struct PartDecision {
     /// The part's option names as its [`CommandShape`] reads them (no values).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    /// The kinds of the part's positional arguments (`path`, `ref`, ...; never a value).
+    /// The kind of each argument in order, as its [`CommandShape`] reads it: `option`,
+    /// `positional` or `double_dash` (never a value). The shape key writes each as a word
+    /// (`<option>`), beside the option names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_kinds: Vec<String>,
 }
@@ -19825,6 +19827,39 @@ mod tests {
         assert_ne!(shape_key("shell.run", &c), key);
         // A call with no shell parts is keyed by its action.
         assert_eq!(shape_key("fs.write", &[]), "fs.write");
+    }
+
+    /// A credential or a long hex string in a name position (program, subcommand, long option)
+    /// is never part of a shape or its key. Tokens are built at run time.
+    #[test]
+    fn a_shape_never_names_a_credential_or_a_hash() {
+        let m = shipped_matrix();
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let lower = token.to_ascii_lowercase();
+        let key_id = format!("{}{}", ["AK", "IA"].concat(), "QWERTYUIOPASDFGH");
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        for (command, hidden) in [
+            (format!("{token} --help"), token.clone()),
+            (format!("git {lower}"), lower.clone()),
+            (format!("git log --{key_id}"), key_id.clone()),
+            (format!("git {hex}"), hex.clone()),
+            (format!("{hex} run"), hex.clone()),
+        ] {
+            let cls = classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.clone(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            let parts = &cls.part_decisions;
+            assert!(!parts.is_empty(), "{command}");
+            let key = shape_key(&cls.action_id, parts);
+            let shown = serde_json::to_string(parts).unwrap() + &key;
+            assert!(!shown.contains(&hidden), "{command}: {shown}");
+        }
     }
 
     #[test]
