@@ -1313,6 +1313,9 @@ export const ar: Record<MessageKey, string> = {
   "decision.testCommandRetry": "حاول مجددًا",
   "decision.testCommandPlaceholder": "مثال: npm test",
   "decision.testCommandConfirm": "أكّد",
+  "decision.testCommandLintAsk": "وهذا الأمر للتدقيق؟ أكّده أو عدّله. امسحه لترفضه: لن يعرضه Tamma مجددًا إلا إذا تغيّرت أوامر التدقيق في المشروع.",
+  "decision.testCommandLintOnlyAsk": "هل تشغّل هذا الأمر لتدقيق هذا المشروع؟ أكّده أو عدّله، أو ارفضه: تستمر المهام حينها دون تدقيق.",
+  "decision.testCommandLintInvalid": "أمر التدقيق ليس أمرًا يستطيع Tamma تشغيله. اكتبه كما تكتبه في الطرفية، أو امسح حقل التدقيق.",
   "review.reviewerFallback": "المراجع",
 
   "stamp.done": "تمّ",
