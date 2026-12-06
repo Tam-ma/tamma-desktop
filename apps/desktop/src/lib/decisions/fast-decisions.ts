@@ -8,6 +8,7 @@
  * copy guard (no internal subsystem names).
  */
 import { en } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
 export const DECISION_POINT_IDS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
@@ -308,8 +309,11 @@ export type DecisionAnswer =
   | { type: "score"; score: number; confidence: number; probabilities: Record<string, number> };
 
 export interface DecisionOutcome {
-  /** Actual model used (e.g. from routing selection or turn completion for P3). */
+  /** The model the tool reported running (turn completion for P3). Never filled from the
+   *  selected or requested model; absent means unknown. */
   actualModel?: string | null;
+  /** The model routing selected for P3. Never shown as the model that ran. */
+  selectedModel?: string | null;
   /** Optional plain-English summary supplied by the caller (e.g. P3 `why_this_model`). */
   whyThisModel?: string | null;
   /** Actual action taken (e.g. `"ask"`, `"refuse"`, `"run"`, `"small"`, `"large"`). */
@@ -475,6 +479,11 @@ function judgmentPhrase(record: DecisionEvaluationRecord, evidence: ReturnType<t
   }
 }
 
+/** The selected model, but only when the model that ran is unknown. */
+function selectedOnly(record: DecisionEvaluationRecord): string | null {
+  return formatModelName(record.outcome?.actualModel) ? null : formatModelName(record.outcome?.selectedModel);
+}
+
 function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
   const modelName = formatModelName(record.outcome?.actualModel);
   switch (record.pointId) {
@@ -566,6 +575,8 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   const pctTag = pct !== null ? ` (${pct}%)` : "";
   const judged = judgmentPhrase(record, evidence);
   const actualModel = formatModelName(record.outcome?.actualModel);
+  const selected = selectedOnly(record);
+  const judgment = `${judged}${pctTag}`;
 
   // Blocked P4 safety suggestion: TypeSafe Jev leaned toward running without asking,
   // but deterministic safety policy kept approval or refusal in place.
@@ -610,12 +621,16 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
 
   // Shadow / compare-only mode: TypeSafe answered, Tamma ran standard rules.
   if (record.mode === "observe") {
-    const suffix = actualModel ? `while Tamma used ${actualModel}.` : "while Tamma ran its standard path.";
+    const suffix = actualModel
+      ? `while Tamma used ${actualModel}.`
+      : "while Tamma ran its standard path.";
     return {
       pointLabel,
       badge: "Compared",
       tone: "shadow",
-      sentence: `Compared in the background: TypeSafe Jev judged this ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.observeSelected", { judgment, model: selected })
+        : `Compared in the background: TypeSafe Jev judged this ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -629,7 +644,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Suggestion",
       tone: "suggestion",
-      sentence: `Suggested ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.recommendSelected", { judgment, model: selected })
+        : `Suggested ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -643,7 +660,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Overridden",
       tone: "blocked",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${instead}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.overriddenSelected", { judgment, model: selected })
+        : `Tamma judged this ${judgment}, ${instead}`,
       confidencePct: pct,
     };
   }
@@ -653,7 +672,10 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Applied",
       tone: "applied",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${appliedOutcomeClause(record)}.`,
+      sentence:
+        record.pointId === "P3" && selected
+          ? i18n.t("fastDecisions.explain.appliedSelected", { judgment, model: selected })
+          : `Tamma judged this ${judgment}, ${appliedOutcomeClause(record)}.`,
       confidencePct: pct,
     };
   }
