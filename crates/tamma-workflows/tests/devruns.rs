@@ -4173,3 +4173,113 @@ fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_agai
     assert_ne!(wait_view(&wf, &work)["waiting_on"], "person");
     assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
 }
+
+/// v0.1.46's first red was refused as breaking an old test: the failing test was its own,
+/// titled in single quotes with an escaped apostrophe. Red is accepted the first time.
+#[test]
+fn a_red_test_titled_with_an_escaped_quote_is_counted_as_new() {
+    const NODE_SUMMARY: &str = "ℹ suites 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two sort tests.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[(
+            "tests/sort.test.js",
+            "test('sorts by the active cell\\'s column', () => { assert.fail(); });\ntest(\"keeps the header row\", () => { assert.fail(); });\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(
+        0,
+        &format!("✔ sorts numbers (0.2ms)\n✔ sorts text (0.2ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0\n{NODE_SUMMARY}"),
+    );
+    f.runner.push(
+        1,
+        &format!("✔ sorts numbers (0.2ms)\n✔ sorts text (0.2ms)\n✖ sorts by the active cell's column (0.3ms)\n✖ keeps the header row (0.3ms)\nℹ tests 4\nℹ pass 2\nℹ fail 2\n{NODE_SUMMARY}"),
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .count();
+    assert_eq!(reds, 1, "{r}");
+    assert_eq!(r["summary"]["red_refusals"], json!([]), "{r}");
+}
+
+/// Red's run shows one of its two new tests passing. Red is sent back with a note that names
+/// that test and says why a red test must fail; the second red is accepted.
+#[test]
+fn red_is_told_which_new_tests_already_pass() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(
+        101,
+        "failures:\n    greet_test::greets\n\ntest result: FAILED. 5 passed; 1 failed; 0 ignored",
+    );
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(reds.len(), 2);
+    assert!(
+        reds[1].contains(
+            "1 of the 2 new tests already passes before any code change: `greets_twice`."
+        ),
+        "{}",
+        reds[1]
+    );
+    assert!(reds[1].contains(coding::RED_MUST_FAIL_RULE), "{}", reds[1]);
+    // The refused step is kept: by its code on the summary, and with the note red was given
+    // and Tamma's own run in the run's data.
+    let refusals = r["summary"]["red_refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{r}");
+    assert_eq!(refusals[0]["code"], "tests_already_pass");
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    let kept = &facts["red_refusals"][0];
+    assert_eq!(kept["step_seq"], refusals[0]["step_seq"]);
+    assert_eq!(kept["names"], json!(["greets_twice"]));
+    assert!(
+        reds[1].contains(kept["note"].as_str().unwrap()),
+        "{kept}\n{}",
+        reds[1]
+    );
+    assert!(
+        kept["output"].as_str().unwrap().contains("5 passed; 1 failed"),
+        "{kept}"
+    );
+}

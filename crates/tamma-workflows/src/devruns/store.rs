@@ -391,6 +391,26 @@ pub struct RunCounts {
     pub missing_code: bool,
 }
 
+/// One red result Tamma did not accept, kept with its step: what the next attempt was told
+/// and the test run it was measured from. Local only, like the rest of [`Facts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedRefusalRecord {
+    pub step_seq: u32,
+    /// [`super::trusted::RedRefusal::code`].
+    pub code: String,
+    /// The note the next red attempt was given.
+    pub note: String,
+    /// The tests the note names (undeclared failing tests, or new tests that already pass).
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Tamma's own test run, at most [`RedRefusalRecord::MAX_OUTPUT_BYTES`] of its end.
+    pub output: String,
+}
+
+impl RedRefusalRecord {
+    pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -458,6 +478,9 @@ pub struct Facts {
     /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
     #[serde(default)]
     pub red_refused: Option<super::trusted::RedRefusal>,
+    /// Every red result Tamma did not accept, oldest first.
+    #[serde(default)]
+    pub red_refusals: Vec<RedRefusalRecord>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]
