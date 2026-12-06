@@ -260,10 +260,29 @@ pub struct CheckState {
     pub status: String,
 }
 
+/// Why the step about to run is a run again, as `DEVRUN.RUN.STEPPED` records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rerun {
+    /// A closed code: the step's own failure code (`evidence_missing`, `receipt_unreadable`,
+    /// `tests_already_pass`, `tests_not_passing`, `red_change_rejected`, `step_failed`,
+    /// `turn_stopped`, ...), or `root_cause_given` / `person_guidance` when a person's answer
+    /// sends the step back.
+    pub reason: String,
+    /// The step whose result sent the run back, when it is not the step that runs (a failed
+    /// verify runs green again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    /// How many attempts of this step's budget have failed so far.
+    pub attempt: u32,
+}
+
 /// One run's policy state (persisted as JSON; the local engine's run token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub stage: String,
+    /// Set when the next step runs again, and why (see [`Rerun`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<Rerun>,
     #[serde(default)]
     pub is_bug: bool,
     #[serde(default)]
@@ -490,6 +509,7 @@ impl State {
     pub fn initial(labels: &[String], wait_secs: u64) -> Self {
         State {
             stage: DESIGN.into(),
+            rerun: None,
             is_bug: is_bug_task(labels),
             is_revision_run: labels
                 .iter()
@@ -608,6 +628,7 @@ impl State {
         let mut next = self.clone();
         next.steps += 1;
         next.pending = None;
+        next.rerun = None;
         next.now_ms = now_ms;
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
@@ -885,6 +906,7 @@ impl State {
         }
         let mut next = self.clone();
         next.pending = None;
+        next.rerun = None;
         next.now_ms = now_ms;
         let Some(choice) = choice else {
             return self.clone();
@@ -946,6 +968,11 @@ impl State {
                         MAX_NOTES_CHARS,
                     ));
                 }
+                next.rerun = Some(Rerun {
+                    reason: "person_guidance".into(),
+                    of: None,
+                    attempt: 0,
+                });
                 return next;
             }
             return next.terminal(HALT, "stopped", "Stopped by the person.");
@@ -981,6 +1008,7 @@ impl State {
     }
 
     fn go(mut self, stage: &str) -> State {
+        self.rerun = None;
         self.stage = stage.into();
         self.is_revision = false;
         self.answered_result = None;
@@ -1039,6 +1067,11 @@ impl State {
         let key = Self::budget_key(from).to_owned();
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
+        self.rerun = Some(Rerun {
+            reason: code.to_owned(),
+            of: (from != to).then(|| from.to_owned()),
+            attempt: used,
+        });
         // A verify or review failure spends green's budget: its code says which stage it was.
         let recorded = if from == key {
             code.to_owned()
@@ -1277,6 +1310,11 @@ impl State {
     }
 
     fn retry_green_with_root_cause(mut self, note: String) -> State {
+        self.rerun = Some(Rerun {
+            reason: "root_cause_given".into(),
+            of: None,
+            attempt: self.attempts.get(GREEN).copied().unwrap_or(0),
+        });
         self.stage = GREEN.into();
         self.is_revision = true;
         self.last_notes = Some(note);
@@ -1427,6 +1465,117 @@ mod tests {
                 .push(DocSummary::of(DocKind::Plan, "Design notes."));
         }
         r
+    }
+
+    fn rerun(s: &State) -> (Option<&str>, Option<&str>, u32) {
+        let r = s.rerun.as_ref().expect("the step runs again and says why");
+        (Some(r.reason.as_str()), r.of.as_deref(), r.attempt)
+    }
+
+    #[test]
+    fn a_step_that_runs_again_for_missing_evidence_says_so() {
+        let mut bare = ok(DESIGN, CodingReceipt::default());
+        bare.coding = Some(CodingReceipt::default());
+        let again = State::initial(&[], 0).advance(Some(&bare), 0);
+        assert_eq!(again.stage, DESIGN);
+        assert_eq!(rerun(&again), (Some("evidence_missing"), None, 1));
+    }
+
+    #[test]
+    fn a_step_that_runs_again_for_an_unreadable_receipt_says_so() {
+        let again = State::initial(&[], 0).advance(None, 0);
+        assert_eq!(again.stage, DESIGN);
+        assert_eq!(rerun(&again), (Some("receipt_unreadable"), None, 1));
+    }
+
+    #[test]
+    fn red_that_runs_again_because_its_new_tests_already_pass_says_so() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        assert!(s.rerun.is_none(), "moving on is not a run again");
+        let again = s.advance(Some(&red(3, 1, "assertion")), 0);
+        assert_eq!(again.stage, RED);
+        assert_eq!(rerun(&again), (Some("tests_already_pass"), None, 1));
+        // The next accepted step is a plain step again.
+        let green = again.advance(Some(&red(3, 3, "missing_code")), 0);
+        assert_eq!(green.stage, GREEN);
+        assert!(green.rerun.is_none());
+    }
+
+    #[test]
+    fn green_that_runs_again_after_a_failed_verify_names_verify() {
+        let s = at_green().advance(Some(&green(true, SHA)), 0);
+        let s = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                ..ok(
+                    REFACTOR,
+                    CodingReceipt {
+                        red_tests_sha256: Some(SHA.into()),
+                        ..CodingReceipt::default()
+                    },
+                )
+            }),
+            0,
+        );
+        assert_eq!(s.stage, VERIFY);
+        let again = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(false),
+                ..ok(VERIFY, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(again.stage, GREEN);
+        assert_eq!(rerun(&again), (Some("tests_not_passing"), Some(VERIFY), 1));
+    }
+
+    #[test]
+    fn green_that_runs_again_after_red_review_asks_for_changes_says_so() {
+        let s = at_green().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                ..ok(
+                    GREEN,
+                    CodingReceipt {
+                        red_tests_sha256: Some(SHA2.into()),
+                        red_change_reason: Some("the old test was wrong".into()),
+                        ..CodingReceipt::default()
+                    },
+                )
+            }),
+            0,
+        );
+        assert_eq!(s.stage, RED_REVIEW);
+        let again = s.advance(
+            Some(&StepReceipt {
+                review_approved: Some(false),
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(again.stage, GREEN);
+        assert_eq!(rerun(&again), (Some("needs_revision"), Some(RED_REVIEW), 1));
+    }
+
+    #[test]
+    fn green_sent_back_by_the_person_says_who_sent_it() {
+        let mut s = at_green();
+        for _ in 0..s.max_green_attempts {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert!(s.pending.is_some(), "the person is asked to debug");
+        let root = s.apply_human(Some(CHOICE_RETRY), Some("the cache was stale"), 0);
+        assert_eq!(root.stage, GREEN);
+        assert_eq!(rerun(&root).0, Some("root_cause_given"));
+        // A repeating step the person sends back with guidance.
+        let mut r = State::initial(&[], 0);
+        while r.pending.is_none() {
+            r = r.advance(None, 0);
+        }
+        let guided = r.apply_human(Some(CHOICE_MORE_INFO), Some("read the README"), 0);
+        assert_eq!(rerun(&guided), (Some("person_guidance"), None, 0));
+        // An unchanged state keeps no reason across a plain answer.
+        assert!(State::initial(&[], 0).rerun.is_none());
     }
 
     #[test]
