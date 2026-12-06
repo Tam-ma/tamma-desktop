@@ -65,7 +65,7 @@ impl ProjectHost for Projects {
 }
 fn call(h: &Harness, wf: &Workflows, name: &str, args: Value) -> Value {
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: name.into(),

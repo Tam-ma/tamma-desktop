@@ -542,7 +542,7 @@ impl ChatModel for AcceptAndComplete {
             text: answer.to_string(),
             tool_calls: vec![],
             provider_instance_id: Some("settler".into()),
-            model: Some("settler-model".into()),
+            models: tamma_workflows::ports::TurnModels::new(None, Some("settler-model"), None),
             output_tokens: 16,
         })
     }

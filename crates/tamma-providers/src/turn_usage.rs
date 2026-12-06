@@ -250,7 +250,8 @@ fn resolve_alias(model: &str, discovered: &[String]) -> String {
     }
 }
 
-/// The model a turn actually ran (see [`ModelSource`]); never empty.
+/// The model a turn is recorded and priced by: the reported model, else the resolved one (see
+/// [`ModelSource`], which says which; only `Reported` is the model that ran). Never empty.
 pub fn resolve_model(
     reported: Option<&str>,
     selected: &str,

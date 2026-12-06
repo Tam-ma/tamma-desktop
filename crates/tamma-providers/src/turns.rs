@@ -155,6 +155,7 @@ impl TurnStartSpec {
         TurnSpec {
             stage_id: None,
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             start_at: None,
             required_session: None,
             approval_policy: Default::default(),
