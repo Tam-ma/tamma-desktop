@@ -473,6 +473,9 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
             "tests_ran": facts.tests_ran.unwrap_or(false),
             "lint_passed": facts.lint_passed,
             "lint_ran": facts.lint_ran.unwrap_or(false),
+            // The lint command this run checks with (`null`: none), so a card tells a lint that
+            // did not run from a project with no lint command.
+            "lint_command": facts.lint_command,
             "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
             "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
             "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),

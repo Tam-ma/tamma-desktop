@@ -5,6 +5,7 @@ import type { DaemonOp } from "../../ipc/daemon-ops";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
 import { ar } from "../../i18n/catalog.ar";
 import { en } from "../../i18n/catalog.en";
+import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import DevRunCard from "../canvas/DevRunCard.svelte";
 
@@ -210,6 +211,43 @@ describe("DevRunCard", () => {
     expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["retry", "abort"]);
     await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
+  });
+
+  // v0.1.44 benchmark: the person confirmed `npm run lint` and the ended run's card said
+  // "Lint passes: Not configured". The card says what Tamma measured with the run's lint
+  // command, names it, and says "Not configured" only for a run with none.
+  it.each([
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: true, lint_ran: true }, "devruns.yes", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: false, lint_ran: true }, "devruns.no", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false }, "devruns.didNotRun", "npm run lint"],
+    [{ lint_command: null, lint_passed: null, lint_ran: false }, "devruns.notConfigured", null],
+  ] as const)("shows an ended coding run's lint result with its command: %o", async (lint, key, command) => {
+    const run = {
+      run_id: "cod-lint",
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status: "completed",
+      stage: "self_review",
+      waiting_for: "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 44, tests_failed: 40, tests_passed: true, tests_ran: true, ...lint },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    i18n.setExperimental(["arabic"]);
+    for (const [locale, catalog] of [["en", en], ["ar", ar]] as const) {
+      i18n.setLocale(locale);
+      const { unmount } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+      const cell = screen.getByTestId("devrun-lint-passed");
+      expect(cell).toHaveTextContent(catalog[key]);
+      if (command) expect(screen.getByTestId("devrun-lint-command")).toHaveTextContent(command);
+      else expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
+      if (key !== "devruns.notConfigured") expect(cell).not.toHaveTextContent(catalog["devruns.notConfigured"]);
+      unmount();
+    }
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
   });
 
   it("asks with what keeps happening when a stage gets the same result again and again", () => {

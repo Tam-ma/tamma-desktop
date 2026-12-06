@@ -12,6 +12,7 @@
 import { arr, b, n, nOrNull, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
+import { formatCommandArgv } from "../stores/projection";
 
 /** Longest answer or note (characters), as tammad accepts. */
 export const MAX_DEVRUN_ANSWER = 8000;
@@ -113,6 +114,8 @@ export interface CodingSummary {
   testsRan: boolean | null;
   lintPassed: boolean | null;
   lintRan: boolean | null;
+  /** The lint command the run checks with, as typed (`null`: the run has none). */
+  lintCommand: string | null;
   checks: DevCheck[];
   debugRuns: { runId: string; status: string; stage: string }[];
   debugRounds: number;
@@ -270,6 +273,7 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
     testsRan: boolOrNull(o["tests_ran"]),
     lintPassed: boolOrNull(o["lint_passed"]),
     lintRan: boolOrNull(o["lint_ran"]),
+    lintCommand: formatCommandArgv(o["lint_command"]),
     checks: normalizeChecks(o["checks"]),
     debugRuns: arr(o["debug_runs"])
       .map((x) => {
