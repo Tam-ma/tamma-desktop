@@ -831,15 +831,19 @@ fn shown_command(argv: &[String]) -> String {
             let port = rest.contains('/')
                 && !before_path.is_empty()
                 && before_path.bytes().all(|b| b.is_ascii_digit());
-            // An IPv6 host: `[`, an address of hex digits and colons, an optional `%zone`, and
-            // its `]` before any `/`. The address has `::` or all eight groups (seven colons),
-            // so `[::1]:8080/` is kept and `[bad:a]/` or `[bad:a:b]/` is not.
+            // An IPv6 host: `[`, an address the standard library reads as IPv6, an optional
+            // `%zone`, its `]`, then nothing or a `:port` before the `/`. So `[::1]:8080/` and
+            // `[::ffff:1.2.3.4]/` are kept, and `[bad:a:b]/` or `[::1]:pw/` is a password.
             let ipv6 = host.strip_prefix('[').is_some_and(|first| {
                 before_path.find(']').is_some_and(|close| {
                     let inside = format!("{first}:{}", &before_path[..close]);
                     let address = inside.split_once('%').map_or(&*inside, |(a, _)| a);
-                    address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-                        && (address.contains("::") || address.matches(':').count() == 7)
+                    let after = &before_path[close + 1..];
+                    address.parse::<std::net::Ipv6Addr>().is_ok()
+                        && (after.is_empty()
+                            || after
+                                .strip_prefix(':')
+                                .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
                 })
             });
             if port || ipv6 {
@@ -1505,6 +1509,73 @@ mod tests {
             let shown = shown_command(&argv(&["f", url]));
             assert!(shown.contains(url), "row {row} lost its address");
         }
+    }
+
+    /// Re-check of #555 (a0d7eab27): the text after `]` is never checked, so a bracket that
+    /// holds a valid address still keeps a password written after it.
+    #[test]
+    fn text_after_the_bracket_is_a_password_not_a_port() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let mut leaking = Vec::new();
+        for (row, word) in [
+            format!("https://[::1]:b/{secret}@h"),
+            format!("https://[::1]x/{secret}@h"),
+            format!("https://[::1]:80:90/{secret}@h"),
+            format!("https://[::1%x]:pw/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            if shown.contains(&secret) {
+                leaking.push(row);
+            }
+        }
+        assert!(leaking.is_empty(), "rows {leaking:?} leak their password");
+    }
+
+    /// Re-check of #555 (a0d7eab27): hex digits plus `::` or seven colons is not an address.
+    #[test]
+    fn a_non_address_of_hex_and_colons_does_not_keep_its_bracket() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let mut leaking = Vec::new();
+        for (row, word) in [
+            // seven colons, but a leading or trailing single colon
+            format!("https://[:1:2:3:4:5:6:7]/{secret}@h"),
+            format!("https://[1:2:3:4:5:6:7:]/{secret}@h"),
+            // two `::`
+            format!("https://[a::b::c]/{secret}@h"),
+            // only colons
+            format!("https://[:::]/{secret}@h"),
+            // a group of five digits
+            format!("https://[12345::1]/{secret}@h"),
+            // nine groups
+            format!("https://[1::2:3:4:5:6:7:8:9]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            if shown.contains(&secret) {
+                leaking.push(row);
+            }
+        }
+        assert!(leaking.is_empty(), "rows {leaking:?} leak their password");
+    }
+
+    /// Re-check of #555 (a0d7eab27): an IPv4-mapped address is a real host; its scoped path is
+    /// kept like any other address's.
+    #[test]
+    fn an_ipv4_mapped_host_keeps_its_scoped_path() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let url = "https://[::ffff:1.2.3.4]:8080/@scope/p";
+        let shown = shown_command(&argv(&["npm", "i", url]));
+        assert!(
+            shown == format!("`npm i {url}`"),
+            "the mapped address was mangled"
+        );
     }
 
     /// A coding run shows the last verify's lint run to green, red review and self-review:
