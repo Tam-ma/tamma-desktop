@@ -1354,6 +1354,12 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "[/].ssh", "path": "src"}),
         // A regex part that opens with no escape letter leaves later names as names.
         json!({"query": r"\Users\(x\Desktop", "path": "src"}),
+        // A glob wildcard makes no regex, and a word needs a lone escape after it.
+        json!({"query": r"\Users\b*\Documents", "path": "src"}),
+        json!({"query": r"\Users\s?\Desktop", "path": "src"}),
+        json!({"query": r"\Users\b|x\bob", "path": "src"}),
+        json!({"query": r"\Users\b*\Documents\b", "path": "src"}),
+        json!({"query": r"\Users\b|x\Music\b", "path": "src"}),
         // Secret names from the shared list, and a Windows trailing dot.
         json!({"query": r"\Users\.htpasswd", "path": "src"}),
         json!({"query": r"\Users\.envrc", "path": "src"}),

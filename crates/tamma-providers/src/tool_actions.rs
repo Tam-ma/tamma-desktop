@@ -812,6 +812,9 @@ fn opens_with_a_comment_marker(p: &str) -> bool {
 /// may hold a balanced pair (`Program Files (x86)`).
 const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
 
+/// The regex operators a glob does not use (`*`, `?` and `[` are glob wildcards too).
+const REGEX_OPERATORS: &[char] = &['+', '|', '{', '}', '(', ')', '^', '$'];
+
 /// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
 /// (`(foo` in `\(foo\)bar`).
 fn regex_like(name: &str) -> bool {
@@ -898,13 +901,18 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
-    // An escape letter, then a regex operator (`\b|`, `\b.*`, `\s+`): the parts are a regex,
-    // so a later part that opens with an escape letter is one too (`\bTODO\b|\bFIXME\b`).
+    // An escape letter, then a regex operator no glob uses (`\b|`, `\s+`, `\b.*`): the parts
+    // are a regex, and a `\bWord\b` in it (a part that opens with an escape letter, then a lone
+    // escape) is a word, not a folder: `\bTODO\b|\bFIXME\b`. A glob wildcard makes no regex:
+    // `\Users\b*\Documents` is a place.
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
-    let regex = later.iter().any(|s| escape_letter(s) && regex_like(s));
-    let names = later
-        .iter()
-        .filter(|s| names_a_folder(s) && !(regex && escape_letter(s)))
+    let operator = |s: &str| escape_letter(s) && (s.contains(REGEX_OPERATORS) || s.contains(".*"));
+    let regex = later.iter().any(|s| operator(s));
+    let word = |i: usize| {
+        regex && escape_letter(later[i]) && later.get(i + 1).is_some_and(|next| lone_escape(next))
+    };
+    let names = (0..later.len())
+        .filter(|&i| names_a_folder(later[i]) && !operator(later[i]) && !word(i))
         .count();
     let glob_next = after.starts_with(['*', '?', '[']);
     if first == "." {
