@@ -96,6 +96,7 @@ pub(crate) const TYPES: &[&str] = &[
     "ACT.TOOL.COMPLETED",
     "PROVIDER_RUN.TURN.STREAMED",
     "ACT.SESSION.ENDED",
+    "ACT.SESSION.STARTED",
 ];
 
 /// A Tamma gap or an unexplained gap shorter than this stays in the buckets but gets no delay
@@ -303,6 +304,9 @@ pub struct Turn {
     /// The turn record's `model_source` (`reported`, `selected`, `account_default`, `catalog`,
     /// `unresolved`), when it has one.
     pub model_source: Option<String>,
+    /// The provider CLI the turn ran, from its `ACT.SESSION.STARTED`. `None` for a turn
+    /// recorded before session starts named it.
+    pub cli: Option<TurnCli>,
     pub resumed: Option<bool>,
     pub fell_back: Option<bool>,
     pub fallback_reason: Option<String>,
@@ -312,6 +316,19 @@ pub struct Turn {
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
     pub repair: Option<String>,
+}
+
+/// A turn's provider CLI as its session start recorded it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TurnCli {
+    /// `program` (a program Tamma found), `bundled` (the Agent SDK's own CLI) or `none` (the
+    /// account runs no CLI). `None` when the record names no kind.
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    /// `unknown` when the CLI's version couldn't be read.
+    pub version: Option<String>,
+    /// Where it was found, the home folder shown as `~`.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -492,6 +509,50 @@ pub(crate) fn request<'a>(wf: &str, events: &[&'a StoredEvent]) -> Option<Reques
     })
 }
 
+/// The ids that are a run's own: the workflow, its threads (`{wf}:…`), its requirements run and
+/// its coding or debugging runs.
+pub(crate) struct RunIds {
+    wf: String,
+    prefix: String,
+    pub(crate) req_run: Option<String>,
+    pub(crate) dev_runs: HashSet<String>,
+}
+
+impl RunIds {
+    pub(crate) fn of(wf: &str, events: &[StoredEvent]) -> Self {
+        let is = |e: &StoredEvent, ty: &str| {
+            e.event_type.as_str() == ty
+                && e.payload.get("workId").and_then(Value::as_str) == Some(wf)
+        };
+        let run = |e: &StoredEvent| {
+            e.payload
+                .get("runId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        RunIds {
+            wf: wf.to_owned(),
+            prefix: format!("{wf}:"),
+            req_run: events
+                .iter()
+                .find(|e| is(e, "REQUIREMENTS.RUN.STARTED"))
+                .and_then(run),
+            dev_runs: events
+                .iter()
+                .filter(|e| is(e, "DEVRUN.RUN.STARTED"))
+                .filter_map(run)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        id == self.wf
+            || id.starts_with(&self.prefix)
+            || self.req_run.as_deref() == Some(id)
+            || self.dev_runs.contains(id)
+    }
+}
+
 /// A run's end events and the status each stands for.
 pub(crate) const END_TYPES: &[(&str, &str)] = &[
     ("WORKFLOW.RUN.COMPLETED", "completed"),
@@ -566,25 +627,9 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         ))
     });
 
-    // The runs behind the workflow: its requirements run and its coding or debugging runs.
-    let req_run = evs
-        .iter()
-        .find(|e| e.ty == "REQUIREMENTS.RUN.STARTED" && e.s("workId") == Some(wf))
-        .and_then(|e| e.s("runId"))
-        .map(str::to_owned);
-    let dev_runs: HashSet<String> = evs
-        .iter()
-        .filter(|e| e.ty == "DEVRUN.RUN.STARTED" && e.s("workId") == Some(wf))
-        .filter_map(|e| e.s("runId").map(str::to_owned))
-        .collect();
-    let is_ours = |id: Option<&str>| {
-        id.is_some_and(|id| {
-            id == wf
-                || id.starts_with(&wf_prefix)
-                || req_run.as_deref() == Some(id)
-                || dev_runs.contains(id)
-        })
-    };
+    let ids = RunIds::of(wf, events);
+    let (req_run, dev_runs) = (&ids.req_run, &ids.dev_runs);
+    let is_ours = |id: Option<&str>| id.is_some_and(|id| ids.contains(id));
     let related = |e: &Ev| {
         e.e.tag("workflowId") == Some(wf)
             || [
@@ -715,7 +760,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             start_source,
         );
     }
-    if let Some(run) = &req_run {
+    if let Some(run) = req_run {
         let done = evs
             .iter()
             .find(|e| e.ty == "REQUIREMENTS.RUN.COMPLETED" && e.s("runId") == Some(run))
@@ -909,6 +954,18 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("workflow_id")) || is_ours(e.s("run_id")))
         .collect();
     let mut inputs_used = vec![false; inputs.len()];
+    // The first session start of each turn: the CLI it ran.
+    let mut clis: HashMap<&str, TurnCli> = HashMap::new();
+    for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.STARTED") {
+        if let (Some(turn), Some(cli)) = (e.s("turnId"), e.p.get("cli")) {
+            clis.entry(turn).or_insert_with(|| TurnCli {
+                kind: str_at(cli, "kind"),
+                name: str_at(cli, "name"),
+                version: str_at(cli, "version"),
+                path: str_at(cli, "path"),
+            });
+        }
+    }
     let session_ms: HashMap<&str, i64> = evs
         .iter()
         .filter(|e| e.ty == "ACT.SESSION.ENDED")
@@ -1061,6 +1118,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let step = str_at(e.p, "step_id")
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
+        let cli = clis.get(turn_id.as_str()).cloned();
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,
@@ -1095,6 +1153,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 .then(|| str_at(e.p, "model"))
                 .flatten(),
             model_source,
+            cli,
             resumed: if traced {
                 Some(e.p.get("resumed").and_then(Value::as_bool) == Some(true))
             } else {
