@@ -12,7 +12,7 @@
   import { requirements } from "../../requirements/requirements.svelte";
   import DevRunCard from "./DevRunCard.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
-  import { completionAwaitsPerson, orderForPerson } from "../../workflows/completion";
+  import { itemAwaitsPerson, orderForPerson } from "../../workflows/completion";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
@@ -21,7 +21,7 @@
   // checked again raises it and scrolls back to the tail; a card that stops waiting never does.
   const revealAt = $derived(
     items.reduce(
-      (newest, item) => (item.kind === "completion" && completionAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
+      (newest, item) => (itemAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
       -Infinity,
     ),
   );

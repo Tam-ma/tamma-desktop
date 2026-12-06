@@ -250,6 +250,10 @@ pub enum DaemonOp {
         project_id: String,
         proposal_id: String,
     },
+    OrcDismissStart {
+        project_id: String,
+        proposal_id: String,
+    },
     OrcStartProposal {
         project_id: String,
         proposal_id: String,
@@ -1717,6 +1721,24 @@ fn one() -> u32 {
     1
 }
 
+// The values tammad takes for these fields. A contract test in tammad's own workspace
+// (`crates/tamma-workflows/tests/shell_contract.rs`) reads these lists from this file and checks
+// them against tammad's, so the two can't drift apart again (v0.1.43 refused `dismiss` here).
+/// `requirements.route`: where a held chat message goes.
+const REQUIREMENTS_ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
+/// `requirements.respond`: the choices a requirements wait offers.
+const REQUIREMENTS_CHOICES: &[&str] = &["answer", "proceed", "escalate", "approve", "change"];
+/// `devruns.respond`: the choices a debug or coding run's wait offers.
+const DEVRUNS_CHOICES: &[&str] = &[
+    "answer",
+    "proceed",
+    "more_info",
+    "no_repro",
+    "escalate",
+    "retry",
+    "abort",
+];
+
 fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
@@ -2009,6 +2031,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
             "orc.approve_start"
+        }
+        DaemonOp::OrcDismissStart {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.dismiss_start"
         }
         DaemonOp::OrcStartProposal {
             project_id,
@@ -3989,13 +4019,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
             let choice = id("choice", choice)?;
-            if !matches!(
-                choice.as_str(),
-                "answer" | "proceed" | "escalate" | "approve" | "change"
-            ) {
-                return Err(bad(
-                    "choice must be answer, proceed, escalate, approve or change",
-                ));
+            if !REQUIREMENTS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    REQUIREMENTS_CHOICES.join(", ")
+                )));
             }
             m.insert("choice".into(), json!(choice));
             if answers.len() > MAX_REQUIREMENTS_ANSWERS {
@@ -4030,8 +4058,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("message_id".into(), json!(id("message_id", message_id)?));
-            if !matches!(route.as_str(), "answer" | "new_request") {
-                return Err(bad("route must be answer or new_request"));
+            if !REQUIREMENTS_ROUTES.contains(&route.as_str()) {
+                return Err(bad(format!(
+                    "route must be one of {}",
+                    REQUIREMENTS_ROUTES.join(", ")
+                )));
             }
             m.insert("route".into(), json!(route));
             "requirements.route"
@@ -4078,13 +4109,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             // `retry` tries a step again after the agent's broken shell was fixed; the daemon
             // takes it only at a wait that offers it, never at a coding run's hand-off (whose
             // retry comes from its debug run).
-            if !matches!(
-                choice.as_str(),
-                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort"
-            ) {
-                return Err(bad(
-                    "choice must be answer, proceed, more_info, no_repro, escalate, retry or abort",
-                ));
+            if !DEVRUNS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    DEVRUNS_CHOICES.join(", ")
+                )));
             }
             m.insert("choice".into(), json!(choice));
             if answers.len() > MAX_REQUIREMENTS_ANSWERS {
@@ -4607,6 +4636,15 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&bad_route).is_err());
+        // Every route tammad takes passes, Dismiss included: a saved message can be cleared.
+        for route in ["answer", "new_request", "dismiss"] {
+            let routed = op(json!({"op": "requirements_route", "run_id": "r",
+                "message_id": "m", "route": route}))
+            .unwrap();
+            let (method, params) = plan(&routed).unwrap();
+            assert_eq!(method, "requirements.route");
+            assert_eq!(params["route"], route);
+        }
         assert!(op(
             json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
             "choice": "answer", "answered_by": "automation"})
@@ -5437,6 +5475,11 @@ mod tests {
         assert_eq!(
             client_error(rpc(json!({"code": "WORKFLOW.VERSION_RETIRED"}))).code,
             "WORKFLOW.VERSION_RETIRED"
+        );
+        // A held message already routed: Desktop says "already handled" in the person's words.
+        assert_eq!(
+            client_error(rpc(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))).code,
+            "WORKFLOW.HELD_MESSAGE_GONE"
         );
         assert_eq!(
             client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,
