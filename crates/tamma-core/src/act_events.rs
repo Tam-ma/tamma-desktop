@@ -7,8 +7,8 @@
 //! run's checkout) is an event that names the act, as tracing needs it: the action id, the
 //! program and its command line, paths, the host and path a fetch reaches, commit shas, branches
 //! and remote names. Secrets never: every string passes [`crate::redact::redact`], a URL loses its
-//! credentials, query and fragment, option values that hold secrets become `<arg>`, and a program
-//! whose options Tamma doesn't understand shows only its option names (fail closed). Content
+//! credentials, query and fragment, and a command line is default deny: every option value and
+//! argument is `<arg>` except a few named, value-safe positions ([`shown_command`]). Content
 //! never: no output, file contents, diffs, bodies, prompts, commit messages, inline code or
 //! heredoc bodies. Those belong in the context store (store B) once it exists. Sizes stand in.
 //!
@@ -21,9 +21,7 @@
 //! thread's own acts are one tag query.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde_json::Value;
 
 /// A tool call started (any provider, any tool).
@@ -150,6 +148,9 @@ pub enum Decision {
     /// Not answered yet: only on `ACT.TOOL.STARTED`, when the harness reports the call before
     /// it asks Tamma. `ACT.TOOL.COMPLETED` always carries the final decision.
     Pending,
+    /// Not known: the turn held more unanswered gate answers than it keeps, so a call with no
+    /// answer on record may have had one. Recorded with `decidedBy: "unknown"`.
+    Unknown,
 }
 
 impl Decision {
@@ -159,6 +160,7 @@ impl Decision {
             Decision::Asked => "asked",
             Decision::Denied => "denied",
             Decision::Pending => "pending",
+            Decision::Unknown => "unknown",
         }
     }
 }
@@ -172,14 +174,6 @@ pub fn clip(text: &str, max: usize) -> String {
     let mut out: String = trimmed.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-fn env_assignment() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // A whole word that assigns a variable: `NAME=value`, the name an identifier.
-    RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("constant env-assignment regex compiles")
-    })
 }
 
 /// A path as an act event shows it: relative to `root` when inside it, else with home folders
@@ -338,258 +332,135 @@ fn tokens(command: &str) -> Vec<Token> {
     w.out
 }
 
-/// What follows an option that takes a value.
+/// How a program's arguments (the words that are not options) are shown. Every other argument,
+/// and every option's value, is `<arg>`: nothing says which word is a password, a token, a
+/// pattern or content, so only the positions named here are shown, and only when they are plain
+/// names.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum OptionValue {
-    /// A secret (a password, a token, a credential header) or content (a message, a body, inline
-    /// code): shown as `<arg>`.
-    Hidden,
-    /// A shell's own script (`bash -c '…'`): shown as a command line in turn.
-    Script,
+enum Shows {
+    /// No argument.
+    Nothing,
+    /// Its first argument when it is a subcommand name (`cargo test`, `docker run`, `make all`).
+    Subcommand,
+    /// Every argument that is a plain path (`ls src`, `rm -rf target`).
+    Paths,
+    /// Git: a known subcommand, then the refs and paths after it (`git push origin main`). A
+    /// subcommand that sets configuration or searches shows nothing after it.
+    Git,
+    /// Its first argument when it is a plain name: what it runs or reaches (`ssh host`,
+    /// `python app.py`, `bash build.sh`). Every word after it belongs to that.
+    Leading,
 }
 
-/// Programs that run their `-c` value as a shell script.
+fn shows(program: &str) -> Shows {
+    match program {
+        "git" => Shows::Git,
+        "ls" | "cat" | "head" | "tail" | "mkdir" | "rmdir" | "rm" | "cp" | "mv" | "touch"
+        | "chmod" | "ln" | "cd" | "du" | "stat" | "file" | "tree" | "wc" | "diff" => Shows::Paths,
+        "cargo" | "rustup" | "npm" | "pnpm" | "yarn" | "go" | "make" | "swift" | "mvn"
+        | "gradle" | "docker" | "podman" | "helm" | "kubectl" | "gh" | "uv" | "pip" | "pip3"
+        | "brew" | "xcrun" => Shows::Subcommand,
+        "ssh" | "mosh" | "python" | "python3" | "node" | "deno" | "bun" | "ruby" | "perl"
+        | "php" => Shows::Leading,
+        p if SHELLS.contains(&p) => Shows::Leading,
+        _ => Shows::Nothing,
+    }
+}
+
+/// Programs that run their `-c` value as a shell script (content: never shown).
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh"];
 
-/// How much of a program's arguments a command line shows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Policy {
-    /// A program whose options are understood: its arguments are shown, except the values its
-    /// secret and content options take ([`short_values`], [`long_hidden`]).
-    Understood,
-    /// A program that runs something named by its first argument: a subcommand (`docker run`),
-    /// a script (`python deploy.py`), a package (`npx create-app`) or a destination
-    /// (`ssh host`). Its options before that argument are read as for [`Policy::Understood`];
-    /// the argument is shown when it is a plain name; everything after it is read as for
-    /// [`Policy::Opaque`], since it belongs to what was run.
-    Leading,
-    /// Any other program, wrappers included (`timeout`, `xargs`, `watch`): only its option names
-    /// are shown. Every value and argument is `<arg>`, since nothing says which of them is a
-    /// secret (`redis-cli -a`, `openssl -passin`, `htpasswd -b user password`).
-    Opaque,
-}
-
-/// Programs whose options are understood, and whose other arguments (paths, refs, names,
-/// patterns) are kept.
-const UNDERSTOOD: &[&str] = &[
-    // Version control and forges.
-    "git",
-    "hg",
-    "svn",
-    "jj",
-    "sl",
-    "gh",
-    // Build tools and package managers.
-    "cargo",
-    "rustc",
-    "rustup",
-    "rustfmt",
-    "npm",
-    "pnpm",
-    "yarn",
-    "tsc",
-    "vitest",
-    "jest",
-    "eslint",
-    "prettier",
-    "pip",
-    "pip3",
-    "pytest",
-    "go",
-    "javac",
-    "mvn",
-    "gradle",
-    "make",
-    "cmake",
-    "ninja",
-    "swift",
-    "xcodebuild",
-    // Web clients, with their credential and body options hidden.
-    "curl",
-    "wget",
-    "http",
-    "https",
-    "xh",
-    // Database clients, with their password options hidden.
-    "mysql",
-    "mysqldump",
-    "mysqladmin",
-    "mariadb",
-    "mariadb-dump",
-    // Files and text.
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "find",
-    "fd",
-    "sed",
-    "sort",
-    "uniq",
-    "wc",
-    "diff",
-    "cut",
-    "tr",
-    "mkdir",
-    "rmdir",
-    "rm",
-    "cp",
-    "mv",
-    "touch",
-    "chmod",
-    "ln",
-    "cd",
-    "pwd",
-    "which",
-    "file",
-    "stat",
-    "du",
-    "df",
-    "tree",
-    "jq",
-    "tar",
-    "zip",
-    "unzip",
-    "true",
-    "false",
-    "test",
-    "sleep",
-    "ps",
-];
-
-/// Programs read as [`Policy::Leading`]: what they run is named by their first argument.
-const LEADING: &[&str] = &[
-    // Remote logins: the destination.
-    "ssh",
-    "mosh",
-    "sshpass",
-    // Interpreters: the script; its arguments are the script's.
-    "python",
-    "python3",
-    "python2",
-    "py",
-    "pypy",
-    "pypy3",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-    "java",
-    "osascript",
-    // Runners and containers: the subcommand or package.
-    "npx",
-    "uv",
-    "uvx",
-    "docker",
-    "podman",
-    "helm",
-    "oras",
-];
-
-/// Words after which an understood program's remaining arguments are another program's, or may
-/// be a secret: `--` (arguments passed through), `find -exec`, and subcommands that set or show
-/// credentials and configuration (`git config`, `npm config set`, `gh auth`).
-const OPAQUE_AFTER: &[&str] = &[
-    "--",
-    "-exec",
-    "-execdir",
-    "-ok",
-    "-okdir",
-    "config",
-    "secret",
-    "secrets",
-    "login",
-    "auth",
-    "token",
-    "credential",
-    "credentials",
-    "password",
-    "passwd",
-];
-
-fn policy(program: &str) -> Policy {
-    if LEADING.contains(&program) {
-        Policy::Leading
-    } else if UNDERSTOOD.contains(&program)
-        || SHELLS.contains(&program)
-        || program.starts_with("pwsh")
-        || program.starts_with("powershell")
-    {
-        Policy::Understood
-    } else {
-        Policy::Opaque
-    }
-}
-
-/// The short options of `program` whose value is hidden, and whether that value is only ever
-/// attached to the letter (`mysql -pSECRET`; a bare `-p` asks for the password instead).
-fn short_values(program: &str) -> (&'static [char], bool) {
+/// Short options known to take no value, per program: a cluster of only these is shown whole
+/// and leaves the next word an argument. Any other short option may take the next word as its
+/// value, so the arguments after it are `<arg>`.
+fn flag_letters(program: &str) -> &'static str {
     match program {
-        "curl" | "wget" | "http" | "https" | "xh" => (&['u', 'U', 'H', 'b', 'd', 'F', 'E'], false),
-        "mysql" | "mysqldump" | "mysqladmin" | "mariadb" | "mariadb-dump" => (&['p'], true),
-        "sshpass" => (&['p'], false),
-        "ssh" | "mosh" => (SSH_VALUE_LETTERS, false),
-        // A commit or tag message, and git's `-c name=value` (a value may be a credential).
-        "git" | "hg" | "svn" | "jj" | "sl" => (&['m', 'c'], false),
-        "gh" => (&['b'], false),
-        "python" | "python3" | "python2" | "py" | "pypy" | "pypy3" => (&['c'], false),
-        "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "osascript" => {
-            (&['e', 'E', 'p'], false)
-        }
-        "php" => (&['r'], false),
-        "pwsh" | "powershell" | "powershell.exe" | "pwsh.exe" => (&['c', 'e'], false),
-        _ => (&[], false),
+        "ls" => "laAhtrRS1dFG",
+        "rm" => "rfRivd",
+        "cp" => "rRfaipvn",
+        "mv" => "finv",
+        "mkdir" => "pv",
+        "ln" => "sfvn",
+        "chmod" => "Rv",
+        "wc" => "lwcm",
+        "du" => "shac",
+        "diff" => "uqrN",
+        "git" => "aAfquv",
+        "ssh" | "mosh" => "46AaCfGgKkMNnqsTtVvXxYy",
+        "python" | "python3" => "uBdEiIOqsSv",
+        p if SHELLS.contains(&p) => "lieuxsvn",
+        _ => "",
     }
 }
 
-/// Whether a long option's value is hidden: its name says it holds a secret, or it carries
-/// content (a message, a body, a request's data, inline code).
-fn long_hidden(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    if name.ends_with("-stdin") || name.ends_with("-file") || name.ends_with("-env") {
-        return false;
+/// Short options known to take the next word as their value, per program: hidden, and the
+/// arguments after it are still read in place.
+fn value_letters(program: &str) -> &'static str {
+    match program {
+        "git" => "Cc",
+        "ssh" | "mosh" => "bcDEeFIiJLlmOopQRSWw",
+        "python" | "python3" => "cmWX",
+        p if SHELLS.contains(&p) => "co",
+        _ => "",
     }
-    crate::redact::is_sensitive_key(&name)
-        || matches!(
-            name.as_str(),
-            "user"
-                | "proxy-user"
-                | "header"
-                | "proxy-header"
-                | "auth"
-                | "pass"
-                | "pw"
-                | "sig"
-                | "signature"
-                | "key"
-                | "cert"
-                | "message"
-                | "body"
-                | "notes"
-                | "data"
-                | "data-raw"
-                | "data-binary"
-                | "data-ascii"
-                | "data-urlencode"
-                | "json"
-                | "form"
-                | "form-string"
-                | "eval"
-                | "print"
-                | "command"
-                | "encodedcommand"
-                | "script"
-                | "env"
-                | "build-arg"
-        )
 }
+
+/// Value options after which the rest of the command is that value's: `python -c <code>`,
+/// `python -m <module> <its arguments>`, a shell's `-c <script>`.
+fn closing_letters(program: &str) -> &'static str {
+    match program {
+        "python" | "python3" => "cm",
+        p if SHELLS.contains(&p) => "c",
+        _ => "",
+    }
+}
+
+/// Git subcommands whose arguments are refs, paths and remote names.
+const GIT_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "add",
+    "rm",
+    "mv",
+    "restore",
+    "checkout",
+    "switch",
+    "branch",
+    "commit",
+    "push",
+    "pull",
+    "fetch",
+    "merge",
+    "rebase",
+    "reset",
+    "stash",
+    "tag",
+    "clone",
+    "cherry-pick",
+    "revert",
+    "init",
+    "worktree",
+    "remote",
+    "blame",
+    "rev-parse",
+    "describe",
+    "clean",
+    "submodule",
+    "bisect",
+    "reflog",
+    "ls-files",
+    "for-each-ref",
+    "symbolic-ref",
+];
+
+/// `find`'s primaries: named whole. `-exec` and the like run a command (content).
+const FIND_PRIMARIES: &[&str] = &[
+    "name", "iname", "path", "ipath", "type", "maxdepth", "mindepth", "newer", "mtime", "mmin",
+    "size", "delete", "print", "print0", "prune", "empty", "not", "o", "a", "and", "or", "regex",
+    "exec", "execdir", "ok", "okdir",
+];
 
 /// A word as a shell would read it back: single-quoted when it holds anything a shell treats
 /// specially.
@@ -629,36 +500,82 @@ pub fn url_target(raw: &str) -> Option<(String, String, String)> {
     Some((url.scheme().to_owned(), host, path))
 }
 
-/// An argument word with its secrets removed: a URL's credentials, query and fragment; a bare
-/// `host/path?query`'s query; an `user:password@host` login.
+/// Whether a word runs a command or reads one's output when the shell expands it: `$(…)`,
+/// backticks, `<(…)`, `>(…)`. Such a word is never shown.
+fn substitutes(text: &str) -> bool {
+    text.contains("$(") || text.contains('`') || text.contains("<(") || text.contains(">(")
+}
+
+/// A plain name, path, ref or `user@host`: letters, digits and `-_./@:+~^`, no `=`.
+fn plain(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./@:+~^".contains(c))
+}
+
+/// A shown argument: a URL without its credentials, query and fragment; a plain word, with a
+/// login's credentials (`name:password@host`) removed; anything else `<arg>`.
 fn shown_word(text: &str) -> String {
+    if substitutes(text) {
+        return "<arg>".into();
+    }
     if text.contains("://") {
         return url_without_secrets(text).map_or_else(|| "<arg>".into(), |u| shell_quoted(&u));
     }
-    let mut word = text.to_owned();
-    if let Some(q) = word.find('?') {
-        if word[..q].contains('/') {
-            word.truncate(q);
+    if !plain(text) {
+        return "<arg>".into();
+    }
+    if let Some(at) = text.find('@') {
+        if text[..at].contains(':') {
+            return format!("<arg>@{}", shell_quoted(&text[at + 1..]));
         }
     }
-    if let Some(at) = word.find('@') {
-        if word[..at].contains(':') && !word[..at].contains('/') {
-            return format!("<arg>@{}", shell_quoted(&word[at + 1..]));
-        }
-    }
-    shell_quoted(&word)
+    shell_quoted(text)
 }
 
-/// A command line as an act event shows it: what tracing needs, without secrets or content.
-/// Programs, options, paths, hosts and arguments of an understood program (`UNDERSTOOD`) are
-/// kept as written; any other program shows only its option names (`Policy`). Hidden: an environment
-/// value (`NAME=<arg>`), the value of an option that holds a secret or content (`curl -u`,
-/// `--password`, `-pSECRET`, `git -m`, `python -c`, `--data`), a URL's credentials, query and
-/// fragment, and heredoc bodies (left out). A shell's `-c` script is shown the same way. The home
-/// folder becomes `~`, the checkout `.`, and the line passes [`crate::redact::redact`]. Clipped
-/// to [`MAX_COMMAND_CHARS`].
+/// An option as shown: its name, and `<arg>` for a value in the same word (`--token=<arg>`,
+/// `-p<arg>`). A name that isn't one (letters, digits, `-`) is `<arg>`.
+fn option_name(text: &str, flags: &str) -> String {
+    if let Some(long) = text.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (long, false),
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return "<arg>".into();
+        }
+        return if value {
+            format!("--{name}=<arg>")
+        } else {
+            format!("--{name}")
+        };
+    }
+    let letters = &text[1..];
+    if letters
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
+    {
+        return text.to_owned();
+    }
+    match letters.chars().next() {
+        Some(first) if first.is_ascii_alphanumeric() && letters.chars().count() == 1 => {
+            format!("-{first}")
+        }
+        Some(first) if first.is_ascii_alphanumeric() => format!("-{first}<arg>"),
+        _ => "<arg>".into(),
+    }
+}
+
+/// A command line as an act event shows it: default deny. Shown: each program, operators and
+/// redirections, option names, an environment variable's name, URLs without their credentials,
+/// query and fragment, and the few argument positions [`Shows`] names, when they are plain names.
+/// Everything else is `<arg>`: every option value, every other argument, environment values, a
+/// shell's `-c` script and any word that expands a command (`$(…)`). Heredoc bodies and
+/// comments are left out. The home folder becomes `~`, the checkout `.`, and the line passes
+/// [`crate::redact::redact`]. Clipped to [`MAX_COMMAND_CHARS`].
 pub fn shown_command(command: &str, root: Option<&Path>) -> String {
-    let mut line = rendered(command, 0);
+    let mut line = rendered(command);
     if let Some(root) = root.map(|r| r.to_string_lossy().into_owned()) {
         if !root.is_empty() && root != "/" {
             line = line.replace(&format!("{root}/"), "./").replace(&root, ".");
@@ -668,188 +585,220 @@ pub fn shown_command(command: &str, root: Option<&Path>) -> String {
     clip(&crate::redact::redact(&line), MAX_COMMAND_CHARS)
 }
 
-fn rendered(command: &str, depth: u8) -> String {
+/// Where the current simple command is.
+#[derive(Debug, Default)]
+struct Simple {
+    /// The program, once seen.
+    program: Option<String>,
+    /// The prefix being read (`sudo`), and whether its last option takes the next word.
+    prefix: Option<String>,
+    prefix_value: bool,
+    /// The next word is an option's value.
+    value_next: bool,
+    /// An option that may have taken the next word was seen: later arguments are `<arg>`.
+    unsure: bool,
+    /// Nothing after this is shown (after `--`, `find -exec`, git's `config`, a leading
+    /// argument).
+    closed: bool,
+    /// Arguments seen.
+    args: usize,
+    /// Git's subcommand.
+    subcommand: Option<String>,
+}
+
+fn rendered(command: &str) -> String {
     let mut out: Vec<String> = Vec::new();
-    // Where we are in the current simple command.
-    let mut program: Option<String> = None;
-    // What the next word is.
-    let mut next: Option<OptionValue> = None;
+    let mut cmd = Simple::default();
     let mut redirect_target = false;
     let mut here_string = false;
-    // The prefix being read (`sudo`), and what its last option takes (`sudo -u root`).
-    let mut prefix: Option<String> = None;
-    let mut prefix_value: Option<PrefixValue> = None;
-    // The current program's remaining words are read as for an opaque program.
-    let mut opaque_rest = false;
     for token in tokens(command) {
-        match token {
+        let (text, quoted) = match token {
             Token::Op(op) => {
                 let redirect = op.contains('<') || op.contains('>');
                 if !redirect {
-                    program = None;
-                    next = None;
-                    prefix = None;
-                    prefix_value = None;
-                    opaque_rest = false;
+                    cmd = Simple::default();
                 }
                 redirect_target = redirect;
                 here_string = op == "<<<";
-                if out.last().is_some_and(|l| l == ";") && op == ";" {
-                    continue;
+                if !(out.last().is_some_and(|l| l == ";") && op == ";") {
+                    out.push(op);
                 }
-                out.push(op);
+                continue;
             }
-            Token::Word { text, quoted } => {
-                if std::mem::take(&mut redirect_target) {
-                    // A here-string is content; a redirect's file is a path.
-                    out.push(if std::mem::take(&mut here_string) {
-                        "<arg>".into()
-                    } else {
-                        shown_word(&text)
-                    });
-                    continue;
-                }
-                match next.take() {
-                    Some(OptionValue::Hidden) => {
-                        out.push("<arg>".into());
-                        continue;
-                    }
-                    Some(OptionValue::Script) => {
-                        out.push(if depth < 2 {
-                            shell_quoted(&rendered(&text, depth + 1))
-                        } else {
-                            "<arg>".into()
-                        });
-                        continue;
-                    }
-                    None => {}
-                }
-                let Some(prog) = program.clone() else {
-                    match prefix_value.take() {
-                        Some(PrefixValue::Name) => out.push(shown_word(&text)),
-                        Some(PrefixValue::Script) => out.push(if depth < 2 {
-                            shell_quoted(&rendered(&text, depth + 1))
-                        } else {
-                            "<arg>".into()
-                        }),
-                        None if env_assignment().is_match(&text) || text.contains('=') => {
-                            // Quoted or not, a word with `=` before the program is a name and
-                            // a value; the value is never shown.
-                            let name = text.split('=').next().unwrap_or_default();
-                            out.push(format!("{}=<arg>", shell_quoted(name)));
-                        }
-                        None if !quoted && PREFIXES.contains(&text.as_str()) => {
-                            prefix = Some(text.clone());
-                            out.push(text);
-                        }
-                        // An option even when part of it was quoted (`-S'…'`).
-                        None if text.starts_with('-') && prefix.is_some() => {
-                            prefix_value = prefix_takes(prefix.as_deref().unwrap_or(""), &text);
-                            out.push(prefix_option(&text));
-                        }
-                        None => {
-                            let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
-                            program = Some(name.to_ascii_lowercase());
-                            opaque_rest = false;
-                            out.push(shown_word(&text));
-                        }
-                    }
-                    continue;
-                };
-                let policy = policy(&prog);
-                if opaque_rest || policy == Policy::Opaque {
-                    out.push(opaque_word(&text));
-                    continue;
-                }
-                if policy == Policy::Understood && OPAQUE_AFTER.contains(&text.as_str()) {
-                    opaque_rest = true;
-                    out.push(text);
-                    continue;
-                }
-                // An option even when part of it was quoted (`--message='fix it'`).
-                if !text.starts_with('-') || text.len() < 2 {
-                    if policy == Policy::Leading {
-                        // What it runs; the rest is that program's.
-                        opaque_rest = true;
-                        out.push(leading_word(&text));
-                    } else if env_assignment().is_match(&text) {
-                        let name = text.split('=').next().unwrap_or_default();
-                        out.push(format!("{name}=<arg>"));
-                    } else {
-                        out.push(shown_word(&text));
-                    }
-                    continue;
-                }
-                if policy == Policy::Leading {
-                    // Before what it runs, a long option's value is never shown, and one
-                    // without `=` is taken to have its value next.
-                    if let Some(long) = text.strip_prefix("--") {
-                        match long.split_once('=') {
-                            Some((name, _)) => out.push(format!("--{}=<arg>", shell_quoted(name))),
-                            None => {
-                                next = Some(OptionValue::Hidden);
-                                out.push(shell_quoted(&text));
-                            }
-                        }
-                        continue;
-                    }
-                }
-                let shell = SHELLS.contains(&prog.as_str());
-                if let Some(long) = text.strip_prefix("--") {
-                    match long.split_once('=') {
-                        Some((name, _)) if long_hidden(name) => out.push(format!("--{name}=<arg>")),
-                        Some((name, value)) => {
-                            out.push(format!("--{name}={}", shown_word(value)));
-                        }
-                        None => {
-                            if long_hidden(long) {
-                                next = Some(OptionValue::Hidden);
-                            }
-                            out.push(shell_quoted(&text));
-                        }
-                    }
-                    continue;
-                }
-                // PowerShell's long options take one dash (`-Command`).
-                let rest = &text[1..];
-                if prog.starts_with("pwsh") || prog.starts_with("powershell") {
-                    if long_hidden(rest)
-                        || matches!(rest.to_ascii_lowercase().as_str(), "c" | "e" | "ec")
-                    {
-                        next = Some(OptionValue::Hidden);
-                    }
-                    out.push(shell_quoted(&text));
-                    continue;
-                }
-                let (letters, attached_only) = if shell {
-                    (&['c'][..], false)
-                } else {
-                    short_values(&prog)
-                };
-                let hit = rest.char_indices().find(|(_, c)| letters.contains(c));
-                match hit {
-                    // The value is the rest of the word (`-pSECRET`, `-mfix`).
-                    Some((at, c)) if at + c.len_utf8() < rest.len() && !shell => {
-                        out.push(format!("-{}<arg>", &rest[..at + c.len_utf8()]));
-                    }
-                    // The value is the next word (`-m msg`, `git commit -am msg`, `bash -lc …`).
-                    Some(_) if !attached_only => {
-                        next = Some(if shell {
-                            OptionValue::Script
-                        } else {
-                            OptionValue::Hidden
-                        });
-                        out.push(shell_quoted(&text));
-                    }
-                    _ => out.push(shell_quoted(&text)),
-                }
-            }
+            Token::Word { text, quoted } => (text, quoted),
+        };
+        if std::mem::take(&mut redirect_target) {
+            // A redirect's file is a path; a here-string is content.
+            out.push(if std::mem::take(&mut here_string) {
+                "<arg>".into()
+            } else {
+                shown_word(&text)
+            });
+            continue;
         }
+        let Some(program) = cmd.program.clone() else {
+            out.push(before_program(&mut cmd, text, quoted));
+            continue;
+        };
+        out.push(argument(&mut cmd, &program, &text));
     }
     while out.last().is_some_and(|l| l == ";") {
         out.pop();
     }
     out.join(" ")
+}
+
+/// A word before the program: an environment assignment, a prefix and its options, or the
+/// program itself.
+fn before_program(cmd: &mut Simple, text: String, quoted: bool) -> String {
+    if std::mem::take(&mut cmd.prefix_value) {
+        // A prefix's value: a user, folder or duration when plain.
+        return if plain(&text) { text } else { "<arg>".into() };
+    }
+    if text.contains('=') && !text.starts_with('-') {
+        // Quoted or not, a name and a value: the value is never shown.
+        let name = text.split('=').next().unwrap_or_default();
+        return if plain(name) {
+            format!("{name}=<arg>")
+        } else {
+            "<arg>".into()
+        };
+    }
+    if !quoted && PREFIXES.contains(&text.as_str()) {
+        cmd.prefix = Some(text.clone());
+        return text;
+    }
+    if text.starts_with('-') && text.len() > 1 && cmd.prefix.is_some() {
+        let prefix = cmd.prefix.as_deref().unwrap_or("");
+        cmd.prefix_value = prefix_takes_value(prefix, &text);
+        return option_name(&text, prefix_flags(prefix));
+    }
+    if cmd.prefix.as_deref() == Some("timeout") && cmd.args == 0 {
+        // `timeout`'s duration.
+        cmd.args = 1;
+        return if plain(&text) { text } else { "<arg>".into() };
+    }
+    if !plain(&text) {
+        // Not a program name: nothing after it is read as one program's arguments.
+        cmd.program = Some(String::new());
+        cmd.closed = true;
+        return "<arg>".into();
+    }
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+    cmd.program = Some(name.to_ascii_lowercase());
+    cmd.args = 0;
+    shown_word(&text)
+}
+
+/// A word after the program.
+fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
+    if std::mem::take(&mut cmd.value_next) || cmd.closed && !text.starts_with('-') {
+        return "<arg>".into();
+    }
+    if substitutes(text) {
+        return "<arg>".into();
+    }
+    if text == "--" {
+        cmd.closed = true;
+        return "--".into();
+    }
+    if text.starts_with('-') && text.len() > 1 {
+        if cmd.closed {
+            return option_name(text, "");
+        }
+        return option(cmd, program, text);
+    }
+    if text.contains("://") {
+        return shown_word(text);
+    }
+    if let Some((name, _)) = text.split_once('=') {
+        // `make NAME=value`: a name and a value, not an argument.
+        return if plain(name) && !name.contains(':') {
+            format!("{name}=<arg>")
+        } else {
+            "<arg>".into()
+        };
+    }
+    cmd.args += 1;
+    if cmd.unsure {
+        return "<arg>".into();
+    }
+    match shows(program) {
+        Shows::Nothing => "<arg>".into(),
+        Shows::Paths => shown_word(text),
+        Shows::Subcommand if cmd.args == 1 && subcommand_name(text) => text.to_owned(),
+        Shows::Subcommand => "<arg>".into(),
+        Shows::Leading => {
+            cmd.closed = true;
+            if cmd.args == 1 {
+                shown_word(text)
+            } else {
+                "<arg>".into()
+            }
+        }
+        Shows::Git => match cmd.subcommand.as_deref() {
+            None if GIT_SUBCOMMANDS.contains(&text) => {
+                cmd.subcommand = Some(text.to_owned());
+                text.to_owned()
+            }
+            None => {
+                // `config`, `grep`, `credential`, an alias: nothing after it is shown.
+                cmd.closed = true;
+                if subcommand_name(text) {
+                    text.to_owned()
+                } else {
+                    "<arg>".into()
+                }
+            }
+            Some(_) => shown_word(text),
+        },
+    }
+}
+
+/// An option after the program: its name, its value hidden.
+fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
+    if program == "find" {
+        let name = &text[1..];
+        if FIND_PRIMARIES.contains(&name) {
+            if name.starts_with("exec") || name.starts_with("ok") {
+                cmd.closed = true;
+            } else {
+                cmd.unsure = true;
+            }
+            return text.to_owned();
+        }
+    }
+    let flags = flag_letters(program);
+    let values = value_letters(program);
+    if !text.starts_with("--") && !values.is_empty() {
+        let letters: Vec<char> = text[1..].chars().collect();
+        if let Some(at) = letters.iter().position(|c| values.contains(*c)) {
+            if letters[..at].iter().all(|c| flags.contains(*c)) {
+                let head: String = letters[..=at].iter().collect();
+                cmd.closed |= closing_letters(program).contains(letters[at]);
+                if at + 1 == letters.len() {
+                    cmd.value_next = true;
+                    return format!("-{head}");
+                }
+                return format!("-{head}<arg>");
+            }
+        }
+    }
+    let flags_only = !text.starts_with("--") && text[1..].chars().all(|c| flags.contains(c));
+    if !(flags_only || text.starts_with("--") && text.contains('=')) {
+        // It may take the next word as its value.
+        cmd.unsure = true;
+    }
+    option_name(text, flags)
+}
+
+/// A subcommand: lower-case letters, digits, `-`, `_` and `:`, starting with a letter.
+fn subcommand_name(text: &str) -> bool {
+    text.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && text.len() <= 40
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c))
 }
 
 /// A name from a provider's stream (a tool, a server, a skill, a status) when it is an
@@ -867,122 +816,66 @@ pub fn name_of(text: &str) -> Option<String> {
 
 /// Words that run the next word as the program.
 const PREFIXES: &[&str] = &[
-    "sudo", "env", "time", "nice", "nohup", "command", "exec", "builtin",
+    "sudo",
+    "env",
+    "time",
+    "nice",
+    "nohup",
+    "command",
+    "exec",
+    "builtin",
+    "timeout",
+    "xargs",
+    "stdbuf",
+    "caffeinate",
 ];
 
-/// What a prefix's option takes as the next word.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PrefixValue {
-    /// A user, group, folder, priority or file: kept.
-    Name,
-    /// `env -S`: a command line, shown the same way.
-    Script,
-}
-
-/// What `option` of `prefix` takes as the next word, if anything. Options that take none
-/// (`sudo -S`, which reads a password from standard input; `sudo -n`; `env -i`) leave the next
-/// word to be the program.
-fn prefix_takes(prefix: &str, option: &str) -> Option<PrefixValue> {
-    let name = match (prefix, option) {
-        ("sudo", "-u" | "-g" | "-h" | "-p" | "-C" | "-U" | "-r" | "-t" | "-D" | "-R" | "-T")
-        | ("env", "-u" | "-C" | "--unset" | "--chdir")
-        | ("nice", "-n")
-        | ("time", "-o" | "-f")
-        | ("exec", "-a") => true,
-        ("env", "-S" | "--split-string") => return Some(PrefixValue::Script),
-        _ => false,
-    };
-    name.then_some(PrefixValue::Name)
-}
-
-/// The short options of `ssh` and `mosh` that take a value.
-const SSH_VALUE_LETTERS: &[char] = &[
-    'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W',
-    'w',
-];
-
-/// A word after an [`Policy::Opaque`] program, or after a [`Policy::Leading`] program's first
-/// argument. An option keeps its name (`-a`, `--host`); a short cluster or a long option's value
-/// becomes `<arg>`; any other word is `<arg>`.
-fn opaque_word(text: &str) -> String {
-    if let Some(long) = text.strip_prefix("--") {
-        return match long.split_once('=') {
-            Some((name, _)) => format!("--{}=<arg>", shell_quoted(name)),
-            None => shell_quoted(text),
-        };
-    }
-    if text.len() >= 2 && text.starts_with('-') {
-        let first: String = text.chars().take(2).collect();
-        return if text.chars().count() == 2 {
-            shell_quoted(&first)
-        } else {
-            format!("{}<arg>", shell_quoted(&first))
-        };
-    }
-    "<arg>".into()
-}
-
-/// A [`Policy::Leading`] program's first argument as shown: a plain name, path, package or
-/// `user@host` (a login's credentials removed); anything else is `<arg>`.
-fn leading_word(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./@:+~".contains(c));
-    if plain {
-        shown_word(text)
-    } else {
-        "<arg>".into()
+/// A prefix's short options that take no value.
+fn prefix_flags(prefix: &str) -> &'static str {
+    match prefix {
+        "sudo" => "AbEeHiKklnPSsVv",
+        "env" => "iv0",
+        "xargs" => "0rtpx",
+        "time" => "plv",
+        _ => "",
     }
 }
 
-/// A prefix's option as shown: its name, and `<arg>` for a value in the same word (`-uroot`,
-/// `-S'…'`, `--chdir=…`).
-fn prefix_option(text: &str) -> String {
-    if let Some((name, _)) = text.split_once('=') {
-        return format!("{}=<arg>", shell_quoted(name));
-    }
-    if !text.starts_with("--") && text.chars().count() > 2 {
-        let first: String = text.chars().take(2).collect();
-        return format!("{}<arg>", shell_quoted(&first));
-    }
-    shell_quoted(text)
+/// Whether `option` of `prefix` takes the next word as its value (shown when plain: a user,
+/// group, folder or priority). `env -S` takes a command line, which is content: its value is a
+/// word that isn't plain, so it is `<arg>`.
+fn prefix_takes_value(prefix: &str, option: &str) -> bool {
+    matches!(
+        (prefix, option),
+        (
+            "sudo",
+            "-u" | "-g" | "-h" | "-p" | "-C" | "-U" | "-r" | "-t" | "-D" | "-R" | "-T"
+        ) | (
+            "env",
+            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+        ) | ("nice", "-n")
+            | ("time", "-o" | "-f")
+            | ("exec", "-a")
+            | ("timeout", "-s" | "-k" | "--signal" | "--kill-after")
+            | ("xargs", "-I" | "-n" | "-P" | "-L" | "-d" | "-s" | "-E")
+            | ("stdbuf", "-i" | "-o" | "-e")
+    )
 }
 
 /// The program a command line runs first: its first word after environment assignments and
 /// prefixes such as `sudo -u root` or `env`, as a bare name.
 pub fn program_of(command: &str) -> Option<String> {
-    let mut prefix: Option<String> = None;
-    let mut prefix_value = false;
+    let mut cmd = Simple::default();
     for token in tokens(command) {
         let Token::Word { text, quoted } = token else {
             continue;
         };
-        if std::mem::take(&mut prefix_value)
-            || env_assignment().is_match(&text)
-            || text.contains('=')
-        {
-            continue;
+        before_program(&mut cmd, text, quoted);
+        if let Some(program) = cmd.program.take() {
+            return (!program.is_empty()).then(|| clip(&program, MAX_NAME_CHARS));
         }
-        if !quoted && PREFIXES.contains(&text.as_str()) {
-            prefix = Some(text);
-            continue;
-        }
-        if text.starts_with('-') && prefix.is_some() {
-            prefix_value = prefix_takes(prefix.as_deref().unwrap_or(""), &text).is_some();
-            continue;
-        }
-        let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
-        return (!name.is_empty()).then(|| clip(name, MAX_NAME_CHARS));
     }
     None
-}
-
-/// The first `cap` items and how many were left out.
-pub fn capped<T>(mut items: Vec<T>, cap: usize) -> (Vec<T>, usize) {
-    let more = items.len().saturating_sub(cap);
-    items.truncate(cap);
-    (items, more)
 }
 
 /// The content-carrying keys found anywhere in `payload` (empty for a valid act event).
@@ -1111,7 +1004,15 @@ pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) 
     for k in &dropped {
         payload.remove(k);
     }
-    while Value::Object(payload.clone()).to_string().len() + 64 > MAX_EVENT_BYTES {
+    // The caller records the removed names in `dropped`, which counts inside the cap too.
+    let size = |payload: &serde_json::Map<String, Value>, dropped: &[String]| {
+        let mut all = payload.clone();
+        if !dropped.is_empty() {
+            all.insert("dropped".into(), serde_json::json!(dropped));
+        }
+        Value::Object(all).to_string().len()
+    };
+    while size(payload, &dropped) > MAX_EVENT_BYTES {
         let largest = payload
             .iter()
             .filter(|(k, _)| !REQUIRED_FIELDS.contains(&k.as_str()))
@@ -1206,10 +1107,15 @@ mod tests {
         let bearer = ["Bearer ", "sk", "-live-", "1234567890abcdef"].concat();
         let cred = ["us", "er:p", "w"].concat();
         let root = Path::new("/w/repo");
+        // A password with no recognisable shape, built at run time.
+        let pw = ["qu", "ietm", "oss7"].concat();
+        let login = ["a", ":", &pw].concat();
         let cases: Vec<(String, &str)> = vec![
+            // Shown: programs, operators, option names, variable names, URLs without their
+            // credentials, query and fragment.
             (
                 format!("API_TOKEN=abc123 curl -H 'Authorization: {bearer}' /w/repo/src"),
-                "API_TOKEN=[REDACTED] curl -H <arg> ./src",
+                "API_TOKEN=[REDACTED] curl -H <arg> <arg>",
             ),
             (
                 format!("curl -u {cred} 'https://{cred}@api.vendor.example/v1?sig=abc&key=def#f'"),
@@ -1221,162 +1127,158 @@ mod tests {
                 "curl https://h.example/v1 & key=<arg>",
             ),
             (
-                "mysql --password x -px --user=root -h db.internal".into(),
-                "mysql --password <arg> -p<arg> --user=<arg> -h db.internal",
+                format!("mysql --password {pw} -p{pw} --user=root -h db.internal"),
+                "mysql --password <arg> -p<arg> --user=<arg> -h <arg>",
             ),
-            // A heredoc's body is content: left out.
+            // A heredoc's body and a here-string are content.
             (
                 "cat <<'EOF' > notes.txt\nthe secret plan\nEOF\necho done".into(),
                 "cat << EOF > notes.txt ; echo <arg>",
             ),
             ("cat <<< 'the secret'".into(), "cat <<< <arg>"),
-            // Inline code and messages are content (store B).
+            // Scripts, inline code and messages are content: only that they ran is kept.
+            ("python3 -c \"import os\"".into(), "python3 -c <arg>"),
             (
-                "python3 -c \"import os; print(os.environ)\"".into(),
-                "python3 -c <arg>",
+                format!("bash -lc \"git commit -m 'm' && curl -u {cred} https://x.example/a\""),
+                "bash -lc <arg>",
             ),
             (
-                "git commit -am 'fix the leak in billing'".into(),
-                "git commit -am <arg>",
+                "git commit -am 'fix the leak' && git tag -mrelease v1".into(),
+                "git commit -a<arg> <arg> && git tag -m<arg> <arg>",
             ),
-            (
-                "git commit --message='fix it' && git tag -mrelease v1".into(),
-                "git commit --message=<arg> && git tag -m<arg> v1",
-            ),
-            (
-                "mysql '--password=hunter two' -u root".into(),
-                "mysql --password=[REDACTED] -u root",
-            ),
-            // A quoted message may span lines: still one word.
             (
                 format!("git commit -m \"$(cat <<'EOF'\nline with {bearer}\n--password=x\nEOF\n)\" && ls"),
                 "git commit -m <arg> && ls",
             ),
+            // Named, value-safe positions: git refs and paths, file paths, subcommands.
             (
                 "git -C /w/repo push origin main --force".into(),
-                "git -C . push origin main --force",
+                "git -C <arg> push origin main --force",
             ),
             (
                 "ls -la src | wc -l 2>/dev/null && rm -rf target".into(),
                 "ls -la src | wc -l 2> /dev/null && rm -rf target",
             ),
+            (
+                format!("git clone https://{cred}@github.com/o/r.git"),
+                "git clone https://github.com/o/r.git",
+            ),
+            ("cargo test -p core --lib".into(), "cargo test -p <arg> --lib"),
             ("sudo -u root ./deploy.sh".into(), "sudo -u root ./deploy.sh"),
+            ("echo $SECRET_VALUE # a comment".into(), "echo <arg>"),
+            // A login shows its destination; a script its path; nothing after either.
             (
-                "echo $SECRET_VALUE # a comment with words".into(),
-                "echo <arg>",
+                format!("ssh -vi ~/.ssh/k -o 'ProxyCommand=x' deploy@build.vendor.io 'echo {pw}'"),
+                "ssh -vi <arg> -o <arg> deploy@build.vendor.io <arg>",
             ),
-            // A remote login shows where it went, never what it ran there.
             (
-                "ssh -i ~/.ssh/k -o 'ProxyCommand=x' deploy@build.vendor.io 'curl -u a:b h'".into(),
-                "ssh -i <arg> -o <arg> deploy@build.vendor.io <arg>",
+                format!("python app.py --prompt 'write a poem' {pw}"),
+                "python app.py --prompt <arg> <arg>",
             ),
-            // A program that isn't understood shows only its option names (fail closed).
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>@h.example"),
+            // Every other program: option names only.
             (
-                "redis-cli -h cache.internal -a hunter2 GET k".into(),
+                format!("redis-cli -h cache.internal -a {pw} GET k"),
                 "redis-cli -h <arg> -a <arg> <arg> <arg>",
             ),
             (
-                "openssl enc -aes-256-cbc -passin pass:hunter2 -in a".into(),
-                "openssl <arg> -a<arg> -p<arg> <arg> -i<arg> <arg>",
+                format!("htpasswd -b .htpasswd admin {pw}"),
+                "htpasswd -b <arg> <arg> <arg>",
             ),
-            ("htpasswd -b .htpasswd admin hunter2".into(), "htpasswd -b <arg> <arg> <arg>"),
+            (
+                format!("http -a {cred} example.org && xh -a {cred} example.org"),
+                "http -a <arg> <arg> && xh -a <arg> <arg>",
+            ),
+            (
+                format!("pwsh -Command \"Get-Secret {pw}\""),
+                "pwsh -C<arg> <arg>",
+            ),
+            // Wrappers: the inner command's words are read by the same rules.
+            (
+                format!("docker exec c curl -u {login} https://h.example/x"),
+                "docker exec <arg> <arg> -u <arg> https://h.example/x",
+            ),
+            (
+                format!("docker run --rm img psql -W {pw}"),
+                "docker run --rm <arg> <arg> -W <arg>",
+            ),
+            (
+                format!("docker exec c bash -c \"echo {pw}\""),
+                "docker exec <arg> <arg> -c <arg>",
+            ),
+            (
+                format!("find . -name '*.rs' -exec curl -u {login} {{}} +"),
+                "find <arg> -name <arg> -exec <arg> -u <arg> <arg> <arg>",
+            ),
+            (
+                format!("cargo run -- curl -u {login}"),
+                "cargo run -- <arg> -u <arg>",
+            ),
+            (format!("npx some-cli login {pw}"), "npx <arg> <arg> <arg>"),
+            (
+                format!("uv run python -c 'print({pw})'"),
+                "uv run <arg> -c <arg>",
+            ),
+            (
+                format!("git rebase -i --exec 'curl -u {login}' main"),
+                "git rebase -i --exec <arg> <arg>",
+            ),
             (
                 format!("timeout 30 curl -u {cred} https://x.example && xargs curl -u {cred}"),
-                "timeout <arg> <arg> -u <arg> <arg> && xargs <arg> -u <arg>",
+                "timeout 30 curl -u <arg> https://x.example/ && xargs curl -u <arg>",
             ),
-            (
-                "kubectl create secret generic s --from-literal=pw=hunter2".into(),
-                "kubectl <arg> <arg> <arg> <arg> --from-literal=<arg>",
-            ),
-            // A quoted assignment is still a name and a value.
-            (
-                "'GH_PAT=hunter2' gh pr list".into(),
-                "GH_PAT=<arg> gh pr list",
-            ),
-            // Prefix options: `sudo -S` and `sudo -n` take no value; `env -S` takes a command.
             (
                 format!("sudo -S curl -u {cred} https://x.example"),
                 "sudo -S curl -u <arg> https://x.example/",
             ),
             ("sudo -n rm -rf target".into(), "sudo -n rm -rf target"),
             (
-                format!("env -S 'curl -u {cred} https://x.example'"),
-                "env -S 'curl -u <arg> https://x.example/'",
+                format!("env -S 'curl -u {cred}' && env -S'x {pw}' && sudo -uroot whoami"),
+                "env -S <arg> && env -S<arg> && sudo -u<arg> whoami",
+            ),
+            // A word that expands a command is never shown, quoted or not.
+            (
+                format!("cat \"$(curl -u {login} https://h.example)\" `echo {pw}` <(echo {pw})"),
+                "cat <arg> <arg> <arg> < ( echo <arg> )",
+            ),
+            // Positional secrets.
+            (format!("cargo login {pw}"), "cargo login <arg>"),
+            (
+                format!("npm config set //registry.example/:_authToken {pw}"),
+                "npm config <arg> <arg> <arg>",
             ),
             (
-                "docker run -e TOKEN_X=hunter2 --env=A=b img".into(),
-                "docker run -e <arg> --env=<arg> <arg>",
+                format!("git config user.password {pw}"),
+                "git config <arg> <arg>",
             ),
-            // A program that runs another: what it runs is shown, the rest is that program's.
+            (format!("npm publish --otp {pw}"), "npm publish --otp <arg>"),
+            // Option values: every one hidden.
             (
-                "docker run --rm img sh -c 'curl -u a:b h'".into(),
-                "docker run --rm <arg> <arg> -c <arg>",
-            ),
-            (
-                "npx some-pkg --token abc deploy".into(),
-                "npx some-pkg --token <arg> <arg>",
+                format!("curl --url-query k={pw} https://h.example && wget --body-data {pw} https://h.example"),
+                "curl --url-query k=<arg> https://h.example/ && wget --body-data <arg> https://h.example/",
             ),
             (
-                "python3 deploy.py prod hunter2".into(),
-                "python3 deploy.py <arg> <arg>",
+                format!("gh api -f t={pw} -F a=b -H 'X: {pw}' --title {pw} repos/o/r"),
+                "gh api -f t=<arg> -F a=<arg> -H <arg> --title <arg> <arg>",
             ),
             (
-                "find . -name '*.rs' -exec curl -u a:b {} +".into(),
-                "find . -name '*.rs' -exec <arg> -u <arg> <arg> <arg>",
+                format!("docker run -e TOKEN_X={pw} --env=A=b img"),
+                "docker run -e TOKEN_X=[REDACTED] --env=<arg> <arg>",
+            ),
+            // Search patterns: a pattern may be the very credential searched for.
+            (
+                format!("grep -rn {pw} src && rg {pw} && sed -n '/{pw}/p' f && git log --grep {pw}"),
+                "grep -r<arg> <arg> <arg> && rg <arg> && sed -n <arg> <arg> && git log --grep <arg>",
             ),
             (
-                "cargo run -p app -- --token abc".into(),
-                "cargo run -p app -- --token <arg>",
+                format!("git grep {pw} && git log -S{pw}"),
+                "git grep <arg> && git log -S<arg>",
             ),
+            // A quoted assignment is still a name and a value.
+            (format!("'GH_PAT={pw}' gh pr list"), "GH_PAT=<arg> gh pr <arg>"),
             (
-                "git config user.password hunter2 && npm config set reg-key abc".into(),
-                "git config <arg> <arg> && npm config <arg> <arg> <arg>",
-            ),
-            (
-                "make DEPLOY_REGION=eu deploy".into(),
+                format!("make DEPLOY_REGION={pw} deploy"),
                 "make DEPLOY_REGION=<arg> deploy",
-            ),
-            // A prefix option's value in the same word is never shown.
-            (
-                "env -S'curl -u a:b https://x.example' && sudo -uroot whoami".into(),
-                "env -S<arg> && sudo -u<arg> whoami",
-            ),
-            // A login's option values, in a cluster or long, and a destination that isn't a
-            // plain name.
-            (
-                "ssh -vi key build.example cmd && mosh --ssh 'ssh -p 2' h.example".into(),
-                "ssh -vi <arg> build.example <arg> && mosh --ssh <arg> h.example",
-            ),
-            ("ssh 'not a host'".into(), "ssh <arg>"),
-            (
-                "gh pr create -b 'the body' -t title && node -e 'x()' && php -r 'y();'".into(),
-                "gh pr create -b <arg> -t title && node -e <arg> && php -r <arg>",
-            ),
-            (
-                "pnpm deploy --env=KEY=abc --build-arg A=b out".into(),
-                "pnpm deploy --env=<arg> --build-arg <arg> out",
-            ),
-            (
-                format!("git clone https://{cred}@github.com/o/r.git && sshpass -p hunter ssh u@h"),
-                "git clone https://github.com/o/r.git && sshpass -p <arg> ssh <arg>",
-            ),
-            (
-                "deploy --api-key=abc --token xyz --password-stdin --region eu".into(),
-                "deploy --api-key=[REDACTED] --token <arg> --password-stdin --region <arg>",
-            ),
-            (
-                "pwsh -Command \"Get-Secret prod\"".into(),
-                "pwsh -Command <arg>",
-            ),
-            // A shell's own script is a command line, shown the same way.
-            (
-                format!("bash -lc \"git commit -m 'msg' && curl -u {cred} https://x.example/a?t=1\""),
-                "bash -lc 'git commit -m <arg> && curl -u <arg> https://x.example/a'",
-            ),
-            // The existing secret redaction runs last, over everything kept.
-            (
-                "printenv | grep api_key=1234567890".into(),
-                "printenv | grep api_key=[REDACTED]",
             ),
         ];
         let wrong: Vec<String> = cases
@@ -1468,7 +1370,10 @@ mod tests {
         big.insert("agents".into(), names(1));
         let dropped = sanitize(PLUGINS_LOADED, &mut big);
         assert_eq!(dropped, vec!["plugins", "skills"]);
-        assert!(Value::Object(big.clone()).to_string().len() <= MAX_EVENT_BYTES);
+        // With the `dropped` list the caller adds, still within the cap.
+        let mut stored = big.clone();
+        stored.insert("dropped".into(), json!(dropped));
+        assert!(Value::Object(stored).to_string().len() <= MAX_EVENT_BYTES);
         assert!(big.contains_key("agents") && big.contains_key("turnId"));
     }
 
@@ -1515,7 +1420,7 @@ mod tests {
             program_of("sudo -u root ./deploy.sh").as_deref(),
             Some("deploy.sh")
         );
-        assert_eq!(program_of("'my tool' --x").as_deref(), Some("my tool"));
+        assert_eq!(program_of("'my tool' --x"), None);
     }
 
     #[test]
@@ -1556,8 +1461,6 @@ mod tests {
 
     #[test]
     fn caps_count_what_they_leave_out() {
-        assert_eq!(capped(vec![1, 2, 3], 2), (vec![1, 2], 1));
-        assert_eq!(capped(vec![1], 2), (vec![1], 0));
         assert_eq!(clip("abc", 2), "a…");
     }
 
@@ -1572,6 +1475,7 @@ mod tests {
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
+        assert_eq!(Decision::Unknown.as_str(), "unknown");
         assert_eq!(ALL_TYPES.len(), 24);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");

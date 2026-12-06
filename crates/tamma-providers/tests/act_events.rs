@@ -113,7 +113,8 @@ fn assert_contract(events: &[ProviderEvent]) {
         assert_eq!(e.payload["workflowId"], "wf-replay");
         if let Some(decision) = e.payload.get("decision") {
             assert!(
-                ["auto", "asked", "denied", "pending"].contains(&decision.as_str().unwrap()),
+                ["auto", "asked", "denied", "pending", "unknown"]
+                    .contains(&decision.as_str().unwrap()),
                 "{}",
                 e.payload
             );
@@ -209,7 +210,7 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(starts[1]["kind"], "shell");
     assert_eq!(starts[1]["program"], "sed");
     assert_eq!(
-        starts[1]["command"], "SECRET_TOKEN=[REDACTED] sed -i '' s/bee/BEE/ b.txt",
+        starts[1]["command"], "SECRET_TOKEN=[REDACTED] sed -i <arg> <arg> <arg>",
         "the command line, with the environment value hidden"
     );
     assert_eq!(starts[1]["cwd"], ".");

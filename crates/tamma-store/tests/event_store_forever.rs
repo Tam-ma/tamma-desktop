@@ -252,6 +252,15 @@ fn the_database_refuses_to_change_or_remove_an_event() {
             "{statement} was allowed"
         );
     }
+    // Replacing a committed row deletes it without firing DELETE triggers; 0005's triggers
+    // refuse the insert itself.
+    for statement in [
+        "INSERT OR REPLACE INTO dcb_events SELECT * FROM dcb_events",
+        "REPLACE INTO dcb_event_tags SELECT * FROM dcb_event_tags",
+    ] {
+        let refused = conn.execute(statement, []).unwrap_err().to_string();
+        assert!(refused.contains("append-only"), "{statement}: {refused}");
+    }
     let after: i64 = conn
         .query_row("SELECT count(*) FROM dcb_events", [], |r| r.get(0))
         .unwrap();
