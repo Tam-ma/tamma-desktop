@@ -243,7 +243,9 @@
                   </td>
                   <td><bdi dir="ltr" class="font-mono">{turn.account ?? "–"} · {turn.provider ?? "–"}</bdi></td>
                   <td data-testid="run-timing-cli" title={turn.cli?.path ?? undefined}>
-                    {#if turn.cli?.name}<bdi dir="ltr" class="font-mono">{turn.cli.name}</bdi>
+                    {#if turn.cli?.kind === "none"}{t("runTiming.cliNone")}
+                    {:else if turn.cli?.kind === "bundled"}<bdi dir="ltr" class="font-mono">claude</bdi> {t("runTiming.cliBundled")}
+                    {:else if turn.cli?.name}<bdi dir="ltr" class="font-mono">{turn.cli.name}</bdi>
                       {#if turn.cli.version && turn.cli.version !== "unknown"}<bdi dir="ltr" class="font-mono">{turn.cli.version}</bdi>{:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
                     {:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
                   </td>

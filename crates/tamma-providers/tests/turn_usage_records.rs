@@ -701,25 +701,29 @@ fn per_role_totals_sum_to_the_run_total() {
     assert!(s.total.equivalent_cost_micros > 0);
 }
 
-/// Each dispatch tells the turn which CLI it runs: the account's chosen program, its version
-/// read once, and where it is; an API account runs none.
-#[cfg(unix)]
-#[test]
-fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
-    let dir = tempfile::tempdir().unwrap();
+/// A hub for one Claude account registered with `config`, every work role ranked on it, and
+/// `path` as its PATH.
+fn cli_hub(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    config: Value,
+) -> (Arc<ProviderHub>, Arc<ScriptedFactory>) {
     let factory = ScriptedFactory::new();
-    let hub = Fixture::open(dir.path(), &factory, &Arc::default());
-    let bin_dir = tempfile::tempdir().unwrap();
-    let bin = bin_dir.path().join("claude");
-    tamma_core::spawn_retry::write_executable(
-        &bin,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.1.337 (Claude Code)\"\n  exit 0\nfi\nexit 1\n",
-    )
-    .unwrap();
+    let mut hub_config = HubConfig::new(dir.join("providers"));
+    hub_config.factory = factory.clone();
+    hub_config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), path.display().to_string())]);
+    hub_config.env_secrets = Arc::new(MemoryEnvSecrets::default());
+    let hub = Arc::new(
+        ProviderHub::open(
+            hub_config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     hub.register(spec(json!({
         "instance_id": "claude-cli", "driver": "claude", "account": "cli",
-        "models": ["claude-haiku-4-5"], "billing": Billing::Api,
-        "config": {"binary": bin},
+        "models": ["claude-haiku-4-5"], "billing": Billing::Api, "config": config,
     })))
     .unwrap();
     let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
@@ -727,9 +731,14 @@ fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
         .map(|w| json!({"role": w.id, "entries": [{"instance_id": "claude-cli", "model": "claude-haiku-4-5"}]}))
         .collect();
     hub.set_roles(spec(json!({"roles": roles}))).unwrap();
+    (hub, factory)
+}
+
+/// Runs one turn on `claude-cli` and returns the CLI its dispatch recorded.
+fn cli_of_turn(hub: &ProviderHub, factory: &ScriptedFactory) -> tamma_providers::detect::TurnCli {
     let slot = tamma_providers::driver::CliSlot::default();
-    let exec =
-        TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {}))).with_cli_slot(slot.clone());
+    let exec = TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {})))
+        .with_cli_slot(slot.clone());
     let mut turn = Fixture::claude_turn_spec("wf-cli");
     turn.model = Some(spec(
         json!({"instance_id": "claude-cli", "model": "claude-haiku-4-5"}),
@@ -741,10 +750,70 @@ fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
     ));
     let done = hub.run_turn_streaming(turn, &exec).unwrap();
     assert_eq!(done["status"], "completed", "{done}");
-    let cli = slot.lock().unwrap().clone().expect("the CLI is recorded");
+    let cli = slot.lock().unwrap().clone();
+    cli.expect("the CLI is recorded")
+}
+
+/// Each dispatch tells the turn which CLI it runs: the account's chosen program and where it
+/// is. Its version is read in the background, never by the turn: a later turn records it.
+#[cfg(unix)]
+#[test]
+fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let bin = bin_dir.path().join("claude");
+    tamma_core::spawn_retry::write_executable(
+        &bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.1.337 (Claude Code)\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bin_dir.path(), json!({"binary": bin}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut versions = Vec::new();
+    loop {
+        let tamma_providers::detect::TurnCli::Program { name, version, path } =
+            cli_of_turn(&hub, &factory)
+        else {
+            panic!("a program");
+        };
+        assert_eq!((name.as_str(), path.as_ref()), ("claude", Some(&bin)));
+        versions.push(version.clone());
+        if version == "2.1.337" || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(versions.first().map(String::as_str), Some("unknown"), "{versions:?}");
+    assert_eq!(versions.last().map(String::as_str), Some("2.1.337"), "{versions:?}");
+}
+
+/// On the Agent SDK, Tamma passes the SDK the `claude` it finds (the hub pins the program it
+/// resolves into the turn's `binary`, which the bridge hands the SDK as its executable), so
+/// that program is the one recorded. Only when Tamma finds none does the SDK run its own
+/// bundled CLI: the turn says so, and never names a `claude` that didn't run.
+#[cfg(unix)]
+#[test]
+fn rev586_agent_sdk_turn_without_binary_does_not_record_the_path_claude() {
+    let bin_dir = tempfile::tempdir().unwrap();
+    let claude = bin_dir.path().join("claude");
+    tamma_core::spawn_retry::write_executable(&claude, "#!/bin/sh\necho \"9.9.9 (Claude Code)\"\n")
+        .unwrap();
+    let bridge_dir = tempfile::tempdir().unwrap();
+    let bridge = bridge_dir.path().join("bridge.js");
+    std::fs::write(&bridge, "").unwrap();
+    let config = json!({"transport": "agent_sdk", "bridge_command": bridge});
+
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bin_dir.path(), config.clone());
+    let tamma_providers::detect::TurnCli::Program { path, .. } = cli_of_turn(&hub, &factory) else {
+        panic!("Tamma passes the SDK the claude it found");
+    };
+    assert_eq!(path, Some(claude));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bridge_dir.path(), config);
     assert_eq!(
-        (cli.name.as_str(), cli.version.as_str()),
-        ("claude", "2.1.337")
+        cli_of_turn(&hub, &factory),
+        tamma_providers::detect::TurnCli::Bundled
     );
-    assert_eq!(cli.path, Some(bin));
 }

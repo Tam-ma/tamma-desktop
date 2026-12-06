@@ -1177,7 +1177,7 @@ pub fn replay_turns(
 /// Like [`replay_turn`], with `cli` recorded as the turn's CLI as the hub records it before
 /// the driver starts.
 pub fn replay_turn_on_cli(
-    cli: crate::detect::CliIdentity,
+    cli: crate::detect::TurnCli,
     drive: impl FnOnce(&dyn Fn(TurnEvent)),
 ) -> Vec<ProviderEvent> {
     let drive = std::cell::Cell::new(Some(drive));
@@ -1189,7 +1189,7 @@ pub fn replay_turn_on_cli(
 }
 
 fn replay_turns_on(
-    cli: Option<crate::detect::CliIdentity>,
+    cli: Option<crate::detect::TurnCli>,
     cwd: Option<std::path::PathBuf>,
     cut_off: bool,
     turns: usize,
@@ -1222,7 +1222,9 @@ fn replay_turns_on(
         let Ok((turn, exec)) = registered else {
             break;
         };
-        exec.record_cli(cli.clone());
+        if let Some(cli) = &cli {
+            exec.record_cli(cli.clone());
+        }
         drive(index, &|event| exec.sink.on_event(event));
         if cut_off {
             turn.control.cancel();

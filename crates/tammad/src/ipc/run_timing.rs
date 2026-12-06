@@ -18,7 +18,7 @@ use tamma_store::{EventQuery, Store};
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
-use crate::run_timing::{build, request, END_TYPES, TYPES};
+use crate::run_timing::{build, request, RunIds, END_TYPES, TYPES};
 
 pub(crate) const METHOD: &str = "workflow.timing";
 
@@ -210,8 +210,8 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
     serde_json::to_value(timing).map_err(internal)
 }
 
-/// The act events of the threads the read events name (the run itself, its turns' threads
-/// and sub-threads), over the same span: act events are tagged with their thread only.
+/// The act events of the run's own threads the read events name (the run itself, its turns'
+/// threads and sub-threads), over the same span: act events are tagged with their thread only.
 /// `seed` is one of the events' seqs.
 fn acts_of_threads(
     store: &Store,
@@ -227,6 +227,8 @@ fn acts_of_threads(
         .copied()
         .filter(|t| t.starts_with("ACT."))
         .collect();
+    // Only the run's own threads: the project read names other runs' too.
+    let own = RunIds::of(wf, events);
     let threads: BTreeSet<&str> = events
         .iter()
         .flat_map(|e| {
@@ -234,6 +236,7 @@ fn acts_of_threads(
                 .map(|k| e.payload.get(k).and_then(Value::as_str))
         })
         .flatten()
+        .filter(|id| own.contains(id))
         .chain([wf])
         .collect();
     let mut out = Vec::new();

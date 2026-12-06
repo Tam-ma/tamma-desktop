@@ -1510,10 +1510,11 @@ pub fn detect_account(
     let (version, version_err) = match version_out {
         Ok(out) => {
             let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
-            // A turn on this build of the program records it without asking again.
-            if let Some(v) = &v {
-                remember_cli_version(&resolved, v);
-            }
+            // Turns on this build of the program record it without asking again.
+            CLI_VERSIONS.remember(
+                &launch_file(resolved.clone(), env, cfg!(windows)),
+                v.clone(),
+            );
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
@@ -1648,99 +1649,229 @@ pub fn detect_account(
     }
 }
 
-/// The version a turn's CLI records when `--version` couldn't be read: never empty.
+/// The version a turn's CLI records when none has been read: never empty.
 pub const UNKNOWN_CLI_VERSION: &str = "unknown";
 
-/// The provider CLI a turn runs, as its `ACT.SESSION.STARTED` records it: the program's name,
-/// its version, and where it was found (`None` when it wasn't found).
+/// How long a version reading stays current. A turn still records an older one, and it is read
+/// again in the background: an upgrade behind a launcher that doesn't change (an npm script, a
+/// version manager's shim) shows on a later turn.
+pub const CLI_VERSION_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// The CLI a turn runs, as its `ACT.SESSION.STARTED` records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliIdentity {
-    pub name: String,
-    /// The version `--version` printed, or [`UNKNOWN_CLI_VERSION`].
-    pub version: String,
-    pub path: Option<PathBuf>,
+pub enum TurnCli {
+    /// A program Tamma found: the driver's name for it, its version (the kept reading, or
+    /// [`UNKNOWN_CLI_VERSION`]), and the file that runs (`None` when it wasn't found).
+    Program {
+        name: String,
+        version: String,
+        path: Option<PathBuf>,
+    },
+    /// The Claude Agent SDK's own bundled CLI, run when no program is chosen: not the `claude`
+    /// on the PATH. Its version isn't read.
+    Bundled,
+    /// The account runs no CLI (an API account).
+    None,
 }
 
-/// The size and change time of a program file: a new build of it reads its version again.
+/// The size and change time of a program file: a new build of it is read again at once.
 type FileStamp = (u64, Option<std::time::SystemTime>);
 
-/// Versions read this daemon's life, by program file (symlinks followed) and its stamp.
-static CLI_VERSIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, String)>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// The program file a version is kept for, and its stamp; `None` when it can't be read.
-fn version_key(program: &Path) -> Option<(PathBuf, FileStamp)> {
-    let real = std::fs::canonicalize(program).ok()?;
-    let meta = std::fs::metadata(&real).ok()?;
-    Some((real, (meta.len(), meta.modified().ok())))
+struct KeptVersion {
+    stamp: FileStamp,
+    version: Option<String>,
+    read_at: Instant,
+    reading: bool,
 }
 
-/// Keeps `version` as `program`'s, for this build of it.
-fn remember_cli_version(program: &Path, version: &str) {
-    if let Some((real, stamp)) = version_key(program) {
-        CLI_VERSIONS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(real, (stamp, version.to_owned()));
+/// A version reading to run off the turn's path.
+pub type VersionRead = Box<dyn FnOnce() + Send>;
+
+/// Versions read by program file (symlinks followed). A turn only looks here: reading runs in
+/// the background ([`VersionRead`]) or in detection.
+pub struct CliVersions {
+    kept: std::sync::Mutex<std::collections::HashMap<PathBuf, KeptVersion>>,
+    max_age: Duration,
+}
+
+/// This daemon's kept versions.
+static CLI_VERSIONS: std::sync::LazyLock<std::sync::Arc<CliVersions>> =
+    std::sync::LazyLock::new(|| CliVersions::new(CLI_VERSION_MAX_AGE));
+
+impl CliVersions {
+    pub fn new(max_age: Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(CliVersions {
+            kept: Default::default(),
+            max_age,
+        })
+    }
+
+    /// The program file a version is kept for (symlinks followed), and its stamp.
+    fn key(program: &Path) -> (PathBuf, FileStamp) {
+        let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
+        let meta = std::fs::metadata(&real).ok();
+        let stamp = (
+            meta.as_ref().map_or(0, std::fs::Metadata::len),
+            meta.and_then(|m| m.modified().ok()),
+        );
+        (real, stamp)
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, KeptVersion>> {
+        self.kept.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps `version` (`None`: it couldn't be read) as `program`'s, current from now.
+    fn remember(&self, program: &Path, version: Option<String>) {
+        let (real, stamp) = Self::key(program);
+        self.finish(real, stamp, version);
+    }
+
+    fn finish(&self, real: PathBuf, stamp: FileStamp, version: Option<String>) {
+        self.lock().insert(
+            real,
+            KeptVersion {
+                stamp,
+                version,
+                read_at: Instant::now(),
+                reading: false,
+            },
+        );
+    }
+
+    /// The version kept for this build of `program`, and, when it is missing, stale or for
+    /// another build and no reading is under way, the reading to run (`read` returns what
+    /// `--version` printed). Nothing is run here.
+    fn known(
+        self: &std::sync::Arc<Self>,
+        program: &Path,
+        read: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> (Option<String>, Option<VersionRead>) {
+        let (real, stamp) = Self::key(program);
+        let mut kept = self.lock();
+        let entry = kept.get_mut(&real);
+        let version = entry
+            .as_ref()
+            .filter(|k| k.stamp == stamp)
+            .and_then(|k| k.version.clone());
+        let due = match entry {
+            None => {
+                kept.insert(
+                    real.clone(),
+                    KeptVersion {
+                        stamp,
+                        version: None,
+                        read_at: Instant::now(),
+                        reading: true,
+                    },
+                );
+                true
+            }
+            Some(k) if !k.reading && (k.stamp != stamp || k.read_at.elapsed() >= self.max_age) => {
+                k.reading = true;
+                true
+            }
+            Some(_) => false,
+        };
+        drop(kept);
+        let job = due.then(|| {
+            let store = std::sync::Arc::clone(self);
+            Box::new(move || store.finish(real, stamp, read())) as VersionRead
+        });
+        (version, job)
     }
 }
 
-/// The version kept for this build of `program`.
-fn remembered_cli_version(program: &Path) -> Option<String> {
-    let (real, stamp) = version_key(program)?;
-    let kept = CLI_VERSIONS.lock().unwrap_or_else(|p| p.into_inner());
-    kept.get(&real)
-        .filter(|(at, _)| *at == stamp)
-        .map(|(_, v)| v.clone())
+/// The file `program` runs: on Windows an npm `.cmd` shim is replaced by what
+/// [`launch_target`] starts for it (the package's own program, or the script Node runs).
+fn launch_file(program: PathBuf, env: &[(String, String)], is_windows: bool) -> PathBuf {
+    if !(is_windows && is_windows_batch_shim(&program)) {
+        return program;
+    }
+    match npm_shim_target(&program, env, is_windows) {
+        NpmShimTarget::Run(target, leading) => leading.first().map_or(target, PathBuf::from),
+        NpmShimTarget::Refused | NpmShimTarget::NotNpmShim => program,
+    }
 }
 
 /// The CLI a turn of `driver` runs: `binary` (the account's chosen program) or the driver's
-/// own program, found as detection finds it. Its version is the one detection or an earlier
-/// turn read for this build of the program; else `--version` runs once and is kept. `None`
-/// for a driver that runs no CLI (an API account).
-pub fn cli_identity(
+/// own program, found as detection finds it; `bundled` when the account runs the Claude Agent
+/// SDK, whose own CLI runs when no program is chosen. Its version is the kept reading
+/// ([`CLI_VERSION_MAX_AGE`]); a missing or stale one is read in the background, never on the
+/// turn's path.
+pub fn turn_cli(
     driver: &DriverKind,
     binary: Option<&str>,
+    bundled: bool,
     env: &[(String, String)],
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
-) -> Option<CliIdentity> {
+) -> TurnCli {
+    turn_cli_with(
+        &CLI_VERSIONS,
+        &|read| {
+            std::thread::spawn(read);
+        },
+        cfg!(windows),
+        driver,
+        binary,
+        bundled,
+        env,
+        agent_pids,
+    )
+}
+
+/// [`turn_cli`] with its kept versions, how a reading is started, and the platform's rules.
+#[allow(clippy::too_many_arguments)]
+fn turn_cli_with(
+    versions: &std::sync::Arc<CliVersions>,
+    start_read: &dyn Fn(VersionRead),
+    is_windows: bool,
+    driver: &DriverKind,
+    binary: Option<&str>,
+    bundled: bool,
+    env: &[(String, String)],
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> TurnCli {
     let candidates = driver_binary_candidates(driver);
-    let (name, path) = match binary.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(b) => (
-            Path::new(b)
-                .file_stem()
-                .map_or_else(|| b.to_owned(), |s| s.to_string_lossy().into_owned()),
-            resolve_executable_in_env(b, env, cfg!(windows)),
-        ),
-        None => {
-            let first = (*candidates.first()?).to_owned();
-            candidates
-                .iter()
-                .find_map(|c| {
-                    resolve_executable_in_env(c, env, cfg!(windows))
-                        .map(|p| ((*c).to_owned(), Some(p)))
-                })
-                .unwrap_or((first, None))
-        }
+    let binary = binary.map(str::trim).filter(|b| !b.is_empty());
+    let found = match binary {
+        Some(b) => resolve_executable_in_env(b, env, is_windows),
+        None if bundled => return TurnCli::Bundled,
+        None if candidates.is_empty() => return TurnCli::None,
+        None => candidates
+            .iter()
+            .find_map(|c| resolve_executable_in_env(c, env, is_windows)),
     };
-    let version = path.as_deref().and_then(|p| {
-        remembered_cli_version(p).or_else(|| {
-            let mut env = env.to_vec();
-            if *driver == DriverKind::Antigravity {
-                crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
-            }
-            let out = run_version_probe(&p.to_string_lossy(), &env, None, agent_pids).ok()?;
-            let v = parse_cli_version(&out.stdout, &out.stderr, out.success)?;
-            remember_cli_version(p, &v);
-            Some(v)
-        })
+    let name = candidates
+        .first()
+        .map_or_else(|| driver.wire(), |c| (*c).to_owned());
+    let Some(found) = found else {
+        return TurnCli::Program {
+            name,
+            version: UNKNOWN_CLI_VERSION.to_owned(),
+            path: None,
+        };
+    };
+    let path = launch_file(found.clone(), env, is_windows);
+    let mut env = env.to_vec();
+    if *driver == DriverKind::Antigravity {
+        crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
+    }
+    let pids = agent_pids.clone();
+    let (version, read) = versions.known(&path, move || {
+        let out = run_version_probe(&found.to_string_lossy(), &env, None, &pids).ok()?;
+        parse_cli_version(&out.stdout, &out.stderr, out.success)
     });
-    Some(CliIdentity {
+    if let Some(read) = read {
+        start_read(read);
+    }
+    TurnCli::Program {
         name,
         version: version.unwrap_or_else(|| UNKNOWN_CLI_VERSION.to_owned()),
-        path,
-    })
+        path: Some(path),
+    }
 }
 
 #[cfg(test)]
@@ -3069,95 +3200,218 @@ example   small-model  16K      4K       no        no";
         );
     }
 
-    /// A fake `claude` that counts its `--version` reads in `$HOME/versions`.
+    /// The readings a turn asked for, held until the test runs them.
+    #[derive(Default)]
+    struct Reads(std::sync::Mutex<Vec<VersionRead>>);
+
+    impl Reads {
+        fn start(&self) -> impl Fn(VersionRead) + '_ {
+            |read| self.0.lock().unwrap().push(read)
+        }
+        /// Runs every held reading; how many there were.
+        fn run(&self) -> usize {
+            let held: Vec<VersionRead> = std::mem::take(&mut *self.0.lock().unwrap());
+            let n = held.len();
+            held.into_iter().for_each(|r| r());
+            n
+        }
+    }
+
+    /// A folder on `PATH` and as `HOME`, with an environment naming it.
+    fn tool_folder() -> (tempfile::TempDir, Vec<(String, String)>) {
+        let tmp = neutral_tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let env = vec![("PATH".into(), dir.clone()), ("HOME".into(), dir)];
+        (tmp, env)
+    }
+
+    /// How many times programs in `dir` were run (each appends a line to `$HOME/calls`).
+    fn calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// A program that counts its runs and prints `version` for `--version` (exit 3 if `None`).
     #[cfg(unix)]
-    fn counting_claude(dir: &Path, version: &str) -> PathBuf {
-        let bin = dir.join("claude");
+    fn counting_tool(path: &Path, version: Option<&str>) {
+        let answer = version.map_or_else(
+            || "exit 3".to_owned(),
+            |v| format!("echo \"{v} (Claude Code)\""),
+        );
         tamma_core::spawn_retry::write_executable(
-            &bin,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo x >> \"$HOME/versions\"\n  echo \"{version} (Claude Code)\"\n  exit 0\nfi\nexit 1\n"
-            ),
+            path,
+            format!("#!/bin/sh\necho x >> \"$HOME/calls\"\n{answer}\n"),
         )
         .unwrap();
-        bin
     }
 
+    fn version_of(cli: &TurnCli) -> &str {
+        match cli {
+            TurnCli::Program { version, .. } => version,
+            other => panic!("not a program: {other:?}"),
+        }
+    }
+
+    /// A version that can't be read is asked once, in the background: turns never run
+    /// `--version`, and later turns take the kept answer (unknown) until it is stale.
     #[cfg(unix)]
     #[test]
-    fn a_turn_s_cli_reads_its_version_once_and_reuses_detection_s_reading() {
-        let tmp = neutral_tempdir().unwrap();
-        let bin = counting_claude(tmp.path(), "2.1.337");
-        let env = vec![
-            ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
-            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
-        ];
+    fn rev586_an_unreadable_version_is_asked_once() {
+        let (tmp, env) = tool_folder();
+        counting_tool(&tmp.path().join("codex"), None);
+        let versions = CliVersions::new(CLI_VERSION_MAX_AGE);
+        let reads = Reads::default();
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
-        let reads = || {
-            std::fs::read_to_string(tmp.path().join("versions"))
-                .unwrap_or_default()
-                .lines()
-                .count()
+        let turn = || {
+            turn_cli_with(&versions, &reads.start(), false, &DriverKind::Codex, None, false, &env, &pids)
         };
-        let first = cli_identity(&DriverKind::ClaudeAgent, None, &env, &pids).unwrap();
+        let first = turn();
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(calls(tmp.path()), 0, "the turns ran nothing");
         assert_eq!(
             first,
-            CliIdentity {
-                name: "claude".into(),
-                version: "2.1.337".into(),
-                path: Some(bin.clone()),
+            TurnCli::Program {
+                name: "codex".into(),
+                version: UNKNOWN_CLI_VERSION.into(),
+                path: Some(tmp.path().join("codex")),
             }
         );
-        assert_eq!(
-            cli_identity(&DriverKind::ClaudeAgent, None, &env, &pids),
-            Some(first)
-        );
-        assert_eq!(reads(), 1, "the second turn reuses the first reading");
-
-        // A new build: detection reads it, and the next turn takes detection's reading.
-        counting_claude(tmp.path(), "2.2.0-beta.1");
-        let found = detect_driver(&DriverKind::ClaudeAgent, None, &env, None, 0, &pids);
-        assert_eq!(found.version.as_deref(), Some("2.2.0-beta.1"));
-        assert_eq!(reads(), 2);
-        let chosen = bin.to_string_lossy().into_owned();
-        let after = cli_identity(&DriverKind::ClaudeAgent, Some(&chosen), &env, &pids).unwrap();
-        assert_eq!(
-            (after.name.as_str(), after.version.as_str()),
-            ("claude", "2.2.0-beta.1")
-        );
-        assert_eq!(reads(), 2, "no turn asks again");
+        assert_eq!(reads.run(), 1, "one reading for both turns");
+        for _ in 0..2 {
+            assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        }
+        assert_eq!(reads.run(), 0, "no turn asks again while the answer is current");
+        assert_eq!(calls(tmp.path()), 1);
     }
 
+    /// A launcher that doesn't change (it runs the real program) hides an upgrade: the kept
+    /// reading goes stale and is read again in the background, so a later turn sees it.
     #[cfg(unix)]
     #[test]
-    fn a_cli_whose_version_can_t_be_read_or_that_isn_t_found_records_unknown() {
-        let tmp = neutral_tempdir().unwrap();
-        tamma_core::spawn_retry::write_executable(&tmp.path().join("codex"), "#!/bin/sh\nexit 3\n")
-            .unwrap();
-        let env = vec![
-            ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
-            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
-        ];
+    fn rev586_an_upgrade_behind_an_unchanged_launcher_is_seen() {
+        let (tmp, env) = tool_folder();
+        let vendor = tmp.path().join("vendor-codex");
+        counting_tool(&vendor, Some("1.0.0"));
+        tamma_core::spawn_retry::write_executable(
+            &tmp.path().join("codex"),
+            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", vendor.display()),
+        )
+        .unwrap();
+        let versions = CliVersions::new(Duration::ZERO);
+        let reads = Reads::default();
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
-        let broken = cli_identity(&DriverKind::Codex, None, &env, &pids).unwrap();
-        assert_eq!(broken.version, UNKNOWN_CLI_VERSION);
-        assert_eq!(broken.path, Some(tmp.path().join("codex")));
-        let missing = cli_identity(&DriverKind::Gemini, None, &env, &pids).unwrap();
+        let turn = || {
+            turn_cli_with(&versions, &reads.start(), false, &DriverKind::Codex, None, false, &env, &pids)
+        };
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(reads.run(), 1, "one first reading for both turns");
+        assert_eq!(version_of(&turn()), "1.0.0");
+        // Stale at once here: a second turn while it is read again asks nothing more.
+        assert_eq!(version_of(&turn()), "1.0.0");
+        counting_tool(&vendor, Some("2.0.0"));
+        assert_eq!(reads.run(), 1);
+        assert_eq!(version_of(&turn()), "2.0.0");
+    }
+
+    /// Detection's reading is the turns': kept for this build of the program. A new build is
+    /// unknown until it is read again, never the old build's version.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_takes_detection_s_reading_for_the_same_build_only() {
+        let (tmp, env) = tool_folder();
+        let bin = tmp.path().join("claude");
+        counting_tool(&bin, Some("2.1.337"));
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let turn = || {
+            turn_cli_with(&CLI_VERSIONS, &reads.start(), false, &DriverKind::ClaudeAgent, None, false, &env, &pids)
+        };
+        let found = detect_driver(&DriverKind::ClaudeAgent, None, &env, None, 0, &pids);
+        assert_eq!(found.version.as_deref(), Some("2.1.337"));
+        let before = calls(tmp.path());
+        assert_eq!(version_of(&turn()), "2.1.337");
+        assert_eq!(reads.run(), 0);
+        counting_tool(&bin, Some("2.2.0-beta.1"));
+        assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
+        assert_eq!(reads.run(), 1);
+        assert_eq!(version_of(&turn()), "2.2.0-beta.1");
+        assert_eq!(calls(tmp.path()), before + 1);
+    }
+
+    /// The CLI's name is the driver's, never the file's (a versioned install names its file
+    /// after the version); an API account runs none, and the Agent SDK without a chosen program
+    /// runs its own.
+    #[cfg(unix)]
+    #[test]
+    fn rev586_a_versioned_file_name_is_not_the_cli_name() {
+        let (tmp, env) = tool_folder();
+        let versioned = tmp.path().join("versions").join("2.1.337");
+        std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
+        counting_tool(&versioned, Some("2.1.337"));
+        let chosen = versioned.to_string_lossy().into_owned();
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let versions = CliVersions::new(CLI_VERSION_MAX_AGE);
+        let turn = |driver: &DriverKind, binary: Option<&str>, bundled: bool| {
+            turn_cli_with(&versions, &reads.start(), false, driver, binary, bundled, &env, &pids)
+        };
+        let TurnCli::Program { name, path, .. } = turn(&DriverKind::ClaudeAgent, Some(&chosen), false) else {
+            panic!("a program");
+        };
+        assert_eq!((name.as_str(), path), ("claude", Some(versioned.clone())));
+        // A chosen program on the Agent SDK is passed to it: that program runs.
+        assert!(matches!(turn(&DriverKind::ClaudeAgent, Some(&chosen), true), TurnCli::Program { .. }));
+        assert_eq!(turn(&DriverKind::ClaudeAgent, None, true), TurnCli::Bundled);
+        assert_eq!(turn(&DriverKind::AnthropicApi, None, false), TurnCli::None);
+        let acp = DriverKind::AcpRegistry("kimi-code".into());
+        let TurnCli::Program { name, .. } = turn(&acp, Some(&chosen), false) else {
+            panic!("a program");
+        };
+        assert_eq!(name, acp.wire());
         assert_eq!(
-            missing,
-            CliIdentity {
+            turn(&DriverKind::Gemini, None, false),
+            TurnCli::Program {
                 name: "gemini".into(),
                 version: UNKNOWN_CLI_VERSION.into(),
                 path: None,
             }
         );
-        // A chosen program with no file name is named as chosen.
-        let odd = cli_identity(&DriverKind::Codex, Some("/"), &env, &pids).unwrap();
-        assert_eq!((odd.name.as_str(), odd.path), ("/", None));
-        // An API account runs no CLI.
-        assert_eq!(
-            cli_identity(&DriverKind::AnthropicApi, None, &env, &pids),
-            None
-        );
+    }
+
+    /// On Windows the recorded file is what [`launch_target`] starts for an npm shim: the
+    /// package's program, or the script Node runs; a shim Tamma refuses, or any other file, is
+    /// itself. (Built with Windows' rules on every system: nothing is started.)
+    #[test]
+    fn rev586_on_windows_the_cli_is_the_file_an_npm_shim_runs() {
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let pathext = ("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned());
+        let env = vec![pathext];
+        let reads = Reads::default();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let versions = CliVersions::new(CLI_VERSION_MAX_AGE);
+        let path_of = |program: &Path| match turn_cli_with(
+            &versions,
+            &reads.start(),
+            true,
+            &DriverKind::ClaudeAgent,
+            Some(&program.to_string_lossy()),
+            false,
+            &env,
+            &pids,
+        ) {
+            TurnCli::Program { path, .. } => path,
+            other => panic!("{other:?}"),
+        };
+        let (shim, exe) = npm_folder(&root.join("direct"), CLAUDE_SHIM, false);
+        assert_eq!(path_of(&shim), Some(exe.clone()));
+        let (shim, script) = npm_folder(&root.join("node"), GEMINI_SHIM, true);
+        assert_eq!(path_of(&shim), Some(script));
+        let (shim, _) = npm_folder(&root.join("refused"), &CLAUDE_SHIM.replace(".exe\"", ".js\""), false);
+        assert_eq!(path_of(&shim), Some(shim.clone()));
+        assert_eq!(path_of(&exe), Some(exe));
     }
 }

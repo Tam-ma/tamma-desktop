@@ -1472,6 +1472,8 @@ export const en = {
   "runTiming.modelUnknown": "unknown",
   "runTiming.col.cli": "CLI",
   "runTiming.cliUnknown": "unknown",
+  "runTiming.cliNone": "No CLI (API)",
+  "runTiming.cliBundled": "(the Agent SDK's own)",
   "runTiming.answers": "Who answered",
   "runTiming.col.asked": "Asked at",
   "runTiming.col.subject": "What was asked",

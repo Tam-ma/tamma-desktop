@@ -1359,7 +1359,7 @@ pub struct TurnExecutionContext {
 }
 
 /// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
-pub type CliSlot = Arc<Mutex<Option<crate::detect::CliIdentity>>>;
+pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
 
 impl Debug for TurnExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1464,9 +1464,9 @@ impl TurnExecutionContext {
         self
     }
 
-    /// Records the provider CLI this dispatch runs (`None`: it runs none), before running it.
-    pub fn record_cli(&self, cli: Option<crate::detect::CliIdentity>) {
-        *self.cli.lock().unwrap_or_else(|p| p.into_inner()) = cli;
+    /// Records the provider CLI this dispatch runs, before running it.
+    pub fn record_cli(&self, cli: crate::detect::TurnCli) {
+        *self.cli.lock().unwrap_or_else(|p| p.into_inner()) = Some(cli);
     }
 
     pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {

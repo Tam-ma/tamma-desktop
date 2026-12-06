@@ -77,6 +77,8 @@ export interface TimingTurn {
 }
 
 export interface TimingCli {
+  /** `program`, `bundled` (the Agent SDK's own CLI) or `none` (the account runs no CLI). */
+  kind: string | null;
   name: string | null;
   /** `unknown` when the CLI's version couldn't be read. */
   version: string | null;
@@ -139,7 +141,7 @@ const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v :
 function cli(raw: unknown): TimingCli | null {
   if (raw === null || typeof raw !== "object") return null;
   const c = obj(raw);
-  return { name: sOrNull(c["name"]), version: sOrNull(c["version"]), path: sOrNull(c["path"]) };
+  return { kind: sOrNull(c["kind"]), name: sOrNull(c["name"]), version: sOrNull(c["version"]), path: sOrNull(c["path"]) };
 }
 
 export function parseRunTiming(raw: unknown): RunTiming {
