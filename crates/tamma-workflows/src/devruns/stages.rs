@@ -661,6 +661,11 @@ pub fn prompt(
             }
         }
     }
+    if kind == Kind::Coding {
+        if let Some(note) = measured_note(stage, f) {
+            context.push_str(&format!("\n### What Tamma measures\n{note}\n"));
+        }
+    }
     if let Some(out) = &inp.test_output {
         context.push_str(&format!(
             "\n### Tamma's own test run\n{}\n",
@@ -691,6 +696,34 @@ pub fn prompt(
         reply_contract(kind, stage)
     ));
     crate::role_prompts::compose(role_prompt, p)
+}
+
+/// What Tamma runs itself around a coding step, so the step does not run it again: the
+/// baseline before red (design), the tests and lint after verify (verify), and those results
+/// (self-review). Nothing when the project has no pinned test command.
+fn measured_note(stage: &str, f: &Facts) -> Option<String> {
+    let shown = |argv: &[String]| format!("`{}`", argv.join(" ").replace('`', "'"));
+    let test = shown(f.test_command.as_deref()?);
+    let lint = f.lint_command.as_deref().map(shown);
+    let note = match (stage, lint) {
+        (coding::DESIGN, _) => format!(
+            "Before red, Tamma runs the test command {test} itself and records which tests pass and fail before the change. Do not run it in this step."
+        ),
+        (coding::VERIFY, Some(lint)) => format!(
+            "Right after this step, Tamma runs the test command {test} and the lint command {lint} itself and records their results as this step's tests and lint checks. Do not run either one; the latest runs Tamma has are below."
+        ),
+        (coding::VERIFY, None) => format!(
+            "Right after this step, Tamma runs the test command {test} itself and records its result as this step's tests check; do not run it. The project has no pinned lint command: run its linter yourself if it has one and report lint_passed."
+        ),
+        (coding::SELF_REVIEW, Some(lint)) => format!(
+            "Tamma ran the test command {test} and the lint command {lint} after verify; their output is below. Do not run them again."
+        ),
+        (coding::SELF_REVIEW, None) => format!(
+            "Tamma ran the test command {test} after verify; its output is below. Do not run it again."
+        ),
+        _ => return None,
+    };
+    Some(note)
 }
 
 /// A reply read into what the driver records and sends.
@@ -1023,6 +1056,50 @@ pub fn set_check(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn design_verify_and_self_review_are_told_what_tamma_runs_itself() {
+        let argv = |a: &[&str]| Some(a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let mut f = Facts::default();
+        // No pinned test command: Tamma measures nothing, so no step is told it does.
+        for stage in [coding::DESIGN, coding::VERIFY, coding::SELF_REVIEW] {
+            assert_eq!(measured_note(stage, &f), None, "{stage}");
+        }
+        f.test_command = argv(&["npm", "test"]);
+        let design = measured_note(coding::DESIGN, &f).unwrap();
+        assert!(
+            design.contains("`npm test`") && design.contains("Do not run it"),
+            "{design}"
+        );
+        let verify = measured_note(coding::VERIFY, &f).unwrap();
+        assert!(verify.contains("do not run it"), "{verify}");
+        assert!(verify.contains("run its linter yourself"), "{verify}");
+        let review = measured_note(coding::SELF_REVIEW, &f).unwrap();
+        assert!(
+            review.contains("Do not run it again") && !review.contains("lint"),
+            "{review}"
+        );
+        f.lint_command = argv(&["npm", "run", "lint"]);
+        let verify = measured_note(coding::VERIFY, &f).unwrap();
+        assert!(
+            verify.contains("`npm run lint`") && verify.contains("Do not run either one"),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f).unwrap();
+        assert!(
+            review.contains("`npm run lint`") && review.contains("Do not run them again"),
+            "{review}"
+        );
+        // The steps that write and run tests are not told to skip them.
+        for stage in [
+            coding::RED,
+            coding::GREEN,
+            coding::RED_REVIEW,
+            coding::REFACTOR,
+        ] {
+            assert_eq!(measured_note(stage, &f), None, "{stage}");
+        }
+    }
 
     #[test]
     fn the_brief_names_the_cell() {

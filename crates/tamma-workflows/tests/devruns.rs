@@ -3292,6 +3292,85 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
     }
 }
 
+/// Design, verify and self-review take what Tamma measures itself instead of running it again:
+/// design is told Tamma runs the baseline, verify that Tamma runs the tests and lint after it
+/// (with the latest measured run), and self-review gets verify's measured test and lint runs.
+#[test]
+fn design_verify_and_self_review_use_tammas_measured_results() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let prompt = |stage: &str| {
+        f.agent
+            .calls()
+            .iter()
+            .find(|c| c.stage == stage)
+            .map(|c| c.prompt.clone())
+            .unwrap_or_else(|| panic!("no {stage} call"))
+    };
+    let design = prompt(coding::DESIGN);
+    assert!(
+        design.contains("Start from the design notes in the plan"),
+        "{design}"
+    );
+    assert!(
+        design.contains("Before red, Tamma runs the test command `cargo test` itself"),
+        "{design}"
+    );
+    let verify = prompt(coding::VERIFY);
+    assert!(
+        verify.contains(
+            "Tamma runs the test command `cargo test` and the lint command `cargo clippy` itself"
+        ),
+        "{verify}"
+    );
+    assert!(verify.contains("### Tamma's own test run"), "{verify}");
+    let review = prompt(coding::SELF_REVIEW);
+    assert!(review.contains("Do not run them again"), "{review}");
+    assert!(review.contains("### Tamma's own test run"), "{review}");
+    assert!(review.contains("### Tamma's own lint run"), "{review}");
+    for stage in [coding::RED, coding::GREEN, coding::REFACTOR] {
+        assert!(
+            !prompt(stage).contains("### What Tamma measures"),
+            "{stage}"
+        );
+    }
+}
+
+/// With no pinned test command Tamma measures nothing, so no step is told it does.
+#[test]
+fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, None))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert!(
+        calls.iter().any(|c| c.stage == coding::DESIGN),
+        "design never ran"
+    );
+    for call in calls {
+        assert!(
+            !call.prompt.contains("### What Tamma measures"),
+            "{}",
+            call.stage
+        );
+    }
+}
+
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
 /// and neither does the hand-off.
 #[test]
