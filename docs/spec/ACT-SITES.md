@@ -37,11 +37,11 @@ acts **Tamma itself** performs outside a turn.
 
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
-| spawn | 252 | 244 |
-| fs_write | 363 | 357 |
+| spawn | 255 | 247 |
+| fs_write | 367 | 357 |
 | network | 101 | 101 |
 | durable_state | 576 | 215 |
-| **all** | **1292** | **917** |
+| **all** | **1299** | **920** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -125,7 +125,7 @@ acts **Tamma itself** performs outside a turn.
 | `secret_hook.rs` | `hook_path`: 1 spawn; `install_for`: 1 fs_write, 1 spawn; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `staged_secret_names`: 1 spawn; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `shell`: 2 spawn; `spawn_deps_install`: 2 fs_write, 1 spawn; `spawn_setup`: 2 fs_write | none |
 | `sync.rs` | `ensure_on_branch`: 1 spawn; `fetch_remote_branch`: 1 spawn; `materialize_commit`: 2 spawn; `remote_for_branch`: 3 spawn; `resolve_oid`: 1 spawn; `resolve_tree`: 1 spawn; `sync_branch`: 4 spawn | none |
-| `worktrees.rs` | `ahead_behind`: 1 spawn; `branch_pushed`: 1 spawn; `commit_child`: 2 spawn; `create_checkout`: 2 fs_write, 3 spawn; `fast_forward_root`: 5 spawn; `fetch_origin_default`: 2 spawn; `git_worktrees`: 1 spawn; `in_the_way`: 1 spawn; `is_dirty`: 1 spawn; `land`: 1 spawn; `merge_back`: 7 spawn; `paused_on`: 1 spawn; `prune_merged`: 3 spawn; `refresh_detached_from_origin`: 2 spawn; `remove_inner`: 1 fs_write, 10 spawn; `resume_archived`: 7 spawn | none |
+| `worktrees.rs` | `ahead_behind`: 1 spawn; `branch_pushed`: 1 spawn; `commit_child`: 2 spawn; `create_checkout`: 2 fs_write, 3 spawn; `ensure_head_is_held`: 2 spawn; `fast_forward_root`: 5 spawn; `fetch_origin_default`: 2 spawn; `git_worktrees`: 1 spawn; `in_the_way`: 1 spawn; `is_dirty`: 1 spawn; `land`: 1 spawn; `merge_back`: 7 spawn; `paused_on`: 1 spawn; `prune_merged`: 3 spawn; `refresh_detached_from_origin`: 2 spawn; `remove_inner`: 1 fs_write, 10 spawn; `resume_archived`: 7 spawn | none |
 
 ## The event store itself: events, projections, blobs, backups
 
@@ -341,6 +341,8 @@ acts **Tamma itself** performs outside a turn.
 | `lock.rs` | `open_private`: 1 fs_write; `publish`: 2 fs_write; `release`: 1 fs_write | none |
 | `logging.rs` | `open_log`: 2 fs_write | none |
 | `parent_watch.rs` | `unpublish_own_pid`: 1 fs_write | none |
+| `storage/sections.rs` | `checkpoint_bytes`: 1 spawn | none |
+| `storage/walk.rs` | `remove_item`: 3 fs_write; `truncate_log`: 1 fs_write | (event via helper) |
 | `telemetry.rs` | `sample_rss`: 2 spawn | none [DAEMON.HEALTH.DEGRADED, DAEMON.HEALTH.HEALED] |
 | `workflow_forge.rs` | `github_binding`: 1 spawn; `perform`: 4 spawn; `skip`: 1 spawn | none |
 | `workflow_issues.rs` | `project_repo`: 1 spawn | none |

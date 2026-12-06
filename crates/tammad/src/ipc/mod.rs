@@ -17,6 +17,7 @@ pub mod router;
 pub mod rpc;
 mod saqr;
 mod secret_hooks;
+mod storage;
 mod terminal;
 mod threads;
 pub mod transport;

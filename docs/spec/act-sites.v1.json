@@ -2953,6 +2953,22 @@
       "site": "let mut cmd = self.git.cmd(&repo.toplevel).args(["
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "ensure_head_is_held",
+      "kind": "spawn",
+      "site": ".cmd(&rec.repo_common_dir)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/worktrees.rs",
+      "function": "ensure_head_is_held",
+      "kind": "spawn",
+      "site": ".cmd(&rec.worktree_path)"
+    },
+    {
       "count": 5,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
@@ -9111,6 +9127,54 @@
       "function": "unpublish_own_pid",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(root.pid_path());"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/storage/sections.rs",
+      "function": "checkpoint_bytes",
+      "kind": "spawn",
+      "site": ".cmd(repo)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_dir(&entry)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_dir(&folder)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_file(&entry)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "truncate_log",
+      "kind": "fs_write",
+      "site": "let file = std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
