@@ -1431,7 +1431,14 @@ fn a_start_card_approved_by_anyone_else_confirms_nothing() {
     let (h, repo) = Harness::new().with_git();
     let project = Project::new();
     let (wf, chat) = open_with_folder(&h, &project, &repo);
-    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT}),
+    );
+    // Nor can anyone else change a command: an approved lint command runs.
+    let e = approve_as(&wf, &r, json!({"lint_command": "sh -c x"}), "device:phone").unwrap_err();
+    assert_eq!(e.data.unwrap()["code"], "TEST_COMMAND.PERSON_ONLY");
     let id = approve_as(&wf, &r, json!({}), "device:phone").unwrap();
     assert!(project.stored().is_empty());
     assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());

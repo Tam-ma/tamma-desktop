@@ -468,8 +468,23 @@ fn shown_and_typed<'a>(
 /// Applies the person's edits on a start card to its start `args` and returns what approving
 /// it confirms. `raw` may carry `test_command` and `lint_command`, each the command as the
 /// person typed it (as on the checks card). A test command can be changed but not cleared; a
-/// cleared lint command is declined, and the run starts without it.
-pub(crate) fn start_card_checks(args: &mut Value, raw: &Value) -> Result<StartChecks> {
+/// cleared lint command is declined, and the run starts without it. Only the local person may
+/// edit them: an approved lint command runs, so anyone else approves the commands as shown.
+pub(crate) fn start_card_checks(
+    args: &mut Value,
+    raw: &Value,
+    principal: &str,
+) -> Result<StartChecks> {
+    let edits = ["test_command", "lint_command"]
+        .iter()
+        .any(|k| raw.get(*k).is_some_and(|v| !v.is_null()));
+    if edits && !is_local_person(principal) {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TEST_COMMAND.PERSON_ONLY",
+            "Only a person can change the commands that check work in this project.",
+        ));
+    }
     let test = match shown_and_typed(args.get("test_command"), raw, "test_command")? {
         Some((shown, Some(text))) => {
             let argv = parse_command(text)?;

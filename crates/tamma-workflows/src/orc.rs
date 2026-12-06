@@ -2229,7 +2229,9 @@ impl Workflows {
             };
             let mut args: Value = serde_json::from_str(&body)?;
             let checks = if claimed {
-                Some(crate::test_command::start_card_checks(&mut args, &raw)?)
+                Some(crate::test_command::start_card_checks(
+                    &mut args, &raw, principal,
+                )?)
             } else {
                 None
             };
