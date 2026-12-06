@@ -565,9 +565,14 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
         key.name()
     );
     render_shape(schemas::body_shape(key), 1, &mut out);
-    out.push_str("Deterministic rules: identifiers are unique, references resolve, ranks are contiguous from 1, dependency graphs are acyclic; violations are returned with stable codes for repair.\n");
+    out.push_str(
+        "Deterministic rules: a body that breaks one is sent back with the code in brackets.\n",
+    );
     for rule in type_rules(key) {
         out.push_str(&format!("- {rule}\n"));
+    }
+    for advice in type_advice(key) {
+        out.push_str(&format!("Advice (not checked): {advice}\n"));
     }
     // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
     let example =
@@ -578,30 +583,123 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
     out
 }
 
-/// The checks a body must pass beyond its shape, stated before the first draft so that draft
-/// passes them instead of coming back for a repair turn.
-fn type_rules(key: DocumentTypeKey) -> &'static [&'static str] {
+/// The rules for a task graph (`tasks[].id`, `tasks[].dependsOn`), with `prefix`'s codes.
+fn task_graph_rules(prefix: &str) -> Vec<String> {
+    vec![
+        format!("Task ids are unique ({prefix}.DUPLICATE_TASK_ID)."),
+        format!("Every dependsOn entry is the id of a listed task ({prefix}.UNRESOLVED_DEPENDENCY), never the task's own id ({prefix}.SELF_DEPENDENCY)."),
+        format!("Dependencies form no cycle: no task depends on itself through other tasks ({prefix}.DEPENDENCY_CYCLE)."),
+    ]
+}
+
+/// The size rule for a document every later step reads whole, with its code.
+fn size_rule(what: &str, code: &str) -> String {
+    format!(
+        "The whole {what} is at most {} KiB of JSON, because every later step reads it whole ({code}).",
+        MAX_PROMPT_DOCUMENT_BYTES / 1024
+    )
+}
+
+/// The checks a body must pass beyond its shape, each with the code it is sent back with,
+/// stated before the first draft so that draft passes them instead of coming back for a
+/// repair turn.
+fn type_rules(key: DocumentTypeKey) -> Vec<String> {
     use DocumentTypeKey as K;
-    match key {
+    let fixed: &[&str] = match key {
         K::Findings => &[
+            "Evidence ids are unique (FINDINGS.DUPLICATE_EVIDENCE_ID), and so are finding ids (FINDINGS.DUPLICATE_FINDING_ID).",
+            "Ranks are 1, 2, 3, … in list order (FINDINGS.RANK_NOT_CONTIGUOUS).",
             "Scores must be non-increasing by rank: rank 1 has the highest score and each later rank scores the same as or lower than the rank before it. Sort the findings by score first, then number the ranks 1, 2, 3, …; rank 9 at 0.45 followed by rank 10 at 0.6 is sent back (FINDINGS.RANKING_UNSTABLE).",
             "Every evidenceIds entry is the id of an item in evidence (FINDINGS.UNRESOLVED_EVIDENCE).",
         ],
-        K::Diagnosis => &[
-            "Confidence must be non-increasing by rank: rank 1 has the highest confidence and each later rank has the same or lower confidence than the rank before it. Sort the hypotheses by confidence first, then number the ranks (DIAGNOSIS.RANKING_UNSTABLE).",
+        K::AmbiguityAssessment => &[
+            "Ambiguity ids are unique (AMBIGUITY.DUPLICATE_ID).",
+            "recommendation is never proceed while score is above threshold (AMBIGUITY.PROCEED_ABOVE_THRESHOLD).",
         ],
-        K::Plan => &[
-            "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).",
-            "Every acceptance criterion has an entry: a criterion with none is sent back (PLAN.ACCEPTANCE_TEST_MISSING). Every entry's criterion is an id the approved requirements list, written as they write it (AC-3): an entry for a criterion they do not have is sent back (PLAN.UNKNOWN_CRITERION).",
+        K::Clarification => &[
+            "Question ids are unique (CLARIFICATION.DUPLICATE_QUESTION_ID).",
+            "A choice question has at least two options (CLARIFICATION.CHOICE_NEEDS_OPTIONS); any other question has no options member (CLARIFICATION.OPTIONS_NOT_ALLOWED).",
+            "Every resolution answer's questionId is a listed question (CLARIFICATION.UNRESOLVED_QUESTION), answered once (CLARIFICATION.DUPLICATE_ANSWER).",
         ],
-        K::TestSpec => &[
-            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
+        K::Design => &[
+            "Alternative ids are unique (DESIGN.DUPLICATE_ALTERNATIVE_ID).",
+            "Every alternative lists at least one pro or con in tradeoffs (DESIGN.TRADEOFFS_MISSING).",
+            "recommendation.alternativeId is the id of a listed alternative (DESIGN.RECOMMENDATION_UNRESOLVED).",
         ],
         K::Review => &[
-            "`subject` is the review subject given below (`kind:id@revision`) as {\"kind\", \"id\", \"revision\"}.",
+            "`subject` is the review subject given below (`kind:id@revision`) as {\"kind\", \"id\", \"revision\"}: a subject that is not one under review (REVIEW.UNRESOLVED_SUBJECT) or not exactly this one (REVIEW.SUBJECT_MISMATCH) is sent back.",
             "`verdict` is approve, request_changes or reject, and never approve while an issue is blocking (REVIEW.BLOCKING_ISSUE_APPROVED). `summary` is one string.",
-            "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members.",
+            "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members. Issue ids are unique (REVIEW.DUPLICATE_ISSUE_ID).",
+            "An issue a plan revision answered in addressedComments is dropped when the answer holds; to keep it open, start its description with \"still open:\" and say why the answer does not fix it (REVIEW.ANSWERED_ISSUE_REPEATED).",
+            "An empty reply, or one that is not a review of this subject, is sent back (REVIEW.INVALID).",
             "When guidance above shows another reply shape (`summary.decision`, `summary.text`, `filesReviewed`, `issuesBySeverity`, `issues[].file`, `line`, `issue`, `fix`), reply with this shape instead. Map it member by member: summary.text → summary, a string; summary.decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top), as this shape has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file → location {\"kind\": \"file\", \"ref\": file}; line is a string (\"12\") and becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location.",
+        ],
+        K::TriageDecision => &[
+            "A duplicate disposition names the original in duplicateOf (TRIAGE.DUPLICATE_REFERENCE_MISSING); any other disposition has no duplicateOf (TRIAGE.DUPLICATE_REFERENCE_UNEXPECTED).",
+        ],
+        K::Diagnosis => &[
+            "Hypothesis ids are unique (DIAGNOSIS.DUPLICATE_HYPOTHESIS_ID).",
+            "Ranks are 1, 2, 3, … in list order (DIAGNOSIS.RANK_NOT_CONTIGUOUS).",
+            "Confidence must be non-increasing by rank: rank 1 has the highest confidence and each later rank has the same or lower confidence than the rank before it. Sort the hypotheses by confidence first, then number the ranks (DIAGNOSIS.RANKING_UNSTABLE).",
+        ],
+        K::TestSpec => &[
+            "Case ids are unique (TEST_SPEC.DUPLICATE_CASE_ID).",
+            "Every case's taskId is a task of the plan (TEST_SPEC.UNKNOWN_TASK).",
+        ],
+        K::AcceptanceCriteria => &[
+            "Criterion ids are unique (ACCEPTANCE.DUPLICATE_CRITERION_ID).",
+            "Every requirementRef is a requirement of the input (ACCEPTANCE.UNKNOWN_REQUIREMENT).",
+        ],
+        K::BacklogOrdering => &[
+            "Item ids are unique (BACKLOG.DUPLICATE_ITEM_ID).",
+            "Positions are 1, 2, 3, … in list order (BACKLOG.POSITION_NOT_CONTIGUOUS).",
+            "Every prerequisite is a listed item (BACKLOG.UNRESOLVED_PREREQUISITE) placed before the item that needs it (BACKLOG.PREREQUISITE_AFTER_DEPENDENT).",
+        ],
+        K::SprintPlan => &[
+            "Each task is assigned once (SPRINT.TASK_ASSIGNED_TWICE).",
+            "The assignments' estimateHours add up to at most capacityHours (SPRINT.OVER_CAPACITY).",
+            "Every dependency's taskId is an assigned task, and its dependsOn is an assigned or carried-over task (SPRINT.UNRESOLVED_DEPENDENCY).",
+            "Carryover comes from an earlier sprint: its fromSprintId is never this sprintId (SPRINT.CARRYOVER_FROM_SELF).",
+        ],
+        K::TestPlan => &[
+            "Risk ids are unique (TEST_PLAN.DUPLICATE_RISK_ID), and so are case ids (TEST_PLAN.DUPLICATE_CASE_ID).",
+            "A covers entry of kind risk names a listed risk (TEST_PLAN.UNRESOLVED_RISK); one of kind criterion names an acceptance criterion of the input (TEST_PLAN.UNKNOWN_CRITERION).",
+        ],
+        K::ThreatModel => &[
+            "Asset ids (THREAT_MODEL.DUPLICATE_ASSET_ID), boundary ids (THREAT_MODEL.DUPLICATE_BOUNDARY_ID) and threat ids (THREAT_MODEL.DUPLICATE_THREAT_ID) are unique.",
+            "Every assetRefs entry is a listed asset (THREAT_MODEL.UNRESOLVED_ASSET) and every boundaryRefs entry a listed boundary (THREAT_MODEL.UNRESOLVED_BOUNDARY); each threat names at least one of them (THREAT_MODEL.THREAT_UNANCHORED).",
+            "Each threat has at least one mitigation or a riskDecision (THREAT_MODEL.UNMITIGATED).",
+        ],
+        K::UxSpec => &[
+            "Screen ids (UX_SPEC.DUPLICATE_SCREEN_ID), flow ids (UX_SPEC.DUPLICATE_FLOW_ID) and checkableItems ids (UX_SPEC.DUPLICATE_CHECK_ID) are unique.",
+            "Every flow step's screenId and every checkableItems screenId is a listed screen (UX_SPEC.UNKNOWN_SCREEN).",
+        ],
+        K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::Decomposition | K::Plan => &[],
+    };
+    let mut rules: Vec<String> = fixed.iter().map(|rule| (*rule).to_owned()).collect();
+    match key {
+        K::Decomposition => rules.extend(task_graph_rules("DECOMPOSITION")),
+        K::Plan => {
+            rules.extend(task_graph_rules("PLAN"));
+            rules.extend([
+                "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).".to_owned(),
+                "Every acceptance criterion has an entry: a criterion with none is sent back (PLAN.ACCEPTANCE_TEST_MISSING). Every entry's criterion is an id the approved requirements list, written as they write it (AC-3): an entry for a criterion they do not have is sent back (PLAN.UNKNOWN_CRITERION).".to_owned(),
+                "A revision answers each blocking or major issue of the review that asked for it in addressedComments, with a response starting \"fixed:\" (how the plan changed) or \"out of scope:\" (why the request does not include it) (PLAN.REVIEW_ISSUE_UNADDRESSED).".to_owned(),
+                size_rule("plan", "PLAN.TOO_LARGE"),
+            ]);
+        }
+        K::TestSpec => rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE")),
+        _ => {}
+    }
+    rules
+}
+
+/// Guidance for a better document that no check enforces, kept apart from the rules.
+fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
+    match key {
+        DocumentTypeKey::TestSpec => &[
+            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
         ],
         _ => &[],
     }
@@ -728,6 +826,83 @@ mod tests {
                 assert!(scores.windows(2).all(|w| w[1] < w[0]), "{k}: {scores:?}");
             }
         }
+    }
+
+    /// Every code a validator sends a document back with is stated in that type's contract, so
+    /// a first draft can pass every check instead of learning one per repair turn. The codes
+    /// are read from the validators' own source (outside their tests): a check added later
+    /// without a stated rule fails here.
+    #[test]
+    fn every_validator_code_is_stated_in_its_type_contract() {
+        use DocumentTypeKey as K;
+        let prefixes = [
+            ("FINDINGS", K::Findings),
+            ("AMBIGUITY", K::AmbiguityAssessment),
+            ("CLARIFICATION", K::Clarification),
+            ("DECOMPOSITION", K::Decomposition),
+            ("PLAN", K::Plan),
+            ("DESIGN", K::Design),
+            ("REVIEW", K::Review),
+            ("TRIAGE", K::TriageDecision),
+            ("DIAGNOSIS", K::Diagnosis),
+            ("TEST_SPEC", K::TestSpec),
+            ("ACCEPTANCE", K::AcceptanceCriteria),
+            ("BACKLOG", K::BacklogOrdering),
+            ("SPRINT", K::SprintPlan),
+            ("TEST_PLAN", K::TestPlan),
+            ("THREAT_MODEL", K::ThreatModel),
+            ("UX_SPEC", K::UxSpec),
+            ("PROSE", K::Prose),
+        ];
+        let sources = [
+            include_str!("semantic.rs"),
+            include_str!("mod.rs"),
+            include_str!("../done_gates.rs"),
+            include_str!("../lifecycle.rs"),
+        ];
+        let literal = regex::Regex::new(r#""(\{prefix\}|[A-Z_]+)\.([A-Z_]+)""#).unwrap();
+        let mut codes: Vec<(K, String)> = Vec::new();
+        for source in sources {
+            let checks = source.split("#[cfg(test)]").next().unwrap();
+            for found in literal.captures_iter(checks) {
+                let (prefix, name) = (&found[1], &found[2]);
+                // `task_graph` builds its codes from the prefix of the type it checks.
+                let expanded: Vec<&str> = if prefix == "{prefix}" {
+                    vec!["DECOMPOSITION", "PLAN"]
+                } else {
+                    vec![prefix]
+                };
+                for prefix in expanded {
+                    if let Some((_, key)) = prefixes.iter().find(|(p, _)| *p == prefix) {
+                        codes.push((*key, format!("{prefix}.{name}")));
+                    }
+                }
+            }
+        }
+        codes.sort_by(|a, b| (a.0.wire(), &a.1).cmp(&(b.0.wire(), &b.1)));
+        codes.dedup();
+        // Every type with checks beyond its shape is covered, and the codes a reviewer listed
+        // as unstated are among those read.
+        for code in [
+            "SPRINT.OVER_CAPACITY",
+            "THREAT_MODEL.UNMITIGATED",
+            "PLAN.DEPENDENCY_CYCLE",
+            "PLAN.TOO_LARGE",
+            "REVIEW.ANSWERED_ISSUE_REPEATED",
+            "PROSE.BODY_BLANK",
+        ] {
+            assert!(codes.iter().any(|(_, c)| c == code), "{code}: {codes:?}");
+        }
+        assert!(codes.len() > 60, "{}", codes.len());
+        let unstated: Vec<&(K, String)> = codes
+            .iter()
+            .filter(|(key, code)| !prompt_contract(*key).contains(&format!("({code})")))
+            .collect();
+        assert!(unstated.is_empty(), "{unstated:?}");
+        // Advice no check enforces is not listed among the deterministic rules.
+        let spec = prompt_contract(K::TestSpec);
+        let rules = &spec[spec.find("Deterministic rules").unwrap()..spec.find("Advice").unwrap()];
+        assert!(!rules.contains("Cover each task's edge cases"), "{spec}");
     }
 
     /// The checks that sent gridcalc-sort's first drafts back are stated in their prompts.
