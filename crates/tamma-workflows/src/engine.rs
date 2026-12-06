@@ -102,6 +102,15 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
     }
 }
 
+/// A failed run Tamma marked, in the failure's transaction, to resume by itself.
+fn marked_to_continue(wf: &WorkflowRow) -> bool {
+    wf.status == "failed"
+        && wf
+            .escalation
+            .as_ref()
+            .is_some_and(|e| e["auto_continue"] == true)
+}
+
 /// A cleanup error for the run history: no local paths, no secrets, bounded.
 fn cleanup_error(err: &tamma_git::GitError, row: &tamma_git::WorktreeRecord) -> String {
     let text = err.to_string().replace(
@@ -3473,7 +3482,8 @@ impl Workflows {
                     .as_ref()
                     .map_or(&Value::Null, |d| &d["outcome_unknown"])
                     != false,
-            may_continue: self.unprompted_work_allowed()?,
+            // Read before the failure is recorded: a read error must not keep the run running.
+            may_continue: self.unprompted_work_allowed().unwrap_or(false),
         };
         let next = self.tx(|tx| {
             let changed = tx.execute(
@@ -3521,15 +3531,25 @@ impl Workflows {
                         .as_ref()
                         .is_some_and(|e| e["checkpoint_id"] == cp.checkpoint_id)
                 {
-                    if let Err(err) = ws.remove_failed(&cp, false) {
-                        local_error["message"] = json!(format!(
-                            "{message} Cleanup needs attention at {}: {err}",
-                            path.display()
-                        ));
-                        local_error["worktree_path"] = json!(path);
+                    let removed = self
+                        .cfg
+                        .faults
+                        .hit("workflow.failed.remove")
+                        .map_err(|e| e.message)
+                        .and_then(|()| ws.remove_failed(&cp, false).map_err(|e| e.to_string()));
+                    if let Err(err) = removed {
+                        // Merged into the recorded failure, so a mark for Tamma's own resume
+                        // stays.
                         tx.execute(
-                            "UPDATE workflows SET escalation = ?2 WHERE workflow_id = ?1",
-                            params![wf.workflow_id, serde_json::to_string(&local_error)?],
+                            "UPDATE workflows SET escalation = json_set(escalation, '$.message', ?2, '$.worktree_path', ?3) WHERE workflow_id = ?1",
+                            params![
+                                wf.workflow_id,
+                                format!(
+                                    "{message} Cleanup needs attention at {}: {err}",
+                                    path.display()
+                                ),
+                                path.to_string_lossy()
+                            ],
                         )?;
                     }
                 }
@@ -3555,23 +3575,36 @@ impl Workflows {
         let now = self.now();
         let resumed = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
-            if wf.status != "failed"
-                || wf
-                    .escalation
-                    .as_ref()
-                    .is_none_or(|e| e["auto_continue"] != true)
-            {
+            if !marked_to_continue(&wf) {
                 return Ok(false);
             }
             self.cfg.faults.hit("workflow.auto_continue.resume")?;
             self.resume_failed(tx, &wf, crate::orc::AUTO_CONTINUE_PRINCIPAL, &now)?;
             Ok(true)
         });
-        let error = match resumed {
-            Ok(resumed) => return Ok(resumed),
-            Err(error) => error,
-        };
-        let (project, wake) = self.tx(|tx| {
+        match resumed {
+            Ok(resumed) => Ok(resumed),
+            Err(error) => {
+                self.auto_continue_stopped(workflow_id, &error, &now)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Tamma's resume of `workflow_id` failed with `error`: unless a person has acted on the
+    /// run since (it is no longer failed with Tamma's mark), the mark goes, the thread says
+    /// Tamma stopped, and the Orchestrator is woken with the error.
+    fn auto_continue_stopped(
+        &self,
+        workflow_id: &str,
+        error: &WorkflowError,
+        now: &str,
+    ) -> Result<()> {
+        let woken = self.tx(|tx| {
+            let wf = load_workflow(tx, workflow_id)?;
+            if !marked_to_continue(&wf) {
+                return Ok(None);
+            }
             tx.execute(
                 "UPDATE workflows SET escalation = json_remove(escalation, '$.auto_continue') WHERE workflow_id = ?1",
                 [workflow_id],
@@ -3587,15 +3620,15 @@ impl Workflows {
                 |path| error.message.replace(path, "the managed worktree"),
             );
             let message = tamma_core::redact::sanitize(&message, 2048);
-            let wake = crate::orc::auto_continue_failed(tx, &wf, &message, &now)?;
-            Ok((wf.project_id, wake))
+            let wake = crate::orc::auto_continue_failed(tx, &wf, &message, now)?;
+            Ok(wake.map(|id| (wf.project_id, id)))
         })?;
-        if let Some(message_id) = wake {
+        if let Some((project, message_id)) = woken {
             if self.unprompted_work_allowed()? {
                 self.dispatch_wake(&project, &message_id);
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Failed runs a restart caught between their failure and Tamma's resume of them.
@@ -8528,6 +8561,93 @@ mod tests {
             limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000), false),
             "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"
         );
+    }
+
+    /// A run the Orchestrator started, set to `status` with `escalation`.
+    fn run_in(service: &Workflows, status: &str, escalation: &Value) -> String {
+        let started = service
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "wait": false}),
+                "orc:default:orc-test",
+            )
+            .unwrap();
+        let id = started["workflow_id"].as_str().unwrap().to_owned();
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET status = ?2, escalation = ?3 WHERE workflow_id = ?1",
+                    params![id, status, escalation.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    fn service() -> (tempfile::TempDir, Workflows) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let service = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
+        (dir, service)
+    }
+
+    fn status_and_notes(service: &Workflows, id: &str) -> (String, i64) {
+        service
+            .read(|c| {
+                Ok((
+                    load_workflow(c, id)?.status,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM orc_messages WHERE correlation_id = ?1 AND kind = 'run.stopped'",
+                        [id],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap()
+    }
+
+    /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled
+    /// or resumed after the failure, or one failed without the mark, is left as it is.
+    #[test]
+    fn tamma_resumes_only_a_failed_run_it_marked() {
+        let (_dir, service) = service();
+        let marked = json!({"auto_continue": true});
+        for (status, escalation, resumed) in [
+            ("cancelled", &marked, false),
+            ("running", &marked, false),
+            ("failed", &json!({"message": "x"}), false),
+            ("failed", &marked, true),
+        ] {
+            let id = run_in(&service, status, escalation);
+            assert_eq!(
+                service.auto_continue(&id).unwrap(),
+                resumed,
+                "{status} {escalation}"
+            );
+            let expected = if resumed { "running" } else { status };
+            assert_eq!(status_and_notes(&service, &id), (expected.to_owned(), 0));
+        }
+    }
+
+    /// A failed resume says so only when the run is still Tamma's to resume: after a cancel
+    /// or a person's resume, nothing is written and nobody is woken.
+    #[test]
+    fn a_failed_resume_after_the_person_acted_says_nothing() {
+        let (_dir, service) = service();
+        let error = WorkflowError::conflict("The archive does not belong to this checkout.");
+        let now = service.now();
+        for (status, notes) in [("cancelled", 0), ("running", 0), ("failed", 1)] {
+            let id = run_in(&service, status, &json!({"auto_continue": true}));
+            service.auto_continue_stopped(&id, &error, &now).unwrap();
+            assert_eq!(
+                status_and_notes(&service, &id),
+                (status.to_owned(), notes),
+                "{status}"
+            );
+        }
     }
 
     #[test]

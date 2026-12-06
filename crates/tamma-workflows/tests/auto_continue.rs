@@ -221,7 +221,10 @@ fn quota_and_request_errors_are_not_continued_by_tamma() {
             Some("unknown"),
             "HTTP 400: invalid_request_error: messages.0.content is empty",
         ),
-        (None, "Bad request: unsupported parameter"),
+        (Some("unknown"), "HTTP 404: model not found"),
+        (None, "HTTP 422: unprocessable request body"),
+        // #514 gives a request error its own reason.
+        (Some("invalid_request"), "HTTP 400: max_tokens is too large"),
     ] {
         let (h, repo) = Harness::new().with_git();
         let wf = opened(&h);
@@ -371,6 +374,23 @@ fn a_persons_resume_before_tamma_resumes_the_run_is_the_only_resume() {
 
     common::assert_ended(&common::status(&wf, &id));
     assert_eq!(resumed_by(&h), ["local:test"]);
+}
+
+/// Removing the failed run's checkout fails (files locked): the recorded failure keeps
+/// Tamma's mark, so the run is still continued.
+#[test]
+fn a_cleanup_that_fails_still_continues_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.faults.arm("workflow.failed.remove", 1);
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(h.faults.remaining("workflow.failed.remove"), 0);
+    common::assert_ended(&run);
+    assert_eq!(resumed_by(&h), [AUTO_CONTINUE_PRINCIPAL]);
+    assert!(failed_wakes(&h).is_empty());
 }
 
 /// The resume itself fails: the run stays failed, the thread says Tamma stopped, and the

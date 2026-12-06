@@ -404,20 +404,15 @@ fn recoverable(code: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// A provider error about the request itself (HTTP 400, 404 or 422, an invalid request):
-/// running the same step again sends the same request, so Tamma does not continue it.
+/// A provider error about the request itself (HTTP 400, 404 or 422, or a provider's
+/// `invalid_request` error type): running the same step again sends the same request, so
+/// Tamma does not continue it. A failure whose reason is `invalid_request` (#514) is already
+/// not [`recoverable`].
 fn request_shaped(message: &str) -> bool {
     let lc = message.to_ascii_lowercase();
-    [
-        "http 400",
-        "http 404",
-        "http 422",
-        "invalid_request",
-        "invalid request",
-        "bad request",
-    ]
-    .iter()
-    .any(|m| lc.contains(m))
+    ["http 400:", "http 404:", "http 422:", "invalid_request"]
+        .iter()
+        .any(|m| lc.contains(m))
 }
 
 /// The failure code of a step no account can run.
