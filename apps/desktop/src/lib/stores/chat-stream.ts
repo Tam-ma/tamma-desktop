@@ -47,7 +47,8 @@ export function visibleProse(raw: string): string {
 export function formatToolStep(seg: Extract<ChatStreamSegment, { kind: "tool" }>): string {
   const base = seg.summary ? `${seg.name} · ${seg.summary}` : seg.name;
   if (seg.status === "running") return `${base}…`;
-  if (seg.status === "error") return i18n.t("chat.tool.needsAttention", { step: base });
+  // A step that failed is the agent's to handle: nothing here asks the person to act.
+  if (seg.status === "error") return i18n.t("chat.tool.failed", { step: base });
   return base;
 }
 
