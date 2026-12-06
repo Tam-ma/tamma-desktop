@@ -160,15 +160,25 @@ newline is a `;`. Then, for each simple command:
   and inline code (`python -c`, `node -e`, `php -r`, `pwsh -Command`). A value in the same word
   keeps only the option's name (`--password=<arg>`, `-p<arg>`, `-m<arg>`).
 - **Left out:** heredoc bodies and comments.
-- **Programs are allowlisted (fail closed).** The arguments of a program whose options Tamma
-  understands (git, cargo, npm, pnpm, python, curl, docker, ls, grep, sed, and the rest of
-  `UNDERSTOOD`) are kept, except the values above. Any other program, wrappers such as
-  `timeout`, `xargs` and `watch` included, shows only its option names: every other word is
-  `<arg>`, because nothing says which of them is a secret. `ssh` and `mosh` show their
-  destination and nothing after it (a remote command is content).
+- **Programs are allowlisted (fail closed).**
+  - A program whose options Tamma understands (git, cargo, npm, pnpm, curl, ls, grep, sed, and
+    the rest of `UNDERSTOOD`) keeps its arguments, except the values above. After `--`,
+    `find -exec`, or a subcommand that sets credentials or configuration (`config`, `auth`,
+    `login`, `secret`, `token`, …), the rest is read as for an unknown program. A
+    `NAME=value` argument (`make NAME=value`) shows only its name.
+  - A program that runs something named by its first argument (`LEADING`: `ssh`, `mosh`,
+    `sshpass`, the interpreters `python`, `node`, `ruby`, …, and `npx`, `uv`, `docker`,
+    `podman`, `helm`) shows its options before that argument (their secret values hidden, long
+    option values never shown), then the argument itself when it is a plain name, path, package
+    or `user@host`. Everything after it belongs to what was run and is read as for an unknown
+    program: `ssh host '<remote command>'` is `ssh host <arg>`, and `docker run img sh -c …` is
+    `docker run <arg> <arg> -c <arg>`.
+  - Any other program, wrappers such as `timeout`, `xargs` and `watch` included, shows only its
+    option names: every other word, and a value in the same word as its option (`-pX`,
+    `--name=X`), is `<arg>`, because nothing says which of them is a secret.
 - **Prefixes** (`sudo`, `env`, `nice`, `time`, `exec`, …) are read per prefix. `sudo -u root`
-  keeps its user. `sudo -S` and `sudo -n` take no value. `env -S` takes a command line, shown the
-  same way.
+  keeps its user, but a value in the same word (`-uroot`, `-S'…'`, `--chdir=…`) is `<arg>`.
+  `sudo -S` and `sudo -n` take no value. `env -S` takes a command line, shown the same way.
 - **A shell's own script** (`bash -lc '…'`) is shown the same way, two levels deep.
 - **A URL** loses its credentials, query and fragment; a bare login (`name:password@host`) becomes
   `<arg>@host`.
