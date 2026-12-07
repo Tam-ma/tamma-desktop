@@ -129,8 +129,8 @@ fn repo_with(setup: impl FnOnce(&Path)) -> (tempfile::TempDir, MatchContext, std
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "setup"]);
     let ctx = MatchContext::for_run(&repo)
         .with_project_root(&repo)
-        .with_home_dir(&root.join("home"))
-        .with_state_root(&root.join("state"))
+        .with_home_dir(root.join("home"))
+        .with_state_root(root.join("state"))
         .with_sandbox_verified(true)
         .with_log_fallbacks(false);
     (tmp, ctx, repo)
@@ -223,6 +223,9 @@ fn a_script_that_may_change_what_git_reads_has_no_listing() {
     assert_inside(&ctx, "git status && wc -l $(git ls-files)");
 }
 
+/// What a case does to the repository before its commit.
+type Setup = Box<dyn FnOnce(&Path)>;
+
 /// A tracked name a program may read as an option or the shell may split or expand, a
 /// tracked link, a submodule, or a file now replaced by a link: the listing is not given.
 #[cfg(unix)]
@@ -231,7 +234,7 @@ fn a_tracked_path_that_could_escape_or_trick_the_command_has_no_listing() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("money.js"), "secret\n").unwrap();
     let outside_dir = outside.path().to_path_buf();
-    let cases: Vec<(&str, Box<dyn FnOnce(&Path)>)> = vec![
+    let cases: Vec<(&str, Setup)> = vec![
         (
             "a tracked link to a file outside",
             Box::new(|r: &Path| std::os::unix::fs::symlink("/etc/hosts", r.join("hosts")).unwrap()),
@@ -259,8 +262,11 @@ fn a_tracked_path_that_could_escape_or_trick_the_command_has_no_listing() {
     ];
     for (what, setup) in cases {
         let (_tmp, ctx, _) = repo_with(setup);
-        assert_not_inside(&ctx, "wc -l $(git ls-files)");
-        let _ = what;
+        let (action, level) = classify(&ctx, "wc -l $(git ls-files)");
+        assert!(
+            level >= 90,
+            "{what}: must not read as inside, got {action} {level}"
+        );
     }
     // A submodule's gitlink.
     let (_tmp, ctx, repo) = repo_with(|_| {});
