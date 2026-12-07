@@ -116,6 +116,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         keywords: "sites secrets hosts curl wget token api key approved allow remember revoke cookie redirect sign in warn block list caller network",
       },
       {
+        id: "design-budget",
+        label: en["designBudget.page.label"],
+        summary: en["designBudget.page.summary"],
+        keywords: "juice budget credits spend design designer month limit ask approve automation",
+      },
+      {
         id: "prompts",
         label: en["prompts.page.label"],
         summary: en["prompts.page.summary"],

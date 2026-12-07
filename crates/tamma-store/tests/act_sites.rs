@@ -639,3 +639,18 @@ fn every_act_as_id_is_in_the_shipped_matrix() {
         .collect();
     assert!(unknown.is_empty(), "not action ids: {unknown:?}");
 }
+
+/// R7-4: a merge with main must not eat main's own text. The coverage table sits under its
+/// "Every action id" heading, and the sentence that ends the paragraph above it (about a
+/// terminal the person opens) ends with its closing words; both are main's, neither is the
+/// Juice budget's.
+#[test]
+fn r7_the_coverage_doc_keeps_its_heading_and_the_end_of_its_paragraph() {
+    let doc =
+        std::fs::read_to_string(source_scan::repo_root().join("docs/spec/ACT-EVENTS-COVERAGE.md"))
+            .unwrap();
+    assert!(
+        doc.contains("(plumbing, off the dial, so not in this table).\n\n## Every action id\n\n| action id |"),
+        "the paragraph's last line and the table's heading are gone from docs/spec/ACT-EVENTS-COVERAGE.md"
+    );
+}

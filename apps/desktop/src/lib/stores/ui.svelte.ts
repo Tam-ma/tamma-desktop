@@ -13,6 +13,7 @@ import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
 import { i18n } from "../i18n/i18n.svelte";
+import { DESIGN_BUDGET_SETTING } from "../lawh/escalation";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
@@ -160,6 +161,8 @@ export class UiStore {
   settingsPage = $state<string>("accounts");
   /** A provider whose add-account dialog Settings opens next (`addProviderAccount`), then clears. */
   pendingProviderAdd = $state<string | null>(null);
+  /** The project whose Juice budget Settings shows next (`openDesignBudget`), then clears. */
+  pendingBudgetProject = $state<string | null>(null);
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
@@ -407,6 +410,15 @@ export class UiStore {
   addProviderAccount(driver: string): void {
     this.pendingProviderAdd = driver;
     this.showSettings("providers", "accounts");
+  }
+
+  /**
+   * Settings → Agents → Juice budget for `projectId`: where a card that asked before a design
+   * links, so the budget shown is the card's project's, whichever project is active.
+   */
+  openDesignBudget(projectId: string): void {
+    this.pendingBudgetProject = projectId;
+    this.showSettings(DESIGN_BUDGET_SETTING.section, DESIGN_BUDGET_SETTING.page);
   }
 
   /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */

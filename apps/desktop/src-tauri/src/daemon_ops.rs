@@ -748,6 +748,15 @@ pub enum DaemonOp {
         project_id: String,
         entry_id: String,
     },
+    /// Settings → Agents → Juice budget: the project's monthly budget, used and remaining.
+    GovernanceDesignBudgetGet {
+        project_id: String,
+    },
+    /// The person sets the project's monthly Juice budget in US dollars; 0 turns it off.
+    GovernanceDesignBudgetSet {
+        project_id: String,
+        usd: f64,
+    },
     /// Settings → Storage: the last measured sizes (measured in the background).
     StorageReport,
     /// Measure the sizes again, in the background.
@@ -3022,6 +3031,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
             "governance.hosts.clear"
         }
+        DaemonOp::GovernanceDesignBudgetGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.design_budget.get"
+        }
+        DaemonOp::GovernanceDesignBudgetSet { project_id, usd } => {
+            if !(0.0..=10_000.0).contains(usd) {
+                return Err(bad("usd must be 0 to 10000"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("usd".into(), json!(usd));
+            "governance.design_budget.set"
+        }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
                 return Err(bad("autonomy must be between 0 and 100"));
@@ -4875,6 +4896,14 @@ mod tests {
                 "governance.hosts.clear",
             ),
             (
+                json!({"op":"governance_design_budget_get","project_id":"p1"}),
+                "governance.design_budget.get",
+            ),
+            (
+                json!({"op":"governance_design_budget_set","project_id":"p1","usd":20.0}),
+                "governance.design_budget.set",
+            ),
+            (
                 json!({"op":"repo_hygiene_status","project_id":"p1"}),
                 "repo.hygiene.status",
             ),
@@ -5607,6 +5636,10 @@ mod tests {
             json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
             json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
             json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": 10_000.01}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": -0.5}),
+            json!({"op": "governance_design_budget_set", "project_id": "", "usd": 5}),
+            json!({"op": "governance_design_budget_get", "project_id": ""}),
         ] {
             let o = op(bad_host.clone()).unwrap();
             assert!(plan(&o).is_err(), "{bad_host}");
