@@ -903,6 +903,12 @@ fn is_review(spec: &TurnSpec) -> bool {
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
 }
 
+/// A review turn that may not edit the worktree: whatever it did, it changed nothing, so its
+/// work can always be given to the next reviewer, even when its own outcome is unknown.
+fn is_read_only_review(spec: &TurnSpec) -> bool {
+    is_review(spec) && !spec.approval_policy.worktree_edits
+}
+
 /// How many failed reviewers the "no reviewer is left" message names, and how long each one's
 /// account id and error may be (bytes), so the message stays short however long the ranking.
 const NO_REVIEWER_NAMED: usize = 4;
@@ -8171,11 +8177,12 @@ impl ProviderHub {
                     // review changed nothing, and an account that ran out of usage or cannot
                     // use its model stopped cleanly — the next one continues the same task in
                     // the same folder, told what was done. Anything else waits for a person.
-                    let read_only_review = is_review(&spec) && !spec.approval_policy.worktree_edits;
+                    // A read-only review hands over even when its outcome is unknown (the
+                    // session ended without a result): it had nothing to apply.
                     let hands_over = tool_activity
-                        && !err.outcome_uncertain
-                        && (read_only_review
-                            || (interruption.is_some()
+                        && (is_read_only_review(&spec)
+                            || (!err.outcome_uncertain
+                                && interruption.is_some()
                                 && err.kind.hands_over_mid_work()
                                 && spec.required_session.is_none()));
                     if !hands_over {
@@ -8806,9 +8813,10 @@ impl ProviderHub {
             )
             .map(|c| c.policy.clone())
             .unwrap_or_default();
-        let rotate = if err.outcome_uncertain {
+        let rotate = if err.outcome_uncertain && !is_read_only_review(spec) {
             // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
-            // account that said it is out is still marked out.
+            // account that said it is out is still marked out. A read-only review has no
+            // effect to apply, so it goes on to the next reviewer below.
             if err.kind == ErrorKind::QuotaExhausted {
                 record_quota_error(inner, &inst, err, now);
             }

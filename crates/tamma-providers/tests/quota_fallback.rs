@@ -1074,6 +1074,112 @@ fn a_read_only_review_moves_on_after_reading_files() {
     assert_eq!(requests[0].input, "Review the diff.");
 }
 
+/// Chains `a` then `b` for reviews too, and makes `a`'s next turn end without a result
+/// (`outcome_uncertain`), after reading a file when `read_first`.
+fn first_turn_ends_without_a_result(rig: &Rig, exec: &TurnExecutionContext, read_first: bool) {
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
+        }})))
+        .unwrap();
+    if read_first {
+        let sink = exec.sink.clone();
+        rig.factory.account("a").during_next_turn(move || {
+            sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: "1".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "src/lib.rs"}),
+                tool_set: None,
+            });
+        });
+    }
+    rig.factory.account("a").fail_next_turn(
+        ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain(),
+    );
+}
+
+fn review_spec(wf: &str, worktree_edits: bool) -> tamma_providers::hub::TurnSpec {
+    let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "project_id": "project", "role": "reviewer",
+        "input": "Review the plan.",
+    }));
+    s.approval_policy.worktree_edits = worktree_edits;
+    s
+}
+
+/// Tabby v0.1.48, item 1: a read-only review whose session ended without a result changed
+/// nothing, so the next reviewer takes it in the same turn, whether or not it read files first.
+#[test]
+fn a_read_only_review_that_ended_without_a_result_moves_on() {
+    for read_first in [false, true] {
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-unknown", false), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "completed", "read_first={read_first}: {r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!(r["reconcile_required"], Value::Null, "{r}");
+        assert_eq!(r["attempts"][0]["error"]["outcome_uncertain"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    }
+}
+
+/// A turn that may edit the worktree and ended without a result may have changed it: it never
+/// goes to another account, review or not, tools or not, and asks to be reconciled.
+#[test]
+fn a_turn_that_may_edit_never_moves_on_when_it_ended_without_a_result() {
+    for read_first in [false, true] {
+        // A review allowed to edit the worktree.
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-edits", true), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "failed", "read_first={read_first}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{r}");
+        assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
+        let failed: Vec<Value> = rig
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "PROVIDER_RUN.FINISH.FAILED")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["failover"], false, "{failed:?}");
+
+        // A coding turn.
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(
+                spec(json!({
+                    "workflow_id": "wf-coder-unknown", "project_id": "project",
+                    "role": "coder", "input": "Edit the file.",
+                })),
+                &exec,
+            )
+            .unwrap();
+        assert_eq!(r["status"], "failed", "read_first={read_first}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
+    }
+}
+
 #[test]
 fn a_model_the_account_cannot_use_moves_on_and_stays_excluded() {
     let rig = Rig::new();
