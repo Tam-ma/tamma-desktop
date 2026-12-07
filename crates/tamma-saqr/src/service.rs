@@ -1406,7 +1406,6 @@ impl Saqr {
     /// Provisional pairing: Noise IK message 1 carrying the pairing request.
     fn pair_handshake(&self, message: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_pairing(now)?;
         let (host_id, sfp, nfp) = self.with_identity(|i| {
             (
                 i.host_id().to_owned(),
@@ -1498,6 +1497,9 @@ impl Saqr {
                     "this pairing code is not known to the host",
                 ));
             };
+            // Only a request naming a real invitation spends the host's pairing budget, so
+            // anyone who can reach the gateway without one can't use it up.
+            self.rate_limit_pairing(now)?;
             conn.execute(
                 "UPDATE invitations SET attempts = attempts + 1 WHERE invitation_id = ?1",
                 [&id],
@@ -1983,7 +1985,6 @@ impl Saqr {
 
     fn session_open(&self, message: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_session_open(now)?;
         let host_id = self.host_id()?;
         let mut responder =
             self.with_identity(|i| Responder::new(i.noise_secret(), &prologue(&host_id)))?;
@@ -2030,6 +2031,8 @@ impl Saqr {
                 "the session key is not the approved device key",
             ));
         }
+        // Only the holder of a paired device's key spends the host's session budget.
+        self.rate_limit_session_open(now)?;
         let session_htu = htu(&host_id, "session");
         let proof = verify_proof(
             str_param(&v, "dpop")?,
@@ -2439,7 +2442,6 @@ impl Saqr {
     /// An offline envelope (held by the relay or retried directly by the phone).
     fn envelope_ingest(&self, frame: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_envelope_ingest(now)?;
         let host_id = self.host_id()?;
         let parsed = sealed::parse(frame)?;
         if !matches!(parsed.purpose, Purpose::PhoneToHost | Purpose::DesktopPeer) {
@@ -2488,6 +2490,8 @@ impl Saqr {
             (device, secret)
         };
         let plain = parsed.open(&secret, now)?; // authenticate before parsing the command
+                                                // Only an envelope sealed with a paired device's secret spends the ingest budget.
+        self.rate_limit_envelope_ingest(now)?;
         let body: Value = serde_json::from_slice(&plain).map_err(|_| {
             SaqrError::invalid(codes::ENVELOPE_MALFORMED, "envelope body is not JSON")
         })?;
@@ -3039,6 +3043,49 @@ mod tests {
             .finish(&b64url_decode(opened["message"].as_str().unwrap()).unwrap())
             .unwrap();
         phone
+    }
+
+    /// Review of #580 (round 4): the LAN gateway lets anyone who reaches its port send an op-2
+    /// packet, and each one is counted against the host's one pairing budget before a byte of it
+    /// is read. A command that can reach the port spends the budget with garbage, and a person
+    /// pairing their phone is refused until it stops.
+    #[test]
+    fn rev580r4_packets_without_an_invitation_do_not_spend_the_pairing_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        for _ in 0..40 {
+            let _ = host.call(
+                "remote.pair.handshake",
+                json!({"message": b64url(&[0u8; 8])}),
+            );
+        }
+        pair_and_open_session(&host);
+    }
+
+    /// The same for session opens: after a phone is paired, op-3 garbage spends the budget of
+    /// session opens and the paired phone can no longer connect.
+    #[test]
+    fn rev580r4_packets_without_a_paired_key_do_not_spend_the_session_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let phone = pair_and_open_session(&host);
+        for _ in 0..130 {
+            let _ = host.call("remote.session.open", json!({"message": b64url(&[0u8; 8])}));
+        }
+        let bundle: HostKeyBundle =
+            serde_json::from_value(host.call("saqr.host.bundle", json!({})).unwrap()).unwrap();
+        let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (s1, _pending) =
+            open_session(&phone, &bundle.host_id, noise, host.now(), None).unwrap();
+        let opened = host.call("remote.session.open", json!({"message": b64url(&s1)}));
+        assert!(
+            opened.is_ok(),
+            "the paired phone was refused after garbage packets: {:?}",
+            opened.err().map(|e| e.code)
+        );
     }
 
     #[test]

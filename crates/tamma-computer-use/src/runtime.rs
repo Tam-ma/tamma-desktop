@@ -845,6 +845,7 @@ impl From<OpenSessionParams> for OpenSession {
             profile: o.profile,
             grant_id: o.grant_id,
             url: o.url,
+            origin_secret: None,
         }
     }
 }

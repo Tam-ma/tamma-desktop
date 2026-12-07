@@ -18,14 +18,16 @@
 //!
 //! Network: neither level can let only the run's loopback ports through yet (that needs the
 //! run-port proxy forwarded into the namespace), so a policy with ports or a proxy is refused.
-//! A local test server needs no allowance at the full level: the network namespace has its own
-//! `lo`, where a server and its client meet and which nothing outside reaches
-//! ([`LocalServerReach::Private`]), so a policy asking for one
-//! ([`crate::Network::local_server`]) is refused. The reduced level blocks every `socket()` and
-//! has no namespace to keep a server private, so it can't give one either.
+//! Local servers at the full level live in the turn's own network ([`run_net`],
+//! [`LocalServerReach::Private`]): every command of the turn joins it, so a server and its
+//! clients meet on its `lo` across commands, and nothing outside reaches it. A policy with
+//! local servers ([`crate::Network::local_server`]) must name that network. The reduced level
+//! blocks every `socket()` and has no namespace to keep a server private, so it can't give
+//! local servers.
 
 pub mod confine;
 mod enforce;
+pub mod run_net;
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -41,6 +43,7 @@ use crate::policy::{path_has_text_prefix, Deny, Policy};
 use confine::{ConfineConfig, Namespaces};
 
 pub use enforce::landlock_supported;
+pub use run_net::{RunNetwork, RunNetworkId};
 
 /// The only bwrap used: never one found through `PATH`, a project or `~/.tamma`.
 pub const BWRAP_PATH: &str = "/usr/bin/bwrap";
@@ -179,6 +182,12 @@ impl Backend for LinuxBwrap {
         if !policy.network().allowed_ports().is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        // Local servers need the turn's own network (only the full level gets here with them:
+        // `Sandbox::command` refuses them where this backend can't give them).
+        let run_network = policy.network().run_network;
+        if policy.network().local_server && run_network.is_none() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         // A link where a write-denied path should be would make bwrap mount whatever it
         // points to (a credential over its mask, or `~/.ssh`): refuse it.
         for d in policy.deny_write() {
@@ -202,10 +211,17 @@ impl Backend for LinuxBwrap {
         match self.level {
             Level::Full => {
                 let bwrap = trusted_bwrap(&self.bwrap)?;
-                let mut cmd = Cmd::new(bwrap);
-                cmd.args(plan.bwrap_args(policy, &probe_path)?)
-                    .arg(&probe_path)
-                    .args(probe.args());
+                let bwrap_args = plan.bwrap_args(policy, &probe_path, run_network.is_some())?;
+                let mut cmd = match run_network {
+                    // The probe joins the turn's network unconfined, then execs bwrap.
+                    Some(id) => {
+                        let mut cmd = Cmd::new(&probe_path);
+                        cmd.args(run_net::join_args(id)).arg(bwrap);
+                        cmd
+                    }
+                    None => Cmd::new(bwrap),
+                };
+                cmd.args(bwrap_args).arg(&probe_path).args(probe.args());
                 Ok(cmd)
             }
             Level::Reduced => {
@@ -395,7 +411,14 @@ impl Plan {
 
     /// The bwrap arguments up to `--` (inclusive). The probe program follows. Refuses when a
     /// path it would mount on is a link, since bwrap would follow it.
-    fn bwrap_args(&self, policy: &Policy, probe: &Path) -> Result<Vec<PathBuf>, Unavailable> {
+    /// With `share_net`, the spawn keeps the network it starts in: the turn's own, which the
+    /// probe joined before bwrap ([`run_net`]).
+    fn bwrap_args(
+        &self,
+        policy: &Policy,
+        probe: &Path,
+        share_net: bool,
+    ) -> Result<Vec<PathBuf>, Unavailable> {
         let binds = [probe, policy.run_root(), policy.scratch()];
         let extra = policy.write_files().iter().map(PathBuf::as_path);
         if binds.into_iter().chain(extra).any(is_link) {
@@ -408,8 +431,11 @@ impl Plan {
         // or typed into through /dev/tty.
         // `--die-with-parent`: kills PID 1 inside `--unshare-all`'s PID namespace (and therefore
         // every descendant in the sandbox) if the launcher or `bwrap` itself is terminated.
+        add(&[s("--unshare-all")]);
+        if share_net {
+            add(&[s("--share-net")]);
+        }
         add(&[
-            s("--unshare-all"),
             s("--cap-drop"),
             s("ALL"),
             s("--new-session"),

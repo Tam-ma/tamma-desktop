@@ -98,34 +98,22 @@ fn shell_consumers_preserve_arguments_and_separators() {
 
 #[test]
 fn local_listener_registration_ends_after_the_last_guard_drops() {
-    use risky_services::{
-        register_tamma_port, register_tamma_ports_provider, runtime_tamma_endpoints,
-    };
-    thread_local! {
-        static SEEN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    fn observed_port() -> Vec<u16> {
-        vec![if SEEN_SNAPSHOT.replace(true) {
-            50101
-        } else {
-            50100
-        }]
-    }
-    register_tamma_ports_provider(observed_port);
-    register_tamma_ports_provider(observed_port);
-    let once = runtime_tamma_endpoints(None, &TammaEndpoints::default());
-    assert!(once.ports.contains(&50100));
-    assert!(!once.ports.contains(&50101));
-    register_tamma_ports_provider(|| vec![50002]);
+    use risky_services::{register_tamma_port, runtime_tamma_endpoints};
+    let unset = register_tamma_port(0);
+    let other = register_tamma_port(50002);
     let first = register_tamma_port(50001);
     let second = register_tamma_port(50001);
     let ports = || runtime_tamma_endpoints(None, &TammaEndpoints::default()).ports;
     assert!(ports().contains(&50001) && ports().contains(&50002));
+    assert!(!ports().contains(&0));
+    drop(unset);
     drop(first);
     assert!(ports().contains(&50001));
     drop(second);
     assert!(!ports().contains(&50001));
     assert!(ports().contains(&50002));
+    drop(other);
+    assert!(!ports().contains(&50002));
 }
 
 #[test]
