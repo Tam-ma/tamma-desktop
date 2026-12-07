@@ -2020,16 +2020,38 @@ fn shows_another(after: &[String]) -> bool {
         "what",
         "whatever",
     ];
-    let Some(at) = after.iter().position(|w| output_word(w)) else {
+    // Right after the string, a bare output word is a noun the string names ("the `Saved`
+    // message the user sees is shown"): the verb is a later one.
+    const NOUNS: &[&str] = &[
+        "message", "title", "label", "error", "output", "reply", "format", "read", "print",
+    ];
+    const TIME: &[&str] = &[
+        "time", "times", "moment", "instant", "second", "seconds", "minute", "while", "day",
+        "week", "run", "load", "launch", "start", "save",
+    ];
+    let Some(at) = after
+        .iter()
+        .enumerate()
+        .position(|(i, w)| output_word(w) && !(i == 0 && NOUNS.contains(&w.as_str())))
+    else {
         return false;
     };
     let verb = after[at].as_str();
     let participle = verb.ends_with("ed") || verb.ends_with("wn") || verb == "read";
+    // "is shown" is passive; "is showing the wrong number" is active.
     let passive = participle
-        || after[at.saturating_sub(2)..at]
-            .iter()
-            .any(|w| BE.contains(&w.as_str()));
+        || (!verb.ends_with("ing")
+            && after[at.saturating_sub(2)..at]
+                .iter()
+                .any(|w| BE.contains(&w.as_str())));
+    // "shows every time the user saves", "all the time": when, not what.
+    let when = after
+        .iter()
+        .skip(at + 1)
+        .take(3)
+        .any(|w| TIME.contains(&w.as_str()));
     !passive
+        && !when
         && after.get(at + 1).is_some_and(|w| {
             OBJECT.contains(&w.as_str()) || w.starts_with(|c: char| c.is_ascii_digit())
         })
@@ -3357,6 +3379,33 @@ mod tests {
             (
                 "The label `Sort A→Z` gets displayed in the toolbar.",
                 "Sort A→Z",
+            ),
+        ] {
+            let got: Vec<String> = exact_to_show(&build(&[message("m1", text)]), None)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(got, [exact], "{text}");
+        }
+        // Review of PR #627, finding 4: a progressive is active ("is showing the wrong
+        // number" names what shows a number); a time after the verb is when, not what; a bare
+        // output word right after the string is a noun the string names.
+        assert!(exact_to_show(
+            &build(&[message("m1", "`npm run calc` is showing the wrong number.")]),
+            None
+        )
+        .is_empty());
+        for (text, exact) in [
+            ("`Saved` shows every time the user saves.", "Saved"),
+            ("`Saved` displays each time a sheet is stored.", "Saved"),
+            ("`Saved` shows all the time.", "Saved"),
+            (
+                "The `Saved` message the user sees is shown in the footer.",
+                "Saved",
+            ),
+            (
+                "The `Saved` label the toolbar has is displayed in bold.",
+                "Saved",
             ),
         ] {
             let got: Vec<String> = exact_to_show(&build(&[message("m1", text)]), None)

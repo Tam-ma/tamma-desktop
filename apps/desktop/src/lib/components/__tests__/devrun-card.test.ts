@@ -183,6 +183,17 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("0");
     expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("0");
     expect(screen.queryByTestId("devrun-revision-hint")).toBeNull();
+
+    // Review of PR #627, finding 3: an unknown count is not "none new", and neither is a red
+    // result Tamma refused; both keep the two rows.
+    await rerender({ run: normalizeRun({ ...run, summary: { ...run.summary, tests_written: null, tests_failed: null } })! });
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("—");
+    expect(screen.getByTestId("devrun-tests-written").dataset["kept"]).toBeUndefined();
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("—");
+    await rerender({ run: normalizeRun({ ...run, stage: "red", summary: { ...run.summary, red_refused: "no_new_tests" } })! });
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("0");
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("0");
+    expect(screen.getByTestId("devrun-red-refused")).toHaveTextContent(en["devruns.coding.redRefused.no_new_tests"]);
   });
 
   it("says why Tamma did not accept the failing tests while red runs again", async () => {

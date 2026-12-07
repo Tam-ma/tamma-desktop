@@ -846,7 +846,12 @@ impl State {
             }
             DESIGN => next.go(RED),
             RED => {
-                if self.is_revision_run && c.tests_written == Some(0) {
+                // Judged first: a revision is never let past an old test that broke or went
+                // missing, or a run Tamma could not read, because it added no tests.
+                let verdict = judge_red(receipt);
+                if let (true, RedVerdict::Counted(CountedVerdict::NoNewTests)) =
+                    (self.is_revision_run, verdict)
+                {
                     // Never accepted unchecked: with no hash, red writes a test to keep.
                     if c.red_tests_sha256.is_none() {
                         return next.revise(
@@ -860,7 +865,6 @@ impl State {
                     next.red_tests_sha256 = c.red_tests_sha256;
                     return next.go(GREEN);
                 }
-                let verdict = judge_red(receipt);
                 // A revision's new tests may pin what the change already does (a done check
                 // that asks for a test of a string the code already shows): they pass from
                 // the start, and that shows no less than the no tests a revision may add.
@@ -2042,14 +2046,11 @@ mod tests {
         let s = State::initial(&[REVISION_LABEL.into()], 0)
             .advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         let none = |sha: Option<&str>| {
-            ok(
-                RED,
-                CodingReceipt {
-                    tests_written: Some(0),
-                    red_tests_sha256: sha.map(str::to_owned),
-                    ..CodingReceipt::default()
-                },
-            )
+            let mut r = red(0, 0, "assertion");
+            if let Some(c) = r.coding.as_mut() {
+                c.red_tests_sha256 = sha.map(str::to_owned);
+            }
+            r
         };
         let back = s.clone().advance(Some(&none(None)), 0);
         assert_eq!(back.stage, RED);
@@ -2096,6 +2097,33 @@ mod tests {
         assert!(revision_accepts(&RedRefusal::NoNewTests, true));
         assert!(!revision_accepts(&RedRefusal::NoNewTests, false));
         assert!(!revision_accepts(&RedRefusal::OldTestMissing, true));
+    }
+
+    /// Review of PR #627, finding 6: a revision that adds no tests moves on only when red's
+    /// run is otherwise accepted: an old test that broke or went missing (Tamma's run refused,
+    /// `test_error`), or a reply with no run, is sent back as on a first run.
+    #[test]
+    fn a_revision_without_tests_is_not_let_past_a_refused_run() {
+        let s = State::initial(&[REVISION_LABEL.into()], 0)
+            .advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let broke = s.clone().advance(Some(&red(0, 0, "test_error")), 0);
+        assert_eq!(broke.stage, RED);
+        assert_eq!(broke.failures[RED], ["wrong_fail_reason"]);
+        let unread = s.clone().advance(
+            Some(&ok(
+                RED,
+                CodingReceipt {
+                    tests_written: Some(0),
+                    red_tests_sha256: Some(SHA.into()),
+                    ..CodingReceipt::default()
+                },
+            )),
+            0,
+        );
+        assert_eq!(unread.stage, RED);
+        assert_eq!(unread.failures[RED], ["no_run_evidence"]);
+        let kept = s.advance(Some(&red(0, 0, "assertion")), 0);
+        assert_eq!(kept.stage, GREEN);
     }
 
     #[test]

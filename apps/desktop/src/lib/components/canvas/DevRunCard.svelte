@@ -37,8 +37,9 @@
   const handoffs = $derived(detail?.children ?? []);
   /** Debugging is under way (the run waits on it, or a hand-off still works), or it is done. */
   const debugging = $derived(run.waitingFor === "debug" || handoffs.some((c) => c.status === "active"));
-  /** A revision whose red added no tests: the existing tests check it, nothing was failing first. */
-  const keptTests = $derived(run.coding?.revision === true && (run.coding.testsWritten ?? 0) === 0);
+  /** A revision whose red was accepted with no new tests: the existing tests check it. Not
+   * when the count is unknown (`null`) or red's result was refused. */
+  const keptTests = $derived(run.coding?.revision === true && run.coding.testsWritten === 0 && !run.coding.redRefused);
   /** Only a much weaker model was left for the step: Tamma holds it rather than hand it over. */
   const weaker = $derived(active && run.lastErrorCode === "weaker_model_only");
   /** The step's prompt fits no available model's context window: no wait makes it fit. */

@@ -11,12 +11,15 @@
 //! passed: some test notices each change. A literal written more than once is tried at the
 //! next place only when the first did not prove it, up to [`MAX_OCCURRENCES`] places.
 //!
-//! A string the program builds at run time has no literal in its code: formula text a
-//! delete rewrites ("=SUM(A1:A4)"), a total it formats. Then the literal in the lines the
-//! change added to its tests is changed instead, the same way: every change failing a test
-//! that passed shows a test compares what the program produced with the string, character
-//! for character. A test line that writes the literal twice (`equal('x', 'x')`) proves
-//! nothing and is not tried. Code that holds the literal is always what is changed: a string
+//! A string the program builds at run time has no literal in its code (a comment that names
+//! it is not one): formula text a delete rewrites ("=SUM(A1:A4)"), a total it formats. Then
+//! the literal in the lines the change added to its tests is changed instead, the same way:
+//! every change failing a test that passed shows a test compares what the program produced
+//! with the string, character for character. Only an expected value counts
+//! ([`test_places`]): a literal in an assertion statement that writes it once, with no other
+//! statement of that block or a block around it writing it (an input the test feeds in, an
+//! `expected` constant, a stub that returns it), in a test file that is not a fixture, mock,
+//! data or helper file. Code that holds the literal is always what is changed: a string
 //! written in the code is never proven through its tests.
 //!
 //! The runs are made once. A later check (the landed commit) reuses a string's verdict only
@@ -356,19 +359,266 @@ fn mutate(text: &str, start: usize, c: char) -> String {
 fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for Added { path, lines, test } in added {
+        if *test && is_test_data_or_helper(path) {
+            continue;
+        }
         let Some(text) = checkout_file(dir, path).and_then(|f| std::fs::read_to_string(f).ok())
         else {
             continue;
         };
+        if *test {
+            out.extend(
+                test_places(&text, lines, exact, hash_comments(path))
+                    .into_iter()
+                    .map(|at| (path.clone(), at)),
+            );
+            continue;
+        }
         let mut offset = 0;
         for (i, line) in text.split_inclusive('\n').enumerate() {
-            if lines.contains(&i) && !(*test && line.matches(exact).count() > 1) {
+            if lines.contains(&i) && !is_comment_line(line, hash_comments(path)) {
                 out.extend(
                     line.match_indices(exact)
                         .map(|(at, _)| (path.clone(), offset + at)),
                 );
             }
             offset += line.len();
+        }
+    }
+    out
+}
+
+/// Whether `#` starts a comment in the file at `path` (Python, Ruby, shell, YAML, TOML…); in
+/// JavaScript it names a private field, in C a directive.
+fn hash_comments(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [
+        ".py", ".rb", ".sh", ".bash", ".zsh", ".pl", ".r", ".yaml", ".yml", ".toml", ".ex", ".exs",
+        ".cr", ".nim", ".jl", ".coffee", ".cmake",
+    ]
+    .iter()
+    .any(|ext| p.ends_with(ext))
+}
+
+/// Whether `line` is only a comment: a comment that names a string ("rewrites `=SUM(A1:A5)`
+/// to `=SUM(A1:A4)`") is not the string in the program.
+fn is_comment_line(line: &str, hash: bool) -> bool {
+    let t = line.trim_start();
+    ["//", "/*", "*", "--", "<!--", "{/*"]
+        .iter()
+        .any(|c| t.starts_with(c))
+        || (hash && t.starts_with('#'))
+}
+
+/// Whether a test path is a fixture, mock, test data or a helper rather than a test: a
+/// literal there is something a test feeds in or builds with, not what it expects.
+fn is_test_data_or_helper(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let parts: Vec<&str> = p.split('/').collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    let file = parts.last().copied().unwrap_or_default();
+    let data_dir = dirs.iter().any(|d| {
+        let bare = d.replace(['_', '-'], "");
+        matches!(
+            *d,
+            "fixtures" | "__fixtures__" | "testdata" | "__mocks__" | "mocks" | "__snapshots__"
+        ) || (bare.starts_with("test")
+            && ["util", "helper", "support", "data"]
+                .iter()
+                .any(|w| bare.contains(w)))
+    });
+    const DATA: &[&str] = &[
+        ".json", ".jsonc", ".json5", ".csv", ".tsv", ".txt", ".yaml", ".yml", ".toml", ".xml",
+        ".html", ".htm", ".snap", ".ini", ".env", ".log", ".dat", ".sql", ".svg",
+    ];
+    let helper_file = ["helper", "util", "fixture", "mock", "stub", "fake", "setup"]
+        .iter()
+        .any(|w| file.contains(w));
+    data_dir || helper_file || DATA.iter().any(|ext| p.ends_with(ext))
+}
+
+/// A statement of a test file: its byte span and the block it is in.
+#[derive(Debug, Clone, Copy)]
+struct Statement {
+    start: usize,
+    end: usize,
+    block: usize,
+}
+
+/// The statements of `text`, and each block's enclosing block (block 0 is the file). A
+/// statement ends at `;`, at a line break outside brackets, or where a block opens or closes;
+/// `(` and `[` hold a statement across lines (`assert.equal(\n  got,\n  "x",\n)`). Strings
+/// and comments are skipped, so a `(` or `;` inside "=SUM(A1:A4)" changes nothing. The second
+/// value is a mask of the bytes that are code, outside strings and comments.
+fn statements(text: &str, hash: bool) -> (Vec<Statement>, Vec<usize>, Vec<bool>) {
+    let bytes = text.as_bytes();
+    let mut code = vec![true; bytes.len()];
+    let mut out = Vec::new();
+    let mut parents = vec![0usize];
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (enclosing block, its bracket depth)
+    let (mut block, mut depth, mut start) = (0usize, 0usize, 0usize);
+    let end_here = |out: &mut Vec<Statement>, start: &mut usize, at: usize, block: usize| {
+        if text[*start..at].trim().is_empty() {
+            *start = at;
+            return;
+        }
+        out.push(Statement {
+            start: *start,
+            end: at,
+            block,
+        });
+        *start = at;
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        match c {
+            b'"' | b'\'' | b'`' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != c {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                let stop = j.min(bytes.len() - 1);
+                for m in &mut code[i + 1..stop.max(i + 1)] {
+                    *m = false;
+                }
+                i = stop + 1;
+                continue;
+            }
+            b'/' if next == Some(b'/') => {
+                let j = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                code[i..j].iter_mut().for_each(|m| *m = false);
+                i = j;
+                continue;
+            }
+            b'#' if hash => {
+                let j = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                code[i..j].iter_mut().for_each(|m| *m = false);
+                i = j;
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                let j = text[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+                code[i..j].iter_mut().for_each(|m| *m = false);
+                i = j;
+                continue;
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' => {
+                end_here(&mut out, &mut start, i, block);
+                stack.push((block, depth));
+                parents.push(block);
+                block = parents.len() - 1;
+                depth = 0;
+                start = i + 1;
+            }
+            b'}' => {
+                end_here(&mut out, &mut start, i, block);
+                if let Some((outer, d)) = stack.pop() {
+                    block = outer;
+                    depth = d;
+                }
+                start = i + 1;
+            }
+            b';' if depth == 0 => {
+                end_here(&mut out, &mut start, i, block);
+                start = i + 1;
+            }
+            b'\n' if depth == 0 => {
+                end_here(&mut out, &mut start, i, block);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    end_here(&mut out, &mut start, bytes.len(), block);
+    (out, parents, code)
+}
+
+/// Whether the code of a statement (strings and comments left out) asserts something:
+/// `assert…`, `expect(…)`, `….should…`, a matcher (`toBe`, `toEqual`, `toContain`, `toMatch`,
+/// `toStrictEqual`), `deepEqual`, `t.is(…)`, or a Python `assert`.
+fn is_assertion(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        w.starts_with("assert")
+            // `expect(…)`, not a constant named `expected`.
+            || (*w == "expect" && lower.contains("expect("))
+            || w.starts_with("should")
+            || w.starts_with("to_be")
+            || matches!(
+                *w,
+                "tobe"
+                    | "toequal"
+                    | "tostrictequal"
+                    | "tocontain"
+                    | "tomatch"
+                    | "tomatchinlinesnapshot"
+                    | "tohavetextcontent"
+                    | "deepequal"
+                    | "strictequal"
+                    | "is"
+            ) && lower.contains(&format!("{w}("))
+    })
+}
+
+/// The places (byte offsets) in a test file's `text` where an added line (`lines`) holds
+/// `exact` as the value an assertion expects: in an assertion statement that writes it once,
+/// with no statement of the same block or a block around it writing it outside an assertion.
+/// An input the test feeds the program (`sheet.set("D2", "=B2*C2")`), an `expected` constant,
+/// a stub that returns it, or the two sides of one assertion (`equal("x", "x")`, over several
+/// lines too) would make the test fail when the literal changes whatever the program shows.
+fn test_places(text: &str, lines: &[usize], exact: &str, hash: bool) -> Vec<usize> {
+    let (stmts, parents, code) = statements(text, hash);
+    let code_of = |s: &Statement| -> String {
+        text[s.start..s.end]
+            .char_indices()
+            .filter(|(k, _)| code.get(s.start + k).copied().unwrap_or(false))
+            .map(|(_, c)| c)
+            .collect()
+    };
+    let around = |mut b: usize| {
+        let mut chain = vec![b];
+        while b != 0 {
+            b = parents[b];
+            chain.push(b);
+        }
+        chain
+    };
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let line_of = |at: usize| line_starts.partition_point(|&s| s <= at) - 1;
+    let mut out = Vec::new();
+    for (at, _) in text.match_indices(exact) {
+        if !lines.contains(&line_of(at)) || code.get(at).copied().unwrap_or(true) {
+            // Not an added line, or not inside a string: never an expected value.
+            continue;
+        }
+        let Some(stmt) = stmts.iter().find(|s| s.start <= at && at < s.end) else {
+            continue;
+        };
+        if !is_assertion(&code_of(stmt)) || text[stmt.start..stmt.end].matches(exact).count() > 1 {
+            continue;
+        }
+        let chain = around(stmt.block);
+        let fed = stmts.iter().any(|o| {
+            o.start != stmt.start
+                && chain.contains(&o.block)
+                && text[o.start..o.end].contains(exact)
+                && !is_assertion(&code_of(o))
+        });
+        if !fed {
+            out.push(at);
         }
     }
     out
@@ -1020,6 +1270,150 @@ mod tests {
         assert_eq!(mutate("x 'Zk' y", 3, 'Z'), "x 'Yk' y");
         let arrow = CODE.find('→').unwrap();
         assert_eq!(mutate(CODE, arrow, '→'), CODE.replace("0 → ", "0 Z "));
+    }
+
+    /// A checkout holding `files`, every line of each added by the change.
+    fn checkout_files(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut diff = String::new();
+        for (path, body) in files {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+            let n = body.lines().count();
+            let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+            diff.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{n} @@\n{added}"
+            ));
+        }
+        (dir, diff)
+    }
+
+    /// Proves `exact` on a checkout of `files` with a suite that fails as soon as any
+    /// literal of it changes anywhere (the most a mutation can show), and says how.
+    fn prove_files(files: &[(&str, &str)], exact: &str) -> Proof {
+        let (dir, diff) = checkout_files(files);
+        let root = dir.path().to_owned();
+        let paths: Vec<std::path::PathBuf> = files.iter().map(|(p, _)| root.join(p)).collect();
+        let bodies: Vec<String> = files.iter().map(|(_, b)| (*b).to_owned()).collect();
+        let mut run = || {
+            let same = paths
+                .iter()
+                .zip(&bodies)
+                .all(|(p, b)| std::fs::read_to_string(p).unwrap() == *b);
+            outcome(same, "t")
+        };
+        let given = [(exact.to_owned(), "AC-1".to_owned())];
+        prove_in(&given, &diff, &root, PASSED, &[], &mut run)
+            .unwrap()
+            .remove(0)
+    }
+
+    const ENGINE_JS: &str = "export const sort = (sheet) => sheet;\n";
+
+    /// Review of PR #627, finding 1: only an expected value proves a run-time string. An input
+    /// the test feeds in, a fixture or a helper is not one, whatever the tests do with it.
+    #[test]
+    fn an_input_or_a_fixture_literal_never_proves_a_string() {
+        let input = "test('sort keeps the formula', () => {\n  sheet.set(\"D2\", \"=B2*C2\");\n  sortRows(sheet);\n  assert.equal(sheet.value(\"D3\"), 20);\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/sort.test.js", input)],
+            "=B2*C2",
+        );
+        assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{p:?}");
+        // A fixture, a mock, test data or a helper file: never a place.
+        for path in [
+            "test/fixtures/sheet.json",
+            "test/fixtures/sheet.js",
+            "__mocks__/ops.js",
+            "test/testdata/expected.txt",
+            "test/test_helpers/expect.js",
+            "test/helpers.test.js",
+        ] {
+            let body = "assert.equal(out, \"=B2*C2\");\n";
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), (path, body)], "=B2*C2");
+            assert_eq!(p.verdict, Verdict::NotFound, "{path}: {p:?}");
+        }
+        // The expected value of an assertion, over several lines too, does.
+        for body in [
+            "test('d', () => {\n  assert.equal(sorted.D3, \"=B2*C2\");\n});\n",
+            "it('d', () => {\n  assert.equal(\n    sorted.D3,\n    \"=B2*C2\",\n  );\n});\n",
+            "it('d', () => {\n  expect(sorted.D3)\n    .toBe('=B2*C2');\n});\n",
+            "def test_d():\n    assert sorted_sheet['D3'] == '=B2*C2'\n",
+        ] {
+            let path = if body.starts_with("def") {
+                "tests/test_sort.py"
+            } else {
+                "test/sort.test.js"
+            };
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), (path, body)], "=B2*C2");
+            assert_eq!(p.verdict, Verdict::Proven, "{body}: {p:?}");
+            assert!(p.in_tests);
+        }
+    }
+
+    /// Review of PR #627, finding 2: an assertion that compares the literal with itself, over
+    /// several lines, with an `expected` constant, or with a stub that returns it, passes
+    /// whatever the program shows: not a place.
+    #[test]
+    fn a_tautology_over_lines_constants_or_stubs_never_proves_a_string() {
+        for body in [
+            "it('t', () => {\n  assert.equal(\n    \"=SUM(A1:A4)\",\n    \"=SUM(A1:A4)\",\n  );\n});\n",
+            "it('t', () => {\n  const expected = \"=SUM(A1:A4)\";\n  assert.equal(expected, \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  const stub = () => \"=SUM(A1:A4)\";\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
+            // The constant or stub at the top of the file, around the test's block.
+            "const stub = () => \"=SUM(A1:A4)\";\nit('t', () => {\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
+        ] {
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), ("test/ops.test.js", body)], "=SUM(A1:A4)");
+            assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{body}: {p:?}");
+        }
+        // A sibling test that feeds the literal in does not taint this one's expected value.
+        let sibling = "it('a', () => {\n  sheet.set('A6', \"=SUM(A1:A4)\");\n});\nit('b', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/ops.test.js", sibling)],
+            "=SUM(A1:A4)",
+        );
+        assert_eq!(p.verdict, Verdict::Proven, "{p:?}");
+    }
+
+    /// Review of PR #627, finding 5: a comment in the code that names a run-time string is not
+    /// the string in the program, so it does not keep the proof from the test's expected
+    /// value; a real literal in the code still does.
+    #[test]
+    fn a_comment_naming_the_string_is_not_its_literal_in_the_code() {
+        let test = "it('t', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n";
+        for code in [
+            "// rewrites \"=SUM(A1:A5)\" to \"=SUM(A1:A4)\"\nexport const shrink = (f) => f;\n",
+            "/*\n * \"=SUM(A1:A4)\" after a delete\n */\nexport const shrink = (f) => f;\n",
+        ] {
+            let p = prove_files(
+                &[("src/ops.js", code), ("test/ops.test.js", test)],
+                "=SUM(A1:A4)",
+            );
+            assert_eq!(p.verdict, Verdict::Proven, "{code}: {p:?}");
+            assert!(p.in_tests && p.runs.iter().all(|r| r.path == "test/ops.test.js"));
+        }
+        let p = prove_files(
+            &[
+                ("src/ops.py", "# \"=SUM(A1:A4)\"\nx = 1\n"),
+                (
+                    "tests/test_ops.py",
+                    "def test_t():\n    assert got == \"=SUM(A1:A4)\"\n",
+                ),
+            ],
+            "=SUM(A1:A4)",
+        );
+        assert!(p.in_tests, "{p:?}");
+        // A literal in the code is the place, never the test's.
+        let code = "export const total = () => \"=SUM(A1:A4)\"; // \"=SUM(A1:A4)\"\n";
+        let p = prove_files(
+            &[("src/ops.js", code), ("test/ops.test.js", test)],
+            "=SUM(A1:A4)",
+        );
+        assert!(
+            !p.in_tests && p.runs.iter().all(|r| r.path == "src/ops.js"),
+            "{p:?}"
+        );
     }
 
     fn added(path: &str, lines: &[usize], test: bool) -> Added {

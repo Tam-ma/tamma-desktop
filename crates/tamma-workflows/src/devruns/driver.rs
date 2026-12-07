@@ -560,31 +560,34 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 "fix_sha256": row.result.as_ref().and_then(|r| r["fix"]["sha256"].as_str()),
             })
         }
-        Kind::Coding => json!({
-            "tests_written": facts.tests_written,
-            "tests_failed": facts.tests_failed,
-            "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
-            // Each refused red step by its code; its note and test run stay in the run's data.
-            "red_refusals": facts.red_refusals.iter().map(|r| json!({"step_seq": r.step_seq, "code": r.code})).collect::<Vec<_>>(),
-            "red_tests_sha256": facts.red_tests_sha256,
-            "tests_passed": facts.tests_passed,
-            "tests_ran": facts.tests_ran.unwrap_or(false),
-            "lint_passed": facts.lint_passed,
-            "lint_ran": facts.lint_ran.unwrap_or(false),
-            // The lint command this run checks with (`null`: none), so a card tells a lint that
-            // did not run from a project with no lint command.
-            "lint_command": facts.lint_command,
-            "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
-            "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
-            "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),
-            // A revision (a review's or a done check's repair): its red may add no new tests,
-            // or tests that already pass, so the card does not read its counts as test-first.
-            "revision": local_coding_state(row).is_some_and(|s| s.is_revision_run),
-            // Why the run last handed the change to debugging (the policy's closed code, its
-            // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
-            // not that the tests kept failing.
-            "handoff_failure": local_coding_state(row).and_then(|s| s.last_debug_failure),
-        }),
+        Kind::Coding => {
+            let local = local_coding_state(row);
+            json!({
+                "tests_written": facts.tests_written,
+                "tests_failed": facts.tests_failed,
+                "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
+                // Each refused red step by its code; its note and test run stay in the run's data.
+                "red_refusals": facts.red_refusals.iter().map(|r| json!({"step_seq": r.step_seq, "code": r.code})).collect::<Vec<_>>(),
+                "red_tests_sha256": facts.red_tests_sha256,
+                "tests_passed": facts.tests_passed,
+                "tests_ran": facts.tests_ran.unwrap_or(false),
+                "lint_passed": facts.lint_passed,
+                "lint_ran": facts.lint_ran.unwrap_or(false),
+                // The lint command this run checks with (`null`: none), so a card tells a lint that
+                // did not run from a project with no lint command.
+                "lint_command": facts.lint_command,
+                "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
+                "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
+                "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),
+                // A revision (a review's or a done check's repair): its red may add no new tests,
+                // or tests that already pass, so the card does not read its counts as test-first.
+                "revision": local.as_ref().is_some_and(|s| s.is_revision_run),
+                // Why the run last handed the change to debugging (the policy's closed code, its
+                // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
+                // not that the tests kept failing.
+                "handoff_failure": local.and_then(|s| s.last_debug_failure),
+            })
+        }
     }
 }
 
