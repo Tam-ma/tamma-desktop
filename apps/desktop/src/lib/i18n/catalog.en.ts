@@ -940,6 +940,7 @@ export const en = {
   "approval.route.unclear": "Tamma could not read all of it, and what its model said it does needs you, so it asks you",
   "approval.route.agent_question": "the agent asks you a question",
   "approval.route.unseeable_value": "it holds a value nobody can see before it runs, so Tamma asks you",
+  "approval.route.elevated": "this runs a program as another user or with raised privileges, so it always needs you",
   "dock.waitingOnOrchestrator": "{agent} is waiting on Tamma ({tool})",
   "dock.waitingOnOrchestrator.open": "Open the card in the chat",
   "approval.title": "{tool} wants to run",

@@ -985,6 +985,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.route.unclear": "لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك",
   "approval.route.agent_question": "الوكيل يطرح عليك سؤالًا",
   "approval.route.unseeable_value": "يحمل قيمة لا يراها أحد قبل تشغيله، لذا يسألك Tamma",
+  "approval.route.elevated": "يشغّل هذا برنامجًا بصفة مستخدم آخر أو بصلاحيات أعلى، لذا يحتاج إليك دائمًا",
   "dock.waitingOnOrchestrator": "{agent} بانتظار Tamma ({tool})",
   "dock.waitingOnOrchestrator.open": "افتح البطاقة في المحادثة",
   "approval.title": "يطلب {tool} التشغيل",

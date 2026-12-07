@@ -147,6 +147,38 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
   });
 
+  it("a change of user or privileges has its own line, in English and Arabic; a scope rule keeps its own", () => {
+    const elevated = normalizeTurnPage({
+      turn_id: "t-agent",
+      pending_approvals: [
+        {
+          request: { request_id: "r1", tool_name: "Bash", input: { command: "sudo ls" } },
+          expires_at_ms: 300_000,
+          elevated: true,
+          routing: { ...ABOVE, rule: "guard_needs_person" },
+        },
+      ],
+    }).approvals[0]!;
+    expect(elevated.elevated).toBe(true);
+    expect(elevated.routing?.rule).toBe("guard_needs_person");
+    daemon.approvals = [{ ...elevated, projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    const line = () => screen.getByTestId("approval-asked-by").textContent ?? "";
+    expect(line()).toContain("this runs a program as another user or with raised privileges, so it always needs you");
+    expect(line()).not.toContain("a project or scope rule says to ask you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(line()).toContain("يشغّل هذا برنامجًا بصفة مستخدم آخر أو بصلاحيات أعلى، لذا يحتاج إليك دائمًا");
+    cleanup();
+    i18n.setLocale("en");
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(line()).toContain("a project or scope rule says to ask you");
+    expect(line()).not.toContain("raised privileges");
+  });
+
   it("the line comes from the kind: an ask the model was never asked does not say what the model said", () => {
     const line = (routing: Record<string, unknown>) => {
       cleanup();

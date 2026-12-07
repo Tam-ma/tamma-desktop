@@ -257,7 +257,9 @@ it was asked (`routing.kind: agent_question` for the agent's question, as #578 w
 - **Main chat** (`OrcThread`, the strip marked `data-chat-approvals`): the one card with Allow and
   Deny. It says which agent and step asked ("@tester asked in the verify step") and why: the kind
   when the ask has one, else the rule. Only `unclear` says that what the model said it does needs
-  the person; an ask the model was never asked does not.
+  the person; an ask the model was never asked does not. A change of user or privileges (the
+  card's `elevated` mark) says so ("this runs a program as another user or with raised
+  privileges, so it always needs you"), though its rule is the guard's (shepherd's call).
 - **The agent's thread** (the sub-agent dock): "@tester is waiting on Tamma (Bash)", with a link
   that brings the main chat's card into focus. No buttons.
 - **Decisions panel**: lists the same pending asks.

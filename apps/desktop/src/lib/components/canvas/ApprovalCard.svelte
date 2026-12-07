@@ -200,7 +200,7 @@
     {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
     <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind}>
       {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
-      · {i18n.t(routeLineKey(approval.routing))}
+      · {i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
     </p>
   {/if}
   {#if editPreview}

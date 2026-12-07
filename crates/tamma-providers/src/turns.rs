@@ -274,6 +274,10 @@ struct PendingApproval {
     /// the card words it as that action, not an ordinary command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox_off: bool,
+    /// The request changes the user or the privileges (`sudo`, `runas`, ...): recorded as a
+    /// guard (`guard_needs_person`), and the card words it as that, not as a scope rule.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    elevated: bool,
     /// The Orchestrator passed this ask to the person: the rule that bound it, the guard, and
     /// which agent and step asked. The card is the main chat's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1288,6 +1292,8 @@ impl LiveTurn {
             Vec::new()
         };
         let sandbox_off = crate::approvals::disables_sandbox(req);
+        let elevated =
+            crate::orchestrator_route::is_shell(req) && crate::orchestrator_route::elevates(req);
         let local_server_card = disposition == Disposition::Ask && local.asks();
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
@@ -1343,6 +1349,7 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
+                        elevated,
                         routing: routing.cloned(),
                         local_server: local_server_card,
                         local_server_ticket: local.ticket_command().cloned(),
@@ -1369,6 +1376,9 @@ impl LiveTurn {
             }
             if sandbox_off {
                 event["sandbox_off"] = json!(true);
+            }
+            if elevated {
+                event["elevated"] = json!(true);
             }
             if let Some(routing) = &meta.routing {
                 event["routing"] = json!(routing);
@@ -4823,6 +4833,28 @@ mod tests {
                 .any(|e| e.to_string().contains("\"sandbox_off\":true")),
             "{stored:?}"
         );
+    }
+
+    /// A request that changes the user or the privileges asks with its own card mark
+    /// (`elevated`), so the app words it as that; its rule stays the guard's. An ordinary
+    /// command's card never carries the mark.
+    #[test]
+    fn an_elevated_request_asks_with_its_own_card() {
+        let (_registry, turn, exec, cards, _stored) = net_turn(Arc::new(FakeHosts::default()));
+        ask(&exec, &bash("up", "SUDO ls"));
+        let card = |id: &str| {
+            cards
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| kind_of(c) == "approval_requested" && c["request_id"] == id)
+                .cloned()
+                .expect("it asks")
+        };
+        assert_eq!(card("up")["elevated"], json!(true), "{}", card("up"));
+        ask(&exec, &bash("plain", "frobnicate --all"));
+        assert!(card("plain").get("elevated").is_none(), "{}", card("plain"));
+        drop(turn);
     }
 
     #[test]

@@ -180,11 +180,12 @@ export interface ApprovalRouting {
 }
 
 /**
- * The card's line for why it asks: the kind when the ask has one, else the rule. Only an ask the
- * model was asked is `unclear`; one it never was (no judge, too large) is `always_ask`.
+ * The card's line for why it asks: a change of user or privileges as that (its rule stays the
+ * guard's), else the kind when the ask has one, else the rule. Only an ask the model was asked
+ * is `unclear`; one it never was (no judge, too large) is `always_ask`.
  */
-export function routeLineKey(routing: ApprovalRouting): `approval.route.${RouteRule | RouteKind}` {
-  return `approval.route.${routing.kind ?? routing.rule}`;
+export function routeLineKey(routing: ApprovalRouting, elevated = false): `approval.route.${RouteRule | RouteKind | "elevated"}` {
+  return elevated ? "approval.route.elevated" : `approval.route.${routing.kind ?? routing.rule}`;
 }
 
 function approvalRouting(value: unknown): ApprovalRouting | null {
@@ -211,6 +212,8 @@ export interface PendingApproval {
   checkChanges?: CheckChange[];
   /** The request asks to run its command without the sandbox (`shell.run.unsandboxed`). */
   sandboxOff?: true;
+  /** The request changes the user or the privileges (`sudo`, `runas`, ...). */
+  elevated?: true;
   /** The confirmed test command asks to run a local test server (`net.listen.local`); the
    * answer holds for the rest of the run. */
   localServer?: true;
@@ -378,7 +381,7 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
       const routing = approvalRouting(p["routing"]);
       const localServer = !sandboxOff && p["local_server"] === true;
-      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }
