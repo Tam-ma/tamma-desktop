@@ -1359,8 +1359,8 @@ const BASE_STACK: usize = 8 << 20;
 ///   attributes, and each enclosing item's kind, name and attributes, or another enclosing
 ///   node's attributes. A test moved into another module, or under a `#[cfg(any())]` or a file
 ///   `#![cfg(not(test))]`, is a change.
-/// - When there is test code, each `macro_rules!` too: one above the tests can make
-///   `assert_eq!` do nothing.
+/// - When there is test code, each `macro_rules!`, `include!` and `#[macro_use]` item too: a
+///   macro brought in above the tests can make `assert_eq!` do nothing.
 ///
 /// Only those are guarded: production code around them, above or below a test module or in a
 /// module that holds one, is code green may change. Doc comments are not part of a frame.
@@ -1563,8 +1563,11 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
         let (kind, name, attrs) = item_head(node);
         if marks_test(&attrs) || matches!(node, syn::Item::Macro(m) if macro_holds_tests(&m.mac)) {
             self.take(node, true);
-        } else if matches!(node, syn::Item::Macro(m) if m.ident.is_some()) {
-            // A `macro_rules!`: guarded when the file has tests ([`rust_test_code`]).
+        } else if brings_macros(&attrs)
+            || matches!(node, syn::Item::Macro(m) if m.ident.is_some() || includes(&m.mac))
+        {
+            // A `macro_rules!`, an `include!` or a `#[macro_use]` item: guarded when the file
+            // has tests ([`rust_test_code`]).
             self.take(node, false);
         } else {
             self.within(kind, &name, &attrs, |s| syn::visit::visit_item(s, node));
@@ -1596,7 +1599,9 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
     }
     fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
         let (kind, name, attrs) = foreign_item_head(node);
-        if marks_test(&attrs) {
+        if marks_test(&attrs)
+            || matches!(node, syn::ForeignItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
             self.take(node, true);
         } else {
             self.within(kind, &name, &attrs, |s| {
@@ -1615,6 +1620,8 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
         };
         if test {
             self.take(node, true);
+        } else if matches!(node, syn::Stmt::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
         } else {
             syn::visit::visit_stmt(self, node);
         }
@@ -1623,7 +1630,9 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
         self.within("let", "", &node.attrs, |s| syn::visit::visit_local(s, node));
     }
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
-        let attrs = expr_attrs(node);
+        // `syn` puts an assignment's, binary operation's or cast's attributes on its leftmost
+        // subexpression; they apply to all of it.
+        let attrs = expr_attrs(leftmost(node));
         if marks_test(&attrs) || matches!(node, syn::Expr::Macro(m) if macro_holds_tests(&m.mac)) {
             self.take(node, true);
         } else {
@@ -1816,6 +1825,24 @@ fn expr_attrs(expr: &syn::Expr) -> Attrs<'_> {
         Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple, Unary,
         Unsafe, While, Yield
     )
+}
+
+/// Whether attributes bring macros into the file's textual scope: a `#[macro_use]`, directly
+/// or through a `#[cfg_attr(…)]`.
+fn brings_macros(attrs: &[syn::Attribute]) -> bool {
+    fn is_macro_use(meta: &syn::Meta) -> bool {
+        meta.path().is_ident("macro_use") || cfg_attr_applies(meta).iter().any(is_macro_use)
+    }
+    attrs.iter().any(|a| is_macro_use(&a.meta))
+}
+
+/// Whether a macro call is `include!(…)`, which pastes another file's items (a `macro_rules!`
+/// among them) in place.
+fn includes(mac: &syn::Macro) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "include")
 }
 
 /// Whether attributes make a node test code: one [`names_test`] or [`is_test_attribute`].
@@ -6669,6 +6696,55 @@ mod tests {
         let module = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}";
         let code = format!("#!/bin/echo \"\npub fn a() -> u8 {{ 1 }}\n{module}\n");
         assert_eq!(r4_part_at("src/lib.rs", &code), format!("{module}\0"));
+    }
+
+    // ---- Review round 6 (PR 553 @ 465c3c01): each test reproduces one finding. ----
+
+    /// `syn` puts the attributes of an assignment, binary operation or cast on its leftmost
+    /// subexpression, so they are read from there for the whole expression: a `#[cfg(any())]`
+    /// on `_ = { … }` frames the tests in the block, and a `#[cfg(test)] 1 + @X@` array element
+    /// is guarded whole.
+    #[test]
+    fn review_r6_an_expression_s_attributes_cover_all_of_it() {
+        let quickcheck = "    quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }\n";
+        let before =
+            format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    _ = {{\n{quickcheck}    }};\n}}\n");
+        let after = format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    #[cfg(any())]\n    _ = {{\n{quickcheck}    }};\n}}\n");
+        assert_ne!(code_part(&before), code_part(&after));
+        r4_guard("const A: &[u8] = &[\n    #[cfg(test)]\n    1 + @X@,\n    @P@,\n];").unwrap();
+    }
+
+    /// What can bring macros into a file with tests, `include!` and `#[macro_use]` (directly or
+    /// through `cfg_attr`), is guarded like a `macro_rules!`: each added above [`R5_FILE`]'s
+    /// tests changes its hash.
+    #[test]
+    fn review_r6_include_and_macro_use_are_guarded_in_a_file_with_tests() {
+        let (answer, module) = R5_FILE.split_once('\n').unwrap();
+        for added in [
+            "include!(\"evil.rs\");",
+            "#[macro_use]\nmod evil;",
+            "#[cfg_attr(all(), macro_use)]\nmod evil;",
+            "#[macro_use]\nextern crate evil;",
+            "fn run() {\n    include!(\"evil.rs\");\n}",
+        ] {
+            let attacked = format!("{answer}\n{added}\n{module}");
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{added}");
+        }
+        // In a file without tests they are production code.
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "#[macro_use]\nmod m;\ninclude!(\"x.rs\");\n"
+        ));
+    }
+
+    /// A foreign item that is a macro call holding tests is test code, as any other item is.
+    #[test]
+    fn review_r6_a_foreign_macro_holding_tests_is_test_code() {
+        let code = |x: &str| {
+            format!("pub fn a() {{}}\nextern \"C\" {{\n    my_tests! {{ #[test] fn t() {{ {x} }} }}\n}}\n")
+        };
+        assert!(r5_holds("src/lib.rs", &code("1")));
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
     }
 
     // ---- Review round 2 (PR 575 @ 2c392cf): each test reproduces one finding. ----
