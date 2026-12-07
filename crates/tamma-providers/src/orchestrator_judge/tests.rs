@@ -2006,6 +2006,7 @@ fn more_wrappers_and_elevating_programs_are_read() {
         "bash -o errexit -c 'ssh host ls'",
         "bash --norc -c 'ssh host ls'",
         "bash +o posix -c 'ssh host ls'",
+        "bash --rcfile x -c 'ssh host ls'",
     ] {
         assert_eq!(routed(&f, command), RouteTo::Person, "{command}");
     }
@@ -2017,4 +2018,15 @@ fn more_wrappers_and_elevating_programs_are_read() {
         routed_in(&f, &described, Some(f.root.path())),
         RouteTo::Judge
     );
+}
+
+/// Finding 2. The environment floor guards a call the rules could not read: a cluster command
+/// beside an unread one is the person's, not the model's.
+#[test]
+fn the_environment_floor_keeps_an_unclear_call_from_the_judge() {
+    let f = Fixture::new();
+    let req = bash("frobnicate --all; kubectl delete pod x");
+    assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Person);
+    let req = bash("frobnicate --all");
+    assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Judge);
 }
