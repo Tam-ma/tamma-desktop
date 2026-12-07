@@ -81,3 +81,29 @@ it("preserves the withdrawal and pending count if a cancelled gate is published 
   expect(store.state.projects[0]?.pendingDecisions).toBe(1);
   expect(effects).toEqual([]);
 });
+
+it("shows the options a step that ran out of repairs was published with, approval only for a kept draft", async () => {
+  const { store, publish } = inbox();
+  const exhausted = (id: string, canAccept: boolean) => publish(id, {
+    taskKind: "escalation", source: "task", escalated: true, title: "TestSpec needs your input",
+    subject: { kind: "lifecycle", evidence: { can_accept: canAccept } },
+    options: [
+      ...(canAccept ? [{ id: "accept", label: "Approve and continue", votes: 0, recommended: false }] : []),
+      { id: "request_revision", label: "Request revision", votes: 0, recommended: true },
+      { id: "reject", label: "Reject", votes: 0, recommended: false },
+    ],
+  });
+  exhausted("kept", true);
+  exhausted("malformed", false);
+  const labels = (id: string) => store.state.decisions.find(d => d.id === id)!.options.map(o => o.label);
+  expect(labels("kept")).toEqual(["Approve and continue", "Request revision", "Reject"]);
+  expect(labels("malformed")).toEqual(["Request revision", "Reject"]);
+  // Reopening the inbox keeps them: the card for the malformed draft gets no approval back.
+  vi.spyOn(store, "request").mockResolvedValue({ tasks: ["kept", "malformed"].map(id => ({
+    task_id: id, project_id: "docs", kind: "escalation", reason: "ValidationExhausted", state: "pending",
+    subject: { kind: "lifecycle", evidence: { can_accept: id === "kept" } },
+  })) });
+  await store.refreshTasks();
+  expect(labels("kept")).toEqual(["Approve and continue", "Request revision", "Reject"]);
+  expect(labels("malformed")).toEqual(["Request revision", "Reject"]);
+});

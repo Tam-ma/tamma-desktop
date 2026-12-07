@@ -200,7 +200,13 @@ fn plan() -> Shape {
         opt(
             "acceptanceTests",
             arr(
-                obj(vec![req("criterion", stable_id()), req("test", title())]),
+                obj(vec![
+                    // A criterion that holds before the change as well (files left unchanged,
+                    // a lint that passes): its test is a guard, not a test red makes fail.
+                    opt("constraint", Shape::Lit(Lit::Bool(true))),
+                    req("criterion", stable_id()),
+                    req("test", title()),
+                ]),
                 0,
                 256,
             ),

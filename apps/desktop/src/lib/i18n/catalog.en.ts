@@ -1755,7 +1755,7 @@ export const en = {
   "tutorial.s5.tick": "I understand that at 75 Tamma pushes, opens pull requests, comments and deploys to QA without asking me.",
   "tutorial.s6.title": "Some actions always ask",
   "tutorial.s6.body": "Some actions ask you at every setting, even at 100: deleting or changing things outside the project, anything in production, reading secrets, and publishing publicly.",
-  "tutorial.s6.locked": "Six actions have fixed levels. They cover changing these controls, changing what agents may run without asking, changing accounts and sign-ins, running a command as another user or with other privileges, making a request to Tamma’s own local service, and sending one of Tamma’s own tokens.",
+  "tutorial.s6.locked": "Eight actions have fixed levels. They cover changing these controls, changing what agents may run without asking, changing accounts and sign-ins, running a command as another user or with other privileges, making a request to Tamma’s own local service, sending one of Tamma’s own tokens, a shell command no shell accepts, and a shell command too large for Tamma to read in one decision.",
   "tutorial.s6.lockedLabel": "Can never be changed",
   "tutorial.s6.all": "Show all {count} actions that always ask",
   "tutorial.s7.title": "Needs you",

@@ -370,7 +370,7 @@ pub(crate) struct NewTask {
 /// `engine::close_reviewer_question`).
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
-fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> Value {
+fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
     if subject["kind"] == crate::done_gates::NOT_DONE {
         let confirm = subject["needs_confirmation"] == true;
         let mut options = vec![
@@ -428,7 +428,14 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
     } else {
         "Accept"
     };
+    // A step that ran out of repairs: only a well-formed draft it kept can be approved as it
+    // is. Without one, "Approve and continue" would only run the step again.
+    let validation_exhausted = kind == "escalation"
+        && (reason == crate::documents::LifecycleOutcome::ValidationExhausted.as_str()
+            || subject["evidence"]["can_accept"].is_boolean());
+    let can_accept = !validation_exhausted || subject["evidence"]["can_accept"] == true;
     let recommended = if subject["verdict"] == "request_changes"
+        || validation_exhausted
         || (kind == "escalation" && summary.contains("Request a revision or reject"))
     {
         "request_revision"
@@ -444,6 +451,7 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
     Value::Array(
         all.iter()
             .filter(|(id, _)| !((kind == "escalation" || escalated) && *id == "escalate"))
+            .filter(|(id, _)| can_accept || *id != "accept")
             .map(|(id, label)| {
                 json!({"id": id, "label": label, "votes": 0, "recommended": *id == recommended})
             })
@@ -560,7 +568,7 @@ pub(crate) fn create_task(
         "summary": if t.subject["kind"] == crate::done_gates::NOT_DONE { &t.title } else { &t.summary },
         "url": "",
         "severity": severity,
-        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject, &t.summary) },
+        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject, &t.summary, &t.reason) },
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
@@ -802,7 +810,7 @@ impl Workflows {
                                     &bm.request
                                 )));
                         }
-                        v["options"] = options_for(&t.kind, true, subject, &t.summary);
+                        v["options"] = options_for(&t.kind, true, subject, &t.summary, &t.reason);
                     }
                     v["age_ms"] = json!((now_ms - created).max(0));
                     v["actionable"] = json!(t.state == "pending");
@@ -1341,7 +1349,7 @@ mod decision_option_regression {
                 "Request a revision or reject.",
             ),
         ] {
-            let options = options_for(kind, false, &subject, summary);
+            let options = options_for(kind, false, &subject, summary, "");
             let recommended = options
                 .as_array()
                 .unwrap()

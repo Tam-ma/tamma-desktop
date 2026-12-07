@@ -244,8 +244,8 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101()
         let cl = brace_bomb("c59", 150);
         assert_eq!(
             (cl.action_id.as_str(), cl.level),
-            ("unknown", 101),
-            "over expanded-path budget must fail closed to unknown (101)"
+            ("shell.oversize", 101),
+            "over expanded-path budget must fail closed to shell.oversize (101)"
         );
         // The level above is what shows the budget fired: an unbounded expansion would still
         // grow only linearly with the operands, so no timing check could tell. This one catches

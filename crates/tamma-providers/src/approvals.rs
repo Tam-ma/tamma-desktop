@@ -5952,7 +5952,8 @@ mod tests {
             ("ls; ; ls", false),
             ("ls ||", false),
             ("ls &&& ls", false),
-            ("ls |& head", false),
+            // `|&` pipes both streams, as `2>&1 |` does: a read chain.
+            ("ls |& head", true),
         ] {
             // The link is made only on Unix; without it `cd link` is a missing folder.
             if !cfg!(unix) && command.contains("link") {
@@ -6482,13 +6483,22 @@ mod tests {
             worktree_edits: true,
             ..ReadPolicy::default()
         };
-        for c in [
-            "eval \"$x\"",
-            "sh -c \"$X\"",
-            "$CMD a",
-            "cat <(ls) > /tmp/x",
-            "diff <(ls) <(ls a)",
-            "ls `pwd`",
+        // The shell reader reads a process substitution as the pipe path `/dev/fd/63`, which
+        // the program opens: outside the project on macOS (`OutsideProject`), and on Linux,
+        // where `/dev/fd` links to `/proc/self/fd`, under `/proc`, which always asks
+        // (`AlwaysAsk`). Never remembered either way.
+        const PIPE: NotRememberable = if cfg!(target_os = "linux") {
+            NotRememberable::AlwaysAsk
+        } else {
+            NotRememberable::OutsideProject
+        };
+        for (c, why) in [
+            ("eval \"$x\"", NotRememberable::AlwaysAsk),
+            ("sh -c \"$X\"", NotRememberable::AlwaysAsk),
+            ("$CMD a", NotRememberable::AlwaysAsk),
+            ("cat <(ls) > /tmp/x", NotRememberable::AlwaysAsk),
+            ("diff <(ls) <(ls a)", PIPE),
+            ("ls `pwd`", NotRememberable::AlwaysAsk),
         ] {
             let r = ApprovalRequest {
                 request_id: "id".into(),
@@ -6500,7 +6510,7 @@ mod tests {
             };
             assert_eq!(
                 policy.memory_key_of(Some(dir.path()), &r).err(),
-                Some(NotRememberable::AlwaysAsk),
+                Some(why),
                 "`{c}`"
             );
         }
@@ -6586,6 +6596,9 @@ mod tests {
                     "ls | head\nls",
                     "git status\nls",
                     "env ls",
+                    // A heredoc with no end line is data to the end of the script: an empty
+                    // input, read.
+                    "cat <<EOF",
                     // #315: plain git reads of the worktree as on main, while git here starts
                     // no external diff or text conversion program.
                     "git show HEAD",
@@ -6612,7 +6625,6 @@ mod tests {
                     "ls 3>/dev/null",
                     "ls 2>&1 >out",
                     "cat <(ls)",
-                    "cat <<EOF",
                     "rg x \"$(ls)\" | head",
                     "ls | grep `ls`",
                     "ls | sort -o out",
@@ -7465,6 +7477,8 @@ mod tests {
             r#"grep -n a\|b README.md"#,
             r#"grep -A 99999 "x" README.md"#,
             r#"rg -A3 "a" README.md"#,
+            // In double quotes a `\<newline>` is removed, as the shell does: `grep -n "ab"`.
+            "grep -n \"a\\\nb\" README.md",
         ] {
             assert!(
                 policy.allows(Some(&worktree), &bash(command, None)),
@@ -7475,8 +7489,6 @@ mod tests {
             format!(r#"cd {outside} && ls && grep -n -i -A3 "a\|b" README.md | head -60"#),
             r#"node -e "console.log(1)"; sed -n 1,50p README.md"#.into(),
             r#"grep -A "x" README.md"#.into(),
-            // A `\<newline>` outside single quotes is unread (#320, third review): it asks.
-            "grep -n \"a\\\nb\" README.md".into(),
             r#"grep -A3 -f patterns README.md"#.into(),
             r#"grep -A1e3 "x" README.md"#.into(),
             // rg takes a replacement after -r and its own context syntax: not read here.
@@ -9436,20 +9448,31 @@ mod heredoc_data_353 {
         }
     }
 
-    /// A heredoc #320's normalizer cannot read is read as written: it fails closed.
+    /// A heredoc with no end line, or none that matches its word, is data to the end of the
+    /// script, as every shell reads it (with a warning): the body is a file's text, not code,
+    /// and the write runs like the same write through Edit.
     #[test]
-    fn an_unread_heredoc_fails_closed() {
+    fn a_heredoc_with_no_end_line_is_data_to_the_end() {
         let repo = Repo::new();
         for cmd in [
             "cat > t.js <<'EOF'\neval \"$x\"\n",
             "cat > t.js <<'EOF'\neval \"$x\"\nEOF2",
-            "case x in a) cat > t.js <<'EOF'\neval \"$x\"\nEOF\n;; esac",
-        ] {
-            assert!(is_governance_command(cmd), "{cmd}");
-            assert!(!repo.runs(100, cmd), "{cmd}");
-        }
-        for cmd in [
             "cat > t.js <<'EOF'\nconst a = 1;\n",
+        ] {
+            assert!(!is_governance_command(cmd), "{cmd}");
+            assert_eq!(repo.primary(cmd).0, "fs.write", "{cmd}");
+            assert!(repo.runs(75, cmd), "{cmd}");
+        }
+    }
+
+    /// A heredoc the governance check cannot read is read as written: it fails closed.
+    #[test]
+    fn an_unread_heredoc_fails_closed() {
+        let repo = Repo::new();
+        let cmd = "case x in a) cat > t.js <<'EOF'\neval \"$x\"\nEOF\n;; esac";
+        assert!(is_governance_command(cmd), "{cmd}");
+        assert!(!repo.runs(100, cmd), "{cmd}");
+        for cmd in [
             "cat > t.js <<EOF\n$(id)\nEOF",
             "cat > t.js <<EOF\na \\$x b\nEOF",
         ] {
@@ -9500,14 +9523,14 @@ mod heredoc_data_353 {
                 assert!(!repo.runs(dial, cmd), "{cmd} at {dial}");
             }
         }
-        // A carriage return on the end line, or an end line indented with spaces for `<<-`:
-        // not read, so it fails closed.
-        for cmd in [
-            "cat > a.txt <<'EOF'\nx\nEOF\r\nsh -c 'echo after-heredoc'\nEOF",
-            "cat > a.txt <<-'EOF'\n  x\n  EOF\nsh -c 'echo after-heredoc'",
-        ] {
-            assert!(!repo.runs(100, cmd), "{cmd}");
-        }
+        // A carriage return on the end line: not read, so it fails closed.
+        let cr = "cat > a.txt <<'EOF'\nx\nEOF\r\nsh -c 'echo after-heredoc'\nEOF";
+        assert!(!repo.runs(100, cr), "{cr}");
+        // `<<-` strips tabs only: an end line indented with spaces ends nothing, so the `sh`
+        // line is body text to the end of the script and never runs.
+        let spaces = "cat > a.txt <<-'EOF'\n  x\n  EOF\nsh -c 'echo after-heredoc'";
+        let programs = part_programs(&repo, spaces);
+        assert!(programs.iter().all(|p| p != "sh"), "{spaces}: {programs:?}");
         // Tab-indented `<<-` data still runs like the same write through Edit.
         assert!(repo.runs(75, "cat > src/c.js <<-'EOF'\n\tconst a = 1;\n\tEOF"));
     }
@@ -10176,6 +10199,8 @@ mod ask_reasons {
             net: None,
             options: Vec::new(),
             arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
             prefixed: false,
             positionals: Vec::new(),
             inline_code: false,

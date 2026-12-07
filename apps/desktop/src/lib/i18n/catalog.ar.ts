@@ -1756,7 +1756,7 @@ export const ar: Record<MessageKey, string> = {
   "tutorial.s5.tick": "I understand that at 75 Tamma pushes, opens pull requests, comments and deploys to QA without asking me.",
   "tutorial.s6.title": "Some actions always ask",
   "tutorial.s6.body": "Some actions ask you at every setting, even at 100: deleting or changing things outside the project, anything in production, reading secrets, and publishing publicly.",
-  "tutorial.s6.locked": "ستة إجراءات لها مستويات ثابتة. وهي تغيير هذه الضوابط، وتغيير ما يمكن للوكلاء تشغيله دون طلب الإذن، وتغيير الحسابات وتسجيل الدخول، وتشغيل أمر بصفة مستخدم آخر أو بصلاحيات أخرى، وإرسال طلب إلى خدمة Tamma المحلية، وإرسال أحد رموز Tamma الخاصة.",
+  "tutorial.s6.locked": "ثمانية إجراءات لها مستويات ثابتة. وهي تغيير هذه الضوابط، وتغيير ما يمكن للوكلاء تشغيله دون طلب الإذن، وتغيير الحسابات وتسجيل الدخول، وتشغيل أمر بصفة مستخدم آخر أو بصلاحيات أخرى، وإرسال طلب إلى خدمة Tamma المحلية، وإرسال أحد رموز Tamma الخاصة، وأمر shell لا تقبله أي صدفة، وأمر shell أكبر من أن يقرأه Tamma في قرار واحد.",
   "tutorial.s6.lockedLabel": "Can never be changed",
   "tutorial.s6.all": "Show all {count} actions that always ask",
   "tutorial.s7.title": "Needs you",

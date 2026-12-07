@@ -1303,6 +1303,12 @@ export class DaemonStore {
           ]
         : null;
     const isPeerMessage = taskKind === "peer_message" || subject["kind"] === "peer_message";
+    // A step that ran out of repairs can be approved only with the well-formed draft it kept
+    // (`can_accept`); without one, "Approve and continue" would only run the step again.
+    const canAcceptEvidence = obj(subject["evidence"])["can_accept"];
+    const validationExhausted =
+      taskKind === "escalation" && (o["reason"] === "ValidationExhausted" || typeof canAcceptEvidence === "boolean");
+    const offersApproval = !validationExhausted || canAcceptEvidence === true;
     const options =
       notDone && Array.isArray(o["options"])
         ? decisionOptions(o["options"])
@@ -1329,12 +1335,16 @@ export class DaemonStore {
               { id: "reject", label: "Deny", votes: 0, recommended: false },
             ]
           : [
-              {
-                id: "accept",
-                label: taskKind === "escalation" ? "Approve and continue" : "Accept",
-                votes: 0,
-                recommended: taskKind !== "escalation",
-              },
+              ...(offersApproval
+                ? [
+                    {
+                      id: "accept",
+                      label: taskKind === "escalation" ? "Approve and continue" : "Accept",
+                      votes: 0,
+                      recommended: taskKind !== "escalation",
+                    },
+                  ]
+                : []),
               { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),

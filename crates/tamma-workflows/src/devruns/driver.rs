@@ -266,6 +266,83 @@ fn ran(o: &crate::ports::CommandOutcome) -> bool {
     o.exit_code.is_some() || o.timed_out
 }
 
+/// The dependency folders a test run needs that git does not hold.
+const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
+
+/// Gives `scratch` the run worktree's dependency folders: a copy-on-write clone where the
+/// system can make one, or else a symlink to the worktree's folder. A folder the base commit
+/// already has (one git tracks) is kept. A folder that can be neither cloned nor linked is an
+/// error.
+fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(), String> {
+    for name in DEPENDENCY_FOLDERS {
+        let to = scratch.join(name);
+        if to.symlink_metadata().is_ok() {
+            continue;
+        }
+        // Absolute, with any symlink resolved: the clone or link reaches the real folder
+        // wherever the scratch checkout is.
+        let Ok(from) = std::fs::canonicalize(root.join(name)) else {
+            continue;
+        };
+        if !from.is_dir() {
+            continue;
+        }
+        if clone_dir(&from, &to) {
+            continue;
+        }
+        // A clone that failed part way is removed (as a tree; a link in it is not followed).
+        if to.symlink_metadata().is_ok() {
+            std::fs::remove_dir_all(&to).map_err(|e| {
+                format!("a partial copy of the dependency folder {name} could not be removed: {e}")
+            })?;
+        }
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&from, &to);
+        #[cfg(not(unix))]
+        let linked = std::os::windows::fs::symlink_dir(&from, &to);
+        linked.map_err(|e| format!("the dependency folder {name} could not be linked: {e}"))?;
+    }
+    Ok(())
+}
+
+/// A copy-on-write clone of the folder `from` at `to` (APFS `cp -c` on macOS, `cp
+/// --reflink=always` on Linux), its output not shown. `false` where the system cannot.
+fn clone_dir(from: &Path, to: &Path) -> bool {
+    let flag = if cfg!(target_os = "macos") {
+        "-c"
+    } else if cfg!(target_os = "linux") {
+        "--reflink=always"
+    } else {
+        return false;
+    };
+    tamma_core::process::Cmd::new("cp")
+        .arg(flag)
+        .arg("-R")
+        .arg(from)
+        .arg(to)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Names and text kept in the run's data: secrets and local paths redacted.
+fn redacted(text: &str) -> String {
+    let t = tamma_core::redact::redact(text);
+    tamma_core::redact::redact_local_paths(&t).into_owned()
+}
+
+fn redacted_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    names.into_iter().map(|n| redacted(n)).collect()
+}
+
+/// The last `max` bytes of `text` at most, cut at a character boundary.
+fn tail_bytes(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
@@ -474,6 +551,8 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
             "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
+            // Each refused red step by its code; its note and test run stay in the run's data.
+            "red_refusals": facts.red_refusals.iter().map(|r| json!({"step_seq": r.step_seq, "code": r.code})).collect::<Vec<_>>(),
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
             "tests_ran": facts.tests_ran.unwrap_or(false),
@@ -1381,6 +1460,167 @@ impl Workflows {
         )))
     }
 
+    /// The tests the work run's accepted plan marks as guards (`"constraint": true`).
+    fn plan_guards(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+    ) -> std::collections::BTreeSet<String> {
+        let Some(wf) = work else {
+            return Default::default();
+        };
+        let plan_stages: Vec<String> = wf
+            .graph
+            .iter()
+            .filter_map(|s| match s {
+                crate::engine::StageDef::Implement { plan_stage, .. } => Some(plan_stage.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut guards = std::collections::BTreeSet::new();
+        for stage in plan_stages {
+            let Some(id) = wf.accepted.get(&stage) else {
+                continue;
+            };
+            if let Ok(body) =
+                self.read(|c| crate::docs::require_document(c, id).map(|d| d.envelope.body))
+            {
+                guards.extend(trusted::plan_guards(&body));
+            }
+        }
+        guards
+    }
+
+    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
+    /// private temp folder, never in the run worktree, with the worktree's dependency folders
+    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
+    /// The scratch checkout is removed after the run.
+    fn baseline_rerun(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        base: &str,
+        cmd: Option<&Vec<String>>,
+    ) -> trusted::BaselineRerun {
+        let skipped = |reason: &'static str, detail: String| trusted::BaselineRerun::Skipped {
+            reason,
+            detail,
+        };
+        let Some(cmd) = cmd.filter(|c| !c.is_empty()) else {
+            return skipped("no_test_command", "no test command".into());
+        };
+        let Some(git) = git else {
+            return skipped("no_git", "no git to check out the base commit".into());
+        };
+        // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
+        // directory made there exclusively, removed when it goes out of scope (a return or a
+        // panic alike).
+        let parent = match self.run_baseline_dir(run_id) {
+            Ok(p) => p,
+            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
+        };
+        let scratch = match tempfile::Builder::new()
+            .prefix(&format!("baseline-{step_seq}-"))
+            .tempdir_in(&parent)
+        {
+            Ok(t) => t,
+            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
+        };
+        let rerun = (|| {
+            let target = scratch.path().to_string_lossy().into_owned();
+            git.cmd(root)
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--shared",
+                    "--no-checkout",
+                    ".",
+                    &target,
+                ])
+                .run()
+                .map_err(|e| {
+                    (
+                        "checkout_failed",
+                        format!("the scratch checkout could not be made: {e}"),
+                    )
+                })?;
+            git.cmd(scratch.path())
+                .args(["checkout", "--quiet", "--detach", base])
+                .run()
+                .map_err(|e| {
+                    (
+                        "base_checkout_failed",
+                        format!("the base commit could not be checked out: {e}"),
+                    )
+                })?;
+            link_dependency_folders(root, scratch.path())
+                .map_err(|e| ("dependencies_not_linked", e))?;
+            let out = self
+                .cfg
+                .ports
+                .runner
+                .run(scratch.path(), cmd, self.cfg.limits.test_timeout);
+            if !ran(&out) {
+                return Err((
+                    "did_not_start",
+                    "the test command did not start at baseline".to_owned(),
+                ));
+            }
+            Ok(trusted::BaselineRerun::from_outcome(&out))
+        })();
+        // Remove the checkout (a linked dependency folder is removed as a link, not followed).
+        if let Err(e) = scratch.close() {
+            tracing::warn!(run_id, error = %e, "the baseline checkout could not be removed");
+        }
+        self.remove_run_baseline_dir(run_id);
+        rerun.unwrap_or_else(|(reason, detail)| skipped(reason, detail))
+    }
+
+    /// Keeps what Tamma read from one of its own test runs in the run's data, with `local` (what
+    /// the stage judged, names included), and records `DEVRUN.TESTS.MEASURED` with the counts
+    /// and `codes` only: events never carry a test name or the output.
+    #[allow(clippy::too_many_arguments)]
+    fn record_measured(
+        &self,
+        run_id: &str,
+        stage: &str,
+        step_seq: u32,
+        out: &crate::ports::CommandOutcome,
+        root: &Path,
+        facts: &mut Facts,
+        local: Value,
+        codes: Value,
+    ) -> Result<()> {
+        let mut inputs = trusted::measured_inputs(out, root);
+        let mut payload = json!({
+            "measuredStage": stage,
+            "measuredStepSeq": step_seq,
+            "measured": trusted::measured_counts(&inputs),
+        });
+        for (target, extra) in [(&mut inputs, &local), (&mut payload, &codes)] {
+            if let (Some(t), Some(e)) = (target.as_object_mut(), extra.as_object()) {
+                for (k, v) in e {
+                    t.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        facts.measured.push(store::MeasuredRecord {
+            step_seq,
+            stage: stage.to_owned(),
+            inputs,
+        });
+        let over = facts
+            .measured
+            .len()
+            .saturating_sub(store::MeasuredRecord::MAX_KEPT);
+        facts.measured.drain(..over);
+        self.tx(|tx| {
+            let row = store::load(tx, run_id)?;
+            event(tx, "DEVRUN.TESTS.MEASURED", &row, payload.clone())
+        })
+    }
+
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
@@ -2090,6 +2330,8 @@ impl Workflows {
                 // The test markers and the lines red added to the files it changed.
                 let mut added = 0u32;
                 let mut added_text = String::new();
+                let mut before_text = String::new();
+                let mut after_text = String::new();
                 let mut marked_files: Vec<&String> = Vec::new();
                 for p in &facts.red_files {
                     let now = std::fs::read_to_string(root.join(p)).unwrap_or_default();
@@ -2113,6 +2355,10 @@ impl Workflows {
                         added_text.push_str(line);
                         added_text.push('\n');
                     }
+                    before_text.push_str(&before);
+                    before_text.push('\n');
+                    after_text.push_str(&now);
+                    after_text.push('\n');
                 }
                 let output = after
                     .as_ref()
@@ -2132,6 +2378,8 @@ impl Workflows {
                 let baseline_ran: Option<std::collections::BTreeSet<String>> =
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
+                let guards = self.plan_guards(work);
+                let after_ran = after.as_ref().map(trusted::ran_tests);
                 let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
@@ -2140,29 +2388,73 @@ impl Workflows {
                     after_failing: &after_failing,
                     added_markers: added,
                     added_text: &added_text,
+                    before_text: &before_text,
+                    after_text: &after_text,
                     only_tests_changed,
                     output_names_red_file,
+                    baseline_rerun: None,
+                    guards: &guards,
+                    after_ran: after_ran.as_ref(),
                 };
-                let rc = trusted::red_counts(&red_input);
+                let mut rc = trusted::red_counts(&red_input);
+                let old_failing = match &rc {
+                    trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
+                    _ => Vec::new(),
+                };
+                // Old tests red never touched fail now: run them once more at baseline, in a
+                // scratch checkout, and judge red with that run.
+                // Not when the worktree had changes before red: the base commit does not hold
+                // them, so a failure there would not be the environment's.
+                let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
+                    if facts.dirty_before.is_empty() {
+                        self.baseline_rerun(
+                            root,
+                            run_id,
+                            step_seq,
+                            git,
+                            &base,
+                            facts.test_command.as_ref(),
+                        )
+                    } else {
+                        trusted::BaselineRerun::Skipped {
+                            reason: "changed_before_red",
+                            detail: "the worktree had changes before red that the base commit does not hold".into(),
+                        }
+                    }
+                });
+                let red_input = trusted::RedInput {
+                    baseline_rerun: rerun.as_ref(),
+                    ..red_input
+                };
+                if rerun.is_some() {
+                    rc = trusted::red_counts(&red_input);
+                }
                 let c = receipt.coding.get_or_insert_with(Default::default);
+                // New tests that already pass are named in the note that sends red back.
+                c.already_passing = match rc {
+                    trusted::RedCounts::Counted {
+                        written, failed, ..
+                    } if failed < written => Some(trusted::passing_new_tests(&red_input)),
+                    _ => None,
+                };
                 c.tests_written = rc.tests_written();
                 c.tests_failed = rc.tests_failed();
                 // The receipt's reasons are a closed set; a refusal's own reason, and the
                 // tests the run names for it, reach the next attempt as a note.
                 c.fail_reason = Some(rc.receipt_reason().into());
-                let after_ran = after.as_ref().map(trusted::ran_tests).unwrap_or_default();
                 let after_skipped = after
                     .as_ref()
                     .map(trusted::skipped_tests)
                     .unwrap_or_default();
-                if let Some(note) = trusted::red_note(&rc, &red_input, &after_ran, &after_skipped) {
+                let ran_after = after_ran.clone().unwrap_or_default();
+                if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
                     facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written();
                 facts.tests_failed = rc.tests_failed();
-                if let Some(out) = after {
+                if let Some(out) = &after {
                     let report = test_report::build_and_save(
                         root,
                         git,
@@ -2183,6 +2475,99 @@ impl Workflows {
                     docs.iter()
                         .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
                 );
+                if let Some(refused) = &facts.red_refused {
+                    // The note the next attempt gets: the state machine's, on this receipt,
+                    // and Tamma's note on the run (shown to it as the last attempt's notes).
+                    let reported = docs
+                        .iter()
+                        .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty());
+                    let verdict = coding::red_verdict(
+                        c.tests_written,
+                        c.tests_failed,
+                        c.fail_reason.as_deref(),
+                        c.red_tests_sha256.is_some(),
+                        reported,
+                    );
+                    let note = [
+                        coding::red_revise_note(&verdict, c),
+                        trusted::refusal_note(&rc),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                    let names = match refused {
+                        trusted::RedRefusal::TestsAlreadyPass { .. } => {
+                            c.already_passing.clone().unwrap_or_default()
+                        }
+                        _ => rc.undeclared().to_vec(),
+                    };
+                    let output = after
+                        .as_ref()
+                        .map(crate::ports::CommandOutcome::full_text)
+                        .unwrap_or_default();
+                    facts.red_refusals.push(store::RedRefusalRecord {
+                        step_seq,
+                        code: refused.code().into(),
+                        note,
+                        names,
+                        output: tail_bytes(output, store::RedRefusalRecord::MAX_OUTPUT_BYTES)
+                            .into(),
+                    });
+                }
+                if let Some(out) = &after {
+                    // The old tests that failed at baseline too: `environment_failure`, not red's.
+                    let environment: Vec<&String> = match &rerun {
+                        Some(trusted::BaselineRerun::Ran { failing }) => old_failing
+                            .iter()
+                            .filter(|n| failing.contains(*n))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let outcome = match &rerun {
+                        Some(trusted::BaselineRerun::Ran { .. })
+                            if rc.reason() != "old_test_broke" =>
+                        {
+                            "environment_failure"
+                        }
+                        _ => "old_test_broke",
+                    };
+                    let (rerun_local, rerun_codes) = match &rerun {
+                        None => (Value::Null, Value::Null),
+                        Some(trusted::BaselineRerun::Ran { failing }) => (
+                            json!({"ran": true, "outcome": outcome, "failing": redacted_names(failing), "environmentFailure": redacted_names(environment.iter().copied())}),
+                            json!({"ran": true, "outcome": outcome, "environmentFailureCount": environment.len()}),
+                        ),
+                        Some(trusted::BaselineRerun::Skipped { reason, detail }) => (
+                            json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": redacted(detail)}),
+                            json!({"ran": false, "outcome": outcome, "skippedReason": reason}),
+                        ),
+                    };
+                    let refused = facts.red_refused.as_ref().map(trusted::RedRefusal::code);
+                    let reason = rc.reason();
+                    let undeclared = rc.undeclared().to_vec();
+                    self.record_measured(
+                        run_id,
+                        stage,
+                        step_seq,
+                        out,
+                        root,
+                        facts,
+                        json!({
+                            "reason": reason,
+                            "refused": refused,
+                            "undeclared": redacted_names(&undeclared),
+                            "oldFailing": redacted_names(&old_failing),
+                            "baselineRerun": rerun_local,
+                        }),
+                        json!({
+                            "reason": reason,
+                            "refused": refused,
+                            "undeclaredCount": undeclared.len(),
+                            "baselineRerun": rerun_codes,
+                        }),
+                    )?;
+                }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
@@ -2221,10 +2606,44 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
-                match stage {
-                    coding::GREEN => {
-                        stages::set_check(receipt, facts, stage, "red_tests_pass", passed, &output)
+                // A test the plan marks as a guard must still pass after the step.
+                let guards = self.plan_guards(work);
+                let failing_guards = match &run {
+                    Some(o) if !guards.is_empty() => {
+                        trusted::failing_guards(&guards, &trusted::failing_tests(o))
                     }
+                    _ => Vec::new(),
+                };
+                if let Some(o) = &run {
+                    if matches!(stage, coding::GREEN | coding::VERIFY) {
+                        self.record_measured(
+                            run_id,
+                            stage,
+                            step_seq,
+                            o,
+                            root,
+                            facts,
+                            json!({"failingGuards": redacted_names(&failing_guards)}),
+                            json!({"failingGuardCount": failing_guards.len()}),
+                        )?;
+                    }
+                }
+                if !failing_guards.is_empty() {
+                    let note = trusted::failing_guards_note(&failing_guards);
+                    facts.notes = Some(match facts.notes.take() {
+                        Some(n) if !n.trim().is_empty() => format!("{n}\n\n{note}"),
+                        _ => note,
+                    });
+                }
+                match stage {
+                    coding::GREEN => stages::set_check(
+                        receipt,
+                        facts,
+                        stage,
+                        "red_tests_pass",
+                        passed && failing_guards.is_empty(),
+                        &output,
+                    ),
                     coding::REFACTOR => {
                         stages::set_check(receipt, facts, stage, "behaviour_kept", passed, &output)
                     }
@@ -3275,6 +3694,16 @@ pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The kept test output is cut at a character boundary, within its bound.
+    #[test]
+    fn the_kept_output_is_cut_at_a_char_boundary() {
+        let output = "€".repeat(100_000);
+        let max = store::RedRefusalRecord::MAX_OUTPUT_BYTES;
+        let kept = tail_bytes(&output, max);
+        assert!(kept.len() <= max && kept.len() > max - 3, "{}", kept.len());
+        assert!(kept.chars().all(|c| c == '€'));
+    }
     use crate::requirements::{ReqWait, WaitChoice};
 
     fn wait(stage: &str, id: &str) -> ReqWait {
@@ -3430,5 +3859,93 @@ mod tests {
             None
         );
         assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
+    }
+
+    /// The baseline checkout gets the worktree's dependency folders, through a relative root
+    /// and a symlinked folder too; a folder the base commit already has is kept.
+    #[test]
+    fn dependency_folders_reach_the_baseline_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let real = tmp.path().join("real-venv");
+        std::fs::create_dir_all(root.join("node_modules/left-pad")).unwrap();
+        std::fs::write(root.join("node_modules/left-pad/index.js"), "pad").unwrap();
+        std::fs::create_dir_all(real.join("bin")).unwrap();
+        std::fs::write(real.join("bin/python"), "py").unwrap();
+        // A relative link, as a project's own `.venv -> ../real-venv` would be: copied as a
+        // link, it would point nowhere from the checkout.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../real-venv", root.join(".venv")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        // The base commit tracks its own `venv`: it is kept as it is.
+        std::fs::create_dir_all(scratch.join("venv")).unwrap();
+        std::fs::write(scratch.join("venv/tracked"), "base").unwrap();
+        std::fs::create_dir_all(root.join("venv")).unwrap();
+        std::fs::write(root.join("venv/worktree"), "work").unwrap();
+
+        // A relative root: the links must still point at the real folders.
+        let cwd = std::env::current_dir().unwrap();
+        let relative = pathdiff_like(&root, &cwd);
+        link_dependency_folders(&relative, &scratch).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("node_modules/left-pad/index.js")).unwrap(),
+            "pad"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_to_string(scratch.join(".venv/bin/python")).unwrap(),
+            "py"
+        );
+        // The base commit's `venv` is as it was: nothing copied into it or over it.
+        let kept: Vec<_> = std::fs::read_dir(scratch.join("venv"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(kept, ["tracked"]);
+        // A link, if one was made, is absolute.
+        for name in DEPENDENCY_FOLDERS {
+            if let Ok(target) = std::fs::read_link(scratch.join(name)) {
+                assert!(target.is_absolute(), "{name} -> {}", target.display());
+            }
+        }
+        // Removing the checkout leaves the worktree's folders in place.
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(root.join("node_modules/left-pad/index.js").exists());
+        assert!(real.join("bin/python").exists());
+    }
+
+    /// Names and details kept in the run's data have secrets and local paths redacted.
+    #[test]
+    fn kept_names_are_redacted() {
+        // Built at run time so the source holds no key-shaped literal.
+        let fake = format!("sk-live-{}", "0123456789abcdef");
+        let names = vec![
+            format!("api_key={fake} in the fixture"),
+            "reads /etc/tamma/secret.conf".to_owned(),
+        ];
+        let kept = redacted_names(&names).join("\n");
+        assert!(!kept.contains(&fake), "{kept}");
+        assert!(!kept.contains("/etc/tamma/secret.conf"), "{kept}");
+        assert!(kept.contains("in the fixture"), "{kept}");
+    }
+
+    /// `path` relative to `base` (`../..` up to their common ancestor), for the test above.
+    fn pathdiff_like(path: &Path, base: &Path) -> PathBuf {
+        let path = std::fs::canonicalize(path).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        let common = path
+            .components()
+            .zip(base.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut out = PathBuf::new();
+        for _ in base.components().skip(common) {
+            out.push("..");
+        }
+        for c in path.components().skip(common) {
+            out.push(c);
+        }
+        out
     }
 }

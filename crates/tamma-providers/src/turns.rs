@@ -1941,6 +1941,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    state_root_trigger: None,
                     secret_token: None,
                     routing: routing.map(|r| Routing { judge: None, ..r }),
                     audit_id: uuid::Uuid::now_v7().to_string(),

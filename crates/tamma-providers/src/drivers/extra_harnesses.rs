@@ -1779,6 +1779,47 @@ mod tests {
         ));
     }
 
+    /// Each OpenCode permission and each Pi tool, asked for through the codec's own decoder
+    /// (OpenCode's `permission.asked`, Pi's `Allow <tool>?` confirm), reaches the gate with an
+    /// action: none is `tool:unknown`.
+    #[test]
+    fn every_opencode_and_pi_tool_decoded_from_its_frame_has_an_action() {
+        use crate::tool_actions::{resolve, Own, ToolAction};
+        let approvals = |out: Vec<Inbound>| -> Vec<ApprovalRequest> {
+            out.into_iter()
+                .filter_map(|i| match i {
+                    Inbound::Approval(r) => Some(r),
+                    _ => None,
+                })
+                .collect()
+        };
+        for name in OPENCODE_TOOLS {
+            let reqs = approvals(OpenCodeCodec::default().decode(json!({
+                "type": "permission.asked",
+                "properties": {"id": "per_1", "sessionID": "s", "permission": name,
+                    "patterns": ["x"]}
+            })));
+            assert_eq!(reqs.len(), 1, "opencode `{name}`");
+            assert_ne!(
+                resolve(&reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "opencode `{name}` maps to tool:unknown"
+            );
+        }
+        for name in PI_TOOLS {
+            let reqs = approvals(PiCodec::default().decode(json!({
+                "type": "extension_ui_request", "id": "ui-1", "method": "confirm",
+                "title": format!("Allow {name}?"), "message": "x"
+            })));
+            assert_eq!(reqs.len(), 1, "pi `{name}`");
+            assert_ne!(
+                resolve(&reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "pi `{name}` maps to tool:unknown"
+            );
+        }
+    }
+
     #[test]
     fn opencode_approvals_always_reply_once() {
         let c = OpenCodeCodec::default();

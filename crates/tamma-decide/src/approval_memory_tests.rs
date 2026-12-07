@@ -24,6 +24,8 @@ fn part(
         net: None,
         options: options.iter().map(|s| (*s).to_owned()).collect(),
         arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
+        opaque_cause: None,
+        text: None,
         prefixed: false,
         positionals: Vec::new(),
         inline_code: false,

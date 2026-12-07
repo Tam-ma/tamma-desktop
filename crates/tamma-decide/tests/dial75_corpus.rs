@@ -432,12 +432,12 @@ fn a_long_heredoc_write_follows_the_dial() {
 
     // What still fails closed: command text that runs past 16 KB, and a script past 256 KB.
     let words = format!("echo {}", "a ".repeat(9_000));
-    assert_eq!(bash(&run, &ctx, &words).action_id, "unknown");
+    assert_eq!(bash(&run, &ctx, &words).action_id, "shell.oversize");
     let huge = format!(
         "cat >> test/api.test.js <<'EOF'\n{}EOF",
         "x\n".repeat(140_000)
     );
-    assert_eq!(bash(&run, &ctx, &huge).action_id, "unknown");
+    assert_eq!(bash(&run, &ctx, &huge).action_id, "shell.oversize");
     // A shell reading a heredoc runs its body: that body counts toward the 16 KB.
     let script = format!("bash <<'EOF'\n{}EOF", "echo a\n".repeat(3_000));
     assert!(bash(&run, &ctx, &script).level > 75);
