@@ -414,7 +414,7 @@ impl Juice {
         }
         let transport = self.transport.as_ref();
         let server = oauth::discover(transport, MCP_URL)?;
-        let (listener, redirect) = oauth::bind_loopback().map_err(|_| SignInError::NotSupported)?;
+        let (loopback, redirect) = oauth::bind_loopback().map_err(|_| SignInError::NotSupported)?;
         let client_id = oauth::register(transport, &server, &redirect)?;
         let verifier = oauth::random_token();
         let state = oauth::random_token();
@@ -426,7 +426,7 @@ impl Juice {
         let juice = Arc::clone(self);
         let deadline = Instant::now() + self.sign_in_window;
         std::thread::spawn(move || {
-            let result = oauth::wait_for_code(&listener, deadline, &cancel, &state, &server)
+            let result = oauth::wait_for_code(loopback, deadline, &cancel, &state, &server)
                 .and_then(|code| {
                     match oauth::exchange(
                         juice.transport.as_ref(),
