@@ -53,8 +53,9 @@ pub struct RequirementsTurn {
     pub workflow_id: String,
     pub project_id: String,
     pub cwd: Option<PathBuf>,
-    /// The work run's approval policy: the global dial and the person's confirmed commands,
-    /// with no worktree edits. Never the default, whose dial 0 sends every read to the person.
+    /// The work run's approval policy for the person's own checkout: the global dial, with no
+    /// project commands and no worktree edits. Never the default, whose dial 0 sends every
+    /// read to the person.
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub stage: String,

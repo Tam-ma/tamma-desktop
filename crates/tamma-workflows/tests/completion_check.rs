@@ -3041,8 +3041,8 @@ fn assert_completion_reads_under_the_dial_never_ask(calls: &[ChatRequest]) {
         let policy = &check.approval_policy;
         let root = check.cwd.as_deref();
         assert!(
-            root.is_some(),
-            "the completion check runs in the project folder"
+            root.is_some_and(Path::is_dir),
+            "the completion check runs in a live project folder: {root:?}"
         );
         assert_eq!(
             policy.dial, 75,
@@ -3079,7 +3079,9 @@ fn accept_until_done(wf: &Workflows, id: &str) -> Value {
 }
 
 /// The completion check of merged code (a run with `cargo test` confirmed), every chat request.
-fn merged_code_completion_calls() -> Vec<ChatRequest> {
+/// The harness comes back too: it holds the checkout the turns ran in, so the policy is
+/// checked against a live folder, not a deleted one.
+fn merged_code_completion_calls() -> (Harness, Vec<ChatRequest>) {
     let (h, repo) = Harness::new().with_git();
     let chat = RecordingChat::new(CompletionChat::all_done());
     let wf = open_with_local_forge(&h, None, Some(chat.clone()));
@@ -3097,11 +3099,11 @@ fn merged_code_completion_calls() -> Vec<ChatRequest> {
     assert_ended(&st);
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
     let calls = chat.calls.lock().unwrap().clone();
-    calls
+    (h, calls)
 }
 
 /// The completion check of a plan (a project with `npm test` confirmed), every chat request.
-fn plan_completion_calls() -> Vec<ChatRequest> {
+fn plan_completion_calls() -> (Harness, Vec<ChatRequest>) {
     let (h, repo) = Harness::new().with_git();
     let chat = RecordingChat::new(Arc::new(CompletionChat {
         landing_goal: "document".into(),
@@ -3127,17 +3129,19 @@ fn plan_completion_calls() -> Vec<ChatRequest> {
     assert_ended(&st);
     assert_eq!(st["completion_check"]["summary"], "Plan accepted", "{st}");
     let calls = chat.calls.lock().unwrap().clone();
-    calls
+    (h, calls)
 }
 
 #[test]
 fn gridcalc_completion_check_of_merged_code_reads_under_the_dial_never_ask() {
-    assert_completion_reads_under_the_dial_never_ask(&merged_code_completion_calls());
+    let (_h, calls) = merged_code_completion_calls();
+    assert_completion_reads_under_the_dial_never_ask(&calls);
 }
 
 #[test]
 fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
-    assert_completion_reads_under_the_dial_never_ask(&plan_completion_calls());
+    let (_h, calls) = plan_completion_calls();
+    assert_completion_reads_under_the_dial_never_ask(&calls);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3165,6 +3169,10 @@ fn assert_completion_runs_no_project_commands(calls: &[ChatRequest], confirmed: 
     for check in checks {
         let policy = &check.approval_policy;
         let root = check.cwd.as_deref();
+        assert!(
+            root.is_some_and(Path::is_dir),
+            "the completion check runs in a live project folder: {root:?}"
+        );
         assert_eq!(
             policy.dial, 75,
             "the completion check's dial is the global dial"
@@ -3187,10 +3195,12 @@ fn assert_completion_runs_no_project_commands(calls: &[ChatRequest], confirmed: 
 
 #[test]
 fn a_completion_check_of_merged_code_never_runs_the_projects_commands() {
-    assert_completion_runs_no_project_commands(&merged_code_completion_calls(), "cargo test");
+    let (_h, calls) = merged_code_completion_calls();
+    assert_completion_runs_no_project_commands(&calls, "cargo test");
 }
 
 #[test]
 fn a_completion_check_of_a_plan_never_runs_the_projects_commands() {
-    assert_completion_runs_no_project_commands(&plan_completion_calls(), "npm test");
+    let (_h, calls) = plan_completion_calls();
+    assert_completion_runs_no_project_commands(&calls, "npm test");
 }
