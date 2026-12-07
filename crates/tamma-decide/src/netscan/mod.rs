@@ -391,12 +391,9 @@ impl RcPaths {
     }
 }
 
-/// Whether a file is there (or cannot be told: fail closed). Offline (the SaaS's reader), the
-/// file is on a computer the reader never sees, so it may be there.
+/// Whether a file is there (or cannot be told: fail closed). Offline (the SaaS's reader) it
+/// is never looked up: nothing is there, and only the command's own flags count.
 fn present(path: &Path) -> bool {
-    if crate::matrix::host_disk::offline() {
-        return true;
-    }
     match crate::matrix::host_disk::symlink_metadata(path) {
         Ok(_) => true,
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -922,9 +919,8 @@ impl Scanner<'_> {
 
     fn wget(&mut self, args: &[String], rc: &RcPaths) {
         let mut no_config = false;
-        // wget reads `~/.netrc` by itself. Offline, the runner's home may hold one whether or
-        // not the request names it.
-        if crate::matrix::host_disk::offline() || rc.netrc.iter().any(|p| present(p)) {
+        // wget reads `~/.netrc` by itself.
+        if rc.netrc.iter().any(|p| present(p)) {
             self.ride("netrc");
         }
         let mut to_stdout = false;

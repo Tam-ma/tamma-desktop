@@ -538,15 +538,31 @@ fn a_real_folder_on_this_computer_changes_nothing() {
             "{answer}"
         );
     }
-    // The runner's home may hold a `.netrc` wget sends by itself, and a config file curl
-    // reads: credentials that cannot be ruled out, whatever this computer's home holds.
+    // This computer's `.netrc` and `.curlrc` are never looked up: a plain fetch reads the same
+    // whether or not they are here ...
     for root in [&real, &fake] {
         for command in [
             "wget -O - --max-redirect=0 https://example.com",
             "curl -s https://example.com",
         ] {
             let answer = reader.ask(&with_root(read("w", command), root));
-            assert_eq!(answer["level"], 101, "{command}: {answer}");
+            assert_eq!(
+                (answer["action_id"].clone(), answer["level"].clone()),
+                (json!("web.fetch"), json!(30)),
+                "{command}: {answer}"
+            );
+        }
+        // ... and credentials or a config the command names itself still count.
+        for command in [
+            "curl --netrc https://example.com",
+            "curl -K cfg https://example.com",
+            "wget --config=cfg -O - https://example.com",
+        ] {
+            let answer = reader.ask(&with_root(read("c", command), root));
+            assert!(
+                answer["level"].as_u64().unwrap() > 30,
+                "{command}: {answer}"
+            );
         }
     }
 }
