@@ -1,0 +1,185 @@
+/**
+ * An agent never asks the person directly. Its ask goes to the Orchestrator; when a person is
+ * needed, the card is in the main chat and says which agent and step asked and why. The
+ * agent's side (the sub-agent dock) says it is waiting on the Orchestrator, links to the card,
+ * and has no buttons.
+ *
+ * Before: the same "Bash wants to run" card, with Allow / Deny, showed in the main chat, in
+ * the dock above the agent's view, and in the Decisions panel (v0.1.44 roombook, 09:01).
+ */
+import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import { daemon } from "../../stores/daemon.svelte";
+import { initialDaemonState } from "../../stores/reducer";
+import { ui } from "../../stores/ui.svelte";
+import { normalizeTurnPage } from "../../usage/provider-setup";
+import Approvals from "../canvas/Approvals.svelte";
+import CenterCanvas from "../canvas/CenterCanvas.svelte";
+import SubThreadDock from "../dock/SubThreadDock.svelte";
+
+afterEach(() => {
+  cleanup();
+  daemon.approvals = [];
+  daemon.liveChildren = [];
+  Object.assign(daemon.state, initialDaemonState());
+  i18n.setLocale("en");
+  i18n.setExperimental([]);
+  ui.setDockMode("open");
+  ui.closeView();
+});
+
+/** The daemon's page for an agent's ask the Orchestrator passed to the person. */
+function agentAsk(routing: Record<string, unknown>) {
+  return normalizeTurnPage({
+    turn_id: "t-agent",
+    pending_approvals: [
+      {
+        request: { request_id: "r1", tool_name: "Bash", input: { command: "curl https://example.com" } },
+        expires_at_ms: 300_000,
+        routing,
+      },
+    ],
+  }).approvals[0]!;
+}
+
+const ABOVE = {
+  to: "person",
+  rule: "above_dial",
+  guard: "exceeds_dial",
+  askedBy: { role: "tester", stageId: "verify", subThreadId: "wf:verify" },
+};
+
+describe("normalizeTurnPage reads the Orchestrator's routing", () => {
+  it("keeps who asked and the rule for an ask passed to the person", () => {
+    expect(agentAsk(ABOVE).routing).toEqual({ rule: "above_dial", role: "tester", stage: "verify" });
+  });
+
+  it("drops a routing that is not to the person, or names an unknown rule", () => {
+    expect(agentAsk({ ...ABOVE, to: "orchestrator" }).routing).toBeUndefined();
+    expect(agentAsk({ ...ABOVE, rule: "made_up" }).routing).toBeUndefined();
+  });
+
+  it("never shows a role or step that is not a plain word", () => {
+    const r = agentAsk({ ...ABOVE, askedBy: { role: "<img src=x>", stageId: "a b" } }).routing;
+    expect(r).toEqual({ rule: "above_dial", role: null, stage: null });
+  });
+});
+
+function seedAgentAsk() {
+  const sub = { id: "wf:verify", agent: "tester", projectId: "p", title: "Verify", status: "running" as const, lines: [] };
+  daemon.state.subThreads = [sub];
+  daemon.state.activeProjectId = "p";
+  daemon.liveChildren = [sub.id];
+  daemon.approvals = [{ ...agentAsk(ABOVE), projectId: "p", subThreadId: sub.id }];
+}
+
+describe("the card is in the main chat, not the agent's thread", () => {
+  it("the agent's dock shows that it waits on the Orchestrator, with no buttons", () => {
+    seedAgentAsk();
+    render(SubThreadDock);
+    const waiting = screen.getByTestId("agent-waiting-on-orchestrator");
+    expect(waiting).toHaveTextContent("@tester is waiting on Tamma (Bash)");
+    expect(within(waiting).getByRole("button", { name: i18n.t("dock.waitingOnOrchestrator.open") })).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-card")).toBeNull();
+    expect(screen.queryByRole("button", { name: i18n.t("approval.allowOnce") })).toBeNull();
+    expect(screen.queryByTestId("approval-deny")).toBeNull();
+  });
+
+  it("the main chat's card says which agent and step asked, and why", () => {
+    seedAgentAsk();
+    const chat = document.createElement("div");
+    chat.setAttribute("data-chat-approvals", "");
+    document.body.appendChild(chat);
+    render(Approvals, { target: chat, props: { projectId: "p" } });
+    const card = within(chat).getByTestId("approval-card");
+    expect(within(card).getByTestId("approval-asked-by")).toHaveTextContent(
+      "@tester asked in the verify step · above your autonomy level, so Tamma asks you",
+    );
+    expect(within(card).getByTestId("approval-deny")).toBeInTheDocument();
+    chat.remove();
+  });
+
+  it("the dock's link brings the main chat's card into focus", async () => {
+    seedAgentAsk();
+    const chat = document.createElement("div");
+    chat.setAttribute("data-chat-approvals", "");
+    document.body.appendChild(chat);
+    Element.prototype.scrollIntoView ??= () => {};
+    render(Approvals, { target: chat, props: { projectId: "p" } });
+    render(SubThreadDock);
+    await userEvent.click(screen.getByTestId("agent-waiting-open-card"));
+    expect(document.activeElement).toBe(within(chat).getByTestId("approval-card"));
+    chat.remove();
+  });
+
+  // Sonnet review of 263d967b: the link did nothing when the chat's strip was not on screen.
+  for (const [state, enter] of [
+    ["the dock fills the canvas", () => ui.setDockMode("maximized")],
+    ["another view is open", () => ui.openView("tasks")],
+  ] as const) {
+    it(`the dock's link switches to the chat and opens the card when ${state}`, async () => {
+      seedAgentAsk();
+      Element.prototype.scrollIntoView ??= () => {};
+      enter();
+      render(CenterCanvas);
+      expect(screen.queryByTestId("approval-card")).toBeNull();
+      await userEvent.click(screen.getByTestId("agent-waiting-open-card"));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("approval-card")));
+      expect(ui.view).toBe("orc");
+      expect(ui.dockMode).toBe("open");
+    });
+  }
+
+  it("a card whose step is not known says the current step, in Arabic too", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    daemon.approvals = [
+      { ...agentAsk({ ...ABOVE, askedBy: { role: "tester" } }), projectId: "p", subThreadId: "wf:verify" },
+    ];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
+  });
+
+  it("an unclear ask says Tamma could not settle it, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not settle this by its rules, so it asks you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يستطع Tamma حسم هذا بقواعده، لذا يسألك");
+  });
+
+  it("an ask a project or scope rule sends to the person says so, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("a project or scope rule says to ask you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("قاعدة في المشروع أو نطاقه تطلب سؤالك");
+  });
+
+  it("the agent's own question says so, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "agent_question" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("the agent asks you a question");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("الوكيل يطرح عليك سؤالًا");
+  });
+
+  it("an always-ask card names its rule in Arabic too", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "always_ask" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("هذا الإجراء يسألك دائمًا");
+  });
+});

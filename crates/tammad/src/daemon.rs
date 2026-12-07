@@ -943,6 +943,14 @@ async fn cleanup_failed_start(
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     close_act_sink(act_sink).await;
+    close_store(&state).await;
+}
+
+/// Closes the store, after the answered approvals' records still queued are written to it
+/// (what it refuses stays in the journal for the next start).
+async fn close_store(state: &Arc<ServerState>) {
+    let turns = state.turns.clone();
+    let _ = tokio::task::spawn_blocking(move || turns.close_store()).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
 }
@@ -1922,8 +1930,7 @@ async fn serve(
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     close_act_sink(act_sink).await;
-    let store = state.store.clone();
-    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+    close_store(&state).await;
     listener.cleanup();
     tracing::info!("tammad stopped");
     if config.hold_lock_after_drain {
