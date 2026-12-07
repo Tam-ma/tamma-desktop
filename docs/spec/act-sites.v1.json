@@ -5925,6 +5925,22 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "restore_red_tests",
+      "kind": "fs_write",
+      "site": ".and_then(|()| std::fs::write(&target, bytes)),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "restore_red_tests",
+      "kind": "fs_write",
+      "site": "None => std::fs::remove_file(&target),"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/devruns/stages.rs",
       "function": "turn",
       "kind": "fs_write",

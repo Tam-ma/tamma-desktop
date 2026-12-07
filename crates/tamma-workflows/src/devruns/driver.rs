@@ -1375,17 +1375,45 @@ impl Workflows {
             .iter()
             .rev()
             .find(|s| &s.sha256 == held)?;
-        match trusted::restore_files(git?, root, &snap.files) {
-            Ok(files) if !files.is_empty() => {
-                tracing::info!(run_id = %row.run_id, files = files.len(), "restored the red test files");
-                Some(files)
-            }
-            Ok(_) => None,
+        let plan = match trusted::red_restore_plan(git?, root, &snap.files) {
+            Ok(plan) if !plan.is_empty() => plan,
+            Ok(_) => return None,
             Err(e) => {
-                tracing::warn!(run_id = %row.run_id, error = %e, "could not restore the red test files");
-                None
+                tracing::warn!(run_id = %row.run_id, error = %e, "could not read the kept red test files");
+                return None;
+            }
+        };
+        let mut restored = Vec::new();
+        for (path, bytes) in &plan {
+            let target = root.join(path);
+            let done = match bytes {
+                Some(bytes) => target
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&target, bytes)),
+                None => std::fs::remove_file(&target),
+            };
+            match done {
+                Ok(()) => restored.push(path.clone()),
+                Err(e) => {
+                    tracing::warn!(run_id = %row.run_id, error = %e, "could not restore a red test file");
+                }
             }
         }
+        // Tamma changed the worktree itself: recorded, with counts only (no paths).
+        let recorded = self.tx(|tx| {
+            let r = store::load(tx, &row.run_id)?;
+            event(
+                tx,
+                "DEVRUN.RED.RESTORED",
+                &r,
+                json!({"restored": restored.len(), "failed": plan.len() - restored.len()}),
+            )
+        });
+        if let Err(e) = recorded {
+            tracing::warn!(run_id = %row.run_id, error = %e, "could not record the red test restore");
+        }
+        (!restored.is_empty()).then_some(restored)
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands

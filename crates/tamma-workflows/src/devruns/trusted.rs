@@ -1663,21 +1663,20 @@ pub fn snapshot_files(
     Some(out)
 }
 
-/// Puts each snapshot file back as it was kept (a file that was missing then is removed), and
-/// returns the paths it changed. Files outside the snapshot are left as they are. `Err` when a
-/// kept blob cannot be read or a file cannot be written.
-pub fn restore_files(
+/// What putting each snapshot file back as it was kept takes: each file whose content differs,
+/// with the bytes to write (`None`: the file was missing then, so it goes). Files outside the
+/// snapshot are left as they are. Reads only; `Err` when a kept blob cannot be read.
+pub fn red_restore_plan(
     git: &tamma_git::Git,
     root: &Path,
     snapshot: &[(String, Option<String>)],
-) -> std::io::Result<Vec<String>> {
-    let mut restored = Vec::new();
+) -> std::io::Result<Vec<(String, Option<Vec<u8>>)>> {
+    let mut plan = Vec::new();
     for (path, oid) in snapshot {
         if !snapshot_path_ok(path) {
             continue;
         }
-        let target = root.join(path);
-        let now = std::fs::read(&target).ok();
+        let now = std::fs::read(root.join(path)).ok();
         match oid {
             Some(oid) => {
                 let kept = git
@@ -1687,21 +1686,14 @@ pub fn restore_files(
                     .map_err(|e| std::io::Error::other(e.to_string()))?
                     .stdout;
                 if now.as_deref() != Some(kept.as_slice()) {
-                    if let Some(dir) = target.parent() {
-                        std::fs::create_dir_all(dir)?;
-                    }
-                    std::fs::write(&target, &kept)?;
-                    restored.push(path.clone());
+                    plan.push((path.clone(), Some(kept)));
                 }
             }
-            None if now.is_some() => {
-                std::fs::remove_file(&target)?;
-                restored.push(path.clone());
-            }
+            None if now.is_some() => plan.push((path.clone(), None)),
             None => {}
         }
     }
-    Ok(restored)
+    Ok(plan)
 }
 
 /// The files a step changed: in `after` with another hash than in `before`, or back to the

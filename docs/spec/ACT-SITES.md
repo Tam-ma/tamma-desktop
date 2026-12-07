@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 397 | 387 |
+| fs_write | 399 | 389 |
 | network | 97 | 97 |
 | durable_state | 621 | 245 |
-| **all** | **1118** | **729** |
+| **all** | **1120** | **731** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -172,7 +172,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `devruns/driver.rs` | `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_respond`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write | (event via helper), DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
+| `devruns/driver.rs` | `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_respond`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write; `restore_red_tests`: 2 fs_write | (event via helper), DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
 | `devruns/stages.rs` | `turn`: 2 fs_write | none |
 | `devruns/store.rs` | `add_doc`: 1 durable_state; `forget_token`: 1 durable_state; `insert`: 2 durable_state; `save`: 1 durable_state; `save_facts`: 1 durable_state | none |
 | `devruns/test_report.rs` | `save_full_output_non_unix`: 1 fs_write; `write_atomic_non_unix`: 6 fs_write | none |
