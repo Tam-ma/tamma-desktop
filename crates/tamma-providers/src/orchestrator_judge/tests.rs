@@ -2246,3 +2246,126 @@ fn a_glob_too_large_to_check_for_writes_is_refused() {
     );
     assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
 }
+
+/// Round 3, finding 1. The floor asks for paths it cannot resolve before it names a command's
+/// own floor, so `kubectl` beside a substitution was only "unresolved": a command floor, and a
+/// reach the floor asks about for a reason other than the command being unread (`/proc`), keep
+/// the call from the judge. An unread command alone still reaches it.
+#[test]
+fn a_command_floor_or_a_guarded_reach_behind_an_unresolved_path_goes_to_the_person() {
+    let f = Fixture::new();
+    let root = Some(f.root.path());
+    assert!(!f.policy.sandbox_verified);
+    for command in [
+        "mywrapper kubectl $(ls src)",
+        "kubectl patch $(ls src)",
+        "printf x | xargs ls /proc/1/cwd",
+    ] {
+        assert_eq!(
+            routed_in(&f, &bash(command), root),
+            RouteTo::Person,
+            "{command}"
+        );
+    }
+    for command in ["printf 'src/a.txt' | xargs cat", "frobnicate $(ls src)"] {
+        assert_eq!(
+            routed_in(&f, &bash(command), root),
+            RouteTo::Judge,
+            "{command}"
+        );
+    }
+}
+
+/// Round 3, finding 2. A substitution after leading redirections, `coproc` or `time -p` is
+/// still the command's program, and a versioned interpreter runs its file as code.
+#[test]
+fn a_substitution_after_redirections_or_a_versioned_interpreter_is_run() {
+    let f = Fixture::new();
+    let glob = list(&[&[("fs.read", &["src/**"], &[])]]);
+    let mut bad = Vec::new();
+    for command in [
+        "<README.md $(ls src)",
+        ">/dev/null $(ls src)",
+        "2>/dev/null $(ls src)",
+        "> out.txt $(ls src)",
+        "coproc $(ls src)",
+        "time -p $(ls src)",
+        "python3.12 $(ls src)",
+        "lua5.4 $(ls src)",
+        "ruby3.3 $(ls src)",
+        "php8.3 $(ls src)",
+        "perl5.38 $(ls src)",
+        "node22 $(ls src)",
+    ] {
+        let mapped = f.map(&bash(command), &glob);
+        if mapped.outcome != JudgeOutcome::UnseeableValue {
+            bad.push((command, mapped.outcome));
+        }
+    }
+    assert!(bad.is_empty(), "shown the model: {bad:?}");
+}
+
+/// Round 3, finding 3. A port before a path or a query (`127.0.0.1:4321/api`) is the host's.
+#[test]
+fn a_port_before_a_path_is_the_hosts() {
+    let mut f = Fixture::new();
+    f.policy.dial = 90;
+    let _tamma = tamma_decide::matrix::risky_services::register_tamma_port(4321);
+    for (command, host) in [
+        ("frobnicate 127.0.0.1:4321/api", "127.0.0.1:4321"),
+        (
+            "frobnicate 127.0.0.1:2375/containers/json",
+            "127.0.0.1:2375",
+        ),
+        ("frobnicate 127.0.0.1:9222?x=1", "127.0.0.1:9222"),
+        ("frobnicate 127.0.0.1:9222#frag", "127.0.0.1:9222"),
+    ] {
+        let bare = f.map(
+            &bash(command),
+            &list(&[&[("net.download", &[], &["127.0.0.1"])]]),
+        );
+        assert_eq!(bare.outcome, JudgeOutcome::Unmapped, "{command}: {bare:?}");
+        let named = f.map(&bash(command), &list(&[&[("net.download", &[], &[host])]]));
+        assert_eq!(
+            named.outcome,
+            JudgeOutcome::Escalated,
+            "{command}: {named:?}"
+        );
+    }
+}
+
+/// Round 3, finding 4. A glob whose folder does not exist yet still stands for a write to it,
+/// and a folder a glob matches stands for everything a write into it could reach.
+#[test]
+fn a_glob_over_a_missing_or_matched_folder_is_classed_as_a_write_into_it() {
+    let f = Fixture::new();
+    let read = |glob: &str| {
+        let req = ApprovalRequest {
+            input: json!({ "pattern": glob }),
+            tool_name: "FrobTool".into(),
+            ..bash("")
+        };
+        f.map(&req, &list(&[&[("fs.read", &[glob], &[])]])).outcome
+    };
+    let mut bad = Vec::new();
+    for glob in [
+        ".claude/**",
+        ".claude/settings.*",
+        ".git/hooks/*",
+        "node_modules/.bin/*",
+        ".github/workflows/*",
+    ] {
+        let outcome = read(glob);
+        if outcome == JudgeOutcome::Allowed {
+            bad.push((glob, outcome));
+        }
+    }
+    assert!(bad.is_empty(), "cleared: {bad:?}");
+    // A `*` that matches a folder holding a protected one.
+    std::fs::create_dir_all(f.root.path().join(".github/workflows")).unwrap();
+    std::fs::write(f.root.path().join(".github/workflows/ci.yml"), "on: push").unwrap();
+    assert_ne!(read(".*"), JudgeOutcome::Allowed);
+    assert_ne!(read(".github/*"), JudgeOutcome::Allowed);
+    // A project glob with nothing protected under it still runs.
+    assert_eq!(read("src/*"), JudgeOutcome::Allowed);
+}
