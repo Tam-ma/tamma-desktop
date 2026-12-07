@@ -112,22 +112,18 @@ fn a_second_turn_on_a_busy_route_is_refused_as_route_busy() {
     std::thread::scope(|s| {
         let first = s.spawn(|| turns.run_owned(&hub, turn("orc-shop", "orchestrator"), None, None));
         started.recv_timeout(Duration::from_secs(30)).unwrap();
-        let busy = turns
-            .run_owned(&hub, turn("orc-shop", "orchestrator"), None, None)
-            .unwrap_err();
-        assert_eq!(
-            busy.data.as_ref().and_then(|d| d["reason"].as_str()),
-            Some(ROUTE_BUSY),
-            "{busy:?}"
-        );
+        let registry = turns.run_owned(&hub, turn("orc-shop", "orchestrator"), None, None);
         // The hub's own guard says the same when a turn reaches it while one is live.
-        let busy = hub.run_turn(turn("orc-shop", "orchestrator")).unwrap_err();
-        assert_eq!(
-            busy.data.as_ref().and_then(|d| d["reason"].as_str()),
-            Some(ROUTE_BUSY),
-            "{busy:?}"
-        );
+        let guard = hub.run_turn(turn("orc-shop", "orchestrator"));
+        // Released before any assertion, so a failure never leaves the first turn waiting.
         release.send(()).unwrap();
         first.join().unwrap().unwrap();
+        for busy in [registry.unwrap_err(), guard.unwrap_err()] {
+            assert_eq!(
+                busy.data.as_ref().and_then(|d| d["reason"].as_str()),
+                Some(ROUTE_BUSY),
+                "{busy:?}"
+            );
+        }
     });
 }
