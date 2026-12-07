@@ -1798,15 +1798,24 @@ impl Workflows {
         tool: &BuiltinTool,
         detail: Value,
     ) -> Result<()> {
+        self.tx(|tx| Self::tool_event_in(tx, caller, tool, detail))
+    }
+
+    /// [`Self::tool_event`] inside a transaction the caller holds, so it is written together
+    /// with that caller's own change or not at all.
+    pub(crate) fn tool_event_in(
+        tx: &rusqlite::Connection,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        detail: Value,
+    ) -> Result<()> {
         let project_id = caller.project_id().to_owned();
-        self.tx(|tx| {
-            ev(
-                "ORC.BUILTIN_TOOL.COMPLETED",
-                json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
-            )
-            .tag("projectId", &project_id)
-            .emit(tx)
-        })
+        ev(
+            "ORC.BUILTIN_TOOL.COMPLETED",
+            json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
+        )
+        .tag("projectId", &project_id)
+        .emit(tx)
     }
 }
 

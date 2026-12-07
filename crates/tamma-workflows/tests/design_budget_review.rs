@@ -492,3 +492,144 @@ fn r8_recovery_in_a_loop_never_takes_a_live_creates_row() {
     assert_eq!(all.len(), 9, "{all:?}");
     assert!(all.iter().all(|(o, _)| o == "ok"), "{all:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// R10: the decision is made again after the account read.
+// ---------------------------------------------------------------------------------------------
+
+fn is_account_read(req: &HttpRequest) -> bool {
+    req.body
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|b| b["method"] == "tools/call" && b["params"]["name"] == "get_account")
+}
+
+/// A transport that, while Juice is answering a create's account read, turns the create action
+/// off in the project's policy: the change lands between the first decision and the record.
+#[derive(Debug)]
+struct PolicyFlip {
+    inner: Arc<Net>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl HttpTransport for PolicyFlip {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        if is_account_read(req) && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let conn = rusqlite::Connection::open(&self.inner.db).unwrap();
+            let body: String = conn
+                .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            let mut policy: tamma_workflows::governance::AutonomyPolicy =
+                serde_json::from_str(&body).unwrap();
+            policy
+                .action_assignments
+                .push(tamma_workflows::governance::ActionAssignment {
+                    action_key: "design.generation.create".into(),
+                    min_autonomy: None,
+                    enabled: Some(false),
+                });
+            conn.execute(
+                "UPDATE policy SET body = ?1 WHERE id = 1",
+                [serde_json::to_string(&policy).unwrap()],
+            )
+            .unwrap();
+        }
+        self.inner.send(req)
+    }
+}
+
+/// The budget would answer this create, but the person turns the create action off while
+/// Juice is answering the account read. The decision recorded is the one made after that read:
+/// the create is denied, and nothing is sent or spent.
+#[test]
+fn a_policy_change_during_the_account_read_is_seen_before_the_create_is_sent() {
+    let f = fx(Mode::Pass);
+    budget(&f.wf, "shop", 1.0);
+    let flip = Arc::new(PolicyFlip {
+        inner: f.net.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let juice = Juice::new(flip.clone(), Some(Arc::new(MemoryVault::new())));
+    juice
+        .set_api_key(&format!("ms_live_{}", "budget_review_fixture_0001"))
+        .unwrap();
+    f.wf.set_design_service(juice);
+    // Armed only now: setting the key reads the account too, and that read is not the create's.
+    flip.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = design(&f.wf, "shop");
+    assert!(
+        !flip.armed.load(std::sync::atomic::Ordering::SeqCst),
+        "the account was never read"
+    );
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(rows(&f).is_empty(), "{:?}", rows(&f));
+}
+
+/// A transport that drops the policy table while Juice is answering a create's account read:
+/// the second policy read, right before the record, is the one that fails.
+#[derive(Debug)]
+struct PolicyGone {
+    inner: Arc<Net>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl HttpTransport for PolicyGone {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        if is_account_read(req) && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            rusqlite::Connection::open(&self.inner.db)
+                .unwrap()
+                .execute("DROP TABLE policy", [])
+                .unwrap();
+        }
+        self.inner.send(req)
+    }
+}
+
+/// The policy reads fine for the first decision but not for the second: the create is not
+/// sent, and the answer is the refused-read `needs_you`, never a raw error.
+#[test]
+fn a_policy_the_database_cannot_read_again_stops_a_create_with_a_needs_you_answer() {
+    let f = fx(Mode::Pass);
+    budget(&f.wf, "shop", 1.0);
+    let gone = Arc::new(PolicyGone {
+        inner: f.net.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let juice = Juice::new(gone.clone(), Some(Arc::new(MemoryVault::new())));
+    juice
+        .set_api_key(&format!("ms_live_{}", "budget_review_fixture_0001"))
+        .unwrap();
+    f.wf.set_design_service(juice);
+    // Armed only now: setting the key reads the account too, and that read is not the create's.
+    gone.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = f
+        .wf
+        .design_tool_call(
+            &ToolCaller::Agent {
+                project_id: "shop".into(),
+                thread_id: "thread-designer".into(),
+            },
+            &DesignAccess {
+                role_allowed: true,
+                workflow_id: None,
+            },
+            "juice.create_generation",
+            json!({"prompt": "A pricing page", "count": 1}),
+        )
+        .unwrap_or_else(|e| panic!("an error, not an answer: {e}"));
+    assert!(
+        !gone.armed.load(std::sync::atomic::Ordering::SeqCst),
+        "the account was never read"
+    );
+    assert_eq!(out["status"], "needs_you", "{out}");
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its database refused the read"),
+        "{out}"
+    );
+    assert_eq!(f.fake.count("create_generation"), 0);
+}

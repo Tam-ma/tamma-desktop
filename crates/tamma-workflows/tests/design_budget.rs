@@ -2078,43 +2078,57 @@ fn r9_no_unsent_create_carries_approved_by_the_state_or_a_spend() {
 }
 
 /// R9-P5 (passing): an escalation accept whose card names no Juice create runs nothing, even
-/// when a held create exists for the workflow.
+/// when a held create exists for the workflow. Each strip is its own test: each starts a git
+/// project and a design step (about six seconds alone, mostly git and fsync), so one test with
+/// four of them took four times as long and, on a busy machine, longer than the rest together.
+fn accept_without_a_juice_card_runs_no_held_design(strip: &str) {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    let changed = f
+        .db()
+        .execute(
+            &format!("UPDATE bookmarks SET request = {strip} WHERE workflow_id = ?1 AND closed_at IS NULL"),
+            [&workflow_id],
+        )
+        .unwrap();
+    assert!(changed >= 1, "{strip}");
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = f.wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "cmd-r9",
+            "response": "accept",
+        }),
+        "local:test",
+    );
+    assert_eq!(f.fake.count("create_generation"), 0, "{strip}");
+    assert!(
+        f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty(),
+        "{strip}"
+    );
+}
+
 #[test]
-fn r9_accept_on_an_escalation_with_no_juice_card_runs_no_held_design() {
-    for strip in [
-        "json_remove(request, '$.evidence.designBudget')",
-        "json_set(request, '$.evidence.designBudget', 'x')",
-        "json_set(request, '$.evidence.designBudget', json('{}'))",
-        "json_remove(request, '$.evidence.designBudget.decision_id')",
-    ] {
-        let (f, out, run) = design_step(None, 0);
-        held(&out);
-        let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
-        let card = pending_task(&f.wf, &workflow_id);
-        let changed = f
-            .db()
-            .execute(
-                &format!("UPDATE bookmarks SET request = {strip} WHERE workflow_id = ?1 AND closed_at IS NULL"),
-                [&workflow_id],
-            )
-            .unwrap();
-        assert!(changed >= 1, "{strip}");
-        f.h.agent.push_body(K::UxSpec, design_brief());
-        let _ = f.wf.task_respond(
-            json!({
-                "task_id": card["task_id"],
-                "expected_revision": card["revision"],
-                "command_id": "cmd-r9",
-                "response": "accept",
-            }),
-            "local:test",
-        );
-        assert_eq!(f.fake.count("create_generation"), 0, "{strip}");
-        assert!(
-            f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty(),
-            "{strip}"
-        );
-    }
+fn r9_accept_with_the_design_budget_card_removed_runs_no_held_design() {
+    accept_without_a_juice_card_runs_no_held_design("json_remove(request, '$.evidence.designBudget')");
+}
+
+#[test]
+fn r9_accept_with_the_design_budget_card_a_string_runs_no_held_design() {
+    accept_without_a_juice_card_runs_no_held_design("json_set(request, '$.evidence.designBudget', 'x')");
+}
+
+#[test]
+fn r9_accept_with_the_design_budget_card_empty_runs_no_held_design() {
+    accept_without_a_juice_card_runs_no_held_design("json_set(request, '$.evidence.designBudget', json('{}'))");
+}
+
+#[test]
+fn r9_accept_with_the_card_naming_no_ask_runs_no_held_design() {
+    accept_without_a_juice_card_runs_no_held_design("json_remove(request, '$.evidence.designBudget.decision_id')");
 }
 
 // Round 9: every failure before a create is sent answers with its own cause.
@@ -2227,4 +2241,271 @@ fn allow_when_the_clock_is_outside_the_calendar_names_the_clock() {
             && p.contains("tell the person: Check this computer's date and time.")),
         "the designer was not told to check the clock"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// R10 pins.
+// ---------------------------------------------------------------------------------------------
+
+/// R10-pin 1: the rules refuse first. With every budget table gone and the price table refusing
+/// writes, a create the rules deny still answers `denied` (it reads and writes none of them).
+#[test]
+fn r10_a_denied_create_does_not_touch_any_budget_table() {
+    let f = fx();
+    f.policy(|p| {
+        p.action_assignments
+            .push(tamma_workflows::governance::ActionAssignment {
+                action_key: "design.generation.create".into(),
+                min_autonomy: None,
+                enabled: Some(false),
+            });
+    });
+    f.db()
+        .execute_batch("DROP TABLE design_budgets; DROP TABLE design_spend; DROP TABLE design_price;")
+        .unwrap();
+    let accounts = f.fake.count("get_account");
+    for confirmed in [false, true] {
+        let out = if confirmed {
+            try_confirmed(&f, 1)
+        } else {
+            try_design(&f, 1)
+        }
+        .unwrap_or_else(|e| panic!("confirmed {confirmed}: {e}"));
+        assert_eq!(out["status"], "denied", "confirmed {confirmed}: {out}");
+        assert!(out.get("approved_by").is_none(), "{out}");
+    }
+    assert_eq!(f.fake.count("get_account"), accounts);
+    assert_eq!(f.fake.count("create_generation"), 0);
+}
+
+/// R10-pin 2: no create's decision is made after its first Juice call: a create the rules
+/// escalate for the person (no budget) records one decision, and the account read that follows
+/// it leaves no create sent.
+#[test]
+fn r10_a_held_create_records_one_rules_decision_and_sends_nothing() {
+    let f = fx();
+    let out = try_design(&f, 1).unwrap();
+    held(&out);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let decisions = f.h.events_of("DECISION.AUDIT.MADE");
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d["decider"] == "rules" && d["actionId"] == "design.generation.create")
+            .count(),
+        1,
+        "{decisions:?}"
+    );
+}
+
+/// R10-pin 3: Allow with the price table gone and the clock outside the calendar both answer
+/// without failing the workflow, so the `catch_unwind` those tests wrap `respond` in hides
+/// nothing today.
+#[test]
+fn r10_allow_with_a_missing_price_table_does_not_fail_the_workflow() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.fake.set_account_money(false, false);
+    f.db().execute("DROP TABLE design_price", []).unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let after = respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
+    assert_ne!(run["status"], "failed", "{run}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R10.
+// ---------------------------------------------------------------------------------------------
+
+/// What the answer to a create that was not sent must say: the cause, in the card's words.
+fn names_the_write_the_database_refused(out: &Value) -> bool {
+    out["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("its database refused the write")
+}
+
+/// R10-P1: the decision's own record is a write before the send. A database that refuses it
+/// ends a create in a raw error ("internal workflow store error"), not the `needs_you` answer
+/// DESIGN-BUDGET.md gives "every failure before the send", on both paths.
+#[test]
+fn r10_a_decision_the_database_cannot_record_stops_a_create_with_a_needs_you_answer() {
+    for confirmed in [false, true] {
+        let f = fx();
+        f.set_budget(json!(5));
+        f.db()
+            .execute_batch(
+                "CREATE TRIGGER refuse_audit BEFORE INSERT ON outbox
+                 WHEN NEW.event_type = 'DECISION.AUDIT.MADE'
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+            )
+            .unwrap();
+        let out = if confirmed {
+            try_confirmed(&f, 1)
+        } else {
+            try_design(&f, 1)
+        };
+        assert_eq!(f.fake.count("create_generation"), 0, "confirmed {confirmed}");
+        let out = out.unwrap_or_else(|e| panic!("confirmed {confirmed}: an error, not an answer: {e}"));
+        held(&out);
+        assert_eq!(out["reason"], "budget_unreadable", "{out}");
+        assert!(names_the_write_the_database_refused(&out), "{out}");
+    }
+}
+
+/// R10-P2: the policy the decision is made from cannot be read (a missing table, a locked
+/// database). The create is not sent, and the answer is the read-refused one, not an error.
+#[test]
+fn r10_a_policy_the_database_cannot_read_stops_a_create_with_a_needs_you_answer() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db().execute("DROP TABLE policy", []).unwrap();
+    let out = try_design(&f, 1);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let out = out.unwrap_or_else(|e| panic!("an error, not an answer: {e}"));
+    held(&out);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its database refused the read"),
+        "{out}"
+    );
+}
+
+/// R10-P3: a design step's create that the budget holds for the person is written to
+/// `design_held` before the card is made. A database that refuses that write ends the call in
+/// a raw error, with no card that names the cause.
+#[test]
+fn r10_a_held_create_the_database_cannot_keep_answers_with_the_write_cause() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let f = fx_on(h);
+    let (workflow_id, _approval) = run_at_design(&f, &repo);
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_hold BEFORE INSERT ON design_held
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let (caller, access) = designer(Some(&workflow_id));
+    let out =
+        f.wf.design_tool_call(&caller, &access, CREATE, serde_json::from_str(STEP_ARGS).unwrap());
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let out = out.unwrap_or_else(|e| panic!("an error, not an answer: {e}"));
+    assert_eq!(out["status"], "needs_you", "{out}");
+    assert!(names_the_write_the_database_refused(&out), "{out}");
+}
+
+/// R10-P4: Allow, and the database refuses to take the held create off its row. Today the
+/// error fails the whole workflow and the designer is told nothing; every other failure before
+/// the send tells the designer, in the card's words, and the step goes on.
+#[test]
+fn r10_allow_whose_held_create_cannot_be_taken_tells_the_designer_the_write_failed() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_take BEFORE DELETE ON design_held
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("its database refused the write")
+                && p.contains("tell the person: Check that Tamma can write to its database.")),
+        "the designer was not told the write failed"
+    );
+}
+
+/// R10-P5: Allow with no Juice on this computer. The held create is taken (and gone), then the
+/// tool event cannot be written, and the error fails the workflow: the designer is never told
+/// that nothing was sent, though the create is already consumed.
+#[test]
+fn r10_allow_with_no_juice_and_an_event_the_database_refuses_still_tells_the_designer() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let wf = h.open();
+    let f = without_juice(h, wf);
+    f.h.clock.set(LATE_NOVEMBER);
+    let (f, out, run) = design_step_on(f, &repo, None, 0, serde_json::from_str(STEP_ARGS).unwrap());
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_event BEFORE INSERT ON outbox
+             WHEN NEW.event_type = 'ORC.BUILTIN_TOOL.COMPLETED'
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("Tamma sent nothing to Juice")
+                && p.contains("Check that Tamma can write to its database")),
+        "the designer was not told the write failed and nothing was sent"
+    );
+    // The take and the refused event are one transaction: the create is still held.
+    let kept: i64 = f
+        .db()
+        .query_row("SELECT COUNT(*) FROM design_held", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "the allowed create was taken without its event");
+}
+
+/// R10-P6: the answer, the design step's card and the Allow path use the same wording, and the
+/// card and Allow name what the person can do. The answer a designer (or the person's own
+/// create) gets names the cause but not the action.
+#[test]
+fn r10_the_answer_to_an_unsent_create_names_the_action_as_the_card_does() {
+    let remedy_unreadable = "Fix or remove the budget records";
+    let remedy_unread = "Check that Tamma can read its database";
+    let remedy_unwritten = "Check that Tamma can write to its database";
+    let remedy_clock = "Check this computer's date and time";
+    let mut missing = Vec::new();
+    let mut check = |cause: &str, remedy: &str, out: std::result::Result<Value, String>| {
+        let out = out.unwrap_or_else(|e| panic!("{cause}: an error, not an answer: {e}"));
+        if !out.to_string().contains(remedy) {
+            missing.push(format!("{cause}: {out}"));
+        }
+    };
+    // A stored value Tamma never writes.
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute("UPDATE design_budgets SET limit_micros = -1", [])
+        .unwrap();
+    check("unreadable", remedy_unreadable, try_design(&f, 1));
+    // The database refused the read.
+    let f = fx();
+    f.db().execute("DROP TABLE design_budgets", []).unwrap();
+    check("unread", remedy_unread, try_design(&f, 1));
+    // The database refused the write.
+    let f = fx();
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER t BEFORE INSERT ON design_spend
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    check("unwritten", remedy_unwritten, try_confirmed(&f, 1));
+    // The clock is outside the calendar.
+    let f = fx();
+    f.h.clock.set(400_000_000_000_000);
+    check("clock", remedy_clock, try_confirmed(&f, 1));
+    assert!(missing.is_empty(), "the answer names no action: {missing:#?}");
 }

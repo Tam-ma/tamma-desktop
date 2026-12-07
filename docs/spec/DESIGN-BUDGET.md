@@ -30,21 +30,25 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   can be recorded.
 - **The rules decide first.** A create is decided before any work. One the rules refuse
   calls no Juice (not even `get_account`), reads no budget and writes nothing; it answers
-  `denied`.
+  `denied`. A create that goes on is decided again after the account read, from the policy as
+  it is then, and that second decision is the one recorded: a policy change while Juice was
+  answering is seen before anything is sent.
 - **Reserved before, settled after.** Every create is put on record before it is sent: a
   `design_spend` row with outcome `pending` at its estimate (designs × the known price, source
   `estimated`; $0 and `unknown` with no price). A pending row counts toward the month. If that
   row cannot be written, for any reason (an unreadable price, a missing table, a locked
   database), the create is not sent: the answer is `needs_you` with `reason:
   "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). Every
-  failure before the send is such an answer, never an error. The message, the design step's
-  card and what the designer tells the person after Allow name the cause and what to do:
+  failure before the send is such an answer, never an error. The answer (its `message` and
+  `remedy`), the design step's card and what the designer tells the person after Allow name the
+  cause and what to do, in the same words:
   - **A stored value Tamma never writes:** "Fix or remove the budget records".
-  - **The database refused the read** (locked, damaged, a missing table): "Check that Tamma
-    can read its database".
-  - **The database refused a write** (the spend row, or the price the Juice account names,
-    read before the reserve): "Check that Tamma can write to its database". It never blames
-    the budget records.
+  - **The database refused the read** (the policy or the budget records: locked, damaged, a
+    missing table): "Check that Tamma can read its database".
+  - **The database refused a write** (the decision record or the budget's answer, a held
+    create, the allowed create being taken, the spend row, or the price the Juice account
+    names): "Check that Tamma can write to its database". It never blames the budget records.
+    An allowed create that cannot be taken stays held; the workflow goes on.
   - **The clock is outside the calendar,** so there is no month to count the spend in: "Check
     this computer's date and time". It never blames the database.
 
@@ -117,7 +121,9 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
 - **Settling never needs the other records.** A settle reads only its own row. When the month
   cannot be read, its `DESIGN.BUDGET.SPENT` leaves out the month totals.
 - **No Juice after Allow.** If Juice did not start on this computer (its connectors could not
-  open), the allowed create is not sent; the designer is told nothing was sent or charged.
+  open), the allowed create is not sent; the designer is told nothing was sent or charged. It
+  is taken and its tool event written in one transaction: if that event cannot be written, the
+  create stays held and the designer is told the write failed and nothing was sent.
 - **Allow.** The person's `accept` on that card approves exactly the held create whose ask the
   card names (`designBudget.decision_id` must match the held row; a later held create in the
   same turn replaces both the row and the card). In the answer's transaction Tamma records the

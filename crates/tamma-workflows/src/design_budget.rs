@@ -588,7 +588,7 @@ pub(crate) struct Allowed {
     pub allowed_by: String,
 }
 
-fn take_allowed(tx: &Connection, workflow_id: &str) -> Result<Option<Allowed>> {
+pub(crate) fn take_allowed(tx: &Connection, workflow_id: &str) -> Result<Option<Allowed>> {
     let row: Option<(String, String, String, String)> = tx
         .query_row(
             "SELECT project_id, args, decision_id, allowed_by FROM design_held

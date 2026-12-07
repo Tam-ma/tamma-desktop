@@ -488,9 +488,17 @@ impl Workflows {
         }
         let (juice_args, subject) = plan(op, args)?;
         // 2. Governance. Making a design may be answered by the project's Juice budget
-        // (`crate::design_budget`); no other action is.
-        let (request, dial) = self.tool_request(&project_id, tool, subject)?;
+        // (`crate::design_budget`); no other action is. For a create, every failure before the
+        // send is an answer that names its cause, never an error.
         let creates = op == JuiceOp::CreateGeneration;
+        let (request, dial) = match self.tool_request(&project_id, tool, subject.clone()) {
+            Ok(request) => request,
+            Err(error) if creates => {
+                tracing::warn!(error = %error, "a Juice create was not sent: the policy could not be read");
+                return Ok(self.stop_unrecorded(access, base, NotKept::Unread));
+            }
+            Err(error) => return Err(error),
+        };
         let _spending = creates.then(|| crate::service::lock(&self.design_spend));
         let designs = crate::design_budget::designs_for(&juice_args);
         // The rules decide first, before any work: a refused create calls no Juice and writes
@@ -529,8 +537,21 @@ impl Workflows {
         } else {
             None
         };
+        // The policy may have changed while Juice was asked for the account: a create is decided
+        // again, from the policy as it is now, and that is the decision recorded.
+        let decided = if works {
+            match self.tool_request(&project_id, tool, subject) {
+                Ok((request, dial)) => Self::decide_tool_call(&request, dial),
+                Err(error) => {
+                    tracing::warn!(error = %error, "a Juice create was not sent: the policy could not be read again");
+                    return Ok(self.stop_unrecorded(access, base, NotKept::Unread));
+                }
+            }
+        } else {
+            decided
+        };
         let mut verdict = None;
-        let governed = if let Some(state) = &state {
+        let recorded = if let Some(state) = &state {
             let cost = state.price.map(|p| p.saturating_mul(designs));
             self.record_tool_call(caller, tool, decided, &mut |tx, ask| {
                 let v = crate::design_budget::answer(
@@ -546,9 +567,18 @@ impl Workflows {
                 let answered = v.answered();
                 verdict = Some((v, ask.audit_id.clone()));
                 Ok(answered)
-            })?
+            })
         } else {
-            self.record_tool_call(caller, tool, decided, &mut |_, _| Ok(false))?
+            self.record_tool_call(caller, tool, decided, &mut |_, _| Ok(false))
+        };
+        // The decision (and the budget's answer) could not be written: nothing is sent.
+        let governed = match recorded {
+            Ok(governed) => governed,
+            Err(error) if creates => {
+                tracing::warn!(error = %error, "a Juice create was not sent: its decision could not be recorded");
+                return Ok(self.stop_unrecorded(access, base, NotKept::Unwritten));
+            }
+            Err(error) => return Err(error),
         };
         let (base, decision_id) = match governed {
             Governed::Proceed { base, decision_id } => (base, decision_id),
@@ -571,7 +601,12 @@ impl Workflows {
                 if let Some(workflow_id) = access.workflow_id.as_deref() {
                     // A later held create in the same turn replaces this one, here and on the
                     // card alike; Allow runs only the one whose ask the card names.
-                    self.hold_design(workflow_id, &project_id, &juice_args, decision_id)?;
+                    if let Err(error) =
+                        self.hold_design(workflow_id, &project_id, &juice_args, decision_id)
+                    {
+                        tracing::warn!(error = %error, "a held Juice create could not be kept for the person");
+                        return Ok(self.stop_unrecorded(access, held, NotKept::Unwritten));
+                    }
                     let mut card = budget.clone();
                     card["decision_id"] = json!(decision_id);
                     // Everything Allow would send, in a field of its own: the designer wrote it,
@@ -680,7 +715,7 @@ impl Workflows {
         answer(
             base,
             DesignOutcome::ApprovalNeeded,
-            json!({"message": message, "reason": "budget_unreadable"}),
+            json!({"message": message, "remedy": cause.remedy(), "reason": "budget_unreadable"}),
         )
     }
 
@@ -770,27 +805,11 @@ impl Workflows {
     /// next turn. Returns what the designer is told about it.
     pub(crate) fn run_allowed_design(&self, workflow_id: &str) -> Result<Option<String>> {
         let _spending = crate::service::lock(&self.design_spend);
-        let Some(allowed) = self.take_allowed_design(workflow_id)? else {
-            return Ok(None);
-        };
         let tool = CREATE_TOOL;
-        let caller = ToolCaller::Person {
+        let caller_for = |allowed: &crate::design_budget::Allowed| ToolCaller::Person {
             project_id: allowed.project_id.clone(),
             principal: allowed.allowed_by.clone(),
             confirmed: true,
-        };
-        // Juice did not start on this computer (its connectors could not open): nothing is sent.
-        let Some(juice) = self.design_service() else {
-            let outcome = DesignOutcome::Failed(JuiceFailure::Unavailable);
-            self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
-            self.tool_event(
-                &caller,
-                tool,
-                json!({"outcome": outcome.as_str(), "allowedOnCard": true, "reason": "connector_unavailable"}),
-            )?;
-            return Ok(Some(
-                "The person allowed the Juice design you asked for, but Juice is not available on this computer, so Tamma sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person Juice needs to be connected.".to_owned(),
-            ));
         };
         let not_sent = |cause: NotKept| {
             format!(
@@ -799,6 +818,46 @@ impl Workflows {
                 cause.remedy()
             )
         };
+        // Juice did not start on this computer (its connectors could not open): nothing is sent.
+        // The allowed create is taken and its tool event written in one transaction, so it is
+        // never taken without a record that it was not sent.
+        let Some(juice) = self.design_service() else {
+            let outcome = DesignOutcome::Failed(JuiceFailure::Unavailable);
+            let taken = self.tx(|tx| {
+                let Some(allowed) = crate::design_budget::take_allowed(tx, workflow_id)? else {
+                    return Ok(false);
+                };
+                Self::tool_event_in(
+                    tx,
+                    &caller_for(&allowed),
+                    tool,
+                    json!({"outcome": outcome.as_str(), "allowedOnCard": true, "reason": "connector_unavailable"}),
+                )?;
+                Ok(true)
+            });
+            return match taken {
+                Ok(false) => Ok(None),
+                Ok(true) => {
+                    self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
+                    Ok(Some(
+                        "The person allowed the Juice design you asked for, but Juice is not available on this computer, so Tamma sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person Juice needs to be connected.".to_owned(),
+                    ))
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "an allowed Juice create stays held: it could not be taken");
+                    Ok(Some(not_sent(NotKept::Unwritten)))
+                }
+            };
+        };
+        let allowed = match self.take_allowed_design(workflow_id) {
+            Ok(Some(allowed)) => allowed,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::warn!(error = %error, "an allowed Juice create stays held: it could not be taken");
+                return Ok(Some(not_sent(NotKept::Unwritten)));
+            }
+        };
+        let caller = caller_for(&allowed);
         let before = match self.read_account(&juice) {
             Ok(account) => account,
             Err(error) => {
