@@ -935,6 +935,15 @@ fn is_review(spec: &TurnSpec) -> bool {
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
 }
 
+/// A review attempt that changed nothing, so its work can always be given to the next reviewer,
+/// even when its own outcome is unknown: the turn may not edit the worktree, and the attempt
+/// was allowed no call but reading files (nothing a person or a session grant let through).
+fn is_read_only_review(spec: &TurnSpec, exec: Option<&TurnExecutionContext>) -> bool {
+    is_review(spec)
+        && !spec.approval_policy.worktree_edits
+        && !exec.is_some_and(TurnExecutionContext::allowed_side_effects)
+}
+
 /// How many failed reviewers the "no reviewer is left" message names, and how long each one's
 /// account id and error may be (bytes), so the message stays short however long the ranking.
 const NO_REVIEWER_NAMED: usize = 4;
@@ -8195,17 +8204,24 @@ impl ProviderHub {
             // Only fail over on empty zero-work output for strictly tool-disabled turns or
             // read-only review turns where we have positive proof that no tool activity ran.
             // Never replay a turn that may have executed side-effecting tools.
-            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+            let tool_events = exec.is_some_and(TurnExecutionContext::take_tool_activity)
                 || matches!(&result, Ok(o) if o.tool_activity);
-            let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
+            // A call the attempt was allowed that may change something counts as work done,
+            // even when no tool event streamed before the turn ended.
+            let tool_activity =
+                tool_events || exec.is_some_and(TurnExecutionContext::allowed_side_effects);
+            let safe_to_replay =
+                spec.allowed_tools.as_deref() == Some(&[]) || is_read_only_review(&spec, exec);
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
             // A reply that is only a tool call never fails: the turn ran tools. Output tokens
             // with no text and no tool call is a silent reply (the budget went to hidden
             // reasoning, or the reply was cut off or filtered).
+            // An allowed change with no tool event is not a tool-only reply: it fails, and as
+            // it may have changed something it stops rather than replays.
             let empty_reply =
-                !tool_activity && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+                !tool_events && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(
@@ -8323,11 +8339,13 @@ impl ProviderHub {
                     // review changed nothing, and an account that ran out of usage or cannot
                     // use its model stopped cleanly — the next one continues the same task in
                     // the same folder, told what was done. Anything else waits for a person.
-                    let read_only_review = is_review(&spec) && !spec.approval_policy.worktree_edits;
+                    // A read-only review hands over even when its outcome is unknown (the
+                    // session ended without a result): it had nothing to apply.
+                    let read_only_review = is_read_only_review(&spec, exec);
                     let hands_over = tool_activity
-                        && !err.outcome_uncertain
                         && (read_only_review
-                            || (interruption.is_some()
+                            || (!err.outcome_uncertain
+                                && interruption.is_some()
                                 && err.kind.hands_over_mid_work()
                                 && spec.required_session.is_none()));
                     if !hands_over {
@@ -8345,6 +8363,7 @@ impl ProviderHub {
                         &mut budget_excluded,
                         empty_no_work,
                         tool_activity && !hands_over,
+                        read_only_review,
                         spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
@@ -8918,6 +8937,7 @@ impl ProviderHub {
         budget_excluded: &mut BTreeSet<String>,
         force_rotate: bool,
         tool_activity: bool,
+        read_only_review: bool,
         spent: Option<TokenUsage>,
     ) -> Result<bool, HubError> {
         let inst = inner
@@ -8958,9 +8978,10 @@ impl ProviderHub {
             )
             .map(|c| c.policy.clone())
             .unwrap_or_default();
-        let rotate = if err.outcome_uncertain {
+        let rotate = if err.outcome_uncertain && !read_only_review {
             // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
-            // account that said it is out is still marked out.
+            // account that said it is out is still marked out. A read-only review has no
+            // effect to apply, so it goes on to the next reviewer below.
             if err.kind == ErrorKind::QuotaExhausted {
                 record_quota_error(inner, &inst, err, now);
             }

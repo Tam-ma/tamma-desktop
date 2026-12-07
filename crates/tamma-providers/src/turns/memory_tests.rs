@@ -347,6 +347,25 @@ fn repeated_gridcalc_shapes_ask_at_most_once_per_project() {
     assert_eq!(other.cards.lock().unwrap().len(), 2);
 }
 
+/// #598 counts only a read the rules ran by themselves as changing nothing. A remembered
+/// allow is a person's earlier answer, so the call it lets through may change something.
+#[test]
+fn a_remembered_allow_counts_as_one_that_may_change_something() {
+    let rows = Arc::new(Rows::default());
+    let t = turn("p1", project_memory(&rows, "p1"), always_allow);
+    assert!(ask(&t, &bash("a", "git status")).is_allow());
+    assert_eq!(rows.active().len(), 1);
+    t.exec.reset_tool_activity();
+    assert!(!t.exec.allowed_side_effects());
+    assert!(ask(&t, &bash("b", "git status")).is_allow());
+    assert_eq!(
+        t.cards.lock().unwrap().len(),
+        1,
+        "memory answered the second"
+    );
+    assert!(t.exec.allowed_side_effects());
+}
+
 #[test]
 fn a_remembered_refusal_refuses_without_asking() {
     let rows = Arc::new(Rows::default());
