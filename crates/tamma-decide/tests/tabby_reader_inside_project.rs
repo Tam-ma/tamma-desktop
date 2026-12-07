@@ -387,4 +387,3 @@ fn a_link_swapped_in_before_the_listing_asks_as_the_names_spelled_out_do() {
         assert_eq!(got, ("fs.write.outside".to_owned(), 101), "{listed}");
     }
 }
-
