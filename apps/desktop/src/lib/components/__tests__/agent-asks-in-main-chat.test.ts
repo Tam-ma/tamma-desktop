@@ -257,6 +257,20 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(line({ rule: "guard_needs_person" })).toContain("Tamma does not know part of this command");
   });
 
+  // `always_ask` is the kind of every level-101 ask, a guard's too: the guard's words say more.
+  it("an always-ask a guard sent names the guard, and one with no guard keeps the route's words", () => {
+    const line = (code?: string) => {
+      cleanup();
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "always_ask", kind: "always_ask" }, code), projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      return screen.getByTestId("approval-asked-by").textContent ?? "";
+    };
+    expect(line("spend_over_limit")).toContain("the project is past its monthly spend limit");
+    expect(line("outside_checkout")).toContain("it reaches a file or folder outside this run's checkout");
+    expect(line("always_asks")).toContain("this action always asks you");
+    expect(line()).toContain("this action always asks you");
+  });
+
   it("an ask the dial or an always-ask action sends, or an unknown code, keeps the route's words", () => {
     for (const code of ["dial", "always_asks", "made_up"]) {
       daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }, code), projectId: "p", subThreadId: "wf:verify" }];
