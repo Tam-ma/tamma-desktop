@@ -128,6 +128,8 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         OutsideProject,
         ActionMissing,
         BudgetRule,
+        OrchestratorAllowed,
+        OrchestratorRefused,
     ];
     let (_dir, store) = fixture();
     append(
@@ -193,6 +195,10 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
             }
             BudgetRule => "your monthly Juice budget answered this",
+            OrchestratorAllowed => "Tamma allowed it for the agent because it fits the step",
+            OrchestratorRefused => {
+                "Tamma refused it for the agent because it does not fit the step"
+            }
         };
         assert_eq!(row["decision"]["reason"], expected);
         assert!(row["detail"].as_str().unwrap().ends_with(expected));

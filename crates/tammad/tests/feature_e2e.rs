@@ -295,20 +295,45 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
 #[tokio::test]
 async fn read_only_pipelines_run_at_dial_75_without_an_approval_card() {
     for command in ["cat README.md | head -5", "cd src && ls"] {
-        pipeline(command, false).await;
+        pipeline(command, Outcome::Runs).await;
     }
 }
 
+/// Research is a read-only step. Writing or deleting a project file there is below the dial,
+/// so the Orchestrator answers at once and refuses it; no card reaches the person.
 #[tokio::test]
-async fn writing_and_deleting_pipelines_raise_an_approval_card_at_dial_75() {
+async fn writing_and_deleting_pipelines_in_a_read_only_step_are_refused_by_the_orchestrator_at_dial_75(
+) {
     for command in ["ls > out", "ls && rm x"] {
-        pipeline(command, true).await;
+        pipeline(command, Outcome::Refused).await;
     }
 }
 
-/// One run whose research turn asks to run `command`; `card` says whether the daemon must
-/// ask the operator (`true`) or let it run unasked (`false`).
-async fn pipeline(command: &'static str, card: bool) {
+/// Above the dial, or always-ask, the Orchestrator passes the ask to the person: one card,
+/// which names the rule.
+#[tokio::test]
+async fn above_dial_and_always_ask_pipelines_raise_an_approval_card_at_dial_75() {
+    for (command, rule) in [
+        ("cat /etc/hosts", "above_dial"),
+        ("git push origin main", "always_ask"),
+    ] {
+        pipeline(command, Outcome::Card(rule)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Outcome {
+    /// The rules run it unasked.
+    Runs,
+    /// The person is asked under this routing rule: one card, and the provider waits.
+    Card(&'static str),
+    /// The Orchestrator refuses it with no card. The fixture provider stops on any refusal.
+    Refused,
+}
+
+/// One run whose research turn asks to run `command`, and what the daemon must do with it.
+async fn pipeline(command: &'static str, outcome: Outcome) {
+    let card = matches!(outcome, Outcome::Card(_));
     let home = Home::new();
     let repo = project(
         &home,
@@ -353,11 +378,12 @@ async fn pipeline(command: &'static str, card: bool) {
         if card { 1 } else { 0 },
         "{command}: wrong approval count for {turn}"
     );
-    assert_eq!(
-        turn["status"],
-        if card { "running" } else { "completed" },
-        "{command}"
-    );
+    let status = match outcome {
+        Outcome::Runs => "completed",
+        Outcome::Card(_) => "running",
+        Outcome::Refused => "failed",
+    };
+    assert_eq!(turn["status"], status, "{command}");
     // The card is published before the provider is left parked; read the whole buffer.
     let mut page = call(
         &mut c,
@@ -394,17 +420,94 @@ async fn pipeline(command: &'static str, card: bool) {
             page["pending_approvals"][0]["request"]["input"]["command"],
             command
         );
+        let routing = &page["pending_approvals"][0]["routing"];
+        assert_eq!(routing["to"], "person", "{command}: {page}");
+        if let Outcome::Card(rule) = outcome {
+            assert_eq!(routing["rule"], rule, "{command}: {page}");
+        }
+        assert_eq!(
+            routing["askedBy"]["role"], "researcher",
+            "{command}: {page}"
+        );
         assert_eq!(
             marker, None,
             "{command}: the provider must wait for the operator"
         );
-    } else {
+    } else if outcome == Outcome::Runs {
         assert_eq!(page["status"], "completed", "{command}: {page}");
         assert_eq!(
             marker.as_deref(),
             Some("the provider continued past the request"),
             "{command}"
         );
+        // Research is read-only, yet its turn left `approved.txt` in the run folder: recorded
+        // as an event naming the step and the path.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let changed = loop {
+            let mut after = json!("0");
+            let mut found = None;
+            let mut seen = Vec::new();
+            while found.is_none() {
+                let page = call(
+                    &mut c,
+                    "events.replay",
+                    json!({"after_seq": after, "limit": 128}),
+                )
+                .await;
+                seen.extend(
+                    page["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["type"].as_str().unwrap_or_default().to_owned()),
+                );
+                found = page["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| {
+                        e["type"] == "STEP.WORKTREE.CHANGED"
+                            && e["payload"]["workflowId"] == id.as_str()
+                    })
+                    .cloned();
+                if page["has_more"] != true {
+                    break;
+                }
+                after = page["next_after_seq"].clone();
+            }
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command}: no change recorded in {seen:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(changed["payload"]["stage"], "research", "{changed}");
+        assert_eq!(
+            changed["payload"]["paths"],
+            json!(["approved.txt"]),
+            "{changed}"
+        );
+    } else {
+        assert_eq!(marker, None, "{command}: the refused call must not run");
+        let decisions = call(
+            &mut c,
+            "activity.list",
+            json!({"project_id": "example", "limit": 100}),
+        )
+        .await;
+        let refused = decisions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["decision"]["reason"]
+                    == "Tamma refused it for the agent because it does not fit the step"
+            })
+            .count();
+        assert_eq!(refused, 1, "{command}: {decisions}");
     }
     for dir in [&repo, &turn_cwd] {
         assert!(!dir.join("out").exists(), "{command}");

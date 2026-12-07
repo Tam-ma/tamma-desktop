@@ -850,6 +850,12 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::ActionMissing) => {
             "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }
+        Some(ReasonCode::OrchestratorAllowed) => {
+            "Tamma allowed it for the agent because it fits the step".into()
+        }
+        Some(ReasonCode::OrchestratorRefused) => {
+            "Tamma refused it for the agent because it does not fit the step".into()
+        }
         None => "the reason was not recorded.".into(),
     }
 }

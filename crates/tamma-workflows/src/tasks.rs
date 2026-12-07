@@ -195,6 +195,7 @@ pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
         Ok(DeciderKind::Rules) => return "rules",
         Ok(DeciderKind::LocalModel) => return "local_model",
         Ok(DeciderKind::FastDecisions) => return "fast_decisions",
+        Ok(DeciderKind::Orchestrator) => return "orchestrator",
         Err(_) => {}
     }
     if response["decision"] == "superseded" || principal == "tutorial" {
@@ -1296,6 +1297,9 @@ mod answered_by_tests {
             let ruled = json!({"decision": "accept", "decider": decider});
             assert_eq!(answered_by("orc:proj:orc-1", &ruled), by, "{decider}");
         }
+        // The Orchestrator's own answer to an agent's ask, whoever's principal carries it.
+        let routed = json!({"decision": "accept", "decider": "orchestrator"});
+        assert_eq!(answered_by("local", &routed), "orchestrator");
         // An unknown decider is never passed through.
         let odd = json!({"decision": "accept", "decider": "something-else"});
         assert_eq!(answered_by("orc:proj:orc-1", &odd), "orchestrator");

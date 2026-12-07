@@ -90,7 +90,7 @@
       </VirtualStream>
     {/key}
   {/if}
-  <div class="thread-col max-h-[45%] shrink-0 overflow-auto">
+  <div class="thread-col max-h-[45%] shrink-0 overflow-auto" data-chat-approvals>
     {#each gathering as run (run.runId)}
       <RequirementsCard {run} />
     {/each}

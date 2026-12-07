@@ -603,9 +603,8 @@ fn a_policy_the_database_cannot_read_again_stops_a_create_with_a_needs_you_answe
     f.wf.set_design_service(juice);
     // Armed only now: setting the key reads the account too, and that read is not the create's.
     gone.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let out = f
-        .wf
-        .design_tool_call(
+    let out =
+        f.wf.design_tool_call(
             &ToolCaller::Agent {
                 project_id: "shop".into(),
                 thread_id: "thread-designer".into(),

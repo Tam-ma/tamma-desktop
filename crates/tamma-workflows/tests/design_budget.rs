@@ -2113,22 +2113,30 @@ fn accept_without_a_juice_card_runs_no_held_design(strip: &str) {
 
 #[test]
 fn r9_accept_with_the_design_budget_card_removed_runs_no_held_design() {
-    accept_without_a_juice_card_runs_no_held_design("json_remove(request, '$.evidence.designBudget')");
+    accept_without_a_juice_card_runs_no_held_design(
+        "json_remove(request, '$.evidence.designBudget')",
+    );
 }
 
 #[test]
 fn r9_accept_with_the_design_budget_card_a_string_runs_no_held_design() {
-    accept_without_a_juice_card_runs_no_held_design("json_set(request, '$.evidence.designBudget', 'x')");
+    accept_without_a_juice_card_runs_no_held_design(
+        "json_set(request, '$.evidence.designBudget', 'x')",
+    );
 }
 
 #[test]
 fn r9_accept_with_the_design_budget_card_empty_runs_no_held_design() {
-    accept_without_a_juice_card_runs_no_held_design("json_set(request, '$.evidence.designBudget', json('{}'))");
+    accept_without_a_juice_card_runs_no_held_design(
+        "json_set(request, '$.evidence.designBudget', json('{}'))",
+    );
 }
 
 #[test]
 fn r9_accept_with_the_card_naming_no_ask_runs_no_held_design() {
-    accept_without_a_juice_card_runs_no_held_design("json_remove(request, '$.evidence.designBudget.decision_id')");
+    accept_without_a_juice_card_runs_no_held_design(
+        "json_remove(request, '$.evidence.designBudget.decision_id')",
+    );
 }
 
 // Round 9: every failure before a create is sent answers with its own cause.
@@ -2261,7 +2269,9 @@ fn r10_a_denied_create_does_not_touch_any_budget_table() {
             });
     });
     f.db()
-        .execute_batch("DROP TABLE design_budgets; DROP TABLE design_spend; DROP TABLE design_price;")
+        .execute_batch(
+            "DROP TABLE design_budgets; DROP TABLE design_spend; DROP TABLE design_price;",
+        )
         .unwrap();
     let accounts = f.fake.count("get_account");
     for confirmed in [false, true] {
@@ -2347,8 +2357,13 @@ fn r10_a_decision_the_database_cannot_record_stops_a_create_with_a_needs_you_ans
         } else {
             try_design(&f, 1)
         };
-        assert_eq!(f.fake.count("create_generation"), 0, "confirmed {confirmed}");
-        let out = out.unwrap_or_else(|e| panic!("confirmed {confirmed}: an error, not an answer: {e}"));
+        assert_eq!(
+            f.fake.count("create_generation"),
+            0,
+            "confirmed {confirmed}"
+        );
+        let out =
+            out.unwrap_or_else(|e| panic!("confirmed {confirmed}: an error, not an answer: {e}"));
         held(&out);
         assert_eq!(out["reason"], "budget_unreadable", "{out}");
         assert!(names_the_write_the_database_refused(&out), "{out}");
@@ -2392,8 +2407,12 @@ fn r10_a_held_create_the_database_cannot_keep_answers_with_the_write_cause() {
         )
         .unwrap();
     let (caller, access) = designer(Some(&workflow_id));
-    let out =
-        f.wf.design_tool_call(&caller, &access, CREATE, serde_json::from_str(STEP_ARGS).unwrap());
+    let out = f.wf.design_tool_call(
+        &caller,
+        &access,
+        CREATE,
+        serde_json::from_str(STEP_ARGS).unwrap(),
+    );
     assert_eq!(f.fake.count("create_generation"), 0);
     let out = out.unwrap_or_else(|e| panic!("an error, not an answer: {e}"));
     assert_eq!(out["status"], "needs_you", "{out}");
@@ -2507,5 +2526,8 @@ fn r10_the_answer_to_an_unsent_create_names_the_action_as_the_card_does() {
     let f = fx();
     f.h.clock.set(400_000_000_000_000);
     check("clock", remedy_clock, try_confirmed(&f, 1));
-    assert!(missing.is_empty(), "the answer names no action: {missing:#?}");
+    assert!(
+        missing.is_empty(),
+        "the answer names no action: {missing:#?}"
+    );
 }

@@ -824,6 +824,19 @@ impl SettleTurn {
     }
 }
 
+/// The least independent of a panel's reviewers, most independent first: another company,
+/// another model, a fresh session, then a weak model (which never counts as independent). A
+/// class this list does not know claims no independence, so it ranks last of all.
+fn least_independent<'a>(classes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    const ORDER: [&str; 4] = [
+        "cross_provider",
+        "cross_model",
+        "fresh_session",
+        "weak_fallback",
+    ];
+    classes.max_by_key(|c| ORDER.iter().position(|x| x == c).unwrap_or(ORDER.len()))
+}
+
 /// A review panel's independence basis: `reported` or `resolved` when every reviewer's check
 /// used that kind, `mixed` when they differ or one was mixed.
 fn panel_basis<'a>(mut bases: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -1535,7 +1548,34 @@ impl Workflows {
             }
             review_status(tx, "running", "Review", None)
         })?;
-        let output = self.cfg.ports.agent.run(&req).map_err(|e| {
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        let watched = match (&git, &req.cwd) {
+            (Some(g), Some(cwd)) if !req.approval_policy.worktree_edits => {
+                crate::read_only_watch::Snapshot::take(g, cwd).map(|before| (g, before))
+            }
+            _ => None,
+        };
+        let output = self.cfg.ports.agent.run(&req);
+        if let Some((g, before)) = watched {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                let stage = req.stage_id.as_deref().unwrap_or(&req.role);
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &req.workflow_id,
+                            project_id: &req.project_id,
+                            stage,
+                            dev_run_id: None,
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
+        let output = output.map_err(|e| {
             let code = e.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
             WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,
@@ -2492,11 +2532,11 @@ impl Workflows {
             let mut review_event =
                 json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id, "reviewer_routes": reviewer_routes});
             // The least independent reviewer used (metadata only).
-            if let Some(weakest) = reviewer_routes
-                .iter()
-                .filter_map(|r| r["reviewer_independence"].as_str())
-                .max_by_key(|c| ["cross_provider", "cross_model", "fresh_session"].iter().position(|x| x == c))
-            {
+            if let Some(weakest) = least_independent(
+                reviewer_routes
+                    .iter()
+                    .filter_map(|r| r["reviewer_independence"].as_str()),
+            ) {
                 review_event["reviewer_independence"] = json!(weakest);
             }
             // Which kind of model the checks compared (metadata only).
@@ -4194,6 +4234,29 @@ mod tests {
         assert_eq!(
             review_title(&author_unreported),
             "Review by Claude, which may have run on the author's model"
+        );
+    }
+
+    #[test]
+    fn a_weak_fallback_is_a_panels_least_independent_reviewer() {
+        assert_eq!(
+            least_independent(["weak_fallback", "cross_provider", "fresh_session"].into_iter()),
+            Some("weak_fallback")
+        );
+        assert_eq!(
+            least_independent(["cross_provider", "cross_model"].into_iter()),
+            Some("cross_model")
+        );
+        assert_eq!(least_independent(std::iter::empty()), None);
+    }
+
+    // A class this build does not know cannot be shown more independent than a known one: it
+    // ranks last (least independent), so a panel never reports better than its worst reviewer.
+    #[test]
+    fn r20_an_unknown_independence_class_ranks_as_the_least_independent() {
+        assert_eq!(
+            least_independent(["cross_provider", "from_a_newer_build"].into_iter()),
+            Some("from_a_newer_build")
         );
     }
 
