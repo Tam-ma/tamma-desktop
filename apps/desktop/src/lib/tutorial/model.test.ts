@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { tutorialLevelsReply } from "../../test/fixtures/tutorial-matrix";
+import { ar } from "../i18n/catalog.ar";
+import { en } from "../i18n/catalog.en";
 import {
   alwaysAsk,
   canAdvance,
@@ -71,6 +73,13 @@ describe("automation tutorial model", () => {
     expect(runs.some((r) => r.id === "deploy.production")).toBe(false);
     expect(asks.map((r) => r.id)).toEqual(["deploy.production", "fs.write.outside"]);
     expect(partition(matrix(), 0).runs).toEqual([]);
+  });
+
+  it("says how many actions are locked, and names none the matrix no longer locks (#601)", () => {
+    expect(en["tutorial.s6.locked"]).toMatch(/^Six actions /);
+    expect(en["tutorial.s6.locked"]).not.toMatch(/sandbox/);
+    expect(ar["tutorial.s6.locked"]).toMatch(/^ستة إجراءات /);
+    expect(ar["tutorial.s6.locked"]).not.toMatch(/البيئة المعزولة/);
   });
 
   it("lists the always-ask actions with the six locked ones first, in plain words", () => {

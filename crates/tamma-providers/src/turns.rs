@@ -736,8 +736,14 @@ impl LiveTurn {
         );
         let mut routing = crate::orchestrator_route::route(&ask);
         if routing.to == RouteTo::Judge {
-            // Only this turn waits: the judge runs on its own thread and its own turn key.
-            let judge = self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            // Only this turn waits: the judge runs on its own thread and its own turn key. A
+            // judge turn (no tools, so it never asks) is never judged itself: its ask is the
+            // person's.
+            let judge = if self.workflow_id.starts_with(crate::hub::JUDGE_KEY_PREFIX) {
+                None
+            } else {
+                self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone()
+            };
             let record = crate::orchestrator_judge::run(
                 judge.as_deref(),
                 &ask,

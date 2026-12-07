@@ -11,17 +11,29 @@ use std::collections::BTreeSet;
 /// `runas`.
 const ELEVATING: &[&str] = &[
     "sudo", "sudoedit", "doas", "su", "pkexec", "runas", "run0", "gosu", "su-exec", "setpriv",
-    "chroot", "nsenter", "unshare", "capsh",
+    "chroot", "nsenter", "unshare", "capsh", "gsudo", "runuser",
 ];
 
-/// Every string in a tool input, at any depth.
-fn collect_strings<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
-    match v {
-        serde_json::Value::String(s) => out.push(s),
-        serde_json::Value::Array(items) => items.iter().for_each(|x| collect_strings(x, out)),
-        serde_json::Value::Object(map) => map.values().for_each(|x| collect_strings(x, out)),
-        _ => {}
+/// Every string in a tool input that is run, at any depth: all but the call's own top-level
+/// `description`, which the harness shows and never runs.
+fn run_strings(input: &serde_json::Value) -> Vec<&str> {
+    fn collect<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s),
+            serde_json::Value::Array(items) => items.iter().for_each(|x| collect(x, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|x| collect(x, out)),
+            _ => {}
+        }
     }
+    let mut out = Vec::new();
+    match input {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter(|(k, _)| k.as_str() != "description")
+            .for_each(|(_, x)| collect(x, &mut out)),
+        other => collect(other, &mut out),
+    }
+    out
 }
 
 /// A word's program name as a case-insensitive volume reads it: `/usr/bin/SUDO` is `sudo`,
@@ -49,9 +61,7 @@ fn program(word: &str) -> &str {
 /// privileges` counts too, however it is run.
 pub(crate) fn elevates(req: &ApprovalRequest) -> bool {
     let split = |c: char| c.is_whitespace() || ";|&(){}<>`:".contains(c);
-    let mut strings = Vec::new();
-    collect_strings(&req.input, &mut strings);
-    strings.iter().any(|s| {
+    run_strings(&req.input).iter().any(|s| {
         let joined = s.replace(['\'', '"', '\\'], "");
         let windows = s.replace(['\'', '"'], "");
         let words = joined
@@ -88,9 +98,7 @@ pub(crate) fn segments(req: &ApprovalRequest) -> BTreeSet<Segment> {
     const KEYWORDS: &[&str] = &[
         "if", "then", "elif", "else", "do", "while", "until", "time", "!", "{",
     ];
-    let mut strings = Vec::new();
-    collect_strings(&req.input, &mut strings);
-    strings
+    run_strings(&req.input)
         .iter()
         .flat_map(|s| s.split(|c: char| ";|&()\n{}".contains(c)))
         .filter_map(|seg| {
@@ -241,13 +249,24 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
         ),
         "bash" | "sh" | "zsh" | "dash" | "ksh" => {
             // A shell is a wrapper only with `-c` (alone or in a cluster: `-ec`); otherwise it
-            // runs a script file, which the engine reads.
+            // runs a script file, which the engine reads. `-o`/`+o` (and `-O`/`+O`) take an
+            // option name, and so do `--rcfile` and `--init-file`; other long flags (`--norc`)
+            // take none, and are never `-c`.
             let mut j = i + 1;
-            while let Some(f) = words.get(j).filter(|f| f.starts_with('-')) {
-                if f.contains('c') {
+            while let Some(&f) = words.get(j).filter(|f| f.starts_with(['-', '+'])) {
+                if let Some(long) = f.strip_prefix("--") {
+                    j += if matches!(long, "rcfile" | "init-file") {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                let letters = &f[1..];
+                if f.starts_with('-') && letters.contains('c') {
                     return Ok(Some(j + 1));
                 }
-                j += 1;
+                j += if letters.contains(['o', 'O']) { 2 } else { 1 };
             }
             return Ok(None);
         }

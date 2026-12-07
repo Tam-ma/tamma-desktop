@@ -17,6 +17,7 @@
 //! out of the step's scope goes to the person. So does a list the model could not give, one
 //! that leaves out a part, path or host of the call, a reply that is not the list, a failed
 //! turn, or no reply by the deadline. A judged decision is never remembered.
+use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use crate::orchestrator_route::Ask;
 use std::collections::BTreeSet;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 use tamma_decide::decision::{
     ChoiceId, DecisionOutcome, JudgeOutcome, JudgeRecord, JudgedAction, JudgedTarget, ALWAYS_HUMAN,
 };
-use tamma_decide::matrix::{shipped_matrix, ActionVerb, ActionWhere};
+use tamma_decide::matrix::{shipped_matrix, ActionCost, ActionVerb, ActionWhere};
 
 /// How long the asking turn waits on the judge before the person is asked.
 pub const JUDGE_DEADLINE: Duration = Duration::from_secs(20);
@@ -400,6 +401,17 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
     }
     let matrix = shipped_matrix();
     let dial = ask.rules.dial;
+    // Each path is also classed as a write to it, as a step that may edit would class it: a
+    // program the rules could not read may change what it names, so a file only a person may
+    // change (the agent's permissions, git hooks, a dependency's programs) is never cleared by
+    // the verb the model gives it. The step's own scope is the named action's to class.
+    let editing = ReadPolicy {
+        worktree_edits: true,
+        ..ask.policy.clone()
+    };
+    // What holds a named action besides its level and its targets: a program run in a
+    // read-only step, or money spent past the project's limit, as the rules hold one they read.
+    let mut held = None;
     let mut actions = Vec::new();
     for p in &list.parts {
         for named in &p.actions {
@@ -429,18 +441,31 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             if named.paths.len() + named.hosts.len() > MAX_TARGETS {
                 return Err("an action lists too many targets".into());
             }
+            if held.is_none() {
+                if !ask.policy.worktree_edits && entry.verb.contains(&ActionVerb::Execute) {
+                    held = Some(format!("{} runs a program in a read-only step", entry.id));
+                } else if ask.policy.spend_over_limit
+                    && matches!(entry.traits.cost, ActionCost::Medium | ActionCost::High)
+                {
+                    held = Some(format!("{} costs money past the spend limit", entry.id));
+                }
+            }
             let mut targets = Vec::new();
             for path in &named.paths {
                 let Some(call) = path_call(entry.verb.as_slice(), path, ask.root) else {
                     return Err("a path the engine cannot read".into());
                 };
-                targets.push(classify_target(ask, "path", path, &call));
+                targets.push(classify_target(ask, ask.policy, "path", path, &call));
+                if !is_glob(path) && !entry.verb.contains(&ActionVerb::Write) {
+                    let write = fixed_path_call(&[ActionVerb::Write], &write_probe(ask.root, path));
+                    targets.push(classify_target(ask, &editing, "path", path, &write));
+                }
             }
             for host in &named.hosts {
-                let Some(call) = host_call(host) else {
+                let Some(call) = host_call(host, sends(&entry.verb, &entry.where_)) else {
                     return Err("a host the engine cannot read".into());
                 };
-                targets.push(classify_target(ask, "host", host, &call));
+                targets.push(classify_target(ask, ask.policy, "host", host, &call));
                 let name = host
                     .trim()
                     .split(':')
@@ -449,7 +474,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
                     .to_ascii_lowercase();
                 if host_only.contains(&name) {
                     let read = synthetic("Read", serde_json::json!({"file_path": name}));
-                    targets.push(classify_target(ask, "path", &name, &read));
+                    targets.push(classify_target(ask, ask.policy, "path", &name, &read));
                 }
             }
             actions.push(JudgedAction {
@@ -460,19 +485,21 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             });
         }
     }
-    let blocking = actions.iter().find_map(|a| {
-        if a.level >= ALWAYS_HUMAN {
-            Some(format!("{} always asks", a.action))
-        } else if a.level > dial {
-            Some(format!("{} {} is above the dial {dial}", a.action, a.level))
-        } else {
-            a.targets.iter().find(|t| !t.allowed).map(|t| {
-                format!(
-                    "{} touches a {} the rules class as {} {}",
-                    a.action, t.kind, t.action, t.level
-                )
-            })
-        }
+    let blocking = held.or_else(|| {
+        actions.iter().find_map(|a| {
+            if a.level >= ALWAYS_HUMAN {
+                Some(format!("{} always asks", a.action))
+            } else if a.level > dial {
+                Some(format!("{} {} is above the dial {dial}", a.action, a.level))
+            } else {
+                a.targets.iter().find(|t| !t.allowed).map(|t| {
+                    format!(
+                        "{} touches a {} the rules class as {} {}",
+                        a.action, t.kind, t.action, t.level
+                    )
+                })
+            }
+        })
     });
     let outcome = if blocking.is_some() {
         JudgeOutcome::Escalated
@@ -517,13 +544,14 @@ fn listed(ask: &Ask<'_>, list: &ActionList) -> Vec<JudgedAction> {
                 .and_then(|e| matrix.effective_level(&e.id))
                 .map_or(ALWAYS_HUMAN, |(level, _)| level);
             let verbs = entry.map_or(&[][..], |e| e.verb.as_slice());
+            let places = entry.map_or(&[][..], |e| e.where_.as_slice());
             let paths = named.paths.iter().filter_map(|path| {
                 let call = path_call(verbs, path, ask.root)?;
-                Some(classify_target(ask, "path", path, &call))
+                Some(classify_target(ask, ask.policy, "path", path, &call))
             });
             let hosts = named.hosts.iter().filter_map(|host| {
-                let call = host_call(host)?;
-                Some(classify_target(ask, "host", host, &call))
+                let call = host_call(host, sends(verbs, places))?;
+                Some(classify_target(ask, ask.policy, "host", host, &call))
             });
             JudgedAction {
                 part,
@@ -565,13 +593,15 @@ fn trim_slash(p: &str) -> &str {
 /// as [`loads_code`] checks one in a command. The inner commands of `$(…)` and backtick substitutions
 /// are set apart for the engine to classify ([`inner_bounded`]).
 fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
-    fn walk(v: &serde_json::Value, skip_description: bool, out: &mut Words) {
+    fn walk(v: &serde_json::Value, shell: bool, top: bool, out: &mut Words) {
         match v {
-            serde_json::Value::String(s) => words(s, out),
-            serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, false, out)),
+            serde_json::Value::String(s) => words(s, shell, out),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|x| walk(x, shell, false, out));
+            }
             serde_json::Value::Object(map) => {
                 for (k, x) in map {
-                    if skip_description && k.as_str() == "description" {
+                    if shell && top && k.as_str() == "description" {
                         continue;
                     }
                     // An environment object (`"env": {"LD_PRELOAD": …}`) assigns its keys.
@@ -583,18 +613,35 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                             out.unresolvable = true;
                         }
                     }
-                    walk(x, false, out);
+                    walk(x, shell, false, out);
                 }
             }
             _ => {}
         }
     }
-    fn words(s: &str, out: &mut Words) {
-        let Some((outer, inner)) = substitutions(s) else {
+    fn words(s: &str, shell: bool, out: &mut Words) {
+        let Some((marked, inner)) = substitutions(s) else {
             out.unresolvable = true;
             return;
         };
+        // A substitution whose output is run, not read: at a command's start (`$(ls src)`
+        // alone), or anywhere in a command a runner reads as code or as a program to run
+        // (`eval $(…)`, `sh -c $(…)`, `xargs $(…)`). Its names bound nothing.
+        if !inner.is_empty() && runs_output(&marked) {
+            out.unresolvable = true;
+        }
+        let outer = marked.replace(SUBSTITUTED, " ");
         out.inner.extend(inner);
+        // A word the shell expands (`.{env,txt}`, `.e[n]v`, `*`, `.en?`, `@(x)`) names files
+        // the shell picks, which a list cannot name word for word. A URL's query (`?a=1`) is
+        // not a pattern when the word is a URL.
+        if shell
+            && outer
+                .split(|c: char| c.is_whitespace() || ";|&<>'\"".contains(c))
+                .any(expands_to_names)
+        {
+            out.unresolvable = true;
+        }
         // Any other expansion is a value the model cannot see; `$((…))` arithmetic is not. A
         // backslash, or a quote inside a word (`c''d`), hides what the word is.
         let expands = s.contains('\\')
@@ -625,13 +672,17 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
         }
     }
     let mut out = Words::default();
-    walk(input, shell, &mut out);
+    walk(input, shell, true, &mut out);
     out
 }
 
-/// `s` with each `$(…)` and backtick substitution cut out, and their inner commands. `$((…))`
-/// arithmetic stays. `None` when a substitution is not closed or holds another (`$(ls $(pwd))`),
-/// whose outcome the engine cannot bound.
+/// Where a substitution was cut out of a word ([`substitutions`]).
+const SUBSTITUTED: char = '\u{1}';
+
+/// `s` with each `$(…)` and backtick substitution cut out (marked [`SUBSTITUTED`]), and their
+/// inner commands. `$((…))` arithmetic on numbers stays. `None` when a substitution is not
+/// closed, holds another (`$(ls $(pwd))`), or is arithmetic on anything but numbers, whose
+/// outcome the engine cannot bound.
 fn substitutions(s: &str) -> Option<(String, Vec<String>)> {
     let mut outer = String::with_capacity(s.len());
     let mut inner = Vec::new();
@@ -641,6 +692,14 @@ fn substitutions(s: &str) -> Option<(String, Vec<String>)> {
         let tail = &rest[i..];
         let (body, after) = if let Some(arith) = tail.strip_prefix("$((") {
             let end = arith.find("))")?;
+            // Arithmetic on numbers alone: a name, an array index or a backtick inside is a
+            // value the engine cannot see.
+            let numbers = arith[..end]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-*/%()".contains(c));
+            if !numbers {
+                return None;
+            }
             outer.push_str(&tail[..3 + end + 2]);
             rest = &arith[end + 2..];
             continue;
@@ -660,7 +719,7 @@ fn substitutions(s: &str) -> Option<(String, Vec<String>)> {
             return None;
         }
         inner.push(body.trim().to_owned());
-        outer.push(' ');
+        outer.push(SUBSTITUTED);
         rest = after;
     }
     outer.push_str(rest);
@@ -681,6 +740,17 @@ struct Words {
 /// Whether the engine itself classes substitution `inner` a plain read inside the project
 /// within the dial: every part `fs.read`, and the rules run it at the turn's dial and step.
 fn inner_bounded(ask: &Ask<'_>, inner: &str) -> bool {
+    // Only a command that lists names prints names: a read of a file's content prints any
+    // text at all.
+    let mut words = inner.split_whitespace();
+    let lists_names = match words.next().map(|w| w.rsplit('/').next().unwrap_or(w)) {
+        Some("ls" | "find" | "fd" | "fdfind") => true,
+        Some("git") => words.next() == Some("ls-files"),
+        _ => false,
+    };
+    if !lists_names {
+        return false;
+    }
     let call = synthetic("Bash", serde_json::json!({ "command": inner }));
     let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
     let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
@@ -691,10 +761,50 @@ fn inner_bounded(ask: &Ask<'_>, inner: &str) -> bool {
         && audit.choice == Some(ChoiceId::allow_once())
 }
 
-/// Whether a path names a glob (`src/**`): a set of paths the engine bounds by its fixed
-/// folder.
+/// Whether a path names a glob (`src/**`, `src/{a,b}`): a set of paths the engine classes by
+/// what it matches ([`path_call`]).
 fn is_glob(path: &str) -> bool {
-    path.contains(['*', '?', '['])
+    path.contains(['*', '?', '[', '{'])
+}
+
+/// The programs that run their arguments as code or as a program: a substitution after one
+/// is run, not read.
+const RUNNERS: &[&str] = &[
+    "eval", "source", ".", "exec", "bash", "sh", "zsh", "dash", "ksh", "fish", "xargs", "env",
+    "command", "builtin", "nohup", "nice", "timeout", "setsid", "time", "watch", "parallel",
+];
+
+/// Whether `marked` (a string with its substitutions marked [`SUBSTITUTED`]) runs a
+/// substitution's output: one at a command's start, or any in a command with a runner in it.
+fn runs_output(marked: &str) -> bool {
+    marked
+        .split(|c: char| ";|&\n(){}".contains(c))
+        .filter(|seg| seg.contains(SUBSTITUTED))
+        .any(|seg| {
+            let mut words = seg
+                .split(|c: char| c.is_whitespace() || "'\"".contains(c))
+                .filter(|w| !w.is_empty());
+            words
+                .clone()
+                .next()
+                .is_some_and(|w| w.starts_with(SUBSTITUTED))
+                || words.any(|w| RUNNERS.contains(&w.rsplit('/').next().unwrap_or(w)))
+        })
+}
+
+/// Whether a shell word is one the shell expands to file or word names: a wildcard, a bracket
+/// class, a brace list or range, or an extended glob. `[`, `[[`, `]`, `]]`, `{` and `}` alone
+/// are the shell's own test and group words. A URL keeps its query (`?`).
+fn expands_to_names(w: &str) -> bool {
+    if w.is_empty() || matches!(w, "[" | "[[" | "]" | "]]" | "{" | "}") {
+        return false;
+    }
+    let pattern: &[char] = if w.contains("://") {
+        &['*', '[', ']', '{', '}']
+    } else {
+        &['*', '?', '[', ']', '{', '}']
+    };
+    w.contains(pattern) || ["@(", "!(", "+("].iter().any(|g| w.contains(g))
 }
 
 /// Whether word `w` moves the folder relative paths after it resolve against: `cd`, `pushd`,
@@ -878,16 +988,45 @@ fn cannot_place(ask: &Ask<'_>) -> bool {
     let shell = crate::orchestrator_route::is_shell(ask.req);
     let words = targets_in(&ask.req.input, shell);
     words.unresolvable
+        || runs_elsewhere(ask)
         || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
         || (shell
             && crate::orchestrator_route::segments(ask.req)
                 .contains(&crate::orchestrator_route::Segment::Hidden))
 }
 
+/// The keys a tool input names its working folder by ([`crate::tool_actions`]).
+const FOLDER_KEYS: &[&str] = &["cwd", "directory", "workingDirectory", "workdir"];
+
+/// Whether the call runs from a folder other than the run folder: its relative paths resolve
+/// there, not where the list's paths are classed.
+fn runs_elsewhere(ask: &Ask<'_>) -> bool {
+    let Some(input) = ask.req.input.as_object() else {
+        return false;
+    };
+    let here = ask
+        .root
+        .and_then(|r| tamma_core::paths::canonicalize(r).ok());
+    FOLDER_KEYS.iter().filter_map(|k| input.get(*k)).any(|v| {
+        let Some(dir) = v.as_str().map(str::trim) else {
+            return !v.is_null();
+        };
+        if dir.is_empty() || dir == "." {
+            return false;
+        }
+        let there = ask
+            .root
+            .and_then(|r| tamma_core::paths::canonicalize(&r.join(dir)).ok());
+        here.is_none() || there != here
+    })
+}
+
 /// The call the engine classifies for `path` under an action with `verbs`: a delete as `rm`,
-/// a write as `Write`, anything else as `Read`. `None` for a path the engine must not be
-/// handed (empty, too long, or with control or direction characters), or a glob whose links
-/// cannot all be followed ([`glob_link_out`]).
+/// a write as `Write`, anything else as `Read`; a glob as a search for it (`Glob`), which the
+/// rules class by what it matches (a secret under it is a secret read). `None` for a path the
+/// engine must not be handed (empty, too long, or with control or direction characters), a
+/// glob a write or delete names (the engine has no rule for a write to many files), or a glob
+/// whose links cannot all be followed ([`glob_link_out`]).
 fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<ApprovalRequest> {
     let path = path.trim();
     // A home path (`~`) or a parent step (`..`) the engine would not place as written.
@@ -899,11 +1038,22 @@ fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<Ap
     {
         return None;
     }
-    // A glob is classed by its fixed folder: the part before the first wildcard.
+    // A glob is searched from its fixed folder, the part before the first wildcard.
     if is_glob(path) {
+        if verbs
+            .iter()
+            .any(|v| matches!(v, ActionVerb::Write | ActionVerb::Delete))
+        {
+            return None;
+        }
         let fixed = path
             .split('/')
             .take_while(|c| !is_glob(c))
+            .collect::<Vec<_>>()
+            .join("/");
+        let pattern = path
+            .split('/')
+            .skip_while(|c| !is_glob(c))
             .collect::<Vec<_>>()
             .join("/");
         let fixed = match fixed.as_str() {
@@ -913,17 +1063,21 @@ fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<Ap
         };
         // A link under the fixed folder that leads out of the project is what the glob reads
         // there, as the engine finds when it expands the glob itself.
-        let depth = if path.contains("**") {
+        let recursive = path.contains("**");
+        let depth = if recursive {
             MAX_GLOB_DEPTH
         } else {
-            path.split('/').skip_while(|c| !is_glob(c)).count()
+            pattern.split('/').count()
         };
         if let Some(root) = root {
-            if let Some(out) = glob_link_out(root, &root.join(&fixed), depth).ok()? {
+            if let Some(out) = glob_link_out(root, &root.join(&fixed), depth, recursive).ok()? {
                 return Some(fixed_path_call(verbs, &out.to_string_lossy()));
             }
         }
-        return Some(fixed_path_call(verbs, &fixed));
+        return Some(synthetic(
+            "Glob",
+            serde_json::json!({"pattern": pattern, "path": fixed}),
+        ));
     }
     Some(fixed_path_call(verbs, path))
 }
@@ -935,18 +1089,31 @@ const MAX_GLOB_ENTRIES: usize = 10_000;
 
 /// The first link under `dir`, within `depth` levels, that leads out of `root` (followed
 /// through links that stay inside). `Err` when a link leads nowhere, a folder cannot be read,
-/// or the search passes [`MAX_GLOB_ENTRIES`]: the glob is refused.
-fn glob_link_out(root: &Path, dir: &Path, depth: usize) -> Result<Option<PathBuf>, ()> {
+/// the search passes [`MAX_GLOB_ENTRIES`], or a `recursive` glob (`**`) reaches a folder with
+/// something in it deeper than `depth`: the glob is refused.
+fn glob_link_out(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    recursive: bool,
+) -> Result<Option<PathBuf>, ()> {
     let root = root.canonicalize().map_err(|_| ())?;
     let mut entries = 0usize;
+    // Each folder once: a link back to one already searched (a loop) holds nothing new.
+    let mut seen = BTreeSet::new();
     let mut todo = vec![(dir.to_path_buf(), depth)];
     while let Some((dir, depth)) = todo.pop() {
         let Ok(real) = dir.canonicalize() else {
             // A fixed folder that does not exist holds no link.
             continue;
         };
-        // A link loop inside the project ends at the depth bound.
-        if depth == 0 || !real.is_dir() {
+        if !real.is_dir() || !seen.insert(real.clone()) {
+            continue;
+        }
+        if depth == 0 {
+            if recursive && std::fs::read_dir(&real).map_err(|_| ())?.next().is_some() {
+                return Err(());
+            }
             continue;
         }
         for entry in std::fs::read_dir(&real).map_err(|_| ())? {
@@ -983,9 +1150,31 @@ fn fixed_path_call(verbs: &[ActionVerb], path: &str) -> ApprovalRequest {
     }
 }
 
-/// The call the engine classifies for `host`: a fetch of its root. `None` unless `host` is a
-/// plain host name or address, with an optional port.
-fn host_call(host: &str) -> Option<ApprovalRequest> {
+/// The path a write to `path` would touch: a file in it when it is a folder, since a write
+/// lands on a file and the engine classes a write to a folder as a write outside any file.
+fn write_probe(root: Option<&Path>, path: &str) -> String {
+    let path = path.trim();
+    let folder = root.map_or_else(|| Path::new(path).is_dir(), |root| root.join(path).is_dir());
+    if folder {
+        format!("{}/tamma-write-probe", path.trim_end_matches('/'))
+    } else {
+        path.to_string()
+    }
+}
+
+/// Whether an action writes to another computer: what reaches a host it names is a send.
+fn sends(verbs: &[ActionVerb], places: &[ActionWhere]) -> bool {
+    verbs.iter().zip(places).any(|(verb, place)| {
+        matches!(verb, ActionVerb::Write | ActionVerb::Delete) && *place == ActionWhere::Remote
+    })
+}
+
+/// The call the engine classifies for `host`: a command reaching its root, a send (`POST`)
+/// for an action that `sends`, so the project's network rules class it as the agent's own
+/// command would be (cloud metadata, this computer, the local network, a blocked site,
+/// Tamma's own service). `None` unless `host` is a plain host name or address, with an
+/// optional port.
+fn host_call(host: &str, sends: bool) -> Option<ApprovalRequest> {
     let host = host.trim();
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
     let name_ok = !name.is_empty()
@@ -996,9 +1185,10 @@ fn host_call(host: &str) -> Option<ApprovalRequest> {
     if !name_ok || !port.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
+    let send = if sends { "-X POST --data x " } else { "" };
     Some(synthetic(
-        "WebFetch",
-        serde_json::json!({"url": format!("https://{host}/")}),
+        "Bash",
+        serde_json::json!({"command": format!("curl -sS {send}-- 'https://{host}/'")}),
     ))
 }
 
@@ -1013,14 +1203,16 @@ fn synthetic(tool: &str, input: serde_json::Value) -> ApprovalRequest {
     }
 }
 
-/// The engine's own decision on one target's call at the turn's dial and step.
+/// The engine's own decision on one target's call at the turn's dial, under `policy` (the
+/// turn's, or the same as a step that may edit).
 fn classify_target(
     ask: &Ask<'_>,
+    policy: &ReadPolicy,
     kind: &str,
     target: &str,
     call: &ApprovalRequest,
 ) -> JudgedTarget {
-    let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, call);
+    let (_, audit) = policy.decide_with_audit("", "", ask.root, call);
     JudgedTarget {
         kind: kind.to_owned(),
         target: tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(

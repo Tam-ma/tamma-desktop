@@ -1201,3 +1201,21 @@ fn every_program_that_changes_the_user_or_privileges_asks_at_dial_100() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Neon review of #587 at 9559e96c. A judge turn has no tools, so it never asks; should one
+/// ask all the same, its own unclear ask is the person's, never another judge's.
+#[test]
+fn a_turn_on_a_judge_key_never_calls_the_judge() {
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let key = crate::orchestrator_judge::judge_key();
+    let req = bash("unknown-program", UNKNOWN_PROGRAM);
+    let (_, decision, a) = ask_in(&run, &key, "implement", true, &req);
+    assert!(!decision.is_allow(), "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(judge.calls(), 0, "{a}");
+    // The same ask on a step's own key is the judge's.
+    let (_, _, a) = ask_in(&run, "wf-step", "implement", true, &req);
+    assert_eq!(judge.calls(), 1, "{a}");
+}

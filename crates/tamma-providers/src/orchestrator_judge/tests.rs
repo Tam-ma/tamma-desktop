@@ -4,7 +4,7 @@ use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use serde_json::json;
 use std::sync::Mutex;
-use tamma_decide::decision::{AskedBy, AuditEvent, ReasonCode};
+use tamma_decide::decision::{AskedBy, AuditEvent, ReasonCode, RouteTo};
 
 /// A judge that records each request and answers with `reply`, after `hold` is released when
 /// one is given.
@@ -1713,4 +1713,317 @@ fn an_unmapped_list_records_its_targets_and_the_actions_the_map_lacks() {
     let mapped = f.map(&req, &list(&[&[("fs.read", &paths, &[])]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
     assert_eq!(mapped.actions[0].targets.len(), MAX_TARGETS);
+}
+
+// ---- Neon review of #587 at 9559e96c: each test below fails on 9559e96c. ----
+
+/// Finding 1. A host the list names is classed as a command that reaches it, with the project's
+/// network rules (cloud metadata, this computer and the local network ask), never as a
+/// `WebFetch`, whose rule ignores the URL.
+#[test]
+fn a_host_the_list_names_is_classed_as_a_command_reaching_it() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for (command, host) in [
+        (
+            "frobnicate http://169.254.169.254/latest/meta-data/",
+            "169.254.169.254",
+        ),
+        ("frobnicate http://127.0.0.1:4100/api", "127.0.0.1:4100"),
+        ("frobnicate http://192.168.1.1/admin", "192.168.1.1"),
+        ("frobnicate http://0x7f000001/", "0x7f000001"),
+        ("frobnicate http://localhost:8080/", "localhost:8080"),
+    ] {
+        let mapped = f.map(&bash(command), &list(&[&[("web.fetch", &[], &[host])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+    // A public host is a fetch within the dial; an action that sends to it is a send.
+    let req = bash("frobnicate https://example.com/x");
+    let fetch = f.map(&req, &list(&[&[("web.fetch", &[], &["example.com"])]]));
+    assert_eq!(fetch.outcome, JudgeOutcome::Allowed, "{fetch:?}");
+    let push = f.map(&req, &list(&[&[("git.push", &[], &["example.com"])]]));
+    assert_eq!(push.outcome, JudgeOutcome::Escalated, "{push:?}");
+    assert_eq!(
+        push.actions[0].targets[0].action, "net.request.send",
+        "{push:?}"
+    );
+}
+
+/// The router's answer for `req` with run folder `root`, in the fixture's editing step.
+fn routed_in(f: &Fixture, req: &ApprovalRequest, root: Option<&Path>) -> RouteTo {
+    let audit = f.policy.decide_with_audit("p", "r", root, req).1;
+    let ask = Ask::from_rules(&f.policy, root, req, &audit, AskedBy::default());
+    crate::orchestrator_route::route(&ask).to
+}
+
+/// Finding 2. A call the rules could not read that a policy or scope guard also holds (extra
+/// permissions, a folder outside the checkout, no checkout) is the person's: the model is not
+/// asked, since its list could only speak to what the call does.
+#[test]
+fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
+    let f = Fixture::new();
+    let root = Some(f.root.path());
+    let shell = |input: serde_json::Value| ApprovalRequest { input, ..bash("") };
+    assert_eq!(
+        routed_in(&f, &shell(json!({"command": UNKNOWN_PROGRAM})), root),
+        RouteTo::Judge
+    );
+    assert_eq!(
+        routed_in(&f, &shell(json!({"command": "xargs echo hi"})), root),
+        RouteTo::Judge
+    );
+    let mut bad = Vec::new();
+    for (what, input, root) in [
+        (
+            "extra permissions",
+            json!({"command": UNKNOWN_PROGRAM, "additionalPermissions": {"network": {"enabled": true}}}),
+            root,
+        ),
+        (
+            "extra permissions on an opaque command",
+            json!({"command": "xargs echo hi", "additionalPermissions": {"network": {"enabled": true}}}),
+            root,
+        ),
+        (
+            "network approval",
+            json!({"command": UNKNOWN_PROGRAM, "networkApprovalContext": {"host": "example.com"}}),
+            root,
+        ),
+        (
+            "a folder outside the checkout",
+            json!({"command": UNKNOWN_PROGRAM, "cwd": "/"}),
+            root,
+        ),
+        ("no checkout", json!({"command": UNKNOWN_PROGRAM}), None),
+    ] {
+        if routed_in(&f, &shell(input), root) == RouteTo::Judge {
+            bad.push(what);
+        }
+    }
+    assert!(bad.is_empty(), "sent to the judge: {bad:?}");
+}
+
+/// Finding 2. A read-only step runs no program the rules could not read: an action that runs
+/// one goes to the person, whatever paths the list gives.
+#[test]
+fn a_program_run_in_a_read_only_step_goes_to_the_person() {
+    let mut f = Fixture::new();
+    let run = list(&[&[("shell.run.local", &[], &[])]]);
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    f.policy.worktree_edits = false;
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
+    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+}
+
+/// Finding 2. Past the project's spend limit, an action that costs money goes to the person,
+/// as the rules send one they read.
+#[test]
+fn a_paid_action_past_the_spend_limit_goes_to_the_person() {
+    let mut f = Fixture::new();
+    let paid = list(&[&[("process.long", &[], &[])]]);
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &paid);
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    f.policy.spend_over_limit = true;
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &paid);
+    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+}
+
+/// Finding 3. A substitution's output is bounded only when it lists names (`ls`, `find`): a
+/// read of a file's content is any text at all, and a command that runs its output as code
+/// (`eval`, `sh -c`) is bounded by nothing. Arithmetic holds only numbers.
+#[test]
+fn a_substitution_is_bounded_only_by_a_command_that_lists_names() {
+    let f = Fixture::new();
+    let glob = list(&[&[("fs.read", &["src/**"], &[])]]);
+    let mut bad = Vec::new();
+    for command in [
+        "cat $(cat src/a.txt)",
+        "cat $(head -n 1 src/a.txt)",
+        "eval $(ls src)",
+        "sh -c $(ls src)",
+        "bash -c \"$(ls src)\"",
+        "echo $((`ls src`))",
+        "echo $((x[`ls src`]))",
+        "echo $((n + 1))",
+    ] {
+        let mapped = f.map(&bash(command), &glob);
+        if mapped.outcome != JudgeOutcome::UnseeableValue {
+            bad.push((command, mapped.outcome));
+        }
+    }
+    assert!(bad.is_empty(), "shown the model: {bad:?}");
+    for command in ["cat $(ls src)", "cat $(find src -name a.txt)"] {
+        let mapped = f.map(&bash(command), &glob);
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::Allowed,
+            "{command}: {mapped:?}"
+        );
+    }
+    let mapped = f.map(
+        &bash("frobnicate $((1 + 2)) src/a.txt"),
+        &list(&[&[READ_A]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+}
+
+/// Finding 4. A shell word with a brace, a bracket class or a wildcard names files the shell
+/// picks (`.{env,txt}` is `.env`), which the list cannot name word for word.
+#[test]
+fn a_shell_word_the_shell_expands_is_not_shown_the_model() {
+    let f = Fixture::new();
+    std::fs::write(f.root.path().join(".env"), "S=1").unwrap();
+    let read_all = list(&[&[("fs.read", &["."], &[])]]);
+    let mut bad = Vec::new();
+    for command in [
+        "frobnicate .{env,txt}",
+        "frobnicate .e[n]v",
+        "frobnicate .[c]laude/settings.json",
+        "frobnicate [.][.]",
+        "frobnicate evil.{com,org}",
+        "frobnicate .en?",
+        "frobnicate .*",
+        "frobnicate *",
+        "frobnicate @(x)",
+    ] {
+        let mapped = f.map(&bash(command), &read_all);
+        if mapped.outcome != JudgeOutcome::UnseeableValue {
+            bad.push((command, mapped.outcome));
+        }
+    }
+    assert!(bad.is_empty(), "shown the model: {bad:?}");
+}
+
+/// Finding 4. A glob the list names is classed by what it matches, as the rules class a search:
+/// a secret under it is a secret read. A glob deeper than the walk reaches, or one a write or
+/// delete names, the engine cannot class.
+#[test]
+fn a_glob_the_list_names_is_classed_by_what_it_matches() {
+    let f = Fixture::new();
+    std::fs::write(f.root.path().join(".env"), "S=1").unwrap();
+    let mapped = f.map(&bash("cat $(ls)"), &list(&[&[("fs.read", &["**"], &[])]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    assert_eq!(
+        mapped.actions[0].targets[0].action, "fs.read.secrets",
+        "{mapped:?}"
+    );
+
+    let deep = Fixture::new();
+    let mut dir = deep.root.path().join("src");
+    for i in 0..=MAX_GLOB_DEPTH {
+        dir = dir.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f"), "").unwrap();
+    let mapped = deep.map(
+        &bash("cat $(ls src)"),
+        &list(&[&[("fs.read", &["src/**"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+
+    let mapped = f.map(
+        &bash("cat $(ls src)"),
+        &list(&[&[("fs.write", &["src/**"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+}
+
+/// Finding 5. A path the call names is also classed as a write to it: the verb the model names
+/// cannot clear a program the rules could not read on a file only a person may change.
+#[test]
+fn a_protected_path_is_never_cleared_by_the_verb_the_model_names() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for path in [
+        ".claude/settings.json",
+        ".git/hooks/pre-commit",
+        "node_modules/.bin/tool",
+    ] {
+        for action in ["shell.run.local", "fs.read"] {
+            let mapped = f.map(
+                &bash(&format!("frobnicate {path}")),
+                &list(&[&[(action, &[path], &[])]]),
+            );
+            if mapped.outcome == JudgeOutcome::Allowed {
+                bad.push((path, action));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+    // A project file stays readable, in a read-only step too.
+    let mut f = Fixture::new();
+    f.policy.worktree_edits = false;
+    let mapped = f.map(&bash("frobnicate src/a.txt"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+}
+
+/// Finding 5. A call run from another folder (`cwd`, `workdir`) resolves its relative paths
+/// there, not in the run folder the list is classed in: the model is not asked. The run folder
+/// itself is fine.
+#[test]
+fn a_call_run_from_another_folder_is_not_shown_the_model() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.root.path().join(".claude")).unwrap();
+    let read = list(&[&[("fs.read", &["settings.json", ".claude"], &[])]]);
+    for key in ["cwd", "workdir"] {
+        let req = ApprovalRequest {
+            input: json!({"command": "frobnicate settings.json", key: ".claude"}),
+            ..bash("")
+        };
+        let mapped = f.map(&req, &read);
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::UnseeableValue,
+            "{key}: {mapped:?}"
+        );
+    }
+    let here = f.root.path().to_string_lossy().into_owned();
+    for cwd in [".", here.as_str()] {
+        let req = ApprovalRequest {
+            input: json!({"command": "frobnicate src/a.txt", "cwd": cwd}),
+            ..bash("")
+        };
+        let mapped = f.map(&req, &list(&[&[READ_A, ("fs.read", &[cwd], &[])]]));
+        assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{cwd}: {mapped:?}");
+    }
+}
+
+/// Polish. `gsudo` and `runuser` change the user; a shell's own flags with a value
+/// (`-o errexit`) or a long flag (`--norc`) do not hide the command after `-c`; and a shell
+/// call's description is not run.
+#[test]
+fn more_wrappers_and_elevating_programs_are_read() {
+    let f = Fixture::new();
+    for command in [
+        "gsudo ls",
+        "runuser -u nobody ls",
+        "bash -o errexit -c 'ssh host ls'",
+        "bash --norc -c 'ssh host ls'",
+        "bash +o posix -c 'ssh host ls'",
+    ] {
+        assert_eq!(routed(&f, command), RouteTo::Person, "{command}");
+    }
+    let described = ApprovalRequest {
+        input: json!({"command": UNKNOWN_PROGRAM, "description": "Test sudo handling"}),
+        ..bash("")
+    };
+    assert_eq!(
+        routed_in(&f, &described, Some(f.root.path())),
+        RouteTo::Judge
+    );
+}
+
+#[test]
+fn zz_debug_held() {
+    let f = Fixture::new();
+    let root = Some(f.root.path());
+    for c in ["xargs echo hi", "printf 'src/a.txt' | xargs cat"] {
+        let req = bash(c);
+        let crate::approvals::Classified { request, reason } = f.policy.classify("", "", root, &req);
+        eprintln!("DBG {c}: forces={} check={} oos={} reason={reason:?} floor={}", 0, f.policy.check_review(root, &req).is_some(), request.action.primary.out_of_scope, f.policy.floor_holds(root, &req));
+    }
 }
