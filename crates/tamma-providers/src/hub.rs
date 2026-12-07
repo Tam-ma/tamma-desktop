@@ -2695,10 +2695,11 @@ impl HubState {
     }
 
     /// A threshold can favor another company or a paid key. A company's subscription accounts
-    /// are compared together, in ranking order, at the place of its first runnable one: an
-    /// account past its threshold ranks behind every same-company account under it, and only
-    /// after those does the ranking fall to another company. An account near its limit takes
-    /// no work while a sibling has room.
+    /// are compared together, in ranking order, at the company's earliest place: its first
+    /// runnable candidate, or `running` (the account the turn runs on, which is not a
+    /// candidate) when that ranks earlier. An account past its threshold ranks behind every
+    /// same-company account under it, and only after those does the ranking fall to another
+    /// company. An account near its limit takes no work while a sibling has room.
     ///
     /// A threshold never trades a model for a weaker one ([`Standing`], by position in
     /// `standing`): an eligible candidate is passed over when an account that can still run,
@@ -2709,6 +2710,7 @@ impl HubState {
         candidates: impl Iterator<Item = &'a CandidateDecision>,
         standing: &[Standing],
         staying: Option<Standing>,
+        running: Option<(usize, &ProviderInstance)>,
     ) -> Option<&'a CandidateDecision> {
         let runnable: Vec<(&CandidateDecision, &ProviderInstance)> = candidates
             .filter(|d| d.hard_eligible())
@@ -2720,14 +2722,24 @@ impl HubState {
         for (d, inst) in runnable.iter().filter(|(_, inst)| subscription(inst)) {
             companies.entry(inst.driver.vendor()).or_default().push(d);
         }
-        // The visiting order: each company's accounts all come in at its first place. One past
-        // its threshold is not eligible, so it only keeps the tier floor for the rest.
+        // The visiting order: each company's accounts all come in at its earliest place,
+        // counting the running account's place. One past its threshold is not eligible, so it
+        // only keeps the tier floor for the rest.
+        let running = running.filter(|(_, inst)| subscription(inst));
         let mut order: Vec<&CandidateDecision> = Vec::new();
-        for (d, inst) in &runnable {
-            if !subscription(inst) {
-                order.push(d);
-            } else if let Some(group) = companies.remove(&inst.driver.vendor()) {
+        let mut place = |order: &mut Vec<&'a CandidateDecision>, vendor| {
+            if let Some(group) = companies.remove(&vendor) {
                 order.extend(group);
+            }
+        };
+        for (d, inst) in &runnable {
+            if let Some((_, r)) = running.filter(|(at, _)| *at < d.position) {
+                place(&mut order, r.driver.vendor());
+            }
+            if subscription(inst) {
+                place(&mut order, inst.driver.vendor());
+            } else {
+                order.push(d);
             }
         }
         let mut floor = staying;
@@ -3107,6 +3119,12 @@ impl HubState {
                                     | Exclusion::ModelUnavailable { .. }
                             )
                         }),
+                        // A running account past its threshold yields to a sibling under
+                        // its own, the same as on a first turn.
+                        past_threshold: curd
+                            .exclusions
+                            .iter()
+                            .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
                     }),
                 ),
                 None => plain.clone(),
@@ -3114,8 +3132,13 @@ impl HubState {
             decisions = sw.clone();
             if curd.hard_eligible() {
                 let here = Some(standing[cur.position]);
+                // Where the turn runs: its company's accounts are compared at its place.
+                let running = self
+                    .registry
+                    .get(&cur.instance_id)
+                    .map(|inst| (cur.position, inst));
                 let back = (via_failover && policy.auto_return_on_recovery)
-                    .then(|| self.preferred(sw.iter().take(cur.position), &standing, here))
+                    .then(|| self.preferred(sw.iter().take(cur.position), &standing, here, None))
                     .flatten();
                 if let Some(b) = back {
                     Outcome::Switched(SwitchInfo {
@@ -3128,6 +3151,7 @@ impl HubState {
                         sw.iter().filter(|d| d.position != cur.position),
                         &standing,
                         here,
+                        running,
                     ) {
                         Some(t) => Outcome::Switched(SwitchInfo {
                             from: Some(cur),
@@ -3165,6 +3189,7 @@ impl HubState {
                         }),
                         &standing,
                         None,
+                        from.map(|inst| (cur.position, inst)),
                     )
                     .or_else(|| {
                         sw.iter()
@@ -3217,7 +3242,7 @@ impl HubState {
             }
         } else {
             match self
-                .preferred(plain.iter(), &standing, None)
+                .preferred(plain.iter(), &standing, None, None)
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
                 // Tamma's chat on its first turn, with a used-up account ranked ahead: the same

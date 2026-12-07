@@ -393,3 +393,37 @@ fn every_sibling_under_its_threshold_comes_before_another_company() {
         assert_eq!(rig.turns_on(id), 0, "{id}: {out}");
     }
 }
+
+/// Another company ranked between two siblings never jumps ahead of the sibling under its
+/// threshold, on a turn after the first too. `claude` carried the first turn at 50%; it is at
+/// 91% for the second (past the 90% long-work threshold), `claude-msd` is at 25%, and codex is
+/// ranked between them with a model the person named. The work moves to `claude-msd`, never to
+/// codex: an account past its threshold ranks behind every same-company account under it
+/// before the ranking falls to another company.
+#[test]
+fn r20_a_running_account_past_its_threshold_moves_to_its_sibling_before_another_company() {
+    let rig = Rig::new();
+    rig.add("claude", "claude", &CLAUDE_MODELS);
+    rig.add("claude-msd", "claude", &CLAUDE_MODELS);
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.reads("claude", 50.0, 126);
+    rig.reads("claude-msd", 25.0, 150);
+    rig.reads("codex", 10.0, 150);
+    let ranking = json!([
+        {"instance_id": "claude", "model": "claude-opus-5-5"},
+        {"instance_id": "codex", "model": "gpt-6.2-sol"},
+        {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+    ]);
+    let first = rig.work(ranking.clone());
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(rig.turns_on("claude"), 1, "{first}");
+    rig.reads("claude", 91.0, 126);
+    let second = rig.work(ranking);
+    assert_eq!(second["status"], "completed", "{second}");
+    assert_eq!(
+        rig.turns_on("codex"),
+        0,
+        "codex jumped the sibling: {second}"
+    );
+    assert_eq!(rig.turns_on("claude-msd"), 1, "{second}");
+}

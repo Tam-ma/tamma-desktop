@@ -596,6 +596,9 @@ pub struct SwitchContext<'a> {
     pub from: &'a ProviderInstance,
     pub from_tier: Option<String>,
     pub exhausted: bool,
+    /// `from` is past its usage threshold: its sibling subscriptions may take the work (each
+    /// still under its own threshold, which `exhausted` alone sets aside).
+    pub past_threshold: bool,
 }
 
 /// Evaluates every chain entry (pure).
@@ -691,7 +694,7 @@ pub fn evaluate(
                         }
                         let same_vendor_subs = sibling_subscriptions(sw.from, inst);
                         ignore_threshold = same_vendor_subs && sw.exhausted;
-                        if same_vendor_subs && !sw.exhausted {
+                        if same_vendor_subs && !sw.exhausted && !sw.past_threshold {
                             ex.push(Exclusion::ActiveSubscriptionHasQuota {
                                 vendor: inst.driver.vendor(),
                             });
@@ -1103,6 +1106,7 @@ mod tests {
             from,
             from_tier: Some("frontier".into()),
             exhausted: false,
+            past_threshold: false,
         };
         let req = RoutingRequest {
             task_type: Some("coding".into()),
@@ -1111,6 +1115,15 @@ mod tests {
         let d = evaluate(&cfg, &c, &req, &o, Some(&sw));
         // Another subscription requires exhaustion on the active account.
         assert!(d[1]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
+        // ...or the active account past its threshold: then a sibling may take the work.
+        let past = SwitchContext {
+            past_threshold: true,
+            ..sw.clone()
+        };
+        assert!(!evaluate(&cfg, &c, &req, &o, Some(&past))[1]
             .exclusions
             .iter()
             .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));

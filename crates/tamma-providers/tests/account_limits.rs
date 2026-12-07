@@ -477,6 +477,18 @@ fn an_account_never_checked_is_read_quietly_before_any_retry() {
     );
 }
 
+/// Shepherd's call: a sibling with no usage reading is not known to be over its threshold, so
+/// it has room. `b` was never read; `a` is at 92%.
+#[test]
+fn r20_a_sibling_never_read_counts_as_having_room() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 92.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    let r = rig.turn("long", true);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.factory.account("a").counters().turns, 0);
+}
+
 /// An account past its threshold ranks behind a same-company account under it (supervisor's
 /// call): a nearly used up account takes no long work while a sibling has room.
 #[test]
@@ -1450,3 +1462,80 @@ fn a_fresh_read_after_the_reset_that_still_shows_it_used_up_wins() {
 
 #[path = "account_limits/legacy_readings.rs"]
 mod legacy_readings;
+
+/// Only a subscription account brings its company's subscriptions forward. An API key is not
+/// their sibling: when an Anthropic key ranked first runs out, the work follows the ranking to
+/// codex, not to the Claude subscription ranked after it.
+#[test]
+fn an_api_key_running_out_does_not_bring_its_companys_subscriptions_forward() {
+    let rig = Rig::with(&[
+        ("api", "anthropicApi"),
+        ("codex", "codex"),
+        ("claude", "claude"),
+    ]);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "api");
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex", "{r}");
+    assert_eq!(rig.factory.account("claude").counters().turns, 0);
+}
+
+/// A running account that runs out moves to its sibling before another company ranked
+/// between them: the company's accounts are compared at the running account's place.
+#[test]
+fn a_running_account_out_moves_to_its_sibling_before_another_company_ranked_between() {
+    let rig = Rig::with(&[
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("claude-msd", "claude"),
+    ]);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.factory
+        .account("claude")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "claude-msd", "{r}");
+    assert_eq!(rig.factory.account("codex").counters().turns, 0);
+}
+
+/// The running account brings its company forward only to its own place: another company
+/// ranked before it, back after its reset, keeps its place when the running account runs out.
+/// No automatic return, so the turn stays on `claude` until it runs out.
+#[test]
+fn a_company_ranked_before_the_running_account_keeps_its_place() {
+    let rig = Rig::with(&[
+        ("codex", "codex"),
+        ("claude", "claude"),
+        ("claude-msd", "claude"),
+    ]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "codex", "model": "m"},
+                {"instance_id": "claude", "model": "m"},
+                {"instance_id": "claude-msd", "model": "m"},
+            ],
+            "policy": {"mode": "auto_any_in_chain", "auto_return_on_recovery": false},
+        }})))
+        .unwrap();
+    rig.factory
+        .account("codex")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.clock.set(T0 + HOUR + 1_000);
+    rig.reads("codex", 0.0, T0 + 6 * HOUR);
+    // codex is back, and the turn stays where it runs.
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.factory
+        .account("claude")
+        .fail_next_turn(out_of_usage(Some(T0 + 2 * HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex", "{r}");
+    assert_eq!(rig.factory.account("claude-msd").counters().turns, 0);
+}

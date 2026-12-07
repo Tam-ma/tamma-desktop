@@ -560,8 +560,10 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
     None
 }
 
-/// One or more duration parts ("2 days 3 hours", "45 seconds", "7m 12s"), captured.
-const DURATION: &str = r"((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)";
+/// One or more duration parts ("2 days 3 hours", "45 seconds", "7m 12s"), captured. Digits
+/// are ASCII only (`[0-9]`, never `\d`, which matches any Unicode digit): [`decimal`] reads
+/// exactly that shape.
+const DURATION: &str = r"((?:[0-9]+(?:\.[0-9]+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)";
 
 /// The wait in milliseconds that `rel` (a pattern ending in [`DURATION`]) finds first in
 /// `text`. A compact duration ("7m12s", "12m52.8s", "1h2m3s") reads as its spaced form.
@@ -570,7 +572,7 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
     static PART: OnceLock<Regex> = OnceLock::new();
     let mut spaced = std::borrow::Cow::Borrowed(text);
     for _ in 0..2 {
-        let next = re(&COMPACT, r"(\d[dhms])(\d)").replace_all(&spaced, "$1 $2");
+        let next = re(&COMPACT, r"([0-9][dhms])([0-9])").replace_all(&spaced, "$1 $2");
         if let std::borrow::Cow::Owned(next) = next {
             spaced = std::borrow::Cow::Owned(next);
         }
@@ -578,7 +580,7 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
     let c = rel.captures(&spaced)?;
     let part = re(
         &PART,
-        r"(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+        r"(?i)([0-9]+(?:\.[0-9]+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
     );
     let mut total = 0f64;
     for p in part.captures_iter(&c[1]) {
@@ -595,7 +597,7 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
     (total > 0.0).then_some(total)
 }
 
-/// The value of `digits[.digits]` (the only shape [`DURATION`] captures), read without a
+/// The value of ASCII `digits[.digits]` (the only shape [`DURATION`] captures), read without a
 /// fallible parse. Fraction digits past the 15th add nothing an f64 can hold.
 fn decimal(text: &str) -> f64 {
     let (int, frac) = text.split_once('.').unwrap_or((text, ""));
@@ -891,6 +893,23 @@ pub fn recheck_due(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // r20 security review: `\d` matches any Unicode digit, so a wait in Arabic-Indic or
+    // full-width digits reached `decimal`, which reads ASCII bytes only (a subtraction
+    // overflow). The duration patterns take ASCII digits only, so such a wait is no wait.
+    #[test]
+    fn a_wait_in_non_ascii_digits_is_no_wait_and_no_panic() {
+        for text in [
+            "try again in \u{663}\u{660}s",
+            "try again in \u{ff13}\u{ff10}s",
+            "retryDelay: \"\u{663}.\u{665}s\"",
+            "try again in 3\u{660}s",
+        ] {
+            assert_eq!(super::retry_wait_ms(text), None, "{text}");
+            assert!(super::reset_from_text(text, 0).is_none(), "{text}");
+        }
+        assert_eq!(super::retry_wait_ms("try again in 30s"), Some(30_000.0));
+    }
+
     #[test]
     fn decimals_are_read_whole_fractional_and_past_f64_digits() {
         assert_eq!(super::decimal("20"), 20.0);

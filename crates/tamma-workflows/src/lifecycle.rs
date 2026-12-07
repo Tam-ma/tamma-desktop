@@ -825,7 +825,8 @@ impl SettleTurn {
 }
 
 /// The least independent of a panel's reviewers, most independent first: another company,
-/// another model, a fresh session, then a weak model (which never counts as independent).
+/// another model, a fresh session, then a weak model (which never counts as independent). A
+/// class this list does not know claims no independence, so it ranks last of all.
 fn least_independent<'a>(classes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     const ORDER: [&str; 4] = [
         "cross_provider",
@@ -833,7 +834,7 @@ fn least_independent<'a>(classes: impl Iterator<Item = &'a str>) -> Option<&'a s
         "fresh_session",
         "weak_fallback",
     ];
-    classes.max_by_key(|c| ORDER.iter().position(|x| x == c))
+    classes.max_by_key(|c| ORDER.iter().position(|x| x == c).unwrap_or(ORDER.len()))
 }
 
 /// A review panel's independence basis: `reported` or `resolved` when every reviewer's check
@@ -4192,6 +4193,16 @@ mod tests {
             Some("cross_model")
         );
         assert_eq!(least_independent(std::iter::empty()), None);
+    }
+
+    // A class this build does not know cannot be shown more independent than a known one: it
+    // ranks last (least independent), so a panel never reports better than its worst reviewer.
+    #[test]
+    fn r20_an_unknown_independence_class_ranks_as_the_least_independent() {
+        assert_eq!(
+            least_independent(["cross_provider", "from_a_newer_build"].into_iter()),
+            Some("from_a_newer_build")
+        );
     }
 
     #[test]
