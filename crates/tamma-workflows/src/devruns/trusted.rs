@@ -2497,17 +2497,15 @@ fn macro_holds_tests(mac: &syn::Macro) -> bool {
     false
 }
 
-/// The worktree's full diff against `base` (tracked and new files).
+/// The worktree's full diff against `base` (tracked and new files), read through
+/// [`GuardedRead`]: no filter driver, file-system monitor, external diff, textconv, hook or
+/// lazy fetch the checkout's settings name runs, and the checkout's own index is never written.
+/// Empty when the checkout cannot be read that way (see [`GuardedRead::new`]) or a git command
+/// fails.
 pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
-    // New files show in the diff once they are known to the index (intent to add only).
-    let _ = git
-        .cmd(root)
-        .args(["add", "-N", "--", "."])
-        .run_allow_fail();
-    git.cmd(root)
-        .args(["diff", "--no-color", "--no-ext-diff", base, "--"])
-        .run()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    GuardedRead::new(git, root)
+        .and_then(|read| read.diff_against(base))
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
         .unwrap_or_default()
 }
 
@@ -2573,27 +2571,24 @@ pub struct RunChange {
     unreadable: bool,
 }
 
-/// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
+/// A checkout read with git without running anything the checkout's own settings name: every
+/// filter driver and the file-system monitor off ([`tamma_git::repo_guard::for_checks`]), no
+/// lazy fetch ([`GuardedRead::cmd`]), hooks pointed at a folder that is never made, and a
+/// private index ([`GuardedRead::index_out`]) so the checkout's own index is never written.
 #[derive(Debug)]
-pub struct NaRepo<'a> {
-    /// Reads only, with every filter driver and the file-system monitor off, and no lazy fetch
-    /// ([`NaRepo::cmd`]): nothing the checkout's own settings name runs or changes what git
-    /// reports.
+pub struct GuardedRead<'a> {
     git: tamma_git::Git,
     root: &'a Path,
-    base: &'a str,
-    /// A private index read from the base commit (`index`), and the hooks folder every command
-    /// is pointed at (`hooks`, never made): writing that index runs none of the checkout's
-    /// hooks.
+    /// A private index (`index`), and the hooks folder every command is pointed at (`hooks`,
+    /// never made): writing that index runs none of the checkout's hooks.
     scratch: tempfile::TempDir,
 }
 
-impl<'a> NaRepo<'a> {
-    /// `None` (the reason is then refused: no repository to check it against) when the
-    /// checkout's settings cannot be read, its history is grafted, it fetches missing objects
-    /// from a promisor remote (which runs programs its settings name), or git's work tree is
-    /// not `root` (`core.worktree` could point the checks at a clean copy).
-    pub fn new(git: &tamma_git::Git, root: &'a Path, base: &'a str) -> Option<Self> {
+impl<'a> GuardedRead<'a> {
+    /// `None` when the checkout's settings cannot be read, its history is grafted, it fetches
+    /// missing objects from a promisor remote (which runs programs its settings name), or
+    /// git's work tree is not `root` (`core.worktree` could point the read at a clean copy).
+    pub fn new(git: &tamma_git::Git, root: &'a Path) -> Option<Self> {
         let scratch = tempfile::tempdir().ok()?;
         // Never made: no hook is found there.
         let hooks = scratch.path().join("hooks");
@@ -2603,13 +2598,8 @@ impl<'a> NaRepo<'a> {
                 "-c".to_owned(),
                 format!("core.hooksPath={}", hooks.display()),
             ]);
-        let repo = NaRepo {
-            git,
-            root,
-            base,
-            scratch,
-        };
-        let promisor = repo
+        let read = GuardedRead { git, root, scratch };
+        let promisor = read
             .cmd()
             .args([
                 "config",
@@ -2624,10 +2614,10 @@ impl<'a> NaRepo<'a> {
         if promisor.code != Some(1) {
             return None;
         }
-        let top = repo.git_out(&["rev-parse", "--show-toplevel"])?;
+        let top = read.out(&["rev-parse", "--show-toplevel"])?;
         let top = String::from_utf8(top).ok()?;
         let top = Path::new(top.trim_end_matches('\n')).canonicalize().ok()?;
-        (top == root.canonicalize().ok()?).then_some(repo)
+        (top == root.canonicalize().ok()?).then_some(read)
     }
 
     /// Every command: never fetch a missing object (a promisor remote's fetch runs
@@ -2636,21 +2626,102 @@ impl<'a> NaRepo<'a> {
         self.git.cmd(self.root).env("GIT_NO_LAZY_FETCH", "1")
     }
 
-    fn git_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+    fn out(&self, args: &[&str]) -> Option<Vec<u8>> {
         self.cmd().args(args).run().ok().map(|o| o.stdout)
     }
 
-    /// A command on the private index read from the base commit. Its entries hold no file
-    /// times or sizes, so git compares every file by content: nothing in the checkout's own
-    /// index (or its `core.trustctime` and `core.checkStat` settings) can make a rewritten
+    /// A command on the private index. Read from a commit (`read-tree`), its entries hold no
+    /// file times or sizes, so git compares every file by content: nothing in the checkout's
+    /// own index (or its `core.trustctime` and `core.checkStat` settings) can make a rewritten
     /// file read as unchanged.
+    fn index_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.index_cmd().args(args).run().ok().map(|o| o.stdout)
+    }
+
+    fn index_cmd(&self) -> tamma_git::runner::GitCmd<'_> {
+        self.cmd().index_file(&self.scratch.path().join("index"))
+    }
+
+    /// The files `base` does not hold and the checkout does not ignore (the private index must
+    /// hold `base`). A nested repository is listed as its folder (`vendor/sub/`).
+    fn new_paths(&self) -> Option<Vec<Vec<u8>>> {
+        let out = self.index_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        Some(
+            out.split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect(),
+        )
+    }
+
+    /// The worktree's full diff against `base`, new files included, as `git diff` prints it
+    /// (no colour, no external diff, no textconv). The private index is read from `base` and
+    /// each new file is added to it with intent to add only (no file is read, so nothing
+    /// converts it). A new nested repository is never added (adding one reads its settings and
+    /// runs its filters), and a tracked one is never status-checked (`--ignore-submodules=dirty`:
+    /// that `git status` would run with its own settings, ours dropped).
+    pub fn diff_against(&self, base: &str) -> Option<Vec<u8>> {
+        self.index_out(&["read-tree", base])?;
+        let mut list = Vec::new();
+        for path in self.new_paths()? {
+            if path.ends_with(b"/") {
+                continue;
+            }
+            list.extend_from_slice(&path);
+            list.push(0);
+        }
+        if !list.is_empty() {
+            self.index_cmd()
+                .args(["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"])
+                .stdin(list)
+                .run()
+                .ok()?;
+        }
+        self.index_out(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            base,
+            "--",
+        ])
+    }
+}
+
+/// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
+#[derive(Debug)]
+pub struct NaRepo<'a> {
+    /// Reads only, through [`GuardedRead`]: nothing the checkout's own settings name runs or
+    /// changes what git reports. Its private index is read from the base commit.
+    read: GuardedRead<'a>,
+    root: &'a Path,
+    base: &'a str,
+}
+
+impl<'a> NaRepo<'a> {
+    /// `None` (the reason is then refused: no repository to check it against) when the
+    /// checkout cannot be read safely ([`GuardedRead::new`]).
+    pub fn new(git: &tamma_git::Git, root: &'a Path, base: &'a str) -> Option<Self> {
+        Some(NaRepo {
+            read: GuardedRead::new(git, root)?,
+            root,
+            base,
+        })
+    }
+
+    fn cmd(&self) -> tamma_git::runner::GitCmd<'_> {
+        self.read.cmd()
+    }
+
+    fn git_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.read.out(args)
+    }
+
+    /// A command on the private index read from the base commit (see
+    /// [`GuardedRead::index_out`]).
     fn base_out(&self, args: &[&str]) -> Option<Vec<u8>> {
-        self.cmd()
-            .index_file(&self.scratch.path().join("index"))
-            .args(args)
-            .run()
-            .ok()
-            .map(|o| o.stdout)
+        self.read.index_out(args)
     }
 
     /// The run's change against the base commit (new files included). Any git command that
@@ -2704,11 +2775,11 @@ impl<'a> NaRepo<'a> {
         }
         // Files the base commit does not hold and the checkout does not ignore, read as they
         // are on disk: nothing is added to an index, and nothing in git runs for them.
-        let new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
-        let mut new: Vec<String> = new
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8(p.to_vec()).ok())
+        let mut new: Vec<String> = self
+            .read
+            .new_paths()?
+            .into_iter()
+            .map(|p| String::from_utf8(p).ok())
             .collect::<Option<_>>()?;
         // What the checkout's own index and its `HEAD` hold against the base is the run's too,
         // even where the disk now says otherwise (a write staged or committed, then overwritten
@@ -5386,6 +5457,145 @@ mod tests {
         assert_eq!(repo.verdict(&untouched("data")), None);
     }
 
+    /// The checkout's own programs never run while its diff is read (#592): a clean, smudge
+    /// and process filter, the file-system monitor, an external diff, a textconv driver, an
+    /// index hook (in `.git/hooks` and in a `core.hooksPath` the checkout names), and a new
+    /// nested repository's own filter each leave a marker if started. The diff is exactly the
+    /// one plain git gives for the same change in a checkout without them: a changed file, a
+    /// deleted file and a new file, an ignored file left out.
+    #[cfg(unix)]
+    #[test]
+    fn diff_against_runs_nothing_the_checkout_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = [
+            (".gitignore", "*.log\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+            ("src/gone.js", "module.exports = 'gone';\n"),
+        ];
+        let change = |r: &Repo| {
+            r.write("src/a.js", "module.exports = 2;\n");
+            std::fs::remove_file(r.dir.path().join("src/gone.js")).unwrap();
+            r.write("src/new.js", "db.save(sheet);\n");
+            r.write("debug.log", "ignored\n");
+        };
+        let markers = tempfile::tempdir().unwrap();
+        let programs = tempfile::tempdir().unwrap();
+        let program = |name: &str| {
+            let path = programs.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ntouch '{}'\ncat\n",
+                    markers.path().join(name).display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+
+        let repo = Repo::new(&base);
+        for (key, value) in [
+            ("filter.mark.clean", program("clean")),
+            ("filter.mark.smudge", program("smudge")),
+            ("filter.mark.process", program("process")),
+            ("filter.mark.required", "true".to_owned()),
+            ("core.fsmonitor", program("fsmonitor")),
+            ("diff.external", program("external-diff")),
+            ("diff.conv.textconv", program("textconv")),
+            ("diff.conv.command", program("diff-command")),
+        ] {
+            repo.git(&["config", key, &value]);
+        }
+        std::fs::write(
+            repo.dir.path().join(".git/info/attributes"),
+            "* filter=mark diff=conv\n",
+        )
+        .unwrap();
+        let named_hooks = programs.path().join("named-hooks");
+        std::fs::create_dir(&named_hooks).unwrap();
+        for (dir, name) in [
+            (repo.dir.path().join(".git/hooks"), "post-index-change"),
+            (named_hooks.clone(), "named-post-index-change"),
+        ] {
+            let hook = dir.join("post-index-change");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(program(name), &hook).unwrap();
+        }
+        // A new nested repository with its own filter on its own changed file.
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let in_sub = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        in_sub(&["init", "-q"]);
+        in_sub(&["config", "user.email", "test@example.invalid"]);
+        in_sub(&["config", "user.name", "Test"]);
+        std::fs::write(sub.join("lib.js"), "module.exports = 1;\n").unwrap();
+        in_sub(&["add", "lib.js"]);
+        in_sub(&["commit", "-q", "-m", "sub"]);
+        in_sub(&["config", "filter.mark.clean", &program("nested-clean")]);
+        in_sub(&["config", "core.fsmonitor", &program("nested-fsmonitor")]);
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=mark\n").unwrap();
+        std::fs::write(sub.join("lib.js"), "module.exports = 2;\n").unwrap();
+        change(&repo);
+        // Set last: the setup's own git commands must not find it.
+        repo.git(&[
+            "config",
+            "core.hooksPath",
+            &named_hooks.display().to_string(),
+        ]);
+
+        let diff = diff_against(&repo.git, repo.dir.path(), "HEAD");
+
+        let started: Vec<_> = std::fs::read_dir(markers.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            started.is_empty(),
+            "the checkout's programs ran: {started:?}"
+        );
+
+        // The same change in a checkout without those settings, read by plain git.
+        let plain = Repo::new(&base);
+        change(&plain);
+        plain.git(&["add", "-N", "--", "."]);
+        let want = plain
+            .git
+            .cmd(plain.dir.path())
+            .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
+            .run()
+            .unwrap()
+            .stdout;
+        let want = String::from_utf8(want).unwrap();
+        assert_eq!(diff, want);
+        for line in [
+            "+module.exports = 2;",
+            "-module.exports = 'gone';",
+            "+db.save(sheet);",
+            "+++ b/src/new.js",
+        ] {
+            assert!(diff.lines().any(|l| l == line), "{line:?} in {diff}");
+        }
+        assert!(!diff.contains("debug.log"), "{diff}");
+        // The checkout's own index was never written: the new file is not known to it.
+        let listed = repo
+            .git
+            .cmd(repo.dir.path())
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "ls-files",
+                "--",
+                "src/new.js",
+            ])
+            .run()
+            .unwrap()
+            .stdout;
+        assert!(listed.is_empty());
+    }
+
     /// A clean filter in the checkout's own settings would make git report a written file as
     /// unchanged (and run the agent's program): every filter is off for these reads.
     #[test]
@@ -7783,10 +7993,13 @@ mod tests {
         .unwrap();
         assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
         let r = NaRepo {
-            git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
+            read: GuardedRead {
+                git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
+                root: repo.dir.path(),
+                scratch: tempfile::tempdir().unwrap(),
+            },
             root: repo.dir.path(),
             base: "HEAD",
-            scratch: tempfile::tempdir().unwrap(),
         };
         assert_eq!(r.base_file("docs/RULES.md"), None);
         assert!(!ran.exists(), "a missing object was fetched");
