@@ -1384,17 +1384,6 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        self.floor_entry(root, req)
-            .is_none_or(|floor| floor.is_some_and(|f| self.held_by(&f)))
-    }
-
-    /// The floor's entry for `req`, or `None` when the mounted scratch folder it names is
-    /// missing (the floor holds it).
-    fn floor_entry(
-        &self,
-        root: Option<&Path>,
-        req: &ApprovalRequest,
-    ) -> Option<Option<ActionEntry>> {
         let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
@@ -1431,14 +1420,11 @@ impl ReadPolicy {
                 self.harness_session_id.as_deref(),
                 self.claude_config_dir.as_deref(),
             ),
-            MountedTmpRequest::MissingScratch { .. } => return None,
+            MountedTmpRequest::MissingScratch { .. } => return true,
         };
-        Some(floor)
-    }
-
-    /// Whether a floor entry puts its request before a person at this policy's dial.
-    fn held_by(&self, f: &ActionEntry) -> bool {
-        f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
+        floor.is_some_and(|f| {
+            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
+        })
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
@@ -1448,23 +1434,18 @@ impl ReadPolicy {
     }
 
     /// Whether a guard other than the rules not reading `req` holds it: extra network or
-    /// permission grants, a changed project check, a call out of the turn's scope (no checkout,
-    /// a folder outside it, a shell that is not POSIX, a protected dependency; a read-only step
-    /// is the judge's to class), or the environment access floor. The engine decides a call it
-    /// cannot read before any of these, so its audit does not show them; the judge's list
-    /// speaks only to what the call does, so such a call is the person's
-    /// ([`crate::orchestrator_route::route`]). The floor's entry for paths Tamma cannot
-    /// resolve is the call being unread, not a guard: the list names every path the call
-    /// opens, and each is classed against the floor. The spend limit holds the actions the list names
-    /// ([`crate::orchestrator_judge`]).
+    /// permission grants, a changed project check, or a call out of the turn's scope (no
+    /// checkout, a folder outside it, a shell that is not POSIX, a protected dependency; a
+    /// read-only step is the judge's to class). The engine decides a call it cannot read before
+    /// any of these, so its audit does not show them; the judge's list speaks only to what the
+    /// call does, so such a call is the person's ([`crate::orchestrator_route::route`]). The
+    /// environment floor is in the audit already (a call it holds is not unclear), and the
+    /// spend limit holds the actions the list names ([`crate::orchestrator_judge`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let (request, reason) = self.classify_decision_inner("", "", root, req);
         shell_forces_human(&crate::tool_actions::canonical(req))
             || self.check_review(root, req).is_some()
             || (request.action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
-            || self.floor_entry(root, req).is_none_or(|floor| {
-                floor.is_some_and(|f| !crate::env_access::is_unresolved(&f) && self.held_by(&f))
-            })
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.

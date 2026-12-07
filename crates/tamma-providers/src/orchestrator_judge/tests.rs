@@ -2020,8 +2020,9 @@ fn more_wrappers_and_elevating_programs_are_read() {
     );
 }
 
-/// Finding 2. The environment floor guards a call the rules could not read: an opaque call
-/// reaching an agent session's transcripts is the person's, not the model's.
+/// Finding 2. The environment floor is in the rules' own decision, so it keeps a call the rules
+/// could not read from the judge: an opaque call reaching an agent session's transcripts is the
+/// person's, unasked.
 #[test]
 fn the_environment_floor_keeps_an_unclear_call_from_the_judge() {
     let f = Fixture::new();

@@ -123,10 +123,10 @@ its sandbox (`shell.run.unsandboxed`, 101; Claude's `dangerouslyDisableSandbox` 
 it runs, #601), a known level-101 action, an always-ask rule, a part whose own action is above the
 dial, and an ask that is also out of scope. Because the engine decides a call it cannot read before
 its other guards, those guards are checked again before the judge (`ReadPolicy::held_beyond_reading`):
-extra network or permission grants, a changed project check, a call out of scope (no checkout, a
-folder outside it, a protected dependency) and the environment floor send an unclear call to the
-person (`guard_needs_person`). The floor's "paths Tamma cannot resolve" is the call being unread,
-not a guard: each path the list names is classed against the floor. A structural disqualifier the
+extra network or permission grants, a changed project check and a call out of scope (no
+checkout, a folder outside it, a protected dependency) send an unclear call to the person
+(`guard_needs_person`). The environment floor is in the rules' own decision already: a call it
+holds is not unclear (an opaque read of an agent's transcripts is `always_ask`). A structural disqualifier the
 engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 101; a
 remote host, a protected path, a secret) is policy too: only a disqualifier nothing raised
 (`nohup`) is unclear.

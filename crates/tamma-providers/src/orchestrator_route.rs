@@ -20,9 +20,9 @@
 //!   Claude's `dangerouslyDisableSandbox` is stripped and classed as its command since #601),
 //!   a known always-human action (level 101), an always-ask rule, a part whose own action is
 //!   above the dial, or a policy or scope guard that holds the call besides its being unread
-//!   (extra grants, a changed check, a folder outside the checkout, no checkout, the access
-//!   floor, the spend limit: [`ReadPolicy::held_beyond_reading`]), which goes to the person as
-//!   [`RouteRule::GuardNeedsPerson`].
+//!   (extra grants, a changed check, a folder outside the checkout, no checkout:
+//!   [`ReadPolicy::held_beyond_reading`]), which goes to the person as
+//!   [`RouteRule::GuardNeedsPerson`]. The access floor is in the audit itself.
 //!   [`crate::orchestrator_judge`] runs the judge.
 //!   A shell call the engine could not read whole is first read command by command, with the
 //!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine

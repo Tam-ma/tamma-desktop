@@ -1332,17 +1332,11 @@ fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
         Verdict::Floor(action, floor) => floor.entry(action),
         // A person decides at every dial: the command opens paths Tamma cannot resolve, or
         // searches from a folder that holds Tamma's data.
-        Verdict::Unresolved => Some(ActionEntry::always_human("fs.read.outside", UNRESOLVED)),
+        Verdict::Unresolved => Some(ActionEntry::always_human(
+            "fs.read.outside",
+            "Read paths Tamma cannot resolve",
+        )),
     }
-}
-
-/// The label of the floor entry for paths Tamma cannot resolve.
-const UNRESOLVED: &str = "Read paths Tamma cannot resolve";
-
-/// Whether `entry` is the floor's entry for paths Tamma cannot resolve: the call is unread,
-/// not held by a guard of its own.
-pub(crate) fn is_unresolved(entry: &ActionEntry) -> bool {
-    entry.action_id == "fs.read.outside" && entry.label == UNRESOLVED
 }
 
 /// True when this request is refused outright (no person can allow it).
