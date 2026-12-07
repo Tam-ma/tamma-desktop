@@ -5872,7 +5872,10 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "DEVRUN.RUN.STALLED",
+        "IMPLEMENT.DEPS.PENDING"
+      ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "devrun_error",
       "kind": "durable_state",
@@ -5924,19 +5927,43 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "DEVRUN.RED.RESTORED"
+      ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "restore_red_tests",
       "kind": "fs_write",
-      "site": ".and_then(|()| std::fs::write(&target, bytes)),"
+      "site": "None if std::fs::symlink_metadata(&target).is_ok() => std::fs::remove_file(&target),"
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "DEVRUN.RED.RESTORED"
+      ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "restore_red_tests",
       "kind": "fs_write",
-      "site": "None => std::fs::remove_file(&target),"
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "DEVRUN.RED.RESTORED"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "restore_red_tests",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&target)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "DEVRUN.RED.RESTORED"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "restore_red_tests",
+      "kind": "fs_write",
+      "site": "std::fs::write(&target, bytes)"
     },
     {
       "count": 1,

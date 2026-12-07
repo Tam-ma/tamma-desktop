@@ -5389,6 +5389,21 @@ fn assert_sent_back_to_green(greens: &[String], r: &Value) {
     assert!(!greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE));
 }
 
+/// The late edit was to inline tests beside product code: Tamma does not write red's copy of
+/// that file back (it would undo the change above the tests); green is told to put the tests
+/// back itself, and which file.
+fn assert_left_for_green(greens: &[String], r: &Value, path: &str) {
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(greens.len(), 2, "the late edit sent the run back to green");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE)
+            && greens[1].contains(&format!("Tamma did not restore `{path}`")),
+        "{}",
+        greens[1]
+    );
+    assert!(!greens[1].contains(coding::RED_TESTS_RESTORED));
+}
+
 const INLINE_RUST: &str = "pub fn greet() -> &'static str { \"hi\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::greet(), \"hi\");\n    }\n}\n";
 
 /// Reviewer's probe: a revision in a project with inline Rust tests only (no test path) had no
@@ -5403,7 +5418,7 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         coding::VERIFY,
         ("src/lib.rs", INLINE_RUST, &weakened),
     );
-    assert_sent_back_to_green(&greens, &r);
+    assert_left_for_green(&greens, &r, "src/lib.rs");
     // Green may change the code above the tests.
     let recoded = INLINE_RUST.replace("\"hi\" }", "\"hey\" }");
     let (greens, r) = late_edit_run(
@@ -5412,7 +5427,7 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         coding::VERIFY,
         ("src/lib.rs", &recoded, &weakened),
     );
-    assert_sent_back_to_green(&greens, &r);
+    assert_left_for_green(&greens, &r, "src/lib.rs");
 }
 
 /// red writes a test file (`tests/greet_test.rs`) and a new module with inline unit
@@ -5473,7 +5488,7 @@ fn a_new_inline_test_file_beside_a_red_test_file_is_guarded() {
         .filter(|c| c.stage == coding::GREEN)
         .map(|c| c.prompt.clone())
         .collect::<Vec<_>>();
-    assert_sent_back_to_green(&greens, &get(&wf, &id));
+    assert_left_for_green(&greens, &get(&wf, &id), "src/extra.rs");
 }
 
 /// red writes inline tests (`src/invoice.rs`) and a stub for the code they call

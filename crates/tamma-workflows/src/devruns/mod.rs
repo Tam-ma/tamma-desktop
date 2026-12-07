@@ -265,9 +265,10 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
     fn add_answered_tools(&self, token: &str, _tools: &missing_tool::Answered) -> Result<String> {
         Ok(token.to_owned())
     }
-    /// `token` with a finished debug hand-off's `steps` and `elapsed_ms` counted against its
-    /// coding run's budget. The server's run keeps its own count.
-    fn charge_debug(&self, token: &str, _steps: u32, _elapsed_ms: i64) -> Result<String> {
+    /// `token` with work counted against its run's budget: a step's measured `work_ms`, or a
+    /// finished debug hand-off's `steps` and `work_ms` (its coding run's). The server's run
+    /// keeps its own count.
+    fn charge_work(&self, token: &str, _steps: u32, _work_ms: i64) -> Result<String> {
         Ok(token.to_owned())
     }
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
@@ -328,7 +329,7 @@ impl DevBackend for LocalBackend {
         "local"
     }
 
-    fn start(&self, _: &str, _: &RunContext, spec: &StartSpec, now_ms: i64) -> Result<DevAdvance> {
+    fn start(&self, _: &str, _: &RunContext, spec: &StartSpec, _: i64) -> Result<DevAdvance> {
         match self.kind {
             Kind::Debug => {
                 let mut s = debug::State::initial(self.wait_secs);
@@ -336,7 +337,7 @@ impl DevBackend for LocalBackend {
                 Self::advance_debug(&s)
             }
             Kind::Coding => {
-                let mut s = coding::State::initial(&spec.labels, self.wait_secs).started_at(now_ms);
+                let mut s = coding::State::initial(&spec.labels, self.wait_secs);
                 s.tools = spec.answered_tools.clone();
                 Self::advance_coding(&s)
             }
@@ -351,12 +352,12 @@ impl DevBackend for LocalBackend {
         tools.unwrap_or_default()
     }
 
-    fn charge_debug(&self, token: &str, steps: u32, elapsed_ms: i64) -> Result<String> {
+    fn charge_work(&self, token: &str, steps: u32, work_ms: i64) -> Result<String> {
         if self.kind != Kind::Coding {
             return Ok(token.to_owned());
         }
         let mut s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
-        s.charge_debug(steps, elapsed_ms);
+        s.charge_work(steps, work_ms);
         Ok(serde_json::to_string(&s)?)
     }
 

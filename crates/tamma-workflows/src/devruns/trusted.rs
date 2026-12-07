@@ -1627,7 +1627,7 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     files.into_iter().collect()
 }
 
-/// A path a snapshot may read and restore: relative, inside the worktree.
+/// A path a snapshot may read and restore: relative, plain components only.
 fn snapshot_path_ok(path: &str) -> bool {
     let p = Path::new(path);
     !path.is_empty()
@@ -1635,9 +1635,38 @@ fn snapshot_path_ok(path: &str) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// Whether `path` is a symlink itself (never followed).
+pub fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `root.join(path)` when it stays inside the worktree on disk: a relative path of plain
+/// components whose existing folders between `root` and the file are real folders (no symlink,
+/// canonically inside `root`). Folders that do not exist yet are fine; the file itself may be a
+/// symlink, which callers never read or write through ([`is_symlink`]).
+pub fn contained_file(root: &Path, path: &str) -> Option<std::path::PathBuf> {
+    if !snapshot_path_ok(path) {
+        return None;
+    }
+    let canon_root = root.canonicalize().ok()?;
+    let parts: Vec<_> = Path::new(path).components().collect();
+    let mut dir = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return None,
+            Ok(_) if !dir.canonicalize().ok()?.starts_with(&canon_root) => return None,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Some(root.join(path))
+}
+
 /// The exact bytes of `files` kept as git blobs in the worktree's object store (`None` for a
 /// file that is missing), so Tamma can put them back later: untracked new test files and
-/// edited tracked ones alike. `None` when a file could not be kept.
+/// edited tracked ones alike. `None` when a file could not be kept, or is a symlink or sits
+/// under one (nothing outside the worktree is ever kept or written back).
 pub fn snapshot_files(
     git: &tamma_git::Git,
     root: &Path,
@@ -1645,10 +1674,11 @@ pub fn snapshot_files(
 ) -> Option<Vec<(String, Option<String>)>> {
     let mut out = Vec::new();
     for path in files {
-        if !snapshot_path_ok(path) {
+        let full = contained_file(root, path)?;
+        if is_symlink(&full) {
             return None;
         }
-        let oid = if root.join(path).is_file() {
+        let oid = if full.is_file() {
             let o = git
                 .cmd(root)
                 .args(["hash-object", "-w", "--no-filters", "--", path])
@@ -1663,34 +1693,56 @@ pub fn snapshot_files(
     Some(out)
 }
 
-/// What putting each snapshot file back as it was kept takes: each file whose content differs,
-/// with the bytes to write (`None`: the file was missing then, so it goes). Files outside the
-/// snapshot are left as they are. Reads only; `Err` when a kept blob cannot be read.
+/// What putting the red tests back takes ([`red_restore_plan`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestorePlan {
+    /// Test files that differ, with the bytes to write (`None`: missing at red, so it goes).
+    pub writes: Vec<(String, Option<Vec<u8>>)>,
+    /// Files whose tests differ that Tamma leaves: product code with inline tests (writing
+    /// red's copy back would undo the change), or a path that leaves the worktree.
+    pub left: Vec<String>,
+}
+
+/// What putting each snapshot file back as it was kept takes. Only test files
+/// ([`is_test_path`]) are written back whole; a source file with inline tests whose test part
+/// differs is left, and named. Reads only; `Err` when a kept blob cannot be read.
 pub fn red_restore_plan(
     git: &tamma_git::Git,
     root: &Path,
     snapshot: &[(String, Option<String>)],
-) -> std::io::Result<Vec<(String, Option<Vec<u8>>)>> {
-    let mut plan = Vec::new();
+) -> std::io::Result<RestorePlan> {
+    let mut plan = RestorePlan::default();
     for (path, oid) in snapshot {
-        if !snapshot_path_ok(path) {
-            continue;
-        }
-        let now = std::fs::read(root.join(path)).ok();
-        match oid {
-            Some(oid) => {
-                let kept = git
-                    .cmd(root)
+        let kept = match oid {
+            Some(oid) => Some(
+                git.cmd(root)
                     .args(["cat-file", "blob", oid])
                     .run()
                     .map_err(|e| std::io::Error::other(e.to_string()))?
-                    .stdout;
-                if now.as_deref() != Some(kept.as_slice()) {
-                    plan.push((path.clone(), Some(kept)));
-                }
+                    .stdout,
+            ),
+            None => None,
+        };
+        let Some(full) = contained_file(root, path) else {
+            plan.left.push(path.clone());
+            continue;
+        };
+        // A symlink in a test file's place is never read: it differs, and is replaced.
+        let link = is_symlink(&full);
+        let now = if link {
+            None
+        } else {
+            std::fs::read(&full).ok()
+        };
+        if !is_test_path(path) {
+            let part = |b: &Option<Vec<u8>>| b.as_deref().map(|b| test_part(path, &lf_only(b)));
+            if link || part(&now) != part(&kept) {
+                plan.left.push(path.clone());
             }
-            None if now.is_some() => plan.push((path.clone(), None)),
-            None => {}
+            continue;
+        }
+        if link || now != kept {
+            plan.writes.push((path.clone(), kept));
         }
     }
     Ok(plan)
@@ -3873,6 +3925,32 @@ pub fn masking_in_diff(diff: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A red test path under a symlinked folder, or one going outside the worktree, is never
+    /// contained; a symlinked file is found so callers can refuse to write through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_red_test_path_through_a_symlink_is_not_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("test")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.test.js"), "outside").unwrap();
+        assert!(contained_file(&root, "test/a.test.js").is_some());
+        assert!(contained_file(&root, "new/dir/a.test.js").is_some());
+        assert!(contained_file(&root, "../outside/a.test.js").is_none());
+        assert!(contained_file(&root, "/etc/hosts").is_none());
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        assert!(contained_file(&root, "linked/a.test.js").is_none());
+        assert!(contained_file(&root, "linked/deeper/a.test.js").is_none());
+        std::os::unix::fs::symlink(outside.join("a.test.js"), root.join("test/b.test.js")).unwrap();
+        let file = contained_file(&root, "test/b.test.js").unwrap();
+        assert!(
+            is_symlink(&file),
+            "a symlinked file is reported so it is never written through"
+        );
+    }
 
     /// A plan that marks no guards.
     static NO_GUARDS: BTreeSet<String> = BTreeSet::new();

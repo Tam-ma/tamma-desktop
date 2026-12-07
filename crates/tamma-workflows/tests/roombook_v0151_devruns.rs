@@ -34,31 +34,66 @@ use tamma_workflows::Workflows;
 // The fixture: a real git repository, the scripted agent, and a test runner that answers in
 // order (passing once its queue is empty).
 
-#[derive(Debug)]
+/// Something a run does to the worktree before it answers (a test run's own side effect).
+type Hook = Box<dyn Fn() + Send>;
+
+/// One queued run: its exit code, output, working time on the harness clock (ms), and hook.
+type Queued = (i32, String, i64, Option<Hook>);
+
 struct QueueRunner {
-    queue: Mutex<VecDeque<(i32, String)>>,
+    /// Each run's exit code, output, how long it takes on the harness clock (ms), and what it
+    /// does first.
+    queue: Mutex<VecDeque<Queued>>,
+    clock: Arc<tamma_providers::clock::ManualClock>,
+}
+
+impl std::fmt::Debug for QueueRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QueueRunner")
+    }
 }
 
 impl QueueRunner {
-    fn new() -> Arc<QueueRunner> {
+    fn new(clock: Arc<tamma_providers::clock::ManualClock>) -> Arc<QueueRunner> {
         Arc::new(QueueRunner {
             queue: Mutex::new(VecDeque::new()),
+            clock,
         })
     }
 
     fn push(&self, code: i32, text: &str) {
-        self.queue.lock().unwrap().push_back((code, text.into()));
+        self.push_taking(code, text, 0);
+    }
+
+    /// The run takes `ms` of the step's working time.
+    fn push_taking(&self, code: i32, text: &str, ms: i64) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back((code, text.into(), ms, None));
+    }
+
+    /// The run first does `hook` to the worktree.
+    fn push_doing(&self, code: i32, text: &str, hook: impl Fn() + Send + 'static) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back((code, text.into(), 0, Some(Box::new(hook))));
     }
 }
 
 impl CommandRunner for QueueRunner {
     fn run(&self, _cwd: &Path, _argv: &[String], _timeout: Duration) -> CommandOutcome {
-        let (code, text) = self
-            .queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or((0, PASS.into()));
+        let (code, text, ms, hook) =
+            self.queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((0, PASS.into(), 0, None));
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.clock.advance(ms);
         CommandOutcome {
             exit_code: Some(code),
             timed_out: false,
@@ -103,7 +138,7 @@ struct Fx {
 fn fx() -> Fx {
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
-    let runner = QueueRunner::new();
+    let runner = QueueRunner::new(h.clock.clone());
     h.dev_agent = Some(agent.clone());
     h.test_runner = Some(runner.clone());
     Fx {
@@ -143,6 +178,26 @@ impl Fx {
             .unwrap();
         wf.devrun_drive(&id).unwrap();
         id
+    }
+
+    /// A work run (`adl.issue-to-pr`) whose implement stage runs the coding run.
+    fn start_work(&self, wf: &Workflows) -> String {
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ROOMBOOK-MOVE",
+                    "project_id": "proj",
+                    "repo_path": self.repo.to_string_lossy(),
+                    "test_command": ["npm", "test"],
+                    "title": "Move a booking",
+                    "brief": "Move a booking instead of cancelling and re-booking.",
+                    "input": {"labels": ["tamma:feature"]},
+                }),
+                "local:test",
+            )
+            .unwrap();
+        s["workflow_id"].as_str().unwrap().to_owned()
     }
 
     fn calls(&self, kind: Kind, stage: &str) -> Vec<String> {
@@ -273,6 +328,11 @@ fn script_rest(f: &Fx) {
 /// A debug hand-off that finds the root cause, fixes it and adds its own regression test (as
 /// `dbg-01a25083` added `test/port-binding.test.js`). `question` parks it at intake first.
 fn script_debug_hunt(f: &Fx, question: bool) {
+    script_debug_hunt_taking(f, question, 0);
+}
+
+/// [`script_debug_hunt`] whose fix step's test run takes `fix_ms` of working time.
+fn script_debug_hunt_taking(f: &Fx, question: bool, fix_ms: i64) {
     let a = &f.agent;
     if question {
         a.on(
@@ -353,7 +413,7 @@ fn script_debug_hunt(f: &Fx, question: bool) {
         json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
     );
     // Its fix and verify steps run the tests: they pass.
-    f.runner.push(0, PASS);
+    f.runner.push_taking(0, PASS, fix_ms);
     f.runner.push(0, PASS);
 }
 
@@ -524,42 +584,40 @@ fn a_third_debug_hand_off_escalates_even_for_a_new_failure() {
     assert!(debugs.iter().all(|d| d["status"] == "completed"));
 }
 
+/// The steps the coding run took on its own before the hand-off: design, red, three greens.
+const OWN_STEPS: u64 = 2 + coding::DEFAULT_MAX_GREEN_ATTEMPTS as u64;
+
 #[test]
-fn a_debug_runs_steps_and_time_count_against_the_coding_run() {
+fn a_debug_runs_steps_and_working_time_count_against_the_coding_run() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
     for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
         failing_green(&f);
     }
-    // The debug run asks a question first: it stays open while the clock runs.
-    script_debug_hunt(&f, true);
+    // Debugging works two hours and a minute (its fix step's test run): past the coding
+    // run's working time.
+    script_debug_hunt_taking(&f, false, coding::MAX_WORK_MS + 60_000);
     green(&f, &[(CODE_FILE, CODE)], None);
     script_rest(&f);
     let id = f.start(&wf);
-    let child_id = debug_runs(&wf).pop().unwrap()["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // Two hours and a minute of debugging: past the coding run's working time.
-    f.h.clock.advance(coding::MAX_WORK_MS + 60_000);
-    respond(&wf, &child_id, "proceed", None);
-    let child = get(&wf, &child_id);
+    let child = debug_runs(&wf).pop().unwrap();
     assert_eq!(child["status"], "completed", "{child}");
     let child_steps = child["step_seq"].as_u64().unwrap();
 
-    // The hand-off retried with the root cause, and the time debugging took is the coding
+    // The hand-off retried with the root cause, and the time debugging worked is the coding
     // run's: it asks the person before green runs again.
     let run = get(&wf, &id);
     assert_eq!(run["status"], "active", "{run}");
     assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
     let question = run["wait"]["question"].as_str().unwrap();
-    assert!(question.contains("its debug runs included"), "{question}");
-    // Its steps count too: the coding run's own (design, red, three greens) and the debug
-    // run's.
-    let own = 2 + coding::DEFAULT_MAX_GREEN_ATTEMPTS as u64;
     assert!(
-        question.contains(&format!("took {} steps", own + child_steps)),
+        question.contains("121 minutes of work, its debug runs included"),
+        "{question}"
+    );
+    // Its steps count too: the coding run's own and the debug run's.
+    assert!(
+        question.contains(&format!("took {} steps", OWN_STEPS + child_steps)),
         "{question}"
     );
     assert_eq!(
@@ -578,6 +636,59 @@ fn a_debug_runs_steps_and_time_count_against_the_coding_run() {
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(run["summary"]["red_tests_sha256"], red_hash_of(RED_TEST));
     assert!(f.repo.join("test/port-binding.test.js").exists());
+}
+
+/// Time a debug run spends waiting on the person is not work: three hours at its question
+/// leave the coding run's budget alone.
+#[test]
+fn time_a_debug_run_waits_on_the_person_is_not_charged() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_hunt(&f, true);
+    green(&f, &[(CODE_FILE, CODE)], None);
+    script_rest(&f);
+    let id = f.start(&wf);
+    let child_id = debug_runs(&wf).pop().unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.h.clock.advance(3 * 60 * 60 * 1_000);
+    respond(&wf, &child_id, "proceed", None);
+    assert_eq!(get(&wf, &child_id)["status"], "completed");
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+}
+
+/// The step right before the hand-off's wait is timed when it ends (not by the next step), and
+/// the time between steps (a restart, a pause for account limits) never is.
+#[test]
+fn the_last_step_before_a_wait_is_timed_and_pauses_between_steps_are_not() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    failing_green(&f);
+    failing_green(&f);
+    // The third green's test run takes two hours and a minute; it ends in the hand-off's wait.
+    green(&f, &[(CODE_FILE, CODE)], None);
+    f.runner.push_taking(1, FAIL, coding::MAX_WORK_MS + 60_000);
+    script_debug_hunt(&f, true);
+    let id = f.start(&wf);
+    assert_eq!(get(&wf, &id)["wait"]["reason_code"], coding::NEEDS_DEBUG);
+    let child_id = debug_runs(&wf).pop().unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Hours pass between steps (the debug run's question): not charged either.
+    f.h.clock.advance(5 * 60 * 60 * 1_000);
+    respond(&wf, &child_id, "proceed", None);
+    let run = get(&wf, &id);
+    assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(question.contains("(121 minutes of work"), "{question}");
 }
 
 #[test]
@@ -768,4 +879,282 @@ fn greens_brief_names_the_frozen_red_files() {
         greens[0]
     );
     assert!(greens[0].contains("a new test file you add is not frozen"));
+}
+
+/// Green's test run swaps a red test file for a symlink out of the worktree, and a red test's
+/// folder for a symlinked one. Tamma never writes through either: it puts a real file back in
+/// the symlinked file's place, leaves the file under the symlinked folder, and says so (it
+/// does not claim to have restored every file).
+#[cfg(unix)]
+#[test]
+fn red_tests_behind_symlinks_are_never_written_through() {
+    const NESTED: &str = "test/nested/move-length.test.js";
+    let f = fx();
+    let wf = f.open();
+    let outside = tempfile::tempdir().unwrap();
+    let out = outside.path().to_path_buf();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": checks(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two failing tests.", "checks": checks(coding::RED)}),
+        &[(RED_FILE, RED_TEST), (NESTED, RED_TEST)],
+    );
+    f.runner.push(0, BASE);
+    f.runner.push(1, RED_RUN);
+    green(&f, &[(CODE_FILE, CODE)], None);
+    let (repo, o) = (f.repo.clone(), out.clone());
+    f.runner.push_doing(0, PASS, move || {
+        use std::os::unix::fs::symlink;
+        std::fs::write(o.join("outside.test.js"), RED_TEST_WEAKENED).unwrap();
+        std::fs::remove_file(repo.join(RED_FILE)).unwrap();
+        symlink(o.join("outside.test.js"), repo.join(RED_FILE)).unwrap();
+        std::fs::create_dir_all(o.join("nested")).unwrap();
+        std::fs::write(o.join("nested/move-length.test.js"), RED_TEST_WEAKENED).unwrap();
+        std::fs::remove_dir_all(repo.join("test/nested")).unwrap();
+        symlink(o.join("nested"), repo.join("test/nested")).unwrap();
+    });
+    green(&f, &[], None);
+    f.runner.push(0, PASS);
+    let id = f.start(&wf);
+    let greens = f.calls(Kind::Coding, coding::GREEN);
+    assert!(greens.len() >= 2, "{}", get(&wf, &id));
+    let note = &greens[1];
+    assert!(
+        note.contains(&format!("{} (`{RED_FILE}`)", coding::RED_TESTS_RESTORED)),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("Tamma did not restore `{NESTED}`")),
+        "{note}"
+    );
+    assert!(
+        !note.contains(&format!("`{RED_FILE}`, `{NESTED}`")),
+        "{note}"
+    );
+    // Nothing outside the worktree was written; the symlinked file is a real file again.
+    assert_eq!(
+        std::fs::read_to_string(out.join("outside.test.js")).unwrap(),
+        RED_TEST_WEAKENED
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("nested/move-length.test.js")).unwrap(),
+        RED_TEST_WEAKENED
+    );
+    let file = f.repo.join(RED_FILE);
+    assert!(!std::fs::symlink_metadata(&file)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(f.read(RED_FILE), RED_TEST);
+}
+
+/// Red's inline tests sit beside product code (`src/extra.rs`). Green changes that code and
+/// weakens the tests without a reason: Tamma restores the plain test file, never red's copy of
+/// the inline one (it would undo green's code), and names the inline file for green to fix.
+#[test]
+fn product_code_beside_inline_red_tests_is_never_restored_over() {
+    const EXTRA: &str = "extra.rs";
+    const INLINE: &str = "pub fn extra() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_is_two() {\n        assert_eq!(super::extra(), 2);\n    }\n}\n";
+    let path = format!("src/{EXTRA}");
+    let recoded = INLINE.replace("{ 1 }", "{ 2 }");
+    let weakened = recoded.replace("assert_eq!(super::extra(), 2);", "");
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: move in one transaction.", "checks": checks(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two failing tests.", "checks": checks(coding::RED)}),
+        &[(RED_FILE, RED_TEST), (&path, INLINE)],
+    );
+    f.runner.push(0, BASE);
+    f.runner.push(1, RED_RUN);
+    green(
+        &f,
+        &[
+            (CODE_FILE, CODE),
+            (RED_FILE, RED_TEST_WEAKENED),
+            (&path, &weakened),
+        ],
+        None,
+    );
+    f.runner.push(0, PASS);
+    // The next attempt changes nothing; its test run sees the worktree as Tamma left it.
+    green(&f, &[], None);
+    let seen = Arc::new(Mutex::new(String::new()));
+    let (repo, at, s) = (f.repo.clone(), path.clone(), seen.clone());
+    f.runner.push_doing(0, PASS, move || {
+        *s.lock().unwrap() = std::fs::read_to_string(repo.join(&at)).unwrap();
+    });
+    let _ = f.start(&wf);
+    let greens = f.calls(Kind::Coding, coding::GREEN);
+    assert!(greens.len() >= 2);
+    let note = &greens[1];
+    assert!(
+        note.contains(&format!("{} (`{RED_FILE}`)", coding::RED_TESTS_RESTORED)),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("Tamma did not restore `{path}`")),
+        "{note}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        weakened,
+        "green's code above the tests is kept"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// End to end: the work run (`adl.issue-to-pr`) never starts another coding run on its own
+// when its coding run escalated or the person stopped it.
+
+fn coding_runs(wf: &Workflows) -> Vec<Value> {
+    devruns(wf)
+        .into_iter()
+        .filter(|r| r["kind"] == "coding")
+        .collect()
+}
+
+/// The work run waits on an escalation task for the person: it offers no accept, and no
+/// second coding run (`/c1`) started.
+fn assert_work_escalated(wf: &Workflows, work: &str, code: &str) -> Value {
+    let runs = coding_runs(wf);
+    assert_eq!(runs.len(), 1, "no continuation started: {runs:?}");
+    assert_eq!(runs[0]["status"], "escalated", "{}", runs[0]);
+    assert_eq!(runs[0]["outcome_code"], code, "{}", runs[0]);
+    let task = pending_task(wf, work);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    assert_eq!(task["subject"]["evidence"]["can_accept"], false, "{task}");
+    assert!(
+        task["title"].as_str().unwrap_or_default().contains(code),
+        "{task}"
+    );
+    assert_ne!(status(wf, work)["status"], "completed");
+    task
+}
+
+#[test]
+fn work_run_escalates_when_its_debug_run_escalated() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_that_escalates(&f);
+    let work = f.start_work(&wf);
+    let child = debug_runs(&wf).pop().unwrap();
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    respond(
+        &wf,
+        &child_id,
+        "more_info",
+        Some("Read the server log first."),
+    );
+    let _ = wf.drive(&work);
+    assert_work_escalated(&wf, &work, coding::DEBUG_ESCALATED);
+    assert!(
+        f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED")
+            .iter()
+            .any(|e| e.to_string().contains(coding::DEBUG_ESCALATED)),
+        "the escalation was recorded"
+    );
+}
+
+#[test]
+fn work_run_escalates_on_a_repeating_debug_hand_off_and_reject_stops_it() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        silent_red_edit(&f);
+    }
+    script_debug_hunt(&f, false);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        silent_red_edit(&f);
+    }
+    let work = f.start_work(&wf);
+    let task = assert_work_escalated(&wf, &work, coding::REPEATING_DEBUG_HANDOFF);
+    common::respond(&wf, &task, "reject", json!({"feedback": "Stop here."}));
+    let _ = wf.drive(&work);
+    assert_eq!(coding_runs(&wf).len(), 1, "reject starts no coding run");
+    assert_eq!(
+        status(&wf, &work)["status"],
+        "rejected",
+        "{}",
+        status(&wf, &work)
+    );
+}
+
+#[test]
+fn work_run_escalates_when_debug_rounds_are_spent_and_a_revision_runs_once_with_guidance() {
+    const GUIDANCE: &str = "Use one transaction for the move and the new booking.";
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_hunt(&f, false);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        silent_red_edit(&f);
+    }
+    script_debug_hunt(&f, false);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    let work = f.start_work(&wf);
+    let task = assert_work_escalated(&wf, &work, coding::DEBUG_ROUNDS_SPENT);
+    let designs = f.calls(Kind::Coding, coding::DESIGN).len();
+    common::respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": GUIDANCE}),
+    );
+    let _ = wf.drive(&work);
+    // One continuation, given the person's guidance (its unscripted steps then wait on it).
+    assert_eq!(coding_runs(&wf).len(), 2, "{:?}", coding_runs(&wf));
+    let after = f.calls(Kind::Coding, coding::DESIGN);
+    assert!(after.len() > designs);
+    assert!(after[designs].contains(GUIDANCE), "{}", after[designs]);
+}
+
+#[test]
+fn work_run_stops_when_the_person_stops_its_coding_run_at_the_step_limit() {
+    let f = fx();
+    let wf = f.open();
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_hunt_taking(&f, false, coding::MAX_WORK_MS + 60_000);
+    let work = f.start_work(&wf);
+    let id = coding_runs(&wf)[0]["run_id"].as_str().unwrap().to_owned();
+    let run = get(&wf, &id);
+    assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
+    respond(&wf, &id, coding::CHOICE_ABORT, None);
+    let _ = wf.drive(&work);
+    let runs = coding_runs(&wf);
+    assert_eq!(
+        runs.len(),
+        1,
+        "no continuation after the person stopped it: {runs:?}"
+    );
+    assert_eq!(
+        status(&wf, &work)["status"],
+        "rejected",
+        "{}",
+        status(&wf, &work)
+    );
 }

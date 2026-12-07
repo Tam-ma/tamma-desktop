@@ -451,7 +451,12 @@ fn kind_of(row: &DevRunRow) -> Kind {
     Kind::parse(&row.kind).unwrap_or(Kind::Coding)
 }
 
-fn event(tx: &Connection, event_type: &'static str, row: &DevRunRow, extra: Value) -> Result<()> {
+fn devrun_event(
+    tx: &Connection,
+    event_type: &'static str,
+    row: &DevRunRow,
+    extra: Value,
+) -> Result<()> {
     let mut payload = json!({
         "runId": row.run_id,
         "kind": row.kind,
@@ -903,7 +908,7 @@ impl Workflows {
                 row.remote_run_id = Some(init.remote_run_id.clone());
                 store::save(tx, &row)?;
             }
-            event(tx, "DEVRUN.RUN.STARTED", &row, json!({"labels": start.labels.len()}))?;
+            devrun_event(tx, "DEVRUN.RUN.STARTED", &row, json!({"labels": start.labels.len()}))?;
             let note = match (kind, start.parent_run_id.is_some()) {
                 (Kind::Debug, true) => "The change did not get through its attempts. Tamma is debugging it before trying again.",
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
@@ -1062,6 +1067,12 @@ impl Workflows {
                             }
                         },
                     };
+                    // The step's measured working time counts against the run's budget.
+                    let work_ms = self
+                        .read(|c| store::data(c, &row.run_id))?
+                        .facts
+                        .pending_work_ms;
+                    let token = backend.charge_work(&token, 0, work_ms)?;
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -1154,7 +1165,7 @@ impl Workflows {
                         }
                     }
                 }
-                event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
+                devrun_event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
             }
             Ok(())
         })
@@ -1245,7 +1256,7 @@ impl Workflows {
                 d.facts.answered_tools = answered.clone();
                 store::save_facts(tx, &child_id, &d.facts)?;
                 let r = store::load(tx, &row.run_id)?;
-                event(
+                devrun_event(
                     tx,
                     "DEVRUN.HANDOFF.STARTED",
                     &r,
@@ -1299,9 +1310,10 @@ impl Workflows {
             }
             let token = r.bookmark_token.clone().unwrap_or_default();
             let token = parent_backend.add_answered_tools(&token, &answered)?;
-            // The debug run worked for this coding run: its steps and time are this run's.
-            let elapsed_ms = child.updated_at_ms.saturating_sub(child.started_at_ms);
-            r.bookmark_token = Some(parent_backend.charge_debug(&token, child.step_seq, elapsed_ms)?);
+            // The debug run worked for this coding run: its steps and working time (its steps'
+            // measured time, never time it waited on the person) are this run's.
+            let child_work_ms = store::data(tx, &child.run_id)?.facts.work_ms;
+            r.bookmark_token = Some(parent_backend.charge_work(&token, child.step_seq, child_work_ms)?);
             let choice = if root_cause.is_some() {
                 coding::CHOICE_RETRY
             } else {
@@ -1334,23 +1346,25 @@ impl Workflows {
             r.answered_on_device_id = None;
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
-            event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
         })?;
         Ok(true)
     }
 
     /// Puts the guarded test files back to the red tests the run is held to, when they differ
     /// and no reason given for the change still stands (none was given, or the reviewer
-    /// rejected it): the paths it restored. Only a local run's policy says which red tests
-    /// hold. Tamma's own run, never the agent's: the step starts from red's exact bytes, new
-    /// untracked test files included, and the code the earlier attempts changed stays.
+    /// rejected it). Only a local run's policy says which red tests hold. Tamma's own run, never
+    /// the agent's: test files get red's exact bytes back, new untracked ones included, and the
+    /// code the earlier attempts changed stays. Only test files are written whole; a source
+    /// file with inline tests is left and named (writing it back would undo the change), and
+    /// nothing is written through a symlink or outside the worktree.
     fn restore_red_tests(
         &self,
         row: &DevRunRow,
         root: &Path,
         git: Option<&tamma_git::Git>,
         facts: &Facts,
-    ) -> Option<Vec<String>> {
+    ) -> Option<store::RedRestore> {
         if row.engine != "local" {
             return None;
         }
@@ -1376,44 +1390,65 @@ impl Workflows {
             .rev()
             .find(|s| &s.sha256 == held)?;
         let plan = match trusted::red_restore_plan(git?, root, &snap.files) {
-            Ok(plan) if !plan.is_empty() => plan,
-            Ok(_) => return None,
+            Ok(plan) => plan,
             Err(e) => {
                 tracing::warn!(run_id = %row.run_id, error = %e, "could not read the kept red test files");
                 return None;
             }
         };
+        // One file back: a symlink in its place is removed (never written through), and `None`
+        // (missing at red) removes the file. The path is checked again right here.
+        let restore_one = |path: &str, bytes: Option<&[u8]>| -> std::io::Result<()> {
+            let outside = || std::io::Error::other("the path leaves the worktree");
+            let target = trusted::contained_file(root, path).ok_or_else(outside)?;
+            if trusted::is_symlink(&target) {
+                std::fs::remove_file(&target)?;
+            }
+            match bytes {
+                Some(bytes) => {
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    // A folder created just now is checked once more before the write.
+                    let target = trusted::contained_file(root, path).ok_or_else(outside)?;
+                    std::fs::write(&target, bytes)
+                }
+                None if std::fs::symlink_metadata(&target).is_ok() => std::fs::remove_file(&target),
+                None => Ok(()),
+            }
+        };
         let mut restored = Vec::new();
-        for (path, bytes) in &plan {
-            let target = root.join(path);
-            let done = match bytes {
-                Some(bytes) => target
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&target, bytes)),
-                None => std::fs::remove_file(&target),
-            };
-            match done {
+        let mut left = plan.left.clone();
+        for (path, bytes) in &plan.writes {
+            match restore_one(path, bytes.as_deref()) {
                 Ok(()) => restored.push(path.clone()),
                 Err(e) => {
                     tracing::warn!(run_id = %row.run_id, error = %e, "could not restore a red test file");
+                    left.push(path.clone());
                 }
             }
+        }
+        if restored.is_empty() && left.is_empty() {
+            return None;
         }
         // Tamma changed the worktree itself: recorded, with counts only (no paths).
         let recorded = self.tx(|tx| {
             let r = store::load(tx, &row.run_id)?;
-            event(
+            devrun_event(
                 tx,
                 "DEVRUN.RED.RESTORED",
                 &r,
-                json!({"restored": restored.len(), "failed": plan.len() - restored.len()}),
+                json!({"restored": restored.len(), "left": left.len()}),
             )
         });
         if let Err(e) = recorded {
             tracing::warn!(run_id = %row.run_id, error = %e, "could not record the red test restore");
         }
-        (!restored.is_empty()).then_some(restored)
+        Some(store::RedRestore {
+            step_seq: row.step_seq,
+            restored,
+            left,
+        })
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
@@ -1703,7 +1738,7 @@ impl Workflows {
         facts.measured.drain(..over);
         self.tx(|tx| {
             let row = store::load(tx, run_id)?;
-            event(tx, "DEVRUN.TESTS.MEASURED", &row, payload.clone())
+            devrun_event(tx, "DEVRUN.TESTS.MEASURED", &row, payload.clone())
         })
     }
 
@@ -1734,6 +1769,14 @@ impl Workflows {
             None => None,
         };
         let mut facts = data.facts.clone();
+        // The red tests the run is held to now (its snapshot is never pruned).
+        if kind == Kind::Coding && row.engine == "local" {
+            facts.held_red_sha256 = row
+                .bookmark_token
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<coding::State>(t).ok())
+                .and_then(|s| s.red_tests_sha256);
+        }
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
@@ -1761,8 +1804,8 @@ impl Workflows {
         // (no reason, or a reason the reviewer rejected): Tamma puts them back first, so the
         // step can match red's hash again instead of guessing what red wrote.
         if kind == Kind::Coding && matches!(stage.as_str(), coding::GREEN | coding::REFACTOR) {
-            if let Some(files) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
-                facts.red_restored = Some((row.step_seq, files));
+            if let Some(restore) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
+                facts.red_restored = Some(restore);
                 let saved = facts.clone();
                 self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
             }
@@ -1772,9 +1815,9 @@ impl Workflows {
             match facts
                 .red_restored
                 .as_ref()
-                .filter(|(seq, _)| *seq == row.step_seq)
+                .filter(|r| r.step_seq == row.step_seq)
             {
-                Some((_, files)) => with_restored_note(brief, &stage, files),
+                Some(restore) => with_restored_note(brief, &stage, restore),
                 None => brief,
             }
         } else {
@@ -2036,6 +2079,9 @@ impl Workflows {
                     .and_then(|g| crate::read_only_watch::Snapshot::take(g, &root))
             })
             .flatten();
+        // The step's working time: from its turn to the end of Tamma's checks after it. A
+        // turn stopped by a restart, or parked for account limits, records none.
+        let turn_started_ms = self.now_ms();
         let reply = agent.turn(&turn);
         if let (Some(before), Some(g)) = (&before, git.as_ref()) {
             let change = before.change_now(g);
@@ -2236,6 +2282,7 @@ impl Workflows {
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
@@ -2282,7 +2329,7 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             store::save_facts(tx, &row.run_id, &data.facts)?;
-            event(
+            devrun_event(
                 tx,
                 "DEVRUN.RUN.WAITING",
                 &r,
@@ -2326,7 +2373,7 @@ impl Workflows {
             facts.interrupted_turns += 1;
             store::save_facts(tx, &row.run_id, &facts)?;
             // The same step runs again because its turn was stopped before it finished.
-            event(
+            devrun_event(
                 tx,
                 "DEVRUN.RUN.STEPPED",
                 &r,
@@ -2923,6 +2970,9 @@ impl Workflows {
             let recovered = row.last_error.take().is_some();
             data.facts.last_error_code = None;
             data.facts.last_error_data = None;
+            // The step this advance answers: its working time is now in the token.
+            data.facts.work_ms = data.facts.work_ms.saturating_add(data.facts.pending_work_ms);
+            data.facts.pending_work_ms = 0;
             row.updated_at_ms = now_ms;
             let wake = After::Wake {
                 work: row.work_workflow_id.clone().filter(|_| row.parent_run_id.is_none()),
@@ -2988,7 +3038,7 @@ impl Workflows {
                                 payload["rerunOf"] = json!(of);
                             }
                         }
-                        event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
+                        devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }
                 }
                 DevDecision::Await(mut w) => {
@@ -3025,7 +3075,7 @@ impl Workflows {
                     // Its work run's stage now waits on the person (or, for a hand-off, not).
                     resync = fresh || recovered;
                     if fresh {
-                        event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
+                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
@@ -3038,7 +3088,7 @@ impl Workflows {
                         thread_note(tx, &row, note, &now)?;
                     } else if recovered {
                         // Back on the same wait after a failed call: said again, no new note.
-                        event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
+                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                     }
                 }
                 DevDecision::Complete { body } => {
@@ -3053,7 +3103,7 @@ impl Workflows {
                         Kind::Coding => "completed".into(),
                     });
                     row.result = Some(body);
-                    event(tx, "DEVRUN.RUN.COMPLETED", &row, json!({"documents": store::docs(tx, run_id)?.len()}))?;
+                    devrun_event(tx, "DEVRUN.RUN.COMPLETED", &row, json!({"documents": store::docs(tx, run_id)?.len()}))?;
                     let note = match kind {
                         Kind::Debug => "Debugging found the root cause, fixed it and checked the fix.",
                         Kind::Coding => "The change is written test-first, checked and self-reviewed.",
@@ -3094,7 +3144,7 @@ impl Workflows {
                     if let Some(note) = &detail {
                         data.facts.notes = Some(clip(note, coding::MAX_NOTES_CHARS));
                     }
-                    event(
+                    devrun_event(
                         tx,
                         "DEVRUN.RUN.ESCALATED",
                         &row,
@@ -3153,7 +3203,7 @@ impl Workflows {
                         row.wait = None;
                         row.outcome_code = Some(code.clone());
                         let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
-                        event(tx, ty, &row, json!({"code": code}))?;
+                        devrun_event(tx, ty, &row, json!({"code": code}))?;
                         if !cancelled {
                             thread_note(tx, &row, "The run stopped before it finished.", &now)?;
                         }
@@ -3409,7 +3459,7 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
-            event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
             self.sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
@@ -3496,7 +3546,7 @@ impl Workflows {
             )?;
             let now = store::load(tx, &p.run_id)?;
             self.sync_work_sub_thread(tx, &now)?;
-            event(
+            devrun_event(
                 tx,
                 "DEVRUN.RUN.RETRIED",
                 &now,
@@ -3563,7 +3613,7 @@ impl Workflows {
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(
+            devrun_event(
                 tx,
                 "DEVRUN.RUN.CANCELLED",
                 &row,
@@ -3820,16 +3870,48 @@ fn keep_red_snapshot(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Fact
     facts
         .red_snapshots
         .push(store::RedSnapshot { sha256: sha, files });
-    if facts.red_snapshots.len() > store::RedSnapshot::MAX_KEPT {
-        facts.red_snapshots.remove(1);
+    let held = facts.held_red_sha256.clone();
+    prune_red_snapshots(&mut facts.red_snapshots, held.as_deref());
+}
+
+/// Past [`store::RedSnapshot::MAX_KEPT`], drops the oldest snapshot no step may be held to:
+/// never red's (the first), the one just kept (the last), or `held`, the hash the run is held
+/// to now (a change the reviewer accepted).
+fn prune_red_snapshots(snapshots: &mut Vec<store::RedSnapshot>, held: Option<&str>) {
+    while snapshots.len() > store::RedSnapshot::MAX_KEPT {
+        let last = snapshots.len() - 1;
+        let Some(i) = (1..last).find(|i| held != Some(snapshots[*i].sha256.as_str())) else {
+            return;
+        };
+        snapshots.remove(i);
     }
 }
 
-/// The note a step gets when Tamma put the red test `files` back before it: it replaces the
-/// policy's "restore them" note (Tamma already did), or is added when there was none.
-fn with_restored_note(brief: String, stage: &str, files: &[String]) -> String {
-    let note = coding::State::red_restored_note(stage, files);
+/// The note a step gets when Tamma put red test files back before it: it replaces the policy's
+/// "restore them" note when Tamma restored any (and names only those), and names the files it
+/// left for the step to put back itself.
+fn with_restored_note(brief: String, stage: &str, restore: &store::RedRestore) -> String {
     let mut out = brief;
+    let left = (!restore.left.is_empty()).then(|| {
+        let list = restore
+            .left
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" Tamma did not restore {list}: put the red tests in them back as red wrote them yourself, keeping any product code beside them.")
+    });
+    if restore.restored.is_empty() {
+        if let Some(left) = left {
+            out.push_str(&format!("\n\n>{left}\n"));
+        }
+        return out;
+    }
+    let note = format!(
+        "{}{}",
+        coding::State::red_restored_note(stage, &restore.restored),
+        left.unwrap_or_default()
+    );
     let mut replaced = false;
     for old in [
         coding::RED_TESTS_EDITED_NOTE,
@@ -3866,6 +3948,32 @@ pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The snapshot the run is held to (a change the reviewer accepted) is never pruned, nor
+    /// red's or the newest; the oldest other one goes.
+    #[test]
+    fn pruning_keeps_reds_the_held_and_the_newest_snapshot() {
+        let snap = |sha: String| store::RedSnapshot {
+            sha256: sha,
+            files: Vec::new(),
+        };
+        let max = store::RedSnapshot::MAX_KEPT;
+        let fresh =
+            || -> Vec<store::RedSnapshot> { (0..=max).map(|i| snap(format!("h{i}"))).collect() };
+        // `h1` is the reviewer-accepted hash the run is held to.
+        let mut snaps = fresh();
+        prune_red_snapshots(&mut snaps, Some("h1"));
+        let kept: Vec<String> = snaps.iter().map(|s| s.sha256.clone()).collect();
+        assert_eq!(kept.len(), max);
+        for want in ["h0".to_string(), "h1".to_string(), format!("h{max}")] {
+            assert!(kept.contains(&want), "{want} pruned: {kept:?}");
+        }
+        assert!(!kept.contains(&"h2".to_string()), "{kept:?}");
+        // Nothing held: the oldest after red's goes.
+        let mut snaps = fresh();
+        prune_red_snapshots(&mut snaps, None);
+        assert_eq!(snaps[1].sha256, "h2");
+    }
 
     /// The kept test output is cut at a character boundary, within its bound.
     #[test]

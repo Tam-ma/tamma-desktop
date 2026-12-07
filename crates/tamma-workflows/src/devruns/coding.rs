@@ -365,13 +365,11 @@ pub struct State {
     /// The steps the run's debug hand-offs took: they count against [`MAX_STEPS`].
     #[serde(default)]
     pub debug_steps: u32,
-    /// Working time so far, in ms: each step's time and each debug run's (time waiting on the
-    /// person is left out). Counted against [`MAX_WORK_MS`].
+    /// Working time so far, in ms: each step's turn and Tamma's checks after it, as the driver
+    /// timed them, and each debug run's (time waiting on the person, paused for account limits
+    /// or across a restart is left out). Counted against [`MAX_WORK_MS`].
     #[serde(default)]
     pub work_ms: i64,
-    /// The clock when the run last went to work (a step, or after an answer).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clock_ms: Option<i64>,
     /// `work_ms` when the person last chose to go on past the limits.
     #[serde(default)]
     pub work_base_ms: i64,
@@ -599,7 +597,6 @@ impl State {
             last_debug_failure: None,
             debug_steps: 0,
             work_ms: 0,
-            clock_ms: None,
             work_base_ms: 0,
             checks: Vec::new(),
             documents: Vec::new(),
@@ -630,13 +627,6 @@ impl State {
         self.steps.saturating_add(self.debug_steps)
     }
 
-    /// Starts the run's working clock at `now_ms` (`0`: no clock; the first step starts it).
-    #[must_use]
-    pub fn started_at(mut self, now_ms: i64) -> State {
-        self.clock_ms = (now_ms > 0).then_some(now_ms);
-        self
-    }
-
     /// The note a step gets when Tamma put the red test `files` back before it (it replaces
     /// the "restore them" note: Tamma already did).
     pub fn red_restored_note(stage: &str, files: &[String]) -> String {
@@ -652,10 +642,11 @@ impl State {
         }
     }
 
-    /// Counts a finished debug hand-off against this run: its steps and its time.
-    pub fn charge_debug(&mut self, steps: u32, elapsed_ms: i64) {
+    /// Counts work against this run's budget: a step's measured time (`steps` 0: its own steps
+    /// are counted as they advance), or a finished debug hand-off's steps and working time.
+    pub fn charge_work(&mut self, steps: u32, work_ms: i64) {
         self.debug_steps = self.debug_steps.saturating_add(steps);
-        self.work_ms = self.work_ms.saturating_add(elapsed_ms.max(0));
+        self.work_ms = self.work_ms.saturating_add(work_ms.max(0));
     }
 
     /// Whether the run spent its steps or its working time since the person last let it go on.
@@ -668,17 +659,6 @@ impl State {
     fn rebase_budget(&mut self) {
         self.steps_base = self.spent();
         self.work_base_ms = self.work_ms;
-    }
-
-    /// Adds the time since the run last went to work and restarts the clock at `now_ms`. A
-    /// clock never started (or started at `0`, a token made without one) counts nothing.
-    fn tick(&mut self, now_ms: i64) {
-        if let Some(last) = self.clock_ms.filter(|l| *l > 0) {
-            self.work_ms = self
-                .work_ms
-                .saturating_add(now_ms.saturating_sub(last).max(0));
-        }
-        self.clock_ms = Some(now_ms);
     }
 
     pub fn decision(&self) -> DevDecision {
@@ -756,7 +736,6 @@ impl State {
         next.pending = None;
         next.rerun = None;
         next.now_ms = now_ms;
-        next.tick(now_ms);
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
         // A green attempt that changed the red tests and said why keeps that reason, whatever
@@ -1073,8 +1052,6 @@ impl State {
         next.pending = None;
         next.rerun = None;
         next.now_ms = now_ms;
-        // Time spent waiting on the answer is not working time.
-        next.clock_ms = Some(now_ms);
         let Some(choice) = choice else {
             return self.clone();
         };
