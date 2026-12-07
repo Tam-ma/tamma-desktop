@@ -16,24 +16,6 @@ fn exiting_binary() -> PathBuf {
 }
 
 #[test]
-fn replacing_and_dropping_guards_release_the_ports_they_own() {
-    let exe = exiting_binary();
-    let args = [];
-    let mut first = ChromeProcessGuard::spawn(&exe, &args).unwrap();
-    let mut second = ChromeProcessGuard::spawn(&exe, &args).unwrap();
-    first.set_cdp_port(61001);
-    second.set_cdp_port(61001);
-    first.set_cdp_port(61002);
-    assert!(active_cdp_ports().contains(&61001));
-    assert!(active_cdp_ports().contains(&61002));
-    drop(second);
-    assert!(!active_cdp_ports().contains(&61001));
-    assert!(active_cdp_ports().contains(&61002));
-    drop(first);
-    assert!(!active_cdp_ports().contains(&61002));
-}
-
-#[test]
 fn startup_errors_return_actionable_diagnostics_and_no_tab() {
     let dir = tempfile::tempdir().unwrap();
     let profile = super::super::profile::ProfileHandle {
@@ -50,13 +32,6 @@ fn startup_errors_return_actionable_diagnostics_and_no_tab() {
         .unwrap_err()
         .message
         .contains("no Chromium"));
-    assert!(
-        ChromeProcessGuard::spawn(&dir.path().join("absent"), &[])
-            .unwrap_err()
-            .data
-            .unwrap()["browser_launch_failed"]
-            == true
-    );
     let backend = HeadlessChromiumBackend::with_binary(Some(exiting_binary()));
     let error = backend.open_tab(target).unwrap_err();
     assert_eq!(error.data.unwrap()["browser_launch_failed"], true);
@@ -72,4 +47,59 @@ fn startup_errors_return_actionable_diagnostics_and_no_tab() {
     .into_error();
     assert!(timeout.message.contains("timed out"));
     assert_eq!(timeout.data.unwrap()["stderr_tail"], "fixture diagnostic");
+}
+
+/// A stand-in browser that writes a mark to stderr, keeps its debugging pipe open and never
+/// answers on it.
+fn silent_browser() -> (PathBuf, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let powershell = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        // The pipe switch Tamma appends lands in the trailing comment.
+        let script = "[Console]::Error.Write('silent-mark'); Start-Sleep 30; #";
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        (powershell, args.map(String::from).to_vec())
+    }
+    #[cfg(not(windows))]
+    {
+        let args = ["-c", "echo silent-mark >&2; exec sleep 30"];
+        (PathBuf::from("/bin/sh"), args.map(String::from).to_vec())
+    }
+}
+
+#[test]
+fn a_browser_that_runs_but_never_answers_times_out_with_its_stderr() {
+    let (bin, args) = silent_browser();
+    let (mut guard, mut cdp) = ChromeProcessGuard::spawn(&bin, &args).unwrap();
+    let failure = wait_until_cdp_answers(&mut guard, &mut cdp, Duration::from_millis(1500));
+    match failure {
+        Err(StartupFailure::TimedOut { stderr }) => {
+            assert!(stderr.contains("silent-mark"), "{stderr}");
+        }
+        Err(StartupFailure::Exited { status, stderr }) => panic!("exited {status}: {stderr}"),
+        Ok(()) => panic!("a silent browser answered"),
+    }
+}
+
+#[test]
+fn a_browser_that_is_not_there_fails_to_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("not-executable");
+    std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+    // A plain file runs on Windows only as `.exe`; this one has no extension and is not one.
+    let absent = [dir.path().join("absent"), plain, dir.path().to_owned()];
+    for bin in absent {
+        let error = ChromeProcessGuard::spawn(&bin, &[])
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            error.message.contains("failed to launch"),
+            "{bin:?}: {}",
+            error.message
+        );
+        assert_eq!(error.data.unwrap()["browser_launch_failed"], true);
+    }
 }

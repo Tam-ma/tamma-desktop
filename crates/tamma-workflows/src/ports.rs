@@ -621,6 +621,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
         spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
         spec.cwd = turn.cwd.clone();
+        spec.approval_policy = turn.approval_policy.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
     }

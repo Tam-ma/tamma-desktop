@@ -1,64 +1,21 @@
 #![allow(clippy::unwrap_used)]
 
+use super::super::cdp::TestPeer;
 use super::*;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 
-// A local socket pair exercises the actual CDP framer. The peer only replies
-// once it receives a command, so draining events cannot consume a future reply.
-fn command(peer: &mut UnixStream) -> Option<Value> {
-    let mut header = [0; 2];
-    if peer.read_exact(&mut header).is_err() {
-        return None;
-    }
-    assert_eq!(header[0], 0x81);
-    let length = match header[1] & 0x7f {
-        126 => {
-            let mut b = [0; 2];
-            peer.read_exact(&mut b).unwrap();
-            usize::from(u16::from_be_bytes(b))
-        }
-        127 => panic!("unexpected large command"),
-        len => usize::from(len),
-    };
-    let mut mask = [0; 4];
-    peer.read_exact(&mut mask).unwrap();
-    let mut body = vec![0; length];
-    peer.read_exact(&mut body).unwrap();
-    for (i, b) in body.iter_mut().enumerate() {
-        *b ^= mask[i % 4];
-    }
-    Some(serde_json::from_slice(&body).unwrap())
-}
-
-fn send(peer: &mut UnixStream, msg: Value) {
-    let bytes = serde_json::to_vec(&msg).unwrap();
-    let mut frame = vec![0x81];
-    if bytes.len() < 126 {
-        frame.push(bytes.len() as u8)
-    } else {
-        frame.push(126);
-        frame.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
-    }
-    frame.extend(bytes);
-    peer.write_all(&frame).unwrap();
-}
-
-fn serve(mut peer: UnixStream, image: Value) -> Vec<Value> {
+// The peer only replies once it receives a command, so draining events cannot consume a future
+// reply.
+fn serve(mut peer: TestPeer, image: Value) -> Vec<Value> {
     let mut calls = Vec::new();
     let mut text = String::new();
-    while let Some(request) = command(&mut peer) {
+    while let Some(request) = peer.command() {
         let method = request["method"].as_str().unwrap();
         let params = &request["params"];
         let result = match method {
             "Page.navigate" => {
-                send(
-                    &mut peer,
-                    json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{"url":params["url"]}}}),
-                );
-                send(
-                    &mut peer,
-                    json!({"method":"Page.loadEventFired","sessionId":"session","params":{}}),
+                peer.send(&json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{"url":params["url"]}}}));
+                peer.send(
+                    &json!({"method":"Page.loadEventFired","sessionId":"session","params":{}}),
                 );
                 json!({"loaderId":"fixture"})
             }
@@ -81,10 +38,7 @@ fn serve(mut peer: UnixStream, image: Value) -> Vec<Value> {
                 } else if expr.contains("supports_insert_text") {
                     json!({"ok":true,"supports_insert_text":true,"had_value":!text.is_empty()})
                 } else if expr == "throw" {
-                    send(
-                        &mut peer,
-                        json!({"id":request["id"],"result":{"exceptionDetails":{"text":"evaluation failed"}}}),
-                    );
+                    peer.send(&json!({"id":request["id"],"result":{"exceptionDetails":{"text":"evaluation failed"}}}));
                     calls.push(request);
                     continue;
                 } else {
@@ -95,7 +49,7 @@ fn serve(mut peer: UnixStream, image: Value) -> Vec<Value> {
             "Page.captureScreenshot" => image.clone(),
             _ => json!({}),
         };
-        send(&mut peer, json!({"id":request["id"],"result":result}));
+        peer.send(&json!({"id":request["id"],"result":result}));
         let done = method == "Browser.close";
         calls.push(request);
         if done {
@@ -112,13 +66,14 @@ fn tab_fixture() -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>
 fn fixture_with_image(
     image: Value,
 ) -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
-    let (client, peer) = UnixStream::pair().unwrap();
+    let (cdp, peer) = TestPeer::pair();
     let worker = std::thread::spawn(move || serve(peer, image));
     let backend = HeadlessChromiumBackend::with_binary(None);
-    let process = ChromeProcessGuard::spawn(Path::new("/usr/bin/true"), &[]).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
     let tab = HeadlessTab {
         process,
-        cdp: CdpClient::from_test_socket(client).unwrap(),
+        cdp,
         session_id: "session".into(),
         target_id: "target".into(),
         url: "about:blank".into(),
@@ -323,10 +278,9 @@ fn attaching_a_new_target_requires_both_cdp_identifiers() {
             "missing sessionId",
         ),
     ] {
-        let (socket, mut peer) = UnixStream::pair().unwrap();
-        let mut client = CdpClient::from_test_socket(socket).unwrap();
+        let (mut client, mut peer) = TestPeer::pair();
         for (i, result) in results.into_iter().enumerate() {
-            send(&mut peer, json!({"id":i+1,"result":result}));
+            peer.send(&json!({"id":i+1,"result":result}));
         }
         assert!(attach_new_target(&mut client)
             .unwrap_err()
