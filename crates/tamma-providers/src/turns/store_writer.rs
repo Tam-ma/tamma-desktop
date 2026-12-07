@@ -17,12 +17,14 @@
 //!   its finished lines outweigh the open ones; it is emptied once nothing is open. An answer
 //!   only ever appends a line: it never waits on an fsync or a rewrite.
 //! - **A failed append is retried** with bounded backoff. One that still fails stays queued and is
-//!   retried while the daemon runs; [`StoreWriter::pending`] and the failure hook report it. A
-//!   store or a failure hook that panics does not end the writer.
+//!   tried again every [`Retry::later`] and at every flush (once each), never before each new
+//!   record; [`StoreWriter::pending`] and the failure hook report it. A store or a failure hook
+//!   that panics does not end the writer.
 //! - **A flush is bounded.** Once a flush waits, each record is tried once, with no backoff,
 //!   until [`FLUSH_DEADLINE`]; the caller waits a little longer at most, even for an append that
 //!   hangs. What is left stays in the journal: the writer keeps trying it, and the next start
-//!   replays it.
+//!   replays it. [`StoreWriter::close`], the daemon's last flush, then stops the writer, so it
+//!   never writes to a closed store.
 //! - A journal that cannot be written does not hold up the answer (the owner's rule: a known
 //!   action under the dial is never delayed); the failure hook and [`StoreWriter::journal_trouble`]
 //!   say that a kill could now lose a record.
@@ -33,7 +35,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -590,6 +592,8 @@ enum Write {
     /// Answered once every record sent before it has been tried (the caller stops waiting at
     /// its deadline).
     Flush(mpsc::Sender<()>),
+    /// A flush after which the writer thread ends (the daemon closes the store).
+    Close(mpsc::Sender<()>),
 }
 
 /// Writes records to the store on a thread of its own, after their answers.
@@ -599,6 +603,8 @@ pub struct StoreWriter {
     pending: Arc<Mutex<usize>>,
     /// Records sent (or left by a previous run) and not yet in the store.
     unstored: Arc<AtomicUsize>,
+    /// Set once [`Self::close`] stops waiting: the writer makes no attempt after it.
+    stopped: Arc<AtomicBool>,
     journal_trouble: Mutex<Option<String>>,
 }
 
@@ -635,6 +641,7 @@ impl StoreWriter {
             }));
         }
         let pending = Arc::new(Mutex::new(0usize));
+        let stopped = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             rx,
             inbox: VecDeque::new(),
@@ -645,7 +652,9 @@ impl StoreWriter {
             on_failure,
             pending: pending.clone(),
             unstored: unstored.clone(),
+            stopped: stopped.clone(),
             flushing: false,
+            retry_at: None,
         };
         std::thread::spawn(move || worker.run());
         let writer = Self {
@@ -653,6 +662,7 @@ impl StoreWriter {
             journal,
             pending,
             unstored,
+            stopped,
             journal_trouble: Mutex::default(),
         };
         if let Some(error) = writer.journal.as_ref().and_then(|j| j.take_trouble()) {
@@ -745,6 +755,19 @@ impl StoreWriter {
         self.unstored.load(Ordering::SeqCst)
     }
 
+    /// The last flush, before the store closes: every record sent before is tried once more
+    /// (each record that failed gets one more attempt), for at most about [`FLUSH_DEADLINE`],
+    /// and then the writer thread ends. Once it returns no attempt is started, so the store
+    /// can be closed under it. How many records are not in the store: they stay in the
+    /// journal for the next start.
+    pub fn close(&self) -> usize {
+        let (done, tried) = mpsc::channel();
+        self.post(Write::Close(done));
+        let _ = tried.recv_timeout(FLUSH_DEADLINE + FLUSH_MARGIN);
+        self.stopped.store(true, Ordering::SeqCst);
+        self.unstored.load(Ordering::SeqCst)
+    }
+
     /// How many records failed and wait to be tried again.
     pub fn pending(&self) -> usize {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner())
@@ -771,28 +794,42 @@ struct Worker {
     on_failure: StoreFailure,
     pending: Arc<Mutex<usize>>,
     unstored: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
     /// A flush waits: until it is answered each record is tried once, with no backoff. The
     /// caller stops waiting at its deadline (and a little after), whatever the writer is doing.
     flushing: bool,
+    /// When the records that failed are tried again (every [`Retry::later`], even while new
+    /// records keep coming); a flush tries them too. Never before each new record.
+    retry_at: Option<Instant>,
 }
 
 impl Worker {
     fn run(mut self) {
         loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
             while let Ok(write) = self.rx.try_recv() {
                 self.take(write);
             }
+            if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+                self.retry_failed();
+                continue;
+            }
             let Some(write) = self.inbox.pop_front() else {
-                let next = if self.failed.is_empty() {
-                    self.rx
+                let next = match self.retry_at {
+                    None => self
+                        .rx
                         .recv()
-                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-                } else {
-                    self.rx.recv_timeout(self.retry.later)
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some(at) => self
+                        .rx
+                        .recv_timeout(at.saturating_duration_since(Instant::now())),
                 };
                 match next {
                     Ok(write) => self.take(write),
-                    Err(mpsc::RecvTimeoutError::Timeout) => self.retry_failed(),
+                    // The retry is due: tried at the top of the loop.
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 continue;
@@ -800,25 +837,35 @@ impl Worker {
             match write {
                 Write::Record(entry) => self.store(entry),
                 Write::JournalFailed(error) => self.report(&error),
-                Write::Flush(done) => {
-                    self.retry_failed();
-                    let waiting = self.unstored.load(Ordering::SeqCst);
-                    if waiting > 0 {
-                        tracing::warn!(
-                            waiting,
-                            "records not yet in the store are left in the approval journal"
-                        );
-                    }
-                    let _ = done.send(());
-                    self.flushing = self.inbox.iter().any(|w| matches!(w, Write::Flush(_)));
+                Write::Flush(done) => self.answer(&done),
+                Write::Close(done) => {
+                    self.answer(&done);
+                    break;
                 }
             }
         }
     }
 
+    /// Answers a flush: each record that failed is tried once more first.
+    fn answer(&mut self, done: &mpsc::Sender<()>) {
+        self.retry_failed();
+        let waiting = self.unstored.load(Ordering::SeqCst);
+        if waiting > 0 {
+            tracing::warn!(
+                waiting,
+                "records not yet in the store are left in the approval journal"
+            );
+        }
+        let _ = done.send(());
+        self.flushing = self
+            .inbox
+            .iter()
+            .any(|w| matches!(w, Write::Flush(_) | Write::Close(_)));
+    }
+
     /// Queues `write`; a flush makes the writer skip backoff until it is answered.
     fn take(&mut self, write: Write) {
-        if matches!(write, Write::Flush(_)) {
+        if matches!(write, Write::Flush(_) | Write::Close(_)) {
             self.flushing = true;
         }
         self.inbox.push_back(write);
@@ -880,9 +927,6 @@ impl Worker {
     }
 
     fn store(&mut self, entry: Entry) {
-        if !self.failed.is_empty() {
-            self.retry_failed();
-        }
         let mut result = self.attempt(&entry.record);
         for wait in self.retry.backoff.clone() {
             if result.is_ok() || self.flushing || self.pause(wait) {
@@ -894,6 +938,8 @@ impl Worker {
             Ok(()) => self.stored(entry.seq),
             Err(error) => {
                 self.failed.push_back(entry);
+                self.retry_at
+                    .get_or_insert_with(|| Instant::now() + self.retry.later);
                 self.set_pending();
                 tracing::error!(%error, waiting = self.failed.len(), "a record could not be written to the store; it is kept and tried again");
                 self.report(&error);
@@ -901,16 +947,21 @@ impl Worker {
         }
     }
 
-    /// One more try at each record that failed, in order.
+    /// One more try at each record that failed, in order, until the writer is stopped.
     fn retry_failed(&mut self) {
         let mut left = VecDeque::new();
         while let Some(entry) = self.failed.pop_front() {
+            if self.stopped.load(Ordering::SeqCst) {
+                left.push_back(entry);
+                continue;
+            }
             match self.attempt(&entry.record) {
                 Ok(()) => self.stored(entry.seq),
                 Err(_) => left.push_back(entry),
             }
         }
         self.failed = left;
+        self.retry_at = (!self.failed.is_empty()).then(|| Instant::now() + self.retry.later);
         self.set_pending();
     }
 }
@@ -1229,6 +1280,168 @@ mod tests {
             (0..records).collect::<Vec<_>>(),
             "every record stored once"
         );
+    }
+
+    /// Waits up to 10 s for the writer thread holding `alive`'s clone to end.
+    fn ended(alive: &Arc<()>) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(alive) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Arc::strong_count(alive) == 1
+    }
+
+    /// Closing with the store down: each record is tried once when it comes and once by the
+    /// close (its backoff cut short), and then the writer thread ends.
+    #[test]
+    fn closing_tries_each_failed_record_once_more_and_ends_the_writer() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let attempts = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = attempts.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                let _ = &held;
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..40 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.close(), 40);
+        assert!(ended(&alive), "the writer thread still runs after close");
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 40);
+        assert!(attempts.values().all(|a| *a == 2), "{attempts:?}");
+        drop(writer);
+    }
+
+    /// Once `close` returns, the writer starts no attempt at a record still queued: the store
+    /// can be closed under it (an attempt already started may end).
+    #[test]
+    fn no_record_is_tried_after_close_returns() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let started = Arc::new(AtomicUsize::new(0));
+        let s = started.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |_: &StoreRecord| {
+                let _ = &held;
+                s.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(())
+            }),
+            None,
+            quick(),
+            quiet(),
+        );
+        for i in 0..20 {
+            writer.send(event(i));
+        }
+        let left = writer.close();
+        // An attempt that passed the stop check as `close` returned has started by now.
+        std::thread::sleep(Duration::from_millis(50));
+        let at_close = started.load(Ordering::SeqCst);
+        assert!(left > 0, "every record fit in the close");
+        assert!(ended(&alive), "the writer thread still runs after close");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            at_close,
+            "attempts after close"
+        );
+        drop(writer);
+    }
+
+    /// The same once the close is trying the records that failed: none is started after it
+    /// returns.
+    #[test]
+    fn no_failed_record_is_tried_again_after_close_returns() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let tried = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = tried.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                let _ = &held;
+                let again = {
+                    let mut tried = seen.lock().unwrap();
+                    let count = tried.entry(n(r)).or_default();
+                    *count += 1;
+                    *count > 1
+                };
+                // The first attempt fails at once, the close's attempt slowly.
+                if again {
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..6 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.close(), 6);
+        // An attempt that passed the stop check as `close` returned has started by now.
+        std::thread::sleep(Duration::from_millis(50));
+        let again = |tried: &HashMap<u64, usize>| tried.values().filter(|a| **a > 1).count();
+        let at_close = again(&tried.lock().unwrap());
+        assert!(
+            at_close < 6,
+            "every failed record was tried again within the close"
+        );
+        assert!(ended(&alive), "the writer thread still runs after close");
+        assert_eq!(
+            again(&tried.lock().unwrap()),
+            at_close,
+            "tried again after close"
+        );
+        drop(writer);
+    }
+
+    /// A record that failed is tried again every `Retry::later`, even while new records keep
+    /// coming, and not before each of them.
+    #[test]
+    fn a_failed_record_is_tried_again_on_its_tick_while_records_keep_coming() {
+        let tries = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = tries.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                if n(r) == 0 {
+                    Err("invalid".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_millis(100),
+            },
+            quiet(),
+        );
+        writer.send(event(0));
+        // A record every 10 ms for a second: the channel is never idle for 100 ms.
+        for i in 1..=100 {
+            writer.send(event(i));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first = tries.lock().unwrap()[&0];
+        // About 10 ticks in a second; one per record would be about 100.
+        assert!((3..=30).contains(&first), "record 0 tried {first} times");
+        drop(writer);
     }
 
     /// A writer dropped while it backs off a failing record stops: no more attempts are made
