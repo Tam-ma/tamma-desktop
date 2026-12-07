@@ -63,6 +63,7 @@ pub mod mcp_config;
 pub mod model_kinds;
 pub mod orchestrator_judge;
 pub mod orchestrator_route;
+pub mod outside_effects;
 pub mod own_scope;
 mod persist;
 pub mod plan_sources;
