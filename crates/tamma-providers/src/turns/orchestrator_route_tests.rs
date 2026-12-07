@@ -943,7 +943,7 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
 }
 
-mod judged;
+mod judged_tests;
 
 /// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),
 /// built as the removed replay built it, now on this head with #579 merged: a verify step's

@@ -2281,7 +2281,7 @@ fn a_command_floor_or_a_guarded_reach_behind_an_unresolved_path_goes_to_the_pers
         "printf x | xargs ls /proc/1/cwd",
         // #584 reads `xargs cat` as `cat` of paths it cannot resolve (90), so the floor's
         // entry for those paths (101) is the rules' action, not the unread part: outside a
-        // sandbox the person answers. In a sandboxed turn it is judged (`judged.rs`).
+        // sandbox the person answers. In a sandboxed turn it is judged (`judged_tests.rs`).
         "printf 'src/a.txt' | xargs cat",
     ] {
         assert_eq!(
