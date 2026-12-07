@@ -254,7 +254,8 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
 - **Never remembered.** A judged decision is not kept: the same call asked again is mapped
   again. The project's remembered answers (#581) are looked up only after the Orchestrator
   passes an ask on, so a judged allow never reaches them, and they keep only asks the rules
-  escalated for being above the dial, never an unread call the judge maps.
+  escalated for being above the dial (or a read-only step's out-of-scope command), never an
+  unread call the judge maps.
 
 ## What is recorded
 
