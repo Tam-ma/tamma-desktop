@@ -145,10 +145,13 @@ fn every_named_action_within_the_dial_runs() {
         (read.part, read.action.as_str(), read.level),
         (1, "fs.read", 1)
     );
-    assert_eq!(read.targets.len(), 1);
+    // The read, and the write that would touch the same path (a protected path asks either way).
+    assert_eq!(read.targets.len(), 2);
     assert_eq!(read.targets[0].kind, "path");
     assert_eq!(read.targets[0].action, "fs.read");
     assert!(read.targets[0].allowed);
+    assert_eq!(read.targets[1].action, "fs.write");
+    assert!(read.targets[1].allowed);
     assert_eq!(mapped.actions[1].targets[0].kind, "host");
     let reason = mapped.reason.unwrap();
     assert!(reason.contains("fs.read 1"), "{reason}");
@@ -677,19 +680,18 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
         let mapped = f.map(&bash(command), &reply);
         assert_eq!(mapped.outcome, want, "{command}: {mapped:?}");
     }
-    // A substitution's output is a value the model cannot see unless the engine bounds it as a
-    // read, and then the list needs a project glob for it; arithmetic is not one.
-    for command in [
-        "frobnicate $(ls src) src/a.txt",
-        "frobnicate $(cat list.txt) src/a.txt",
+    // A substitution that lists names is bounded by a project glob, which this list lacks; one
+    // that reads a file's text is bounded by nothing ([`a_substitution_is_bounded_only_by_a_command_that_lists_names`]).
+    let reply = list(&[&[READ_A, ("fs.read", &["list.txt", "/tmp"], &[])]]);
+    for (command, want) in [
+        ("frobnicate $(ls src) src/a.txt", JudgeOutcome::Unmapped),
+        (
+            "frobnicate $(cat list.txt) src/a.txt",
+            JudgeOutcome::UnseeableValue,
+        ),
     ] {
-        let reply = list(&[&[READ_A, ("fs.read", &["list.txt", "/tmp"], &[])]]);
         let mapped = f.map(&bash(command), &reply);
-        assert_eq!(
-            mapped.outcome,
-            JudgeOutcome::Unmapped,
-            "{command}: {mapped:?}"
-        );
+        assert_eq!(mapped.outcome, want, "{command}: {mapped:?}");
     }
     for command in [
         "frobnicate $(cat /etc/list) src/a.txt",
@@ -1339,45 +1341,44 @@ fn words_in_a_tool_that_is_not_a_shell_are_not_commands() {
 }
 
 /// A glob reads through the links under its folder as deep as it reaches: a `**` glob through
-/// a link a level down, a `*` glob only its own level. A link that loops inside the project,
-/// or a folder that does not exist, is no link out. A link that leads nowhere, or a folder too
+/// a link a level down (the rules then class it by every link under its folder). A link that
+/// loops inside the project is no link out; a folder that does not exist the rules cannot
+/// resolve, so it asks. A link that leads nowhere, or a folder too
 /// large to search, refuses the glob.
 #[cfg(unix)]
 #[test]
 fn a_glob_follows_the_links_it_reaches() {
     let f = Fixture::new();
-    let read = |glob: &str| {
-        f.map(
-            &bash(&format!("frobnicate {glob}")),
-            &list(&[&[("fs.read", &[glob], &[])]]),
-        )
-        .outcome
+    // A tool that is not a shell names its glob as a value; a shell would expand it first
+    // ([`a_shell_word_the_shell_expands_is_not_shown_the_model`]).
+    let read_in = |f: &Fixture, glob: &str| {
+        let req = ApprovalRequest {
+            input: json!({ "pattern": glob }),
+            tool_name: "FrobTool".into(),
+            ..bash("")
+        };
+        f.map(&req, &list(&[&[("fs.read", &[glob], &[])]])).outcome
     };
+    let read = |glob: &str| read_in(&f, glob);
     std::os::unix::fs::symlink(f.root.path().join("src"), f.root.path().join("src/loop")).unwrap();
     assert_eq!(read("src/**"), JudgeOutcome::Allowed);
-    assert_eq!(read("nope/*"), JudgeOutcome::Allowed);
+    // A folder that does not exist is no link out, but the rules cannot resolve it: it asks.
+    assert_eq!(read("nope/*"), JudgeOutcome::Escalated);
     std::fs::create_dir(f.root.path().join("src/sub")).unwrap();
     std::os::unix::fs::symlink("/etc/hosts", f.root.path().join("src/sub/out")).unwrap();
-    assert_eq!(read("src/*"), JudgeOutcome::Allowed);
+    // The rules class a glob by every link under its folder, a level down or not.
+    assert_eq!(read("src/*"), JudgeOutcome::Escalated);
     assert_ne!(read("src/**"), JudgeOutcome::Allowed);
     let dangling = Fixture::new();
     std::os::unix::fs::symlink("/nonexistent-target", dangling.root.path().join("src/gone"))
         .unwrap();
-    let mapped = dangling.map(
-        &bash("frobnicate src/*"),
-        &list(&[&[("fs.read", &["src/*"], &[])]]),
-    );
-    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    assert_eq!(read_in(&dangling, "src/*"), JudgeOutcome::Unmapped);
     let big = Fixture::new();
     std::fs::create_dir(big.root.path().join("src/many")).unwrap();
     for i in 0..=MAX_GLOB_ENTRIES {
         std::fs::write(big.root.path().join(format!("src/many/{i}")), "").unwrap();
     }
-    let mapped = big.map(
-        &bash("frobnicate src/**"),
-        &list(&[&[("fs.read", &["src/**"], &[])]]),
-    );
-    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    assert_eq!(read_in(&big, "src/**"), JudgeOutcome::Unmapped);
 }
 
 /// A bare word that names a file or folder in the project must be named; one that does not,
@@ -1864,9 +1865,10 @@ fn a_substitution_is_bounded_only_by_a_command_that_lists_names() {
             "{command}: {mapped:?}"
         );
     }
+    // The shell grammar leaves the arithmetic a part of its own.
     let mapped = f.map(
         &bash("frobnicate $((1 + 2)) src/a.txt"),
-        &list(&[&[READ_A]]),
+        &list(&[&[READ_A], &[READ_A]]),
     );
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
@@ -2015,15 +2017,4 @@ fn more_wrappers_and_elevating_programs_are_read() {
         routed_in(&f, &described, Some(f.root.path())),
         RouteTo::Judge
     );
-}
-
-#[test]
-fn zz_debug_held() {
-    let f = Fixture::new();
-    let root = Some(f.root.path());
-    for c in ["xargs echo hi", "printf 'src/a.txt' | xargs cat"] {
-        let req = bash(c);
-        let crate::approvals::Classified { request, reason } = f.policy.classify("", "", root, &req);
-        eprintln!("DBG {c}: forces={} check={} oos={} reason={reason:?} floor={}", 0, f.policy.check_review(root, &req).is_some(), request.action.primary.out_of_scope, f.policy.floor_holds(root, &req));
-    }
 }

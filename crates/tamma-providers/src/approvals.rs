@@ -1390,7 +1390,11 @@ impl ReadPolicy {
 
     /// The floor's entry for `req`, or `None` when the mounted scratch folder it names is
     /// missing (the floor holds it).
-    fn floor_entry(&self, root: Option<&Path>, req: &ApprovalRequest) -> Option<Option<ActionEntry>> {
+    fn floor_entry(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<Option<ActionEntry>> {
         let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root

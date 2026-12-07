@@ -279,7 +279,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
         assert_eq!(
             a["reason"],
             "the rules allowed it once the Orchestrator's model named its actions (orc-model): \
-             fs.read 1, each within the dial 75",
+             fs.read 1, fs.write 25, each within the dial 75",
             "{a}"
         );
         assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
@@ -820,7 +820,9 @@ fn a_wrapper_whose_program_cannot_be_told_goes_to_the_person_unasked() {
         run.judged_by(judge.clone(), Duration::from_secs(60));
         let req = bash(&format!("wrap-unknown-{i}"), command);
         let (_, decision, a) = ask_in(&run, &format!("wf-wrap-u-{i}"), "implement", true, &req);
-        if decision.is_allow() || judge.calls() != 0 || a["routing"]["kind"].is_null() {
+        let reason_recorded =
+            !a["routing"]["kind"].is_null() || a["routing"]["rule"] == "guard_needs_person";
+        if decision.is_allow() || judge.calls() != 0 || !reason_recorded {
             wrong.push((command, a["routing"].clone()));
         }
     }

@@ -118,9 +118,15 @@ the new decision recorded: a refusal, or a card to the person.
 
 The owner's ruling: "no you should involve llm when its not clear". An ask is unclear when the rules
 escalated it because they could not read the act, not by policy (rules 1 and 3). Policy is never
-unclear and never reaches the model: a managed refusal (never an ask), turning the sandbox off
-(`shell.run.unsandboxed`, 101), a known level-101 action, an always-ask rule, a part whose own
-action is above the dial, and an ask that is also out of scope. A structural disqualifier the
+unclear and never reaches the model: a managed refusal (never an ask), Codex's ask to run without
+its sandbox (`shell.run.unsandboxed`, 101; Claude's `dangerouslyDisableSandbox` is stripped before
+it runs, #601), a known level-101 action, an always-ask rule, a part whose own action is above the
+dial, and an ask that is also out of scope. Because the engine decides a call it cannot read before
+its other guards, those guards are checked again before the judge (`ReadPolicy::held_beyond_reading`):
+extra network or permission grants, a changed project check, a call out of scope (no checkout, a
+folder outside it, a protected dependency) and the environment floor send an unclear call to the
+person (`guard_needs_person`). The floor's "paths Tamma cannot resolve" is the call being unread,
+not a guard: each path the list names is classed against the floor. A structural disqualifier the
 engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 101; a
 remote host, a protected path, a secret) is policy too: only a disqualifier nothing raised
 (`nohup`) is unclear.
@@ -148,6 +154,7 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   chat "in flight", and a switch of its provider or model is refused while a turn is live. The
   supervisor's rulings: "all sub agents of orch should be run on sub threads that dont block orch's
   provider or model switch", and "any side quest that the orch need to do is a bg thread".
+  An ask from a turn on a judge key never calls the judge again: the person answers it.
 - **A background thread.** The judge runs on its own thread. Only the asking agent's turn waits,
   for at most the deadline (`JUDGE_DEADLINE`, 20 s). Every other turn and the chat go on. At the
   deadline, or when the asking turn ends, the judge turn is cancelled by its key. At most four
@@ -199,15 +206,29 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
 as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
 - **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
   substitution may reach the model only when the engine itself classes its inner command a plain
-  read inside the project within the dial (every part `fs.read`, run by the rules), and the
-  model maps the outer action to a project glob the engine checks (`fs.read src/**` for
-  `cat $(ls src)`). A glob is classed by its fixed folder (`src`), and by what the links under
-  it lead to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the
-  project (`src/linkfile` to `/etc/hosts`) is classed where it leads, so the glob is not a
-  project read. A link that leads nowhere, or a folder of more than 10,000 entries, refuses the
-  glob. "Inside the project" with no
-  glob is unbounded. An inner command that is not such a read, a nested or unclosed
-  substitution: `unseeable_value`, with no model call. `$((…))` arithmetic is not a substitution.
+  read inside the project within the dial (every part `fs.read`, run by the rules) that lists
+  names (`ls`, `find`, `fd`, `git ls-files`), its output is not run as code (`eval`, `sh -c`,
+  `xargs`, `source` and other runners), and the model maps the outer action to a project glob
+  the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
+  any text and is never bounded. A glob is classed as the rules class a `Glob` call on its fixed
+  folder (`src`), which scans it for secrets and links out, and by what the links under it lead
+  to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the project
+  (`src/linkfile` to `/etc/hosts`) is classed where it leads, so the glob is not a project read.
+  A link that leads nowhere, a folder of more than 10,000 entries, or a `**` glob deeper than 16
+  levels refuses the glob; a glob that writes or deletes is never mapped. "Inside the project"
+  with no glob is unbounded. An inner command that is not such a read, a nested or unclosed
+  substitution: `unseeable_value`, with no model call. `$((…))` arithmetic holding only digits
+  and operators is not a substitution; anything else in it (a backtick, a variable index) is.
+- **Words the shell expands are unseeable.** A shell word with a brace (`.{env,txt}`), a bracket
+  class, an extended glob (`@(…)`) or a wildcard names files the shell picks, which the list
+  cannot name word for word: `unseeable_value`. So is a call run from another folder (`cwd`,
+  `directory`, `workingDirectory`, `workdir` naming anything but the project).
+- **The list's verb never lowers a target.** Every path the list names is also classed as a
+  write to it (a file in it, for a folder) in an editing step, so a protected path
+  (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. A host is classed
+  as a command reaching it (`curl`), as a send when the action writes or deletes remotely, so a
+  metadata, local or LAN address asks. An action that runs a program in a read-only step, or a
+  paid action (`process.long`, `agent.delegate`) past the spend limit, goes to the person.
 - **The engine's literal evaluation comes first.** A literal the engine reads itself
   (`eval '…'`, `bash -c '…'`) is decided by the rules and never reaches the judge. #585 adds
   literal `printf`/`echo` and pure filters to that evaluation, so the six `$(printf …)` replay
