@@ -2215,3 +2215,75 @@ fn each_exact_string_mutation_run_is_listed_with_its_cost() {
     assert_eq!(t.buckets.total(), t.wall_ms);
     assert_eq!(t.truncated.mutations, 0);
 }
+
+/// A workflow step's agent never sleeps (supervisor's ruling): it waits in the foreground on a
+/// command's exit, and every second of that wait counts against the run's time. A refused
+/// wake-up (`schedule.create`, refused by rule) is no wait on the person, and a step turn's
+/// own idle model time and a gap before the next turn are never dropped from the wall time.
+#[test]
+fn a_step_s_waits_count_against_the_run_s_time() {
+    let act = |seq, ms, ty: &str, call: &str| {
+        at(
+            seq,
+            ty,
+            ms,
+            json!({"workflowId": "wf-x", "turnId": "t7", "toolCallId": call}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // 10 s: the agent asks to sleep; the rules refuse it at once, no person asked.
+        act(2, 10_000, "ACT.TOOL.STARTED", "wake"),
+        at(
+            3,
+            "DECISION.AUDIT.MADE",
+            10_000,
+            json!({"runId": "wf-x", "decisionKind": "tool_approval",
+                   "actionId": "schedule.create", "decider": "rules", "outcome": "refuse",
+                   "escalate": false, "reasonCode": "policy_disabled"}),
+            WFX,
+        ),
+        act(4, 10_000, "ACT.TOOL.COMPLETED", "wake"),
+        // 20 s to 320 s: it waits in the foreground on the command's exit.
+        act(5, 20_000, "ACT.TOOL.STARTED", "fg"),
+        act(6, 320_000, "ACT.TOOL.COMPLETED", "fg"),
+        // The step's turn: 5 s to 400 s.
+        turn_at(7, 400_000, 395_000, "wf-x", WFX),
+        // Nothing from 400 s to 1000 s, then a second turn of 60 s.
+        turn_at(8, 1_060_000, 60_000, "wf-x", WFX),
+        at(
+            9,
+            "WORKFLOW.RUN.COMPLETED",
+            1_100_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.wall_ms, 1_100_000);
+    // The foreground wait is tool time, the rest of each turn agent time: both in the run's.
+    assert_eq!(t.buckets.tools_ms, 300_000);
+    assert_eq!(t.buckets.agent_ms, 395_000 - 300_000 + 60_000);
+    // The refused wake-up asked no one.
+    assert_eq!(t.buckets.person_ms, 0);
+    assert_eq!(t.person.tool_approvals, 0);
+    // The gap with no event is counted and named, never dropped.
+    let line = t
+        .delays
+        .iter()
+        .find(|d| d.kind == "unexplained" && d.ms == 600_000)
+        .unwrap_or_else(|| panic!("{:?}", t.delays));
+    assert_eq!(line.cause, "no_event");
+    assert_eq!(
+        t.buckets.agent_ms + t.buckets.tools_ms + t.buckets.tamma_ms + t.buckets.unexplained_ms,
+        t.wall_ms
+    );
+}
