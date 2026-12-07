@@ -230,6 +230,7 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         vars: BTreeMap::new(),
         tmp_overridden: false,
         ifs_changed: false,
+        status_assigned: false,
         scratch: scratch.map(shell_spelling),
         cwd: cwd.map(shell_spelling),
         temp_seq: 0,
@@ -242,8 +243,10 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         negated: false,
         newline_value: false,
         line_breaks: false,
+        split_words: false,
         fns: BTreeMap::new(),
         calling: Vec::new(),
+        dry: false,
         why: None,
         dynamic: None,
     };
@@ -1244,7 +1247,7 @@ fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
                         }
                     }
                     if b.get(i) == Some(&b'(') {
-                        return Err(Why::Syntax(format!("`(` right after `{}`", &src[start..i])));
+                        return Err(Why::Syntax("`(` right after a redirection".into()));
                     }
                     toks.push(Tok::Redir(src[start..i].to_owned()));
                 }
@@ -1406,10 +1409,7 @@ fn read_cond(src: &str, mut i: usize) -> Result<(Vec<String>, usize), Why> {
         }
         let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
         if w.is_empty() {
-            return Err(Why::Syntax(format!(
-                "`{}` inside `[[ … ]]`",
-                src[i..].chars().next().unwrap_or(' ')
-            )));
+            return Err(Why::Syntax("an operator inside `[[ … ]]`".into()));
         }
         words.push(w);
         i = next;
@@ -1910,20 +1910,81 @@ fn quote(value: &str) -> String {
     }
 }
 
-/// Shell variables whose value is always a number: exit statuses (`?`, `PIPESTATUS[N]`), process
-/// ids, counters and user ids. Anything else may hold a path and stays as written.
+/// The characters the shell splits an unquoted value at while `IFS` is unset.
+const IFS_DEFAULT: [char; 3] = [' ', '\t', '\n'];
+
+/// Where [`State::expand`] split a known value into words: a character no command text holds
+/// (a command that holds it is not split), replaced by a space when the words are written.
+const WORD_BREAK: char = '\u{1}';
+
+/// A known value written outside quotes as the words the shell splits it into, when each
+/// word reads back as itself (no glob, no leading `-` or `~`).
+fn plain_words(value: &str) -> Option<String> {
+    let words: Vec<String> = value
+        .split(IFS_DEFAULT)
+        .filter(|w| !w.is_empty())
+        .map(|w| substitute(&Value::Literal(w.to_owned()), false))
+        .collect::<Option<_>>()?;
+    (!words.is_empty()).then(|| words.join(&WORD_BREAK.to_string()))
+}
+
+/// What `xargs` adds after its program's words: names read when it runs.
+const XARGS_NAMES: &str = "\"$tamma_unread_value\"";
+
+/// Where the program is in `xargs [OPTIONS] PROGRAM ARGS`, when the program is one whose options
+/// only change what it prints of what it reads (`shasum`, `wc`, `cat`, …) and every option of
+/// `xargs` only changes how the names are split, batched or shown. Any other option (one that
+/// reads a file, opens the terminal or puts the names inside the words) leaves it as written.
+fn xargs_read_only(words: &[&str]) -> Option<usize> {
+    let mut i = 1;
+    while let Some(w) = words.get(i).and_then(|w| literal(w)) {
+        i += 1;
+        if w == "--" {
+            break;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(n, _)| n);
+            let takes = matches!(name, "max-args" | "max-procs" | "max-chars" | "delimiter");
+            if !(takes || matches!(name, "null" | "no-run-if-empty" | "verbose" | "exit")) {
+                return None;
+            }
+            if takes && !long.contains('=') {
+                i += 1;
+            }
+            continue;
+        }
+        let Some(flags) = w.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            i -= 1;
+            break;
+        };
+        for (at, flag) in flags.bytes().enumerate() {
+            match flag {
+                b'0' | b'r' | b't' | b'x' => {}
+                b'n' | b'L' | b'P' | b's' | b'd' => {
+                    if at + 1 == flags.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    let program = literal(words.get(i)?)?;
+    super::matcher::OPTIONS_ONLY_READ
+        .contains(&program.as_str())
+        .then_some(i)
+}
+
+/// Shell variables whose value is always a number: exit statuses (`?`), process ids, counters
+/// and user ids. Anything else may hold a path and stays as written. The pipe exit codes are
+/// [`State::number_only`]'s: a script can assign them.
 fn numeric_shell_var(name: &str) -> bool {
-    let index = |n: &str| {
-        n.strip_prefix('[')
-            .and_then(|r| r.strip_suffix(']'))
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    };
     matches!(
         name,
         "?" | "!"
             | "$"
             | "#"
-            | "PIPESTATUS"
             | "LINENO"
             | "RANDOM"
             | "SECONDS"
@@ -1931,7 +1992,24 @@ fn numeric_shell_var(name: &str) -> bool {
             | "PPID"
             | "UID"
             | "EUID"
-    ) || name.strip_prefix("PIPESTATUS").is_some_and(index)
+    )
+}
+
+/// `PIPESTATUS` or zsh's `pipestatus`, whole (`[@]`, `[*]`, no subscript) or one element
+/// (`[N]`): the exit codes of the last pipe.
+fn pipe_status(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("PIPESTATUS")
+        .or_else(|| name.strip_prefix("pipestatus"));
+    rest.is_some_and(|r| {
+        r.is_empty()
+            || r.strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .is_some_and(|d| {
+                    matches!(d, "@" | "*")
+                        || (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
+    })
 }
 
 /// The `$(…)`, backquote and process (`<(…)`, `>(…)`) substitutions in a word, outside single
@@ -2029,6 +2107,9 @@ struct State {
     /// Set once the script may have set `IFS`: from then on a known value expanded outside
     /// quotes is split where this pass cannot see, so it is read as a value not known here.
     ifs_changed: bool,
+    /// Set once the script may have set `PIPESTATUS` or zsh's `pipestatus`: from then on they
+    /// may hold any text, not only exit codes.
+    status_assigned: bool,
     scratch: Option<String>,
     cwd: Option<String>,
     temp_seq: usize,
@@ -2052,11 +2133,17 @@ struct State {
     newline_value: bool,
     /// Set when the command being flattened had a line break in a word written as a space.
     line_breaks: bool,
+    /// Set while a command's argument is expanded: the one place a known output of several
+    /// words outside quotes is split into those words ([`WORD_BREAK`]). An assignment is not
+    /// split by the shell, and a redirection target of several words is an error.
+    split_words: bool,
     /// Functions the script defines, by name: their bodies, run again where they are called,
     /// and whether the definition certainly ran (see [`State::function_def`]).
     fns: BTreeMap<String, (Vec<Tok>, bool)>,
     /// The functions being run now, so a function that calls itself is read once.
     calling: Vec<String>,
+    /// Set while a loop is read once ahead of its real reading ([`State::unbind_loop`]).
+    dry: bool,
     /// Why the pass stopped, when it knows.
     why: Option<Why>,
     /// Set when a word evaluates a value not known here as arithmetic (see [`Why::Dynamic`]).
@@ -2119,12 +2206,61 @@ impl State {
 
     /// A script that sets or unsets one of the names this pass resolves itself stops resolving it.
     fn overrides(&mut self, name: &str) {
-        match name {
+        // `a[1]=x` sets `a`.
+        match name.split('[').next().unwrap_or(name) {
             "TMPDIR" | "TMP" | "TEMP" => self.tmp_overridden = true,
             "PWD" => self.cwd = None,
             "IFS" => self.ifs_changed = true,
+            "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
             _ => {}
         }
+    }
+
+    /// Whether `name` (with any subscript) only ever holds numbers here. The pipe exit codes
+    /// do until the script assigns them; bash reads a lowercase `pipestatus` as an ordinary
+    /// variable, so one set in this process's environment (which the agent's shell inherits)
+    /// may hold a path.
+    fn number_only(&self, name: &str) -> bool {
+        numeric_shell_var(name)
+            || (pipe_status(name)
+                && !self.status_assigned
+                && (name.starts_with('P') || std::env::var_os("pipestatus").is_none()))
+    }
+
+    /// Reads a loop's condition and body (`toks`) once, keeping no part, before its real
+    /// reading. An assignment in a loop is read as one that may not run, so it unbinds its
+    /// name; after this every name the loop assigns anywhere is unknown from the loop's start,
+    /// as it is on the shell's second pass (`x=a; while …; do cat $x; x=/etc/passwd; done`).
+    /// A loop inside a loop being read this way is read once with it, not ahead again. `depth`
+    /// is the depth `toks` is read at for real.
+    fn unbind_loop(&mut self, toks: &[Tok], depth: usize) -> Option<()> {
+        if self.dry {
+            return Some(());
+        }
+        let kept = (
+            self.out_len,
+            self.next_and,
+            self.cd_chain,
+            self.sure_cd,
+            self.negated,
+            self.newline_value,
+            self.line_breaks,
+        );
+        self.dry = true;
+        self.cond += 1;
+        let r = self.seq(toks, depth, &mut Vec::new());
+        self.cond -= 1;
+        self.dry = false;
+        (
+            self.out_len,
+            self.next_and,
+            self.cd_chain,
+            self.sure_cd,
+            self.negated,
+            self.newline_value,
+            self.line_breaks,
+        ) = kept;
+        r
     }
 
     /// A new path in the run's scratch folder, as `mktemp` would make it.
@@ -2151,19 +2287,11 @@ impl State {
             })
             .collect();
         match words.first().copied() {
-            Some("mktemp")
-                if toks.len() == words.len()
-                    && words[1..].iter().all(|w| {
-                        literal(w).is_some_and(|l| {
-                            (l.starts_with('-') || !l.contains('/'))
-                                && !l.starts_with("-p")
-                                && !l.starts_with("--tmpdir")
-                        })
-                    }) =>
-            {
+            Some("mktemp") if toks.len() == words.len() && self.mktemp_in_scratch(&words[1..]) => {
                 self.temp_path()
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
+            Some("ls") => self.listed_files(&toks),
             Some("cat") if words.len() == 1 && toks.len() == 2 => match toks[1] {
                 Tok::Heredoc { quoted, body, .. } => {
                     let plain = *quoted || !body.contains(['$', '`', '\\']);
@@ -2173,6 +2301,82 @@ impl State {
             },
             _ => None,
         }
+    }
+
+    /// What `ls NAME… [| sort]` prints when every NAME is a plain word naming a regular file
+    /// (not a folder, whose entries it would list, nor a link): the names themselves.
+    fn listed_files(&self, toks: &[&Tok]) -> Option<String> {
+        let (ls, sort) = match toks.iter().position(|t| matches!(t, Tok::Op(_))) {
+            None => (toks, false),
+            Some(at) => {
+                let piped = matches!(toks[at], Tok::Op("|"))
+                    && matches!(&toks[at + 1..], [Tok::Word(w)] if w == "sort");
+                (piped.then_some(&toks[..at])?, true)
+            }
+        };
+        let cwd = Path::new(self.cwd.as_deref()?);
+        let mut names = Vec::new();
+        for t in &ls[1..] {
+            let Tok::Word(w) = t else { return None };
+            let plain = !w.starts_with(['-', '~'])
+                && w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/+@,%:=-".contains(&b));
+            let file = std::fs::symlink_metadata(cwd.join(w)).is_ok_and(|m| m.is_file());
+            if !(plain && file) {
+                return None;
+            }
+            names.push(w.as_str());
+        }
+        if names.is_empty() {
+            return None;
+        }
+        if sort {
+            names.sort_unstable();
+        }
+        Some(names.join(" "))
+    }
+
+    /// Whether `mktemp ARGS` makes its file in the run's scratch folder: every word known once
+    /// expanded, and any folder given (a template's own folder, `-p DIR`, `-p` anywhere in a
+    /// short option cluster with the rest of it or the next word as DIR, `--tmpdir=DIR`) itself
+    /// the scratch folder (`mktemp -d "$TMPDIR/rb.XXXXXX"`).
+    fn mktemp_in_scratch(&mut self, args: &[&str]) -> bool {
+        let Some(scratch) = self.scratch.clone() else {
+            return false;
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let Some(l) = literal(&self.expand(args[i])) else {
+                return false;
+            };
+            if let Some(long) = l.strip_prefix("--") {
+                if let Some(dir) = long.strip_prefix("tmpdir=") {
+                    dirs.push(dir.to_owned());
+                } else if long.contains('/') {
+                    return false;
+                }
+            } else if let Some(cluster) = l.strip_prefix('-').filter(|c| !c.is_empty()) {
+                if let Some(at) = cluster.find('p') {
+                    let rest = &cluster[at + 1..];
+                    if rest.is_empty() {
+                        i += 1;
+                        let Some(dir) = args.get(i).copied().and_then(|w| literal(&self.expand(w)))
+                        else {
+                            return false;
+                        };
+                        dirs.push(dir);
+                    } else {
+                        dirs.push(rest.to_owned());
+                    }
+                }
+            } else if let Some((dir, _)) = l.rsplit_once('/') {
+                dirs.push(dir.to_owned());
+            }
+            i += 1;
+        }
+        dirs.iter()
+            .all(|d| d.trim_end_matches('/') == scratch.trim_end_matches('/'))
     }
 
     /// Replaces bound variables, special parameters and known substitutions in a word, outside
@@ -2214,7 +2418,21 @@ impl State {
                     if known.as_ref().is_some_and(|v| v.contains(['\n', '\r'])) {
                         self.newline_value = true;
                     }
-                    match known.and_then(|v| substitute(&Value::Literal(v), in_double)) {
+                    // Outside quotes the output splits into words: known ones are kept as words.
+                    let split = !in_double
+                        && !self.ifs_changed
+                        && self.split_words
+                        && !word.contains(WORD_BREAK);
+                    // Outside quotes a value with a space, tab or newline is several words (or,
+                    // with `IFS` changed, words not known here), never one quoted word.
+                    let text = known.and_then(|v| {
+                        if !in_double && v.contains(IFS_DEFAULT) {
+                            split.then(|| plain_words(&v)).flatten()
+                        } else {
+                            substitute(&Value::Literal(v), in_double)
+                        }
+                    });
+                    match text {
                         Some(text) => out.push_str(&text),
                         // Its commands are parts of their own; its output is not known.
                         None => push_unread(&mut out, in_double, b.get(end)),
@@ -2281,7 +2499,7 @@ impl State {
                 // A shell variable that only ever holds a number (`${PIPESTATUS[0]}`, `${?}`,
                 // `$LINENO`) reads no file. As text it is harmless; as a path its value is not
                 // known, so it becomes a name outside the run folder that no path check accepts.
-                if len > 1 && numeric_shell_var(name) {
+                if len > 1 && self.number_only(name) {
                     out.push_str(NUMBER_SENTINEL);
                     i += len;
                     continue;
@@ -2318,6 +2536,7 @@ impl State {
                                 out.push_str(if in_double { "\"\"" } else { "''" });
                             }
                         } else {
+                            self.assign_default(name);
                             if let Some(what) = self.brace_dynamic(name) {
                                 self.dynamic.get_or_insert(what);
                             }
@@ -2402,6 +2621,11 @@ impl State {
                     };
                 }
                 Tok::Word(w) if matches!(w.as_str(), "{" | "if" | "while" | "until") => {
+                    if matches!(w.as_str(), "while" | "until") {
+                        if let Some(end) = compound_end(toks, i).filter(|e| *e > i + 1) {
+                            self.unbind_loop(&toks[i + 1..end - 1], depth)?;
+                        }
+                    }
                     self.cond += 1;
                     opened += 1;
                     if w != "{" && !parts.is_empty() {
@@ -2568,7 +2792,7 @@ impl State {
             b += 1;
         }
         let Some(end) = compound_end(toks, b) else {
-            return self.syntax(format!("function `{name}` with no body"));
+            return self.syntax("a function with no body");
         };
         let cmd_end = toks[end..]
             .iter()
@@ -2603,7 +2827,6 @@ impl State {
         let name = match toks.get(1) {
             Some(Tok::Arith(expr)) => {
                 let expr = expr.clone();
-                self.arith(&expr, depth, parts)?;
                 let mut j = 2;
                 while matches!(toks.get(j), Some(Tok::Op(";") | Tok::Newline)) {
                     j += 1;
@@ -2611,6 +2834,8 @@ impl State {
                 if !matches!(toks.get(j), Some(Tok::Word(w)) if w == "do") {
                     return self.syntax("`for (( … ))` with no `do`");
                 }
+                self.unbind_loop(&toks[j + 1..body_end], depth + 1)?;
+                self.arith(&expr, depth, parts)?;
                 return self.seq(&toks[j + 1..body_end], depth + 1, parts);
             }
             Some(Tok::Word(name)) if is_name(name) => name.clone(),
@@ -2657,6 +2882,15 @@ impl State {
                 values.push(String::from("''"));
             }
         }
+        // Each literal word is a pass read with the state the pass before it left. Any other
+        // list (none, too long, a glob, a value not known) runs the body an unknown number of
+        // times: it is read once ahead so what the body assigns is unknown from the start.
+        if words.is_none()
+            || values.len() > MAX_LOOP_WORDS
+            || values.iter().any(|v| literal(v).is_none())
+        {
+            self.unbind_loop(body, depth + 1)?;
+        }
         if words.is_none() || values.len() > MAX_LOOP_WORDS {
             values = vec![UNREAD_VALUE.to_owned()];
         }
@@ -2700,7 +2934,7 @@ impl State {
         let mut pending: Vec<&str> = Vec::new();
         let known = |name: &str, assigned: &[&str]| {
             assigned.contains(&name)
-                || numeric_shell_var(name)
+                || self.number_only(name)
                 || matches!(self.vars.get(name), Some(Value::Literal(v)) if plain_integer(v))
         };
         let mut i = 0;
@@ -2772,6 +3006,34 @@ impl State {
     /// Why a `${…}` form other than `${NAME}` would evaluate a value not known here, if it
     /// would: its subscript (`${a[$i]}`), offset and length (`${s:$o:$n}`) are arithmetic, and
     /// an indirect `${!x}` reads the value of `x` as a name, subscript and all.
+    /// `${NAME:=word}` assigns `word` when NAME is unset or empty, `${NAME=word}` only when it
+    /// is unset. With NAME bound to a known value this follows bash; otherwise (NAME may be
+    /// unset, or set where this pass cannot see) NAME stops holding a known value.
+    fn assign_default(&mut self, inner: &str) {
+        let n = inner
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .count();
+        let (name, after) = inner.split_at(n);
+        let Some(word) = after.strip_prefix(":=").or_else(|| after.strip_prefix('=')) else {
+            return;
+        };
+        let empty_only = after.starts_with(':');
+        match self.vars.get(name) {
+            Some(Value::Literal(v)) if !(empty_only && v.is_empty()) => return,
+            // Only a script's own names are ever bound.
+            Some(Value::Literal(_)) if self.cond == 0 => {
+                if let Some(l) = literal(word) {
+                    self.vars.insert(name.to_owned(), Value::Literal(l));
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.vars.remove(name);
+        self.overrides(name);
+    }
+
     fn brace_dynamic(&self, inner: &str) -> Option<&'static str> {
         if let Some(rest) = inner.strip_prefix('!') {
             let lists =
@@ -2876,7 +3138,15 @@ impl State {
                     .count();
                 let name = &expr[i..i + n];
                 self.overrides(name);
-                self.vars.remove(name);
+                // Arithmetic stores only numbers: a name that held one holds one still, whether
+                // or not this ran (a loop's counter stays a number on every pass).
+                match self.vars.remove(name) {
+                    Some(Value::Literal(v)) if plain_integer(&v) => {
+                        let number = Value::Literal(NUMBER_SENTINEL.to_owned());
+                        self.vars.insert(name.to_owned(), number);
+                    }
+                    _ => {}
+                }
                 i += n;
             } else {
                 i += 1;
@@ -2927,27 +3197,38 @@ impl State {
                     return self.syntax("a word after `]]` or `))`");
                 }
                 Tok::Word(w) => {
-                    // `NAME=value`, or `NAME+=(…)` adding to an array.
+                    // `NAME=value`, or `NAME+=value` appending (to a scalar, or to an array
+                    // with `(…)`).
                     let is_assign = words.is_empty()
-                        && w.split_once('=').is_some_and(|(n, v)| {
-                            let n = match n.strip_suffix('+') {
-                                Some(n) if v.starts_with('(') => n,
-                                _ => n,
-                            };
+                        && w.split_once('=').is_some_and(|(n, _)| {
+                            let n = n.strip_suffix('+').unwrap_or(n);
                             !n.is_empty()
                                 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                                 && !n.as_bytes()[0].is_ascii_digit()
                         });
                     match w.split_once('=') {
                         Some((n, v)) if is_assign => assigns.push((n.to_owned(), v.to_owned())),
-                        _ => words.push(w),
+                        _ => {
+                            // `NAME[i]=value` sets an element of NAME: it is read as a program
+                            // (the matcher refuses it), and NAME stops holding what it did.
+                            if words.is_empty() {
+                                if let Some((n, _)) = w.split_once('[').filter(|_| w.contains("]="))
+                                {
+                                    if is_name(n) {
+                                        self.overrides(n);
+                                        self.vars.remove(n);
+                                    }
+                                }
+                            }
+                            words.push(w);
+                        }
                     }
                 }
                 Tok::Redir(r) if r.ends_with('&') => {
                     // `>&WORD`: a number or `-` duplicates or closes a descriptor; any other
                     // word is a file that gets the output (`>WORD 2>&1` for a bare `>&`).
                     let Some(Tok::Word(t)) = toks.get(k + 1) else {
-                        return self.syntax(format!("`{r}` with no target"));
+                        return self.syntax("a redirection with no target");
                     };
                     k += 1;
                     let fd = literal(t).filter(|l| {
@@ -2972,7 +3253,7 @@ impl State {
                         _ => None,
                     };
                     if !dup && target.is_none() {
-                        return self.syntax(format!("`{r}` with no target"));
+                        return self.syntax("a redirection with no target");
                     }
                     redirs.push((r.clone(), target));
                 }
@@ -3077,6 +3358,20 @@ impl State {
                     }
                     continue;
                 }
+                // `NAME+=value` on a scalar appends: the result is known when both halves are.
+                if let Some(base) = name.strip_suffix('+') {
+                    let old = self.vars.remove(base);
+                    if assignment_is_local(base) {
+                        if let (Some(Value::Literal(o)), Some(l), 0) = (old, literal(&v), self.cond)
+                        {
+                            self.vars.insert(base.to_owned(), Value::Literal(o + &l));
+                        }
+                    } else {
+                        self.overrides(base);
+                        kept.push(format!("{base}={UNREAD_VALUE}"));
+                    }
+                    continue;
+                }
                 if assignment_is_local(name) {
                     match (literal(&v), self.cond) {
                         (Some(l), 0) => {
@@ -3121,6 +3416,15 @@ impl State {
         if words.len() > 1 && bracket(words[0], "[") && bracket(words[words.len() - 1], "]") {
             words[0] = "test";
             words.pop();
+        }
+
+        // `xargs PROGRAM ARGS` runs a read-only program over names it reads when it runs: the
+        // program with a value not known here after its own words.
+        if base == "xargs" {
+            if let Some(at) = xargs_read_only(&words) {
+                words.drain(..at);
+                words.push(XARGS_NAMES);
+            }
         }
 
         // A call of a function this script defined runs its body here (once, if it calls
@@ -3258,6 +3562,13 @@ impl State {
                 text.push_str(&format!("{name}={UNREAD_VALUE} "));
                 continue;
             }
+            // `NAME+=value` before a command appends to a value not known here.
+            if let Some(base) = name.strip_suffix('+') {
+                self.expand(v);
+                self.overrides(base);
+                text.push_str(&format!("{base}={UNREAD_VALUE} "));
+                continue;
+            }
             self.overrides(name);
             text.push_str(name);
             text.push('=');
@@ -3276,7 +3587,15 @@ impl State {
                 text.push(' ');
             }
             self.newline_value = false;
+            self.split_words = n > 0;
             let e = self.expand(w);
+            self.split_words = false;
+            // A known output of several words (`shasum $(ls a b)`) is those words.
+            if e.contains(WORD_BREAK) && !w.contains(WORD_BREAK) {
+                let words: Vec<String> = e.split(WORD_BREAK).map(|p| self.one_line(p)).collect();
+                text.push_str(&words.join(" "));
+                continue;
+            }
             // Inline code on several lines (`node -e "<LF>import …<LF>run()<LF>"`) reads as the
             // same code on one line: the line breaks are the program's own (see
             // `inline_code_word`).
@@ -3462,6 +3781,7 @@ impl State {
         self.fns.clear();
         self.tmp_overridden = true;
         self.ifs_changed = true;
+        self.status_assigned = true;
         self.cwd = None;
     }
 }
@@ -4807,6 +5127,36 @@ mod tests {
             f("D=$(mktemp -p /etc); rm $D").unwrap(),
             "mktemp -p /etc ; rm $D"
         );
+        // A folder given any way (clustered, joined, long) is the scratch folder only when it
+        // is that folder.
+        for c in [
+            "D=$(mktemp -dp ..); rm $D",
+            "D=$(mktemp -dp..); rm $D",
+            "D=$(mktemp -d -p ..); rm $D",
+            "D=$(mktemp --tmpdir=..); rm $D",
+            "D=$(mktemp -qdp /etc); rm $D",
+            "D=$(mktemp -d -p); rm $D",
+            "D=$(mktemp a/XXXX); rm $D",
+            "D=$(mktemp /tmp/rb.XXXX); rm $D",
+            "D=$(mktemp \"$TMPDIR/a/rb.XXXX\"); rm $D",
+            "D=$(mktemp -p /etc \"$TMPDIR/rb.XXXX\"); rm $D",
+            "D=$(mktemp --suffix=/x); rm $D",
+            "D=$(mktemp $t); rm $D",
+        ] {
+            let joined = f(c).unwrap();
+            assert!(!joined.contains("tmp.tamma"), "{c}: {joined}");
+        }
+        for c in [
+            "D=$(mktemp -dp /run/tmp); rm $D",
+            "D=$(mktemp -d -p \"$TMPDIR\"); rm $D",
+            "D=$(mktemp --tmpdir=/run/tmp/); rm $D",
+            "D=$(mktemp --tmpdir -d x.XXXX); rm $D",
+            "D=$(mktemp -d \"$TMPDIR/rbv.XXXXXX\"); rm $D",
+            "D=$(mktemp -d /run/tmp/rb.XXXXXX); rm $D",
+        ] {
+            let joined = f(c).unwrap();
+            assert!(joined.ends_with("rm /run/tmp/tmp.tamma1"), "{c}: {joined}");
+        }
     }
 
     #[test]
@@ -4886,8 +5236,8 @@ mod tests {
         assert_eq!(f("echo \"${OUT}x\"").unwrap(), "echo \"$OUT\"\"x\"");
         // Any other `${…}` form, and a positional parameter, has a value not known here.
         assert_eq!(
-            f("echo ${PIPESTATUS[@]} ${x:-d} $1 \"$@\"").unwrap(),
-            "echo $tamma_unread_value $tamma_unread_value $tamma_unread_value \"$tamma_unread_value\""
+            f("echo ${x:-d} $1 \"$@\"").unwrap(),
+            "echo $tamma_unread_value $tamma_unread_value \"$tamma_unread_value\""
         );
     }
 
@@ -5026,6 +5376,299 @@ mod tests {
             let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
             assert!(!joined.contains(" src"), "{c}: {joined}");
         }
+    }
+
+    /// A loop that may run its body more than once reads a name the body assigns as unknown from
+    /// the loop's start: the second pass reads the new value. A literal list is read once per
+    /// word, so its first pass still reads the value from before the loop.
+    #[test]
+    fn a_name_a_loop_assigns_is_unknown_in_the_whole_loop() {
+        for c in [
+            "x=a; while c; do cat $x; x=/etc; done",
+            "x=a; until c; do cat $x; read x; done",
+            "x=a; while cat $x; do x=/etc; done",
+            "x=a; for i; do cat $x; x=/etc; done",
+            "x=a; for i in *.js; do cat $x; x=/etc; done",
+            "x=a; for i in $(seq 2); do cat $x; x=/etc; done",
+            "x=a; for ((i=0; i<2; i++)); do cat $x; x=/etc; done",
+            "x=a; while c; do while d; do cat $x; done; x=/etc; done",
+            "x=a; while c; do for i in 1; do cat $x; done; x=/etc; done",
+        ] {
+            let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
+            assert!(!joined.contains("cat a"), "{c}: {joined}");
+        }
+        assert_eq!(
+            f("x=a; for i in 1 2; do cat $x; x=/etc; done").unwrap(),
+            "cat a ; cat $x"
+        );
+        // A counter stays a number on every pass: arithmetic over it is read.
+        assert_eq!(
+            f("n=0; while c; do (( n++ )); done; cat $n").unwrap(),
+            "c ; : ; cat /tamma-number"
+        );
+        assert!(matches!(
+            split("n=src; while c; do (( n++ )); done", None, None),
+            Split::Unread(Why::Dynamic(_))
+        ));
+        // Loops inside a loop are read ahead once with it, not ahead again at each level:
+        // 40 nested `while`s (read at one depth) take a moment, not 2^40 readings.
+        let deep = format!(
+            "{}cat x; {}",
+            "while c; do ".repeat(40),
+            "done; ".repeat(40)
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f(&deep).is_some()).unwrap());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(true),
+            "40 nested loops"
+        );
+        // A name the loop never assigns keeps its value, and nothing of the reading ahead is
+        // kept as a part.
+        assert_eq!(f("x=a; while c; do cat $x; done").unwrap(), "c ; cat a");
+    }
+
+    /// `NAME+=value` on a scalar appends; the result is known when both halves are.
+    #[test]
+    fn an_appended_scalar_holds_both_halves() {
+        assert_eq!(f("x=.en; x+=v; cat \"$x\"").unwrap(), "cat .env");
+        assert_eq!(f("x+=v; cat $x").unwrap(), "cat $x");
+        assert_eq!(f("x=a; x+=$y; cat $x").unwrap(), "cat $x");
+        assert_eq!(f("x=a; c && x+=b; cat $x").unwrap(), "c ; cat $x");
+        assert_eq!(f("PATH+=:/x; ls").unwrap(), "PATH=$tamma_unread_value ; ls");
+        // Before a command it sets the value for that command only.
+        assert_eq!(
+            f("x=a; x+=b ls; cat $x").unwrap(),
+            "x=$tamma_unread_value ls ; cat a"
+        );
+    }
+
+    /// `${NAME:=word}` assigns when NAME is unset or empty, `${NAME=word}` only when unset.
+    #[test]
+    fn an_assign_default_expansion_sets_its_name() {
+        assert_eq!(
+            f("d=; : \"${d:=/etc/}\"; cat \"$d\"a").unwrap(),
+            ": \"$tamma_unread_value\" ; cat /etc/a"
+        );
+        assert!(f("d=a; : ${d:=/etc/}; cat $d").unwrap().ends_with("cat a"));
+        assert!(f("d=a; : ${d=/etc/}; cat $d").unwrap().ends_with("cat a"));
+        assert_eq!(
+            f("d=; : ${d=/etc/}; cat $d").unwrap(),
+            ": $tamma_unread_value ; ".to_owned() + &f("d=; cat $d").unwrap()
+        );
+        for c in [
+            ": ${d:=/etc/}; cat $d",
+            ": ${d=/etc/}; cat $d",
+            "d=; : ${d:=$y}; cat $d",
+            "d=; c && : ${d:=/etc/}; cat $d",
+        ] {
+            assert!(f(c).unwrap().ends_with("cat $d"), "{c}");
+        }
+    }
+
+    /// `ls NAME… [| sort]` over regular files prints those names, which the shell splits into
+    /// words; a folder, a link, an option or another filter prints what is not known here.
+    #[test]
+    #[cfg(unix)]
+    fn a_listing_of_regular_files_is_those_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        std::fs::write(wt.join("a.js"), "").unwrap();
+        std::fs::write(wt.join("b.js"), "").unwrap();
+        std::fs::create_dir(wt.join("d")).unwrap();
+        std::fs::write(wt.join("d/c-1.js"), "").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", wt.join("l")).unwrap();
+        let g = |c: &str| flatten(c, None, Some(wt)).map(|f| f.joined()).unwrap();
+        assert_eq!(
+            g("shasum -a 256 $(ls b.js a.js | sort)"),
+            "ls b.js a.js | sort ; shasum -a 256 a.js b.js"
+        );
+        assert_eq!(g("cat $(ls a.js)"), "ls a.js ; cat a.js");
+        // A `-` inside a name, and a name in a folder.
+        assert_eq!(g("cat $(ls d/c-1.js)"), "ls d/c-1.js ; cat d/c-1.js");
+        // Joined to the text around it, as the shell splits it.
+        assert_eq!(g("cat x$(ls a.js b.js)y"), "ls a.js b.js ; cat xa.js b.jsy");
+        // An assignment is not split, and a raw split mark in the word is not a split.
+        let v = g("v=$(ls a.js b.js); cat $v");
+        assert!(v.ends_with("cat $v"), "{v}");
+        let raw = g("cat \u{1}$(ls a.js b.js)");
+        assert!(raw.contains("$tamma_unread_value"), "{raw:?}");
+        // A word with a backslash names another file than the one it spells.
+        std::fs::write(wt.join("a\\q"), "").unwrap();
+        let joined = g("cat $(ls a\\q)");
+        assert!(joined.ends_with("cat $tamma_unread_value"), "{joined}");
+        let raw = g("cat a\u{1}b");
+        assert!(!raw.contains("cat a b"), "{raw:?}");
+        // The command's own name is not split from a listing.
+        assert!(g("$(ls a.js b.js)").contains("$tamma_unread_value"));
+        // A name `ls` reads as an option, or one the shell expands (`~`), is not a name.
+        std::fs::write(wt.join("-l"), "").unwrap();
+        std::fs::write(wt.join("~"), "").unwrap();
+        for c in ["cat $(ls -l)", "cat $(ls ~)"] {
+            let joined = g(c);
+            assert!(joined.ends_with("cat $tamma_unread_value"), "{c}: {joined}");
+        }
+        // Quoted, the output is one word.
+        assert_eq!(
+            g("cat \"$(ls a.js b.js)\""),
+            "ls a.js b.js ; cat 'a.js b.js'"
+        );
+        for c in [
+            "cat $(ls d)",
+            "cat $(ls l)",
+            "cat $(ls -l a.js)",
+            "cat $(ls a.js nope)",
+            "cat $(ls a.js | sort -r)",
+            "cat $(ls a.js | head)",
+            "cat $(ls a.js; ls b.js)",
+            "IFS=,; cat $(ls a.js b.js)",
+        ] {
+            let joined = g(c);
+            assert!(joined.ends_with("cat $tamma_unread_value"), "{c}: {joined}");
+        }
+    }
+
+    /// `xargs` over a read-only program is the program over names not known here.
+    #[test]
+    fn xargs_over_a_read_only_program_is_that_program() {
+        assert_eq!(
+            f("ls a | xargs shasum -a 256").unwrap(),
+            "ls a | shasum -a 256 \"$tamma_unread_value\""
+        );
+        assert_eq!(
+            f("xargs -0 -n1 -P 4 --null --max-args=2 -d , wc -l").unwrap(),
+            "wc -l \"$tamma_unread_value\""
+        );
+        assert_eq!(
+            f("xargs -rn 2 -- cat").unwrap(),
+            "cat \"$tamma_unread_value\""
+        );
+        assert_eq!(
+            f("xargs --max-procs 4 wc -l").unwrap(),
+            "wc -l \"$tamma_unread_value\""
+        );
+        for c in [
+            "xargs rm",
+            "xargs -I{} cat {}",
+            "xargs -a f cat",
+            "xargs -p cat",
+            "xargs --arg-file=f cat",
+            "xargs sh -c x",
+            "xargs $p",
+            "xargs",
+            "xargs -n",
+        ] {
+            let joined = f(c).unwrap();
+            assert!(joined.starts_with("xargs"), "{c}: {joined}");
+        }
+    }
+
+    /// A reason is recorded with its part: it never holds a word of the command, only fixed
+    /// text. (Operators named in a reason come from a closed set.)
+    #[test]
+    fn a_syntax_reason_holds_no_word_of_the_command() {
+        for (cmd, word) in [
+            ("function WORDFROMUSER", "WORDFROMUSER"),
+            ("function WORDFROMUSER ()", "WORDFROMUSER"),
+            ("echo a >&8888(x)", "8888"),
+            ("echo a 9999>&", "9999"),
+            ("echo a 9999>", "9999"),
+            ("[[ a | b ]]", "|"),
+        ] {
+            match split(cmd, None, None) {
+                Split::Unread(Why::Syntax(r)) => assert!(!r.contains(word), "{cmd}: {r}"),
+                _ => panic!("{cmd}: not a syntax error"),
+            }
+        }
+    }
+
+    /// The last pipe's exit codes are numbers, whole or one at a time, in bash
+    /// (`PIPESTATUS`) and zsh (`pipestatus`), until the script assigns either name.
+    #[test]
+    fn pipe_exit_codes_are_numbers_until_assigned() {
+        assert_eq!(
+            f("npm test | tail -3; echo ${PIPESTATUS[@]} \"${PIPESTATUS[*]}\" $PIPESTATUS")
+                .unwrap(),
+            "npm test | tail -3 ; echo /tamma-number /tamma-number /tamma-number"
+        );
+        assert_eq!(
+            f("echo \"exit ${pipestatus[1]}\" ${pipestatus[@]} ${pipestatus[*]} $pipestatus")
+                .unwrap(),
+            "echo 'exit /tamma-number' /tamma-number /tamma-number /tamma-number"
+        );
+        for c in [
+            "pipestatus=(/etc/passwd); cat ${pipestatus[1]}",
+            "PIPESTATUS=(/etc/passwd); cat ${PIPESTATUS[0]}",
+            "PIPESTATUS[0]=/etc/passwd; cat ${PIPESTATUS[@]}",
+            "read -a pipestatus <<< /etc/passwd; cat $pipestatus",
+            "for PIPESTATUS in /etc/passwd; do :; done; cat $PIPESTATUS",
+            "declare -a pipestatus; cat ${pipestatus[*]}",
+            "declare pipestatus[0]=/etc/passwd; cat ${pipestatus[0]}",
+            // A name this pass cannot read may be either.
+            "read $n <<< x; cat ${PIPESTATUS[0]}",
+            // An element named in a quoted word sets the array.
+            "declare 'pipestatus[0]=/etc/passwd'; cat ${pipestatus[0]}",
+            "read 'PIPESTATUS[0]' <<< x; cat ${PIPESTATUS[0]}",
+        ] {
+            let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
+            assert!(!joined.contains(NUMBER_SENTINEL), "{c}: {joined}");
+        }
+        // Setting one element is an assignment to the name: the element read after it is not
+        // a number.
+        let joined = f("PIPESTATUS[0]=/etc/passwd; cat ${PIPESTATUS[0]}").unwrap();
+        assert!(!joined.contains(NUMBER_SENTINEL), "{joined}");
+        assert!(joined.starts_with("PIPESTATUS"), "{joined}");
+    }
+
+    /// `${x:=word}` in a branch may assign: an empty `x` stops holding its value.
+    #[test]
+    fn a_default_assigned_in_a_branch_unbinds_the_name() {
+        let joined = f("x=; true && : ${x:=/etc/passwd}; cat $x").unwrap();
+        assert!(joined.ends_with("cat $x"), "{joined}");
+    }
+
+    /// A loop's read-ahead is not output: a body that fits the output limit once still reads.
+    #[test]
+    fn a_loop_read_ahead_does_not_count_against_the_output_limit() {
+        let word = "a".repeat(MAX_OUTPUT * 3 / 5);
+        assert!(f(&format!("while :; do echo {word}; done")).is_some());
+        let word = "a".repeat(MAX_OUTPUT + 1);
+        assert!(f(&format!("while :; do echo {word}; done")).is_none());
+    }
+
+    /// An `echo`'s `[…]` glob is left as written, for the matcher's simple-subset gate.
+    #[test]
+    fn an_echo_bracket_glob_is_left_as_written() {
+        assert_eq!(f("echo [lint]").unwrap(), "echo [lint]");
+        assert_eq!(
+            f("npm run lint 2>&1 | tail -3 ; echo [lint] done").unwrap(),
+            "npm run lint 2>&1 | tail -3 ; echo [lint] done"
+        );
+    }
+
+    /// Bash reads a lowercase `pipestatus` as an ordinary variable: one in the environment
+    /// the agent's shell inherits may hold a path. Bash's own `PIPESTATUS` it sets itself.
+    /// Run in a child process so the variable reaches no other test.
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn an_inherited_pipestatus_may_hold_a_path() {
+        const NAME: &str = "matrix::normalize::tests::an_inherited_pipestatus_may_hold_a_path";
+        if std::env::var_os("pipestatus").is_some() {
+            assert!(!f("cat $pipestatus").unwrap().contains(NUMBER_SENTINEL));
+            assert_eq!(f("echo $PIPESTATUS").unwrap(), "echo /tamma-number");
+            return;
+        }
+        assert_eq!(f("cat $pipestatus").unwrap(), "cat /tamma-number");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("pipestatus", "/etc/passwd")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the child with `pipestatus` set failed: {status:?}"
+        );
     }
 
     /// Valid bash the reader does not read is named so: a loop with a `{ …; }` body, and
@@ -5355,6 +5998,11 @@ mod tests {
             ("coproc", fill("coproc ls; ")),
             ("select", format!("select x in {}; do ls; done", fill("a "))),
             ("an invalid tail", format!("{}ls ; ;", fill("ls; "))),
+            ("xargs options", format!("ls | xargs {}cat", fill("-0 "))),
+            (
+                "mktemp options",
+                format!("D=$(mktemp {}\"$TMPDIR/x.XXXX\"); ls \"$D\"", fill("-d ")),
+            ),
         ];
         let deadline = std::time::Duration::from_secs(5);
         for (name, cmd) in &cases {
@@ -5364,5 +6012,14 @@ mod tests {
             let took = t0.elapsed();
             assert!(took < deadline, "{name}: 1 MiB took {took:?}");
         }
+        // A listing of files that exist, each one looked up and split into its own word.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.js"), "").unwrap();
+        let cmd = format!("cat $(ls {}| sort)", fill("a.js "));
+        let t0 = std::time::Instant::now();
+        let read = split(&cmd, None, Some(tmp.path()));
+        let took = t0.elapsed();
+        assert!(took < deadline, "an ls listing: 1 MiB took {took:?}");
+        assert!(!matches!(read, Split::Unread(Why::Syntax(_))));
     }
 }

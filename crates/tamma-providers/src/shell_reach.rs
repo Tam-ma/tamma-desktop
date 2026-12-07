@@ -1337,11 +1337,19 @@ struct Walk<'a> {
     /// The folders `pushd` left (`popd` goes back to the last).
     stack: Vec<Vec<PathBuf>>,
     reach: Cell<WalkReach>,
+    /// The first path refused, for the decision record (never put in it as written).
+    hit: std::cell::RefCell<Option<PathBuf>>,
 }
 
 impl Walk<'_> {
     fn raise(&self, r: WalkReach) {
         self.reach.set(self.reach.get().max(r));
+    }
+
+    /// Refuses a path in Tamma's data, keeping the first one refused.
+    fn refuse_at(&self, p: &Path) {
+        self.hit.borrow_mut().get_or_insert_with(|| p.to_path_buf());
+        self.raise(WalkReach::Refuse);
     }
 
     /// The command's folder is no longer known: a person decides (unless contained by a
@@ -1685,7 +1693,7 @@ impl Walk<'_> {
                 }
             }
             if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
-                self.raise(WalkReach::Refuse);
+                self.refuse_at(p);
             }
         }
     }
@@ -2290,7 +2298,7 @@ impl Walk<'_> {
             }
             for c in self.cwds.clone() {
                 if self.under(&c) {
-                    self.raise(WalkReach::Refuse);
+                    self.refuse_at(&c);
                 } else if self.holds(&c) {
                     self.raise(WalkReach::Ask);
                 }
@@ -2369,6 +2377,7 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+#[cfg(test)]
 /// What `command`, run in `cwd`, does with Tamma's data (see the module docs).
 ///
 /// When `sandbox_verified` is `false`, any opaque or unfollowed shell construct returns
@@ -2390,6 +2399,19 @@ pub(crate) fn reach_for(
     bash: bool,
     sandbox_verified: bool,
 ) -> Reach {
+    reach_with_hit(command, cwd, fence, windows, bash, sandbox_verified).0
+}
+
+/// [`reach_for`], with the first path a POSIX reading refused (for the decision record).
+pub(crate) fn reach_with_hit(
+    command: &str,
+    cwd: Option<&Path>,
+    fence: &Fence<'_>,
+    windows: bool,
+    bash: bool,
+    sandbox_verified: bool,
+) -> (Reach, Option<PathBuf>) {
+    let hit = std::cell::RefCell::new(None);
     let read_text = |text: &str, escapes: bool| {
         let mut walk = Walk {
             fence,
@@ -2402,12 +2424,16 @@ pub(crate) fn reach_for(
             prev: None,
             stack: Vec::new(),
             reach: Cell::new(WalkReach::Clear),
+            hit: std::cell::RefCell::new(None),
         };
         walk.run(text);
+        if let Some(p) = walk.hit.take() {
+            hit.borrow_mut().get_or_insert(p);
+        }
         walk.reach.get()
     };
     let read = |escapes: bool| read_text(command, escapes);
-    if !windows {
+    let reach = if !windows {
         to_reach(read(true), sandbox_verified)
     } else if bash {
         // Git Bash's own reading, and the one where every `\\` it would drop is a separator
@@ -2425,7 +2451,8 @@ pub(crate) fn reach_for(
         } else {
             to_reach(literal, sandbox_verified)
         }
-    }
+    };
+    (reach, hit.into_inner())
 }
 
 /// Unsandboxed [`reach_for`] (fail-closed on all opaque constructs).
@@ -3004,6 +3031,7 @@ mod tests {
             prev: None,
             stack: Vec::new(),
             reach: Cell::new(WalkReach::Clear),
+            hit: std::cell::RefCell::new(None),
         };
         walk.run(command);
         to_reach(walk.reach.get(), false)

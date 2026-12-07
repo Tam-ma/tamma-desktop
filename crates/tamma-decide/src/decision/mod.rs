@@ -636,6 +636,45 @@ pub struct ActionEntry {
     /// Optional structured reason explaining why `force_human`, `out_of_scope`, or `refused` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_reason: Option<DecisionReason>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
+}
+
+/// Which of the floor's state-root triggers refused a request, for the decision record. Closed
+/// codes and Tamma's own names only: never a path or a word of the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootTrigger {
+    pub kind: StateRootTriggerKind,
+    /// The state-root entry it matched.
+    pub entry: StateRootEntry,
+    /// The index of the shell part that matched, when one part did (a name in a heredoc body,
+    /// or a path only the parts read together reach, has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateRootTriggerKind {
+    /// The text names Tamma's home variable (`TAMMA_HOME`, `TAMMA_STATE_ROOT`) or labels file.
+    EnvVar,
+    /// A word of the command is a path under the state root, outside the run's own folders.
+    PathWord,
+    /// A program the command runs, or the tool itself, opens such a path.
+    OpenedPath,
+}
+
+/// A state-root entry, redacted to its kind and its name. The name is a variable or file Tamma
+/// itself names, or an entry that exists in the state root (Tamma's own); for anything else it
+/// is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootEntry {
+    /// `variable`, `labels_file`, `root` (the state root itself), `default_root` (`~/.tamma`
+    /// beside another active root), `dir`, `file`, or `other`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 impl ActionEntry {
@@ -648,6 +687,7 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
         }
     }
 
@@ -660,6 +700,7 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
         }
     }
 
@@ -681,6 +722,11 @@ impl ActionEntry {
     pub fn with_refused(mut self, refused: bool, reason: Option<DecisionReason>) -> Self {
         self.refused = refused;
         self.force_reason = reason;
+        self
+    }
+
+    pub fn with_state_root_trigger(mut self, trigger: Option<StateRootTrigger>) -> Self {
+        self.state_root_trigger = trigger;
         self
     }
 
@@ -1212,6 +1258,9 @@ pub struct AuditEvent {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
 }
 
 fn default_count() -> u32 {
@@ -1310,6 +1359,7 @@ impl AuditEvent {
             choice: Some(choice),
             shape: None,
             net_target: None,
+            state_root_trigger: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
@@ -1345,6 +1395,7 @@ impl AuditEvent {
             count,
             shape: None,
             net_target: None,
+            state_root_trigger: None,
         }
     }
 

@@ -708,8 +708,9 @@ fn oversize(matrix: &ActionMatrix, resolver: &dyn LevelResolver, what: &str) -> 
 }
 
 /// One part of a shell command, as recorded with the decision. It names only the program and
-/// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs. Its `Debug` leaves
+/// out `text`, so a part, or anything holding one, can be logged.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartDecision {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,6 +745,37 @@ pub struct PartDecision {
     /// a value, path or URL, which nothing recorded or sent may.
     #[serde(skip)]
     pub text: Option<String>,
+}
+
+impl std::fmt::Debug for PartDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            command,
+            subcommand,
+            action_id,
+            level,
+            reason,
+            raised_by,
+            net,
+            options,
+            arg_kinds,
+            opaque_cause,
+            text,
+        } = self;
+        f.debug_struct("PartDecision")
+            .field("command", command)
+            .field("subcommand", subcommand)
+            .field("action_id", action_id)
+            .field("level", level)
+            .field("reason", reason)
+            .field("raised_by", raised_by)
+            .field("net", net)
+            .field("options", options)
+            .field("arg_kinds", arg_kinds)
+            .field("opaque_cause", opaque_cause)
+            .field("has_text", &text.is_some())
+            .finish()
+    }
 }
 
 /// Why a part is `shell.opaque`, for a judge to route on.
@@ -4021,6 +4053,8 @@ fn is_in_simple_subset(command: &str) -> bool {
     }
     let mut i = 0usize;
     let mut at_cmd_start = true;
+    // Inside an `echo`'s words: a `[…]` glob there only changes what it prints.
+    let mut echo_args = false;
 
     let is_boundary = |idx: usize| -> bool {
         bytes
@@ -4044,12 +4078,14 @@ fn is_in_simple_subset(command: &str) -> bool {
         if b == b'\n' || b == b';' {
             i += 1;
             at_cmd_start = true;
+            echo_args = false;
             continue;
         }
         if b == b'&' {
             if bytes.get(i + 1) == Some(&b'&') {
                 i += 2;
                 at_cmd_start = true;
+                echo_args = false;
                 continue;
             }
             // Only `&>/dev/null` or `&> /dev/null` is allowed for `&>`.
@@ -4071,6 +4107,7 @@ fn is_in_simple_subset(command: &str) -> bool {
             if bytes.get(i + 1) == Some(&b'|') {
                 i += 2;
                 at_cmd_start = true;
+                echo_args = false;
                 continue;
             }
             if bytes.get(i + 1) == Some(&b'&') {
@@ -4079,6 +4116,7 @@ fn is_in_simple_subset(command: &str) -> bool {
             }
             i += 1;
             at_cmd_start = true;
+            echo_args = false;
             continue;
         }
 
@@ -4140,14 +4178,14 @@ fn is_in_simple_subset(command: &str) -> bool {
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
-            if parse_simple_word(bytes, &mut i).is_none() {
+            if parse_simple_word(bytes, &mut i, false).is_none() {
                 return false;
             }
             continue;
         }
 
         // Parse a simple word and enforce word/glob/reserved-word rules.
-        let Some((word, saw_quotes)) = parse_simple_word(bytes, &mut i) else {
+        let Some((word, saw_quotes)) = parse_simple_word(bytes, &mut i, echo_args) else {
             return false;
         };
         // Reject any unlisted fd-prefixed redirection like `3>foo` or `0<bar`.
@@ -4191,6 +4229,7 @@ fn is_in_simple_subset(command: &str) -> bool {
                 return false;
             }
             at_cmd_start = false;
+            echo_args = !saw_quotes && word == "echo";
         }
     }
 
@@ -4199,8 +4238,9 @@ fn is_in_simple_subset(command: &str) -> bool {
 
 /// Parses one word in the A' simple-subset grammar, enforcing allowed characters, quote rules
 /// (no `\`, `$(`, `${`, or backtick inside `"..."`), plain `$NAME` variable syntax, and the
-/// last-segment non-dot glob restriction.
-fn parse_simple_word(bytes: &[u8], idx: &mut usize) -> Option<(String, bool)> {
+/// last-segment non-dot glob restriction. With `brackets`, an unquoted `[` or `]` is a glob
+/// character too.
+fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(String, bool)> {
     let mut i = *idx;
     if i >= bytes.len() {
         return None;
@@ -4272,7 +4312,7 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize) -> Option<(String, bool)> {
             }
             continue;
         }
-        if b == b'*' || b == b'?' {
+        if b == b'*' || b == b'?' || (brackets && matches!(b, b'[' | b']')) {
             saw_any = true;
             unquoted_glob_positions.push(word.len());
             word.push(b as char);
@@ -12514,7 +12554,7 @@ const CODE_OPERANDS: &[&str] = &[
 /// one of their options leaves the action a read, its target unknown (judged as outside the
 /// project). Not `file` (`-C` writes a magic file), `tree` (`-o` writes), `sort` (`-o`), `rg`
 /// (`--pre` runs a program), or `test`/`[` (`-v 'a[$(cmd)]'` evaluates the subscript).
-const OPTIONS_ONLY_READ: &[&str] = &[
+pub(super) const OPTIONS_ONLY_READ: &[&str] = &[
     "cat",
     "ls",
     "head",
@@ -20819,6 +20859,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// An `echo`'s `[…]` glob only changes what it prints, so it stays in the simple subset,
+    /// under the same last-part rule as `*`. Anywhere else a bracket is still outside it.
+    #[test]
+    fn an_echo_bracket_glob_is_in_the_simple_subset() {
+        for c in [
+            "echo [lint]",
+            "echo a [x]b c",
+            "X=1 echo [a] ; ls",
+            "ls && echo src/[ab]",
+        ] {
+            assert!(is_in_simple_subset(c), "{c}");
+        }
+        for c in [
+            "cat [lint]",
+            "echo a ; cat [x]",
+            "echo a | cat [x]",
+            "echo a && rm [x]",
+            "echo a || rm [x]",
+            "echo a\ncat [x]",
+            "echo [a]/b",
+            "echo a > [x]",
+            "'echo' [x]",
+            // An assignment that starts the next command is not an `echo`'s word.
+            "echo a ; X=[x] cat",
+            "echo a && X=[x] cat",
+            "echo a || X=[x] cat",
+            "echo a | X=[x] cat",
+            "echo a\nX=[x] cat",
+        ] {
+            assert!(!is_in_simple_subset(c), "{c}");
         }
     }
 }

@@ -15,7 +15,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
-use tamma_decide::decision::{ActionEntry, DecisionReason, ReasonCode};
+use tamma_decide::decision::{
+    ActionEntry, DecisionReason, ReasonCode, StateRootEntry, StateRootTrigger, StateRootTriggerKind,
+};
 use tamma_decide::env_floor::{self, EnvAction, Floor, Place, LABELS_FILE};
 
 use crate::driver::ApprovalRequest;
@@ -340,6 +342,7 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
     Some(lexical(&path))
 }
 
+#[cfg(test)]
 /// True when any word of the command text, wherever it sits (a heredoc body, a comment, a
 /// quoted script), spells out the state root or a path under it other than the run's own
 /// folders. `roots` is matched folded (fail-closed on any case variant), while `own` is matched
@@ -352,8 +355,18 @@ fn names_state_root(
     own: &[PathBuf],
     home: Option<&Path>,
 ) -> bool {
-    words.iter().filter_map(|w| word_path(w, home)).any(|p| {
-        let folded = fold(&p);
+    named_state_root_path(words, roots, own, home).is_some()
+}
+
+/// The first path [`names_state_root`] finds.
+fn named_state_root_path(
+    words: &[String],
+    roots: &[PathBuf],
+    own: &[PathBuf],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    words.iter().filter_map(|w| word_path(w, home)).find(|p| {
+        let folded = fold(p);
         let own_target = if cfg!(windows) {
             folded.as_path()
         } else {
@@ -364,6 +377,59 @@ fn names_state_root(
     })
 }
 
+/// What the decision record names of a path under the state root: the kind of its first entry
+/// there, and the entry's name when it exists (an entry of Tamma's own; a name only the
+/// command spells is not kept).
+fn state_entry(p: &Path, active: &[PathBuf], default: &[PathBuf]) -> StateRootEntry {
+    let entry = |kind: &str, name: &str| StateRootEntry {
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+    };
+    let lex = lexical(p);
+    for r in active {
+        let Ok(rel) = lex.strip_prefix(r) else {
+            continue;
+        };
+        let Some(first) = rel.components().next() else {
+            return entry("root", "");
+        };
+        let name = first.as_os_str().to_string_lossy();
+        if name.eq_ignore_ascii_case(LABELS_FILE) {
+            return entry("labels_file", LABELS_FILE);
+        }
+        return match std::fs::symlink_metadata(r.join(first)) {
+            Ok(m) if m.is_dir() => entry("dir", &name),
+            Ok(_) => entry("file", &name),
+            Err(_) => entry("other", ""),
+        };
+    }
+    let folded = fold(&lex);
+    if default.iter().any(|r| folded.starts_with(fold(r))) {
+        return entry("default_root", "");
+    }
+    entry("other", "")
+}
+
+/// The index of the first shell part of `command` that `fires` on alone.
+fn part_where(command: &str, cwd: Option<&Path>, fires: impl Fn(&str) -> bool) -> Option<usize> {
+    tamma_decide::matrix::shell_parts(command, cwd)?
+        .iter()
+        .position(|p| fires(&p.text))
+}
+
+/// The index of the shell part of `command` at which the parts up to it, read together (each
+/// `cd` before it moving the next), first `fire`.
+fn part_reached(command: &str, cwd: Option<&Path>, fires: impl Fn(&str) -> bool) -> Option<usize> {
+    let parts = tamma_decide::matrix::shell_parts(command, cwd)?;
+    (0..parts.len()).find(|&k| {
+        let prefix = tamma_decide::matrix::join_shell_parts(
+            parts[..=k].iter().map(|p| (p.sep, p.text.as_str())),
+        );
+        fires(&prefix)
+    })
+}
+
+#[cfg(test)]
 /// What the request does with Tamma's own state.
 ///
 /// - Refused: any tool aimed under the state root other than the run's own folder (worktrees
@@ -402,6 +468,7 @@ pub(crate) fn state_root_reach(
     )
 }
 
+#[cfg(test)]
 fn state_root_reach_with_home(
     req: &ApprovalRequest,
     place: Place<'_>,
@@ -438,6 +505,31 @@ fn fenced_reach(
     home_real: Option<&Path>,
     state: bool,
 ) -> Reach {
+    fenced_reach_traced(
+        req,
+        place,
+        state_root,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home_real,
+        state,
+    )
+    .0
+}
+
+/// [`fenced_reach`], with which trigger refused it.
+#[allow(clippy::too_many_arguments)]
+fn fenced_reach_traced(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+    state: bool,
+) -> (Reach, Option<StateRootTrigger>) {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
@@ -538,23 +630,41 @@ fn fenced_reach(
             h.to_path_buf()
         }
     });
+    let refused = |kind, entry, part| {
+        let trigger = StateRootTrigger { kind, entry, part };
+        (Reach::Refuse, Some(trigger))
+    };
+    let entry_of = |p: &Path| state_entry(p, &active_roots, &default_roots);
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
-        if state
-            && [LABELS_FILE, "tamma_home", "tamma_state_root"]
-                .iter()
-                .any(|n| text.contains(n))
-        {
-            return Reach::Refuse;
+        let cwd = place.cwd.or(place.project);
+        let named = [
+            (LABELS_FILE, "labels_file", LABELS_FILE),
+            ("tamma_home", "variable", "TAMMA_HOME"),
+            ("tamma_state_root", "variable", "TAMMA_STATE_ROOT"),
+        ]
+        .into_iter()
+        .find(|(n, ..)| state && text.contains(n));
+        if let Some((n, kind, name)) = named {
+            let entry = StateRootEntry {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+            };
+            let part = part_where(&command, cwd, |t| t.to_ascii_lowercase().contains(n));
+            return refused(StateRootTriggerKind::EnvVar, entry, part);
         }
-        if names_state_root(
-            &command_words_cased(&command, cfg!(windows)),
-            &roots,
-            &own_paths,
-            home_for_words.as_deref(),
-        ) {
-            return Reach::Refuse;
+        let words_path = |t: &str| {
+            named_state_root_path(
+                &command_words_cased(t, cfg!(windows)),
+                &roots,
+                &own_paths,
+                home_for_words.as_deref(),
+            )
+        };
+        if let Some(p) = words_path(&command) {
+            let part = part_where(&command, cwd, |t| words_path(t).is_some());
+            return refused(StateRootTriggerKind::PathWord, entry_of(&p), part);
         }
         let tmp = valid_scratch.map(landing).or_else(shell_tmp);
         let fence = Fence {
@@ -563,7 +673,6 @@ fn fenced_reach(
             home: home_real,
             tmp: tmp.as_deref(),
         };
-        let cwd = place.cwd.or(place.project);
         let bash = posix_shell_tool(&req.tool_name);
         // A heredoc that is only data (`cat > f <<'EOF'`) is read by #320's normalizer and taken
         // out, so its body is not read as commands; the write's target is still read here. Any
@@ -575,7 +684,11 @@ fn fenced_reach(
         } else {
             std::borrow::Cow::Borrowed(command.as_str())
         };
-        reach = shell_reach::reach_for(&text, cwd, &fence, cfg!(windows), bash, sandbox_verified);
+        let read = |t: &str| {
+            shell_reach::reach_with_hit(t, cwd, &fence, cfg!(windows), bash, sandbox_verified)
+        };
+        let (first, mut hit) = read(&text);
+        reach = first;
         // This reading asks at a `( … )` subshell, a `{ …; }` group or a loop it does not
         // follow. The command map's normalizer reads those (#320): when it splits the command
         // into plain parts and none of them changes folder, the plain parts are read the same
@@ -583,21 +696,19 @@ fn fenced_reach(
         // here-string still in the text (one a program reads as code, #353) keeps the ask.
         if reach == Reach::Ask && (!cfg!(windows) || bash) && !text.contains("<<") {
             if let Some(flat) = tamma_decide::matrix::shell_flat_text(&text) {
-                let plain = shell_reach::reach_for(
-                    &flat,
-                    cwd,
-                    &fence,
-                    cfg!(windows),
-                    bash,
-                    sandbox_verified,
-                );
+                let (plain, plain_hit) = read(&flat);
                 if plain != Reach::Ask {
                     reach = plain;
+                    hit = plain_hit;
                 }
             }
         }
         if reach == Reach::Refuse {
-            return reach;
+            let entry = hit
+                .as_deref()
+                .map_or_else(|| entry_of(Path::new("")), entry_of);
+            let part = part_reached(&text, cwd, |t| read(t).0 == Reach::Refuse);
+            return refused(StateRootTriggerKind::OpenedPath, entry, part);
         }
     }
     let name = req.tool_name.to_ascii_lowercase();
@@ -616,7 +727,7 @@ fn fenced_reach(
         if req.input["path"].is_null() {
             match base {
                 Some(b) => raws.push(b.to_string_lossy().into_owned()),
-                None => return reach.max(Reach::Ask),
+                None => return (reach.max(Reach::Ask), None),
             }
         }
         // Its pattern: a file pattern names paths from the folder (`../../x`, `/x/*`); a
@@ -648,10 +759,13 @@ fn fenced_reach(
     // A path through `/proc` lands in another process's folders, and `~user` in another
     // home: a person decides.
     let asks = std::cell::Cell::new(odd_forms);
-    let refused = forms.iter().any(|raw| {
+    // The path a tool opens that is refused, when one is.
+    let opened: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    let tool_refused = forms.iter().any(|raw| {
         // A wildcard part with `..` in it may climb anywhere.
         let wild = &raw[literal_part(raw).len()..];
         if wild.split(['/', '\\']).any(|s| s == "..") {
+            opened.replace(None);
             return true;
         }
         let raw = literal_part(raw);
@@ -680,6 +794,7 @@ fn fenced_reach(
             asks.set(true);
         }
         let lex_p = lexical(&p);
+        opened.replace(Some(lex_p.clone()));
         let targets_folded = [fold(&lex_p), fold(&real)];
         if targets_folded.iter().any(|t| labels.contains(t)) {
             return true;
@@ -701,12 +816,15 @@ fn fenced_reach(
             .all(|t| allowed.iter().any(|o| t.starts_with(o)));
         holds_root || (under_root && !in_allowed)
     });
-    if refused {
-        Reach::Refuse
+    if tool_refused {
+        let entry = opened
+            .into_inner()
+            .map_or_else(|| entry_of(Path::new("")), |p| entry_of(&p));
+        refused(StateRootTriggerKind::OpenedPath, entry, None)
     } else if unresolved || asks.get() {
-        reach.max(Reach::Ask)
+        (reach.max(Reach::Ask), None)
     } else {
-        reach
+        (reach, None)
     }
 }
 
@@ -887,7 +1005,7 @@ fn transcripts_reach(
 /// transcripts, else the environment floor of its command, else a person for paths Tamma
 /// cannot resolve.
 enum Verdict {
-    StateRoot,
+    StateRoot(Option<StateRootTrigger>),
     Transcripts,
     Floor(EnvAction, Floor),
     Unresolved,
@@ -930,13 +1048,24 @@ fn verdict(
         return Some(Verdict::Transcripts);
     }
     // Without a state root Tamma can't tell what is its own: a person decides.
-    let reach = env_floor::state_root()
-        .filter(|s| s.is_absolute())
-        .map_or(Reach::Ask, |s| {
-            state_root_reach(req, place, &s, read_roots, scratch_dir, sandbox_verified)
-        });
+    let (reach, trigger) =
+        env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .map_or((Reach::Ask, None), |s| {
+                let home_dir = self::home();
+                fenced_reach_traced(
+                    req,
+                    place,
+                    &s,
+                    read_roots,
+                    scratch_dir,
+                    sandbox_verified,
+                    home_dir.as_deref(),
+                    true,
+                )
+            });
     if reach == Reach::Refuse {
-        return Some(Verdict::StateRoot);
+        return Some(Verdict::StateRoot(trigger));
     }
     // A reach into the transcripts Tamma cannot tell apart: a person decides.
     let reach = reach.max(transcripts);
@@ -969,9 +1098,10 @@ pub(crate) fn floor_entry(
 /// The decision entry for a verdict.
 fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
     match verdict {
-        Verdict::StateRoot => Some(
+        Verdict::StateRoot(trigger) => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
-                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
+                .with_state_root_trigger(trigger),
         ),
         Verdict::Transcripts => Some(
             ActionEntry::always_human("fs.read.outside", "Read an agent session's transcript")
@@ -1001,7 +1131,7 @@ pub(crate) fn denied(
 fn refuses(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
+        Verdict::StateRoot(_) | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
     )
 }
 

@@ -48,6 +48,7 @@
 {"source": "${NAME}", "command": "echo ${HOME}"}
 {"source": "process substitution", "command": "diff <(ls src) <(ls src)"}
 {"source": "case", "command": "case x in a) echo a;; *) echo b;; esac"}
+{"source": "the pre-commit hook git_commit_push.rs used as unreadable until #584: a `case` hook is read", "command": "case x in\n  *) echo hi > hook-ran ;;\nesac", "want": "fs.write"}
 {"source": "function", "command": "f() { echo hi; }; f"}
 {"source": "|&", "command": "ls |& cat", "want": "fs.read", "min_bash": 4}
 {"source": "[[ ]]", "command": "[[ -f src/a.js ]] && cat src/a.js"}
