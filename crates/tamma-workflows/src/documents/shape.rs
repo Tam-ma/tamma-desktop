@@ -270,7 +270,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_SMALL",
                     at(),
-                    format!("expected at least {min} characters"),
+                    format!("expected at least {min} characters (got {len})"),
                     true,
                 ));
             }
@@ -278,7 +278,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} characters"),
+                    format!("expected at most {max} characters (got {len})"),
                     true,
                 ));
             }
@@ -396,7 +396,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_SMALL",
                     at(),
-                    format!("expected at least {min} items"),
+                    format!("expected at least {min} items (got {})", items.len()),
                     true,
                 ));
             }
@@ -404,7 +404,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} items"),
+                    format!("expected at most {max} items (got {})", items.len()),
                     true,
                 ));
             }
@@ -581,6 +581,61 @@ mod tests {
                 ("SHAPE.TOO_BIG".to_owned(), "/l".to_owned()),
                 ("SHAPE.TOO_BIG".to_owned(), "/n".to_owned()),
             ]
+        );
+    }
+
+    fn messages(shape: &Shape, v: Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        check(shape, Some(&v), &Pointer::root(), &mut out);
+        out.into_iter().map(|v| (v.code, v.message)).collect()
+    }
+
+    /// A repair turn is told how long the value was, not only the bound (Tabby v0.1.48: a
+    /// 2107-character testIntent against 2000), for strings and lists, too big or too small.
+    #[test]
+    fn size_violations_say_the_actual_length() {
+        let string = Shape::Str {
+            min: 3,
+            max: 5,
+            pattern: None,
+            format: None,
+        };
+        assert_eq!(
+            messages(&string, json!("abcdefg")),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 5 characters (got 7)".to_owned()
+            )]
+        );
+        assert_eq!(
+            messages(&string, json!("ab")),
+            vec![(
+                "SHAPE.TOO_SMALL".to_owned(),
+                "expected at least 3 characters (got 2)".to_owned()
+            )]
+        );
+        // UTF-16 code units, as the bound counts them.
+        assert_eq!(
+            messages(&string, json!("\u{1f600}\u{1f600}\u{1f600}")),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 5 characters (got 6)".to_owned()
+            )]
+        );
+        let list = arr(Shape::Bool, 1, 2);
+        assert_eq!(
+            messages(&list, json!([true, false, true])),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 2 items (got 3)".to_owned()
+            )]
+        );
+        assert_eq!(
+            messages(&list, json!([])),
+            vec![(
+                "SHAPE.TOO_SMALL".to_owned(),
+                "expected at least 1 items (got 0)".to_owned()
+            )]
         );
     }
 
