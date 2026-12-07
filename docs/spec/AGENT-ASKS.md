@@ -127,8 +127,12 @@ extra network or permission grants, a changed project check, a call out of scope
 checkout, a folder outside it, a protected dependency), and an entry beside the unread action
 that asks (an environment floor, the spend limit, a refused or out-of-scope target, which the
 audit drops behind its unread action) send an unclear call to the person (`guard_needs_person`).
-The floor's "paths Tamma cannot resolve" is the call being unread, not a guard: each path the
-list names is classed against the floor. A refused floor is in the rules' own decision (an
+The floor's "paths Tamma cannot resolve" is the call being unread, not a guard, when the
+command being unread is all it asks about: each path the list names is classed against the
+floor. So the floor is read again as if a verified sandbox contained the call. A command floor
+it names then (`kubectl patch $(ls src)`, which the unresolved paths hid), or a reach it still
+cannot resolve (`/proc`, another user's home, a search with no folder, no state root, the
+transcripts), sends the call to the person. A refused floor is in the rules' own decision (an
 opaque read of an agent's transcripts is `always_ask`), and a command the engine reads in an
 unclear call is classed with its floor (`printf x | xargs grep kubectl README`: `always_ask`). A structural disqualifier the
 engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 101; a
@@ -217,7 +221,9 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   interpreter (`python3`, `node`, `perl`, `ruby`, `php`, `lua`, `awk`, `osascript`), and the
   model maps the outer action to a project glob
   the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
-  any text and is never bounded. A glob is classed as the rules class a `Glob` call on its fixed
+  any text and is never bounded. A redirection anywhere in the command (`<f $(ls)`, which may
+  stand before the program), `coproc`, a keyword's flag (`time -p`) and a versioned interpreter
+  (`python3.12`, `lua5.4`, `node22`) count as running the output too. A glob is classed as the rules class a `Glob` call on its fixed
   folder (`src`), which scans it for secrets and links out, and by what the links under it lead
   to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the project
   (`src/linkfile` to `/etc/hosts`) is classed where it leads, so the glob is not a project read.
@@ -233,11 +239,14 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
 - **The list's verb never lowers a target.** Every path the list names is also classed as a
   write to it (a file in it, for a folder) in an editing step, so a protected path
   (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
-  name the list gives only as a host (`opencode.json`), and every file and folder a glob
-  reaches (`.claude/**`, `./**`); a glob reaching more than 1,000 is refused. A host is classed
+  name the list gives only as a host (`opencode.json`), a file in a glob's fixed folder even
+  before it exists (`.claude/**`), and every file and folder under that folder at any depth,
+  since a folder the glob matches can be written into (`.git/*` matches `hooks`); a glob
+  reaching more than 1,000 is refused. A host is classed
   as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when
   the action writes or deletes remotely, so a metadata, local or LAN address asks. A port the
-  call names is the host's: the list must name `127.0.0.1:4321`, and the rules class the host at
+  call names is the host's, with a path, query or fragment after it or not
+  (`127.0.0.1:4321/api`): the list must name `127.0.0.1:4321`, and the rules class the host at
   that port (Tamma's own service, a control port such as Docker's or DevTools', always asks). An
   action that runs a program, or writes Tamma's own records (`doc.accept.*`), in a read-only
   step, or a paid action (`process.long`, `agent.delegate`) past the spend limit, goes to the

@@ -1480,6 +1480,19 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let eff_sandbox = self.effective_sandbox_verified(&crate::tool_actions::canonical(req));
+        self.floor_entry_with(root, req, eff_sandbox)
+            .is_none_or(|floor| floor.is_some_and(|f| self.floor_asks(&f)))
+    }
+
+    /// The floor's entry for `req`, read as if a verified sandbox contained it when `sandboxed`;
+    /// `None` when the mounted scratch folder it names is missing (the floor holds it).
+    fn floor_entry_with(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        sandboxed: bool,
+    ) -> Option<Option<ActionEntry>> {
         let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
@@ -1490,7 +1503,7 @@ impl ReadPolicy {
             Some(r) => self.validated_scratch(r),
             None => self.scratch(),
         };
-        let eff_sandbox = self.effective_sandbox_verified(req);
+        let eff_sandbox = sandboxed;
         let floor = match self.rewrite_mounted_tmp_request(
             canonical_root.as_deref(),
             scratch.as_deref(),
@@ -1516,11 +1529,14 @@ impl ReadPolicy {
                 self.harness_session_id.as_deref(),
                 self.claude_config_dir.as_deref(),
             ),
-            MountedTmpRequest::MissingScratch { .. } => return true,
+            MountedTmpRequest::MissingScratch { .. } => return None,
         };
-        floor.is_some_and(|f| {
-            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
-        })
+        Some(floor)
+    }
+
+    /// Whether a floor entry puts its request before a person at this policy's dial.
+    fn floor_asks(&self, f: &ActionEntry) -> bool {
+        f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
@@ -1537,8 +1553,9 @@ impl ReadPolicy {
     /// cannot read before the first of these, and its audit keeps only the unread action when
     /// the others are not refused; the judge's list speaks only to what the call does, so such
     /// a call is the person's ([`crate::orchestrator_route::route`]). The floor's entry for
-    /// paths Tamma cannot resolve is the call being unread, not a guard: the list names every
-    /// path the call opens, and each is classed against the floor.
+    /// paths Tamma cannot resolve is the call being unread, not a guard, when the command being
+    /// unread is all it asks about: the list names every path the call opens, and each is classed
+    /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let (request, reason) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
@@ -1555,6 +1572,18 @@ impl ReadPolicy {
             || self.check_review(root, req).is_some()
             || (action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
             || action.additional.iter().any(holds)
+            || self.floor_beyond_reading(root, req)
+    }
+
+    /// Whether the floor holds `req` for a reason other than its command being unread: read as
+    /// if a verified sandbox contained it, so an unreadable command no longer asks, the floor
+    /// still names a command's own floor (`kubectl patch $(ls src)`: the floor asks about the
+    /// unresolved paths first and so never names it), or a reach it cannot resolve for another
+    /// reason (`/proc`, another user's home, a search with no folder, no state root, the
+    /// transcripts).
+    fn floor_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        self.floor_entry_with(root, req, true)
+            .is_none_or(|floor| floor.is_some_and(|f| self.floor_asks(&f)))
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.

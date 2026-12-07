@@ -2317,7 +2317,6 @@ fn a_port_before_a_path_is_the_hosts() {
             "frobnicate 127.0.0.1:2375/containers/json",
             "127.0.0.1:2375",
         ),
-        ("frobnicate 127.0.0.1:9222?x=1", "127.0.0.1:9222"),
         ("frobnicate 127.0.0.1:9222#frag", "127.0.0.1:9222"),
     ] {
         let bare = f.map(
@@ -2332,6 +2331,12 @@ fn a_port_before_a_path_is_the_hosts() {
             "{command}: {named:?}"
         );
     }
+    // A query's `?` is a wildcard to the shell: the word is not shown the model at all.
+    let query = f.map(
+        &bash("frobnicate 127.0.0.1:9222?x=1"),
+        &list(&[&[("net.download", &[], &["127.0.0.1:9222"])]]),
+    );
+    assert_eq!(query.outcome, JudgeOutcome::UnseeableValue, "{query:?}");
 }
 
 /// Round 3, finding 4. A glob whose folder does not exist yet still stands for a write to it,
@@ -2361,11 +2366,12 @@ fn a_glob_over_a_missing_or_matched_folder_is_classed_as_a_write_into_it() {
         }
     }
     assert!(bad.is_empty(), "cleared: {bad:?}");
-    // A `*` that matches a folder holding a protected one.
-    std::fs::create_dir_all(f.root.path().join(".github/workflows")).unwrap();
-    std::fs::write(f.root.path().join(".github/workflows/ci.yml"), "on: push").unwrap();
+    // A `*` that matches a folder holding a protected one (`.git/*` matches `hooks`). A CI
+    // workflow (`fs.write.ci`, 70) is within this dial, so `.github/*` is not one.
+    std::fs::create_dir_all(f.root.path().join(".git/hooks")).unwrap();
+    std::fs::write(f.root.path().join(".git/hooks/pre-commit"), "x").unwrap();
     assert_ne!(read(".*"), JudgeOutcome::Allowed);
-    assert_ne!(read(".github/*"), JudgeOutcome::Allowed);
+    assert_ne!(read(".git/*"), JudgeOutcome::Allowed);
     // A project glob with nothing protected under it still runs.
     assert_eq!(read("src/*"), JudgeOutcome::Allowed);
 }
