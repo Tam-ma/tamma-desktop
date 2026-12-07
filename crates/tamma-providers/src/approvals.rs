@@ -1147,14 +1147,16 @@ impl ReadPolicy {
             Some(eff_req)
         };
         let floor = floor_target.and_then(|target| {
+            let (floor_roots, reads) = self.floor_view(root, target);
             crate::env_access::floor_entry(
                 root,
                 target,
-                &self.floor_roots(root, target),
+                &floor_roots,
                 scratch.as_deref(),
                 eff_sandbox,
                 self.harness_session_id.as_deref(),
                 self.claude_config_dir.as_deref(),
+                reads,
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1479,24 +1481,32 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         ) {
-            MountedTmpRequest::PassThrough(r) => crate::env_access::floor_entry(
-                root,
-                r,
-                &self.floor_roots(root, r),
-                scratch.as_deref(),
-                eff_sandbox,
-                self.harness_session_id.as_deref(),
-                self.claude_config_dir.as_deref(),
-            ),
-            MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
-                root,
-                &r,
-                &self.floor_roots(root, &r),
-                scratch.as_deref(),
-                eff_sandbox,
-                self.harness_session_id.as_deref(),
-                self.claude_config_dir.as_deref(),
-            ),
+            MountedTmpRequest::PassThrough(r) => {
+                let (floor_roots, reads) = self.floor_view(root, r);
+                crate::env_access::floor_entry(
+                    root,
+                    r,
+                    &floor_roots,
+                    scratch.as_deref(),
+                    eff_sandbox,
+                    self.harness_session_id.as_deref(),
+                    self.claude_config_dir.as_deref(),
+                    reads,
+                )
+            }
+            MountedTmpRequest::Translated(r) => {
+                let (floor_roots, reads) = self.floor_view(root, &r);
+                crate::env_access::floor_entry(
+                    root,
+                    &r,
+                    &floor_roots,
+                    scratch.as_deref(),
+                    eff_sandbox,
+                    self.harness_session_id.as_deref(),
+                    self.claude_config_dir.as_deref(),
+                    reads,
+                )
+            }
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
         floor.is_some_and(|f| {
@@ -1630,25 +1640,66 @@ impl ReadPolicy {
         })
     }
 
+    /// The turn's canonical root and the request's folder in it, when both hold.
+    fn scope_place(root: Option<&Path>, req: &ApprovalRequest) -> Option<(PathBuf, PathBuf)> {
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        let cwd = match req.input.get("cwd") {
+            None => root.clone(),
+            Some(v) => v
+                .as_str()
+                .and_then(|s| scoped_path(&root, &root, s))
+                .filter(|dir| dir.is_dir())?,
+        };
+        Some((root, cwd))
+    }
+
+    /// A POSIX shell request's classification, as the read scope takes it: `None` for a
+    /// governance command, one that asks for extra permissions, a changed project check, or
+    /// a command that reaches a revision or folder outside the turn.
+    fn scoped_shell(
+        &self,
+        root: &Path,
+        raw_root: &Path,
+        cwd: &Path,
+        req: &ApprovalRequest,
+    ) -> Option<(Classification, String)> {
+        let command = req.input["command"].as_str()?;
+        if is_governance_command(command)
+            || shell_forces_human(req)
+            || !posix_shell(req)
+            || self.check_review(Some(root), req).is_some()
+        {
+            return None;
+        }
+        let (cls, foreign_revision) = self.shell_decision(
+            root,
+            raw_root,
+            cwd,
+            command,
+            true,
+            self.effective_sandbox_verified(req),
+        );
+        (!foreign_revision).then(|| (cls, command.to_owned()))
+    }
+
+    /// The local file-read actions of a plain shell read ([`plain_shell_reads`]), when the
+    /// request is a `Bash` or `shell` command that only reads.
+    fn shell_read_ids(&self, root: Option<&Path>, req: &ApprovalRequest) -> Option<Vec<String>> {
+        if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
+            return None;
+        }
+        let raw_root = root?;
+        let (root, cwd) = Self::scope_place(Some(raw_root), req)?;
+        let (cls, command) = self.scoped_shell(&root, raw_root, &cwd, req)?;
+        plain_shell_reads(&cls, &command)
+    }
+
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
         let Some(raw_root) = root else {
             return ScopeKind::OutOfScope;
         };
-        let Some(root) = tamma_core::paths::canonicalize(raw_root).ok() else {
+        let Some((root, cwd)) = Self::scope_place(Some(raw_root), req) else {
             return ScopeKind::OutOfScope;
-        };
-        let cwd = match req.input.get("cwd") {
-            None => root.clone(),
-            Some(v) => {
-                let Some(dir) = v
-                    .as_str()
-                    .and_then(|s| scoped_path(&root, &root, s))
-                    .filter(|dir| dir.is_dir())
-                else {
-                    return ScopeKind::OutOfScope;
-                };
-                dir
-            }
         };
         let scratch = self.validated_scratch(&root);
         match req.tool_name.as_str() {
@@ -1718,25 +1769,10 @@ impl ReadPolicy {
                 }
             }
             "Bash" | "shell" => {
-                let Some(command) = req.input["command"].as_str() else {
+                let Some((cls, _)) = self.scoped_shell(&root, raw_root, &cwd, req) else {
                     return ScopeKind::OutOfScope;
                 };
-                if is_governance_command(command)
-                    || shell_forces_human(req)
-                    || !posix_shell(req)
-                    || self.check_review(Some(&root), req).is_some()
-                {
-                    return ScopeKind::OutOfScope;
-                }
-                let (cls, foreign_revision) = self.shell_decision(
-                    &root,
-                    raw_root,
-                    &cwd,
-                    command,
-                    true,
-                    self.effective_sandbox_verified(req),
-                );
-                if foreign_revision || !shell_stays_in_folder(&cls) {
+                if !shell_stays_in_folder(&cls) {
                     ScopeKind::OutOfScope
                 } else if shell_reads_only(&cls) {
                     ScopeKind::ReadOnly
@@ -2539,22 +2575,41 @@ impl ReadPolicy {
     }
 
     /// The read roots the state-root floor lets a request name: for a tool that only reads,
-    /// or a command already scoped as read-only (which names nothing outside the turn's root
-    /// and these). The same roots, checked the same way, as the read scope uses.
+    /// a command already scoped as read-only (which names nothing outside the turn's root and
+    /// these), or a plain shell read whose every part reads only the turn's root, these roots
+    /// or a toolchain (`ls <evidence> ; node --version`). The same roots, checked the same way,
+    /// as the read scope uses.
     fn floor_roots(&self, root: Option<&Path>, req: &ApprovalRequest) -> Vec<PathBuf> {
-        if self.read_roots.is_empty() {
-            return Vec::new();
-        }
-        let Some(canonical) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
-            return Vec::new();
-        };
+        self.floor_view(root, req).0
+    }
+
+    /// What the state-root floor takes from the policy for a request: the read roots it may
+    /// name ([`Self::floor_roots`]), and whether the request only reads, so a refusal of a read
+    /// of Tamma's own state is labelled as a read, never as a change to Tamma's settings. Only
+    /// a tool that only reads, or a plain shell read ([`plain_shell_reads`]), counts as a read.
+    fn floor_view(&self, root: Option<&Path>, req: &ApprovalRequest) -> (Vec<PathBuf>, bool) {
         let read_tool = crate::env_access::READ_TOOLS
             .contains(&req.tool_name.to_ascii_lowercase().as_str())
             && crate::env_access::command_of(req).is_none();
-        if read_tool || self.scope_kind(root, req) == ScopeKind::ReadOnly {
-            self.readable_roots(&canonical)
+        let shell_reads = if read_tool {
+            None
         } else {
-            Vec::new()
+            self.shell_read_ids(root, req)
+        };
+        let reads = read_tool || shell_reads.is_some();
+        if self.read_roots.is_empty() {
+            return (Vec::new(), reads);
+        }
+        let Some(canonical) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+            return (Vec::new(), reads);
+        };
+        let run_reads = shell_reads
+            .as_ref()
+            .is_some_and(|ids| ids.iter().all(|id| RUN_READS.contains(&id.as_str())));
+        if read_tool || run_reads || self.scope_kind(root, req) == ScopeKind::ReadOnly {
+            (self.readable_roots(&canonical), reads)
+        } else {
+            (Vec::new(), reads)
         }
     }
 
@@ -2917,6 +2972,57 @@ fn shell_reads_only(cls: &Classification) -> bool {
                     !a.verb.is_empty() && a.verb.iter().all(|v| *v == ActionVerb::Read)
                 })
         })
+}
+
+/// Actions that only read local files, as a plain shell read may be made of. Not `git`
+/// (a repository's config and hooks can run programs) and not a database client.
+const LOCAL_FILE_READS: &[&str] = &[
+    "fs.read",
+    "fs.read.toolchain",
+    "fs.read.outside",
+    "fs.read.secrets",
+];
+
+/// The local file reads that name nothing outside the turn's root and its read roots: a read
+/// in the run (`fs.read`, which covers the read roots) or of a fixed toolchain location or
+/// version (`fs.read.toolchain`, such as `node --version`).
+const RUN_READS: &[&str] = &["fs.read", "fs.read.toolchain"];
+
+/// The actions of a shell command that only reads local files, or `None`. Strict: the command
+/// is plain words as #315's read check takes them ([`command_list`]: nothing that expands, no
+/// redirection but `2>&1`, `2>/dev/null` or `>/dev/null`), each simple command is the program
+/// its part was classified as (so no `eval`, `sh -c`, `xargs` or `find -exec` hides another
+/// one), no part has a variable or wrapper in front, and every part is a [`LOCAL_FILE_READS`]
+/// action. Anything that writes, deletes or runs a program, or can't be read, is not a read.
+fn plain_shell_reads(cls: &Classification, command: &str) -> Option<Vec<String>> {
+    if cls.action_missing() || cls.opaque_wrapper || cls.part_decisions.is_empty() {
+        return None;
+    }
+    let programs: Vec<String> = command_list(command, true)?
+        .into_iter()
+        .flat_map(|(_, stages)| stages)
+        .map(|stage| stage.split_whitespace().next().unwrap_or("").to_owned())
+        .collect();
+    if programs.len() != cls.part_decisions.len() {
+        return None;
+    }
+    let each_reads = programs
+        .iter()
+        .zip(&cls.part_decisions)
+        .all(|(program, p)| {
+            let name = program.rsplit('/').next().unwrap_or(program);
+            !name.is_empty()
+                && name == p.command
+                && !p.prefixed
+                && p.reason != SHELL_OPAQUE
+                && LOCAL_FILE_READS.contains(&p.action_id.as_str())
+        });
+    each_reads.then(|| {
+        cls.part_decisions
+            .iter()
+            .map(|p| p.action_id.clone())
+            .collect()
+    })
 }
 
 /// Every part is a known action that lands only in the run folder: no `ACTION.MISSING`,

@@ -1335,7 +1335,11 @@ fn transcripts_reach(
 /// transcripts, else the environment floor of its command, else a person for paths Tamma
 /// cannot resolve.
 enum Verdict {
-    StateRoot(Option<StateRootTrigger>),
+    /// Refused: the request reaches Tamma's own state. `read` when it only reads there.
+    StateRoot {
+        trigger: Option<StateRootTrigger>,
+        read: bool,
+    },
     Transcripts,
     Floor(EnvAction, Floor),
     Unresolved,
@@ -1368,6 +1372,9 @@ pub(crate) fn with_transcripts_home_for_test<T>(home: Option<&Path>, f: impl FnO
     out
 }
 
+/// `shell_reads_only` is the caller's reading of a shell command: true only when every part
+/// of it only reads local files (no write, delete, run, unread construct or redirection that
+/// writes). A tool with no command only reads when it is one of [`READ_TOOLS`].
 #[allow(clippy::too_many_arguments)]
 fn verdict(
     root: Option<&Path>,
@@ -1377,6 +1384,7 @@ fn verdict(
     sandbox_verified: bool,
     harness_session_id: Option<&str>,
     claude_config_dir: Option<&Path>,
+    shell_reads_only: bool,
 ) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
@@ -1413,7 +1421,12 @@ fn verdict(
                 )
             });
     if reach == Reach::Refuse {
-        return Some(Verdict::StateRoot(trigger));
+        let read = if command_of(req).is_some() {
+            shell_reads_only
+        } else {
+            READ_TOOLS.contains(&req.tool_name.to_ascii_lowercase().as_str())
+        };
+        return Some(Verdict::StateRoot { trigger, read });
     }
     // A reach into the transcripts Tamma cannot tell apart: a person decides.
     let reach = reach.max(transcripts);
@@ -1427,6 +1440,8 @@ fn verdict(
 }
 
 /// The decision entry carrying this request's floor (`None` when the floor adds nothing).
+/// `shell_reads_only`: see [`verdict`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
@@ -1435,6 +1450,7 @@ pub(crate) fn floor_entry(
     sandbox_verified: bool,
     harness_session_id: Option<&str>,
     claude_config_dir: Option<&Path>,
+    shell_reads_only: bool,
 ) -> Option<ActionEntry> {
     entry_of(verdict(
         root,
@@ -1444,13 +1460,27 @@ pub(crate) fn floor_entry(
         sandbox_verified,
         harness_session_id,
         claude_config_dir,
+        shell_reads_only,
     )?)
 }
 
 /// The decision entry for a verdict.
 fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
     match verdict {
-        Verdict::StateRoot(trigger) => Some(
+        // A read of Tamma's own state is a read: refused all the same, but never labelled
+        // with the write action `governance.change`.
+        Verdict::StateRoot {
+            trigger,
+            read: true,
+        } => Some(
+            ActionEntry::always_human("fs.read.outside", "Read Tamma's own state")
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
+                .with_state_root_trigger(trigger),
+        ),
+        Verdict::StateRoot {
+            trigger,
+            read: false,
+        } => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
                 .with_state_root_trigger(trigger),
@@ -1486,6 +1516,7 @@ pub(crate) fn denied(
         false,
         harness_session_id,
         claude_config_dir,
+        false,
     )
     .is_some_and(|v| refuses(&v))
 }
@@ -1494,7 +1525,7 @@ pub(crate) fn denied(
 fn refuses(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Verdict::StateRoot(_) | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
+        Verdict::StateRoot { .. } | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
     )
 }
 
@@ -1609,7 +1640,8 @@ mod tests {
                 None,
                 false,
                 None,
-                None
+                None,
+                false
             )),
             Some(Verdict::Unresolved)
         ));
@@ -1620,7 +1652,8 @@ mod tests {
             None,
             false,
             None,
-            None
+            None,
+            false
         ))
         .is_none());
         let other = [
@@ -1642,13 +1675,13 @@ mod tests {
         with_home(Some(&home), || {
             assert!(denied(None, &named[0], &[], None, None, None));
             let entry =
-                floor_entry(None, &named[0], &[], None, true, None, None).expect("an entry");
+                floor_entry(None, &named[0], &[], None, true, None, None, false).expect("an entry");
             assert!(entry.refused, "{entry:?}");
             assert!(matches!(
-                verdict(None, &named[0], &[], None, true, None, None),
+                verdict(None, &named[0], &[], None, true, None, None, false),
                 Some(Verdict::Transcripts)
             ));
-            assert!(floor_entry(None, &other[0], &[], None, true, None, None).is_none());
+            assert!(floor_entry(None, &other[0], &[], None, true, None, None, false).is_none());
         });
     }
 
@@ -1700,7 +1733,7 @@ mod tests {
             with_home(Some(&home), || {
                 assert!(
                     !matches!(
-                        verdict(Some(&worktree), r, &[], None, false, None, None),
+                        verdict(Some(&worktree), r, &[], None, false, None, None, false),
                         Some(Verdict::Transcripts)
                     ),
                     "{}",
