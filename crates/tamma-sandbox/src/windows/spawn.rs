@@ -22,12 +22,12 @@ use super::sid::ContainerSid;
 use super::token::ChildToken;
 
 /// An initialized `PROC_THREAD_ATTRIBUTE_LIST`, deleted on drop.
-struct AttrList {
+pub(super) struct AttrList {
     buf: AlignedBuf,
 }
 
 impl AttrList {
-    fn new(count: u32) -> Result<Self, OsError> {
+    pub(super) fn new(count: u32) -> Result<Self, OsError> {
         let mut size = 0usize;
         // SAFETY: size query; fails with ERROR_INSUFFICIENT_BUFFER by design.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
@@ -43,13 +43,13 @@ impl AttrList {
         Ok(AttrList { buf })
     }
 
-    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(super) fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.buf.as_mut_ptr()
     }
 
     /// # Safety
     /// `value` must stay valid until the process is created.
-    unsafe fn set(
+    pub(super) unsafe fn set(
         &mut self,
         attribute: u32,
         value: *const core::ffi::c_void,
@@ -79,7 +79,7 @@ impl Drop for AttrList {
 }
 
 /// An inheritable duplicate of `h` for the child (closed in the parent once it is created).
-fn inheritable(h: HANDLE) -> Result<OwnedHandle, OsError> {
+pub(super) fn inheritable(h: HANDLE) -> Result<OwnedHandle, OsError> {
     let mut dup: HANDLE = std::ptr::null_mut();
     // SAFETY: duplicates within this process; `dup` is ours to close.
     let ok = unsafe {
