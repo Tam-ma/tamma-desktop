@@ -137,7 +137,7 @@
 {:else if item.kind === "peer_message"}
   <div class="thread-col py-1.5"><div class="thread-measure"><PeerMessageRow {item} /></div></div>
 {:else if item.kind === "intervention"}
-  <div class="thread-col"><InterventionCard card={item} /></div>
+  <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   {@const decided = decision ? decidedRowLabel(decision) : null}

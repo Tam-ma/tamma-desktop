@@ -62,15 +62,22 @@ export interface LiveCards {
 }
 
 /**
- * First time each card without a time of its own was seen, so its place never moves. Pruned to
- * the cards still shown on every call.
+ * First time each card without a time of its own was seen, so its place never moves. Desktop
+ * stamps approvals and notices itself, so this is only a fallback. It is never pruned by what
+ * one project shows (another project's cards keep their times); the oldest entries go once it
+ * holds `FIRST_SEEN_MAX`.
  */
 const firstSeen = new Map<string, number>();
+const FIRST_SEEN_MAX = 512;
 
 function seen(id: string, now: number): number {
   const at = firstSeen.get(id);
   if (at !== undefined) return at;
   firstSeen.set(id, now);
+  if (firstSeen.size > FIRST_SEEN_MAX) {
+    const oldest = firstSeen.keys().next().value;
+    if (oldest !== undefined) firstSeen.delete(oldest);
+  }
   return now;
 }
 
@@ -99,8 +106,6 @@ export function chatCardRows(cards: LiveCards, now = Date.now()): ChatCardRow[] 
     // A notice is news when it arrives; it waits only to be dismissed.
     rows.push({ kind: "chat_card", card: "caller_info", noticeId: n.id, id, at, waitsSince: at });
   }
-  const shown = new Set(rows.map((r) => r.id));
-  for (const id of firstSeen.keys()) if (!shown.has(id)) firstSeen.delete(id);
   return rows;
 }
 
@@ -139,19 +144,16 @@ function waitsSince(row: ChatRow): number {
 }
 
 /**
- * The row that most recently started to wait on the person, and when. The chat brings it into
- * view each time that time grows: a card arriving, or a run stopping to ask. A card that stops
- * waiting never does.
+ * The rows waiting on the person and when each started to wait, oldest first (ties in thread
+ * order). The chat brings a row into view when it newly appears here or waits again later: a
+ * card arriving, or a run stopping to ask. A card that stops waiting never moves the view.
  */
-export function revealTarget(rows: readonly ChatRow[]): { at: number; id: string | null } {
-  let at = -Infinity;
-  let id: string | null = null;
-  for (const row of rows) {
-    const since = waitsSince(row);
-    if (since >= at && since > -Infinity) {
-      at = since;
-      id = row.id;
-    }
-  }
-  return { at, id };
+export function waitingRows(rows: readonly ChatRow[]): { id: string; since: number }[] {
+  return rows
+    .flatMap((row, index) => {
+      const since = waitsSince(row);
+      return since > -Infinity ? [{ id: row.id, since, index }] : [];
+    })
+    .sort((a, b) => a.since - b.since || a.index - b.index)
+    .map(({ id, since }) => ({ id, since }));
 }

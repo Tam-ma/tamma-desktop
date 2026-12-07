@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MessageItem, OrcItem } from "../ipc/types";
-import { approvalRowId, chatCardRows, placeCards, revealTarget, rowAwaitsPerson } from "./chat-cards";
+import { approvalRowId, chatCardRows, placeCards, rowAwaitsPerson, waitingRows } from "./chat-cards";
 
 const msg = (id: string, at: number): MessageItem => ({ kind: "message", role: "orc", id, text: id, at, author: "Tamma", streaming: false });
 const run = (runId: string, startedAtMs: number, waitingForYou = false, updatedAtMs = startedAtMs) => ({ runId, startedAtMs, updatedAtMs, waitingForYou });
@@ -54,6 +54,14 @@ describe("live cards as rows of the main chat", () => {
     expect(first[0]!.at).toBe(100);
   });
 
+  it("keeps another project's fallback times when one project's cards are built", () => {
+    const a = chatCardRows({ ...none, callerInfo: [{ id: "a-notice" }] }, 100);
+    // Building another project's rows (a project switch) must not forget the first card's time.
+    chatCardRows({ ...none, callerInfo: [{ id: "b-notice" }] }, 200);
+    const again = chatCardRows({ ...none, callerInfo: [{ id: "a-notice" }] }, 900);
+    expect(again[0]!.at).toBe(a[0]!.at);
+  });
+
   it("gives each card a stable id distinct from thread items", () => {
     expect(approvalRowId({ turnId: "t", requestId: "r" })).toBe("card:approval:t/r");
     const rows = chatCardRows({ ...none, requirements: [run("1", 1)], devruns: [run("1", 1)] });
@@ -61,21 +69,21 @@ describe("live cards as rows of the main chat", () => {
   });
 });
 
-describe("which row the chat brings into view", () => {
-  it("is the row that most recently started to wait, wherever it sits", () => {
+describe("the rows the chat brings into view", () => {
+  it("are the rows waiting on the person, oldest wait first, wherever they sit", () => {
     const cards = chatCardRows({ ...none, devruns: [run("dev", 15, true, 35)], requirements: [run("req", 12, true, 20)] });
     const rows = placeCards([msg("m1", 10), msg("m2", 40)], cards);
-    expect(revealTarget(rows)).toEqual({ at: 35, id: "card:devrun:dev" });
+    expect(waitingRows(rows)).toEqual([{ id: "card:requirements:req", since: 20 }, { id: "card:devrun:dev", since: 35 }]);
     expect(rows.filter(rowAwaitsPerson).map((r) => r.id)).toEqual(["card:requirements:req", "card:devrun:dev"]);
   });
 
-  it("is an arriving approval, the newest row", () => {
+  it("include an arriving approval", () => {
     const rows = placeCards([msg("m1", 10)], chatCardRows({ ...none, approvals: [{ turnId: "t", requestId: "r", requestedAt: 20 }] }));
-    expect(revealTarget(rows)).toEqual({ at: 20, id: "card:approval:t/r" });
+    expect(waitingRows(rows)).toEqual([{ id: "card:approval:t/r", since: 20 }]);
   });
 
-  it("is nothing while no row waits", () => {
+  it("are none while no row waits", () => {
     const rows = placeCards([msg("m1", 10)], chatCardRows({ ...none, devruns: [run("dev", 5)] }));
-    expect(revealTarget(rows)).toEqual({ at: -Infinity, id: null });
+    expect(waitingRows(rows)).toEqual([]);
   });
 });

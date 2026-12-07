@@ -3,7 +3,10 @@ import { demoSnapshot } from "../../test/fixtures/demo-data";
 import type { RunCompletionItem, StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "../stores/projection";
 import { applyBatch, initialDaemonState } from "../stores/reducer";
-import { placeCards, revealTarget } from "./chat-cards";
+import { placeCards, waitingRows } from "./chat-cards";
+
+/** The row the chat brings into view when every waiting row arrives at once: the newest. */
+const newestWaiting = (rows: Parameters<typeof waitingRows>[0]) => waitingRows(rows).at(-1)?.id ?? null;
 import { completionAwaitsPerson } from "./completion";
 
 const WF = "wf-tabby";
@@ -53,7 +56,7 @@ describe("a workflow card that needs the person", () => {
     const shown = placeCards(state.threads["p"]!, []);
     expect(ids(shown)).toEqual(ids(state.threads["p"]!));
     expect(shown.at(-1)).toMatchObject({ text: "I reached the limit for actions in this reply." });
-    expect(revealTarget(shown).id).toBe(`completion-${WF}`);
+    expect(newestWaiting(shown)).toBe(`completion-${WF}`);
   });
 
   it("stays above a reply that is still streaming", () => {
@@ -65,7 +68,7 @@ describe("a workflow card that needs the person", () => {
     const shown = placeCards([...state.threads["p"]!, ...streaming], []);
     expect(ids(shown)).toEqual([...ids(state.threads["p"]!), "live"]);
     expect(ids(shown).indexOf(`completion-${WF}`)).toBeLessThan(ids(shown).indexOf("live"));
-    expect(revealTarget(shown).id).toBe(`completion-${WF}`);
+    expect(newestWaiting(shown)).toBe(`completion-${WF}`);
   });
 
   it.each(["WORKFLOW.RUN.RESUMED", "WORKFLOW.RUN.STARTED", "WORKFLOW.RUN.COMPLETED", "WORKFLOW.RUN.CANCELLED",
@@ -77,7 +80,7 @@ describe("a workflow card that needs the person", () => {
     orc("Later message.");
 
     expect(state.threads["p"]!.at(-1)).toMatchObject({ text: "Later message." });
-    expect(revealTarget(state.threads["p"]!).id).toBeNull();
+    expect(newestWaiting(state.threads["p"]!)).toBeNull();
     expect(completionAwaitsPerson(card(state.threads["p"])!)).toBe(false);
     expect(completionAwaitsPerson(state.completions[WF]!)).toBe(false);
   });
@@ -92,7 +95,7 @@ describe("a workflow card that needs the person", () => {
 
     append("WORKFLOW.RUN.CANCELLED", { workflow_id: WF });
     expect(completionAwaitsPerson(card(state.threads["p"])!)).toBe(false);
-    expect(revealTarget(state.threads["p"]!).id).toBeNull();
+    expect(newestWaiting(state.threads["p"]!)).toBeNull();
   });
 
   it("stops waiting when it was loaded from a snapshot that keeps separate copies", () => {
@@ -106,12 +109,12 @@ describe("a workflow card that needs the person", () => {
     applyBatch(state, [{ kind: "snapshot", snapshot }]);
     const { append, orc } = timeline(state);
     orc("Snapshot reply.");
-    expect(revealTarget(state.threads["p"]!).id).toBe(`completion-${WF}`);
+    expect(newestWaiting(state.threads["p"]!)).toBe(`completion-${WF}`);
 
     append("WORKFLOW.RUN.RESUMED", { workflow_id: WF, project_id: "p" });
     expect(completionAwaitsPerson(card(state.threads["p"])!)).toBe(false);
     expect(completionAwaitsPerson(state.completions[WF]!)).toBe(false);
-    expect(revealTarget(state.threads["p"]!).id).toBeNull();
+    expect(newestWaiting(state.threads["p"]!)).toBeNull();
   });
 
   it("lands at the end of the thread when the same workflow is checked again", () => {
@@ -124,7 +127,7 @@ describe("a workflow card that needs the person", () => {
     expect(state.threads["p"]!.at(-1)).toMatchObject({ kind: "completion", workflowId: WF });
     expect(state.threads["p"]!.filter((item) => item.kind === "completion")).toHaveLength(1);
     expect(completionAwaitsPerson(card(state.threads["p"])!)).toBe(true);
-    expect(revealTarget(state.threads["p"]!).id).toBe(`completion-${WF}`);
+    expect(newestWaiting(state.threads["p"]!)).toBe(`completion-${WF}`);
   });
 
   it.each([["all_done", ALL_DONE], ["ready_to_merge", MERGE]] as const)(
@@ -141,7 +144,7 @@ describe("a workflow card that needs the person", () => {
       orc("Anything else?");
       expect(completionAwaitsPerson(card(state.threads["p"])!)).toBe(false);
       expect(state.threads["p"]!.at(-1)).toMatchObject({ text: "Anything else?" });
-      expect(revealTarget(state.threads["p"]!).id).toBeNull();
+      expect(newestWaiting(state.threads["p"]!)).toBeNull();
     },
   );
 

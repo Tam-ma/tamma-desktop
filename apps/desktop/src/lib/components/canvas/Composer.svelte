@@ -203,7 +203,7 @@
           <Icon name="usage" size={14} class="text-faint" />
           <span class="text-[13px] font-semibold">Usage limits</span>
           <span class="font-mono text-2xs text-faint">/usage-limits</span>
-          <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")} data-testid="usage-card-open">Open full view</button>
+          <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openUsage("limits")} data-testid="usage-card-open">Open full view</button>
           <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)} data-testid="usage-card-dismiss"><Icon name="x" size={14} /></button>
         </div>
         <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>

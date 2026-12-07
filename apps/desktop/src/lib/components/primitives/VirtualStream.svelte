@@ -27,13 +27,12 @@
     onScrolled?: () => void;
     /** Incrementing key to re-pin scroll to the bottom (e.g. re-selecting a project). */
     resetScrollKey?: number;
-    /** Time of the newest row that needs the person: when it grows, that row is brought into view. */
-    revealAt?: number;
     /**
-     * The row `revealAt` belongs to. The last row: follow the tail again. An earlier row (a
-     * card that happened before later messages and now waits): scroll to its start.
+     * The rows waiting on the person, with when each started to wait. A row that newly appears
+     * here (or waits again, later) is brought into view: the last row by following the tail
+     * again, an earlier row by scrolling to its start. A row that stops waiting moves nothing.
      */
-    revealId?: string | null;
+    waiting?: readonly { id: string; since: number }[];
   }
 
   let {
@@ -49,8 +48,7 @@
     scrollToId = null,
     onScrolled = undefined,
     resetScrollKey = undefined,
-    revealAt = -Infinity,
-    revealId = null,
+    waiting = [],
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
@@ -151,11 +149,33 @@
       }
       if (stableFrames >= 3 || Date.now() - startedAt > 2000) {
         scrollToTargetIndex = null;
+        // The scroll may have moved nothing (the row was already in place, or clamped at the
+        // end), so no scroll event came: settle the tail state from where the view is.
+        reconcileTail(el);
         return;
       }
       scrollToSettleRaf = requestAnimationFrame(check);
     };
     scrollToSettleRaf = requestAnimationFrame(check);
+  }
+
+  /** False in an environment that lays nothing out (no heights at all). */
+  function hasLayout(el: HTMLDivElement): boolean {
+    return el.scrollHeight > 0 || el.clientHeight > 0;
+  }
+
+  /** Sets the tail state from the view's position, as a scroll by the person would. */
+  function reconcileTail(el: HTMLDivElement): void {
+    if (!hasLayout(el)) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 1) {
+      userScrollHold = false;
+      atBottom = true;
+    } else {
+      userScrollHold = true;
+      atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
+    }
+    syncScrollMetrics(el);
   }
 
   function pinToBottomNow(): void {
@@ -241,6 +261,22 @@
     }
   });
 
+  // Declared before the scroll-to effect so it runs first: a reset that comes with a jump to a
+  // row (opening a run from the sidebar re-selects the project) leaves the jump alone.
+  let lastResetKey: number | undefined = untrack(() => resetScrollKey);
+  $effect(() => {
+    const key = resetScrollKey;
+    if (key === undefined || key === lastResetKey) return;
+    lastResetKey = key;
+    untrack(() => {
+      if (followTail && !scrollToId && scrollToTargetIndex === null) {
+        atBottom = true;
+        userScrollHold = false;
+        schedulePinToBottom();
+      }
+    });
+  });
+
   let handledScrollToId: string | null = null;
   $effect(() => {
     const target = scrollToId;
@@ -259,6 +295,24 @@
 
   /** Scrolls row `index` to the top of the view and stops following the tail. */
   function scrollToRow(index: number): void {
+    const el = scrollEl;
+    const v0 = untrack(() => $virtualizer);
+    // The row's own start: `getOffsetForIndex` clamps to the DOM's current (possibly stale)
+    // height, which would make a row far below look already in place.
+    const start = v0.measurementsCache[index]?.start;
+    if (el && hasLayout(el) && start !== undefined) {
+      const maxTop = Math.max(0, Math.max(v0.getTotalSize(), el.scrollHeight) - el.clientHeight);
+      const target = Math.min(maxTop, Math.max(0, start));
+      if (Math.abs(target - el.scrollTop) <= 1) {
+        // The row is already where the scroll would put it (a short thread, or a row near the
+        // end of a thread at the bottom): nothing moves and no scroll event comes, so settle the
+        // tail state from where the view is instead of waiting for one.
+        cancelPendingPin(true);
+        reconcileTail(el);
+        if (atBottom && !userScrollHold) schedulePinToBottom();
+        return;
+      }
+    }
     atBottom = false;
     userScrollHold = true;
     cancelPendingPin(true);
@@ -277,28 +331,22 @@
     }
   }
 
-  let lastResetKey: number | undefined = untrack(() => resetScrollKey);
+  // Rows already waiting when the stream opened are not news.
+  let revealed = new Map<string, number>(untrack(() => waiting.map((w) => [w.id, w.since] as const)));
   $effect(() => {
-    const key = resetScrollKey;
-    if (key === undefined || key === lastResetKey) return;
-    lastResetKey = key;
+    const now = waiting;
+    let news: { id: string; since: number } | null = null;
+    for (const w of now) {
+      const before = revealed.get(w.id);
+      if (before !== undefined && w.since <= before) continue;
+      if (!news || w.since >= news.since) news = w;
+    }
+    // Forget rows that stopped waiting, so waiting again is news again.
+    revealed = new Map(now.map((w) => [w.id, w.since] as const));
+    if (!news) return;
+    const id = news.id;
     untrack(() => {
-      if (followTail && !scrollToId) {
-        atBottom = true;
-        userScrollHold = false;
-        schedulePinToBottom();
-      }
-    });
-  });
-
-  let revealedAt = untrack(() => revealAt);
-  $effect(() => {
-    const at = revealAt;
-    if (at <= revealedAt) return;
-    revealedAt = at;
-    const id = revealId;
-    untrack(() => {
-      const index = id === null ? -1 : items.findIndex((i) => i.id === id);
+      const index = items.findIndex((i) => i.id === id);
       if (index >= 0 && index < items.length - 1) scrollToRow(index);
       else jumpToLatest();
     });
@@ -486,7 +534,7 @@
   </div>
   {#if followTail && !atBottom && items.length > 0}
     <div
-      class="flex shrink-0 justify-end border-t border-line px-4 py-1.5"
+      class="flex shrink-0 justify-end border-t border-line px-6 py-1.5"
       data-testid="virtual-stream-jump-latest-bar"
     >
       <button

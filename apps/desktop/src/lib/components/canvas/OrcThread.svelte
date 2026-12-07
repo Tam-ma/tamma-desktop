@@ -10,7 +10,7 @@
   import OrcRow from "./OrcRow.svelte";
   import { requirements } from "../../requirements/requirements.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
-  import { chatCardRows, placeCards, revealTarget, type ChatRow } from "../../workflows/chat-cards";
+  import { chatCardRows, placeCards, waitingRows, type ChatRow } from "../../workflows/chat-cards";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
@@ -24,10 +24,9 @@
     }),
   );
   const items = $derived<ChatRow[]>(placeCards([...daemon.activeThread, ...streamItems], cards));
-  // The row that most recently started to wait on the person. When that time grows (a card
-  // arrives, or a run stops to ask) the chat brings that row into view; a card that stops
-  // waiting never moves the view.
-  const reveal = $derived(revealTarget(items));
+  // The rows waiting on the person. One that newly waits (a card arrives, or a run stops to
+  // ask) is brought into view, whatever its time; a card that stops waiting never moves the view.
+  const waiting = $derived(waitingRows(items));
   const DEFAULT_COMPOSER_HEIGHT = 96;
   let composerWrap = $state<HTMLDivElement | null>(null);
   let composerHeight = $state(DEFAULT_COMPOSER_HEIGHT);
@@ -91,8 +90,7 @@
         estimateSize={52}
         bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
-        revealAt={reveal.at}
-        revealId={reveal.id}
+        {waiting}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
       >

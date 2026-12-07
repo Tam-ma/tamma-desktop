@@ -44,11 +44,15 @@ export async function showChatApprovalCard(approval: { turnId: string; requestId
   if (ui.dockMode === "maximized") ui.setDockMode("open");
   await tick();
   if (openChatApprovalCard(document, approval)) return true;
-  ui.jumpTarget = approvalRowId(approval);
+  const rowId = approvalRowId(approval);
+  ui.jumpTarget = rowId;
   for (let frame = 0; frame < 6; frame += 1) {
     await tick();
     if (openChatApprovalCard(document, approval)) return true;
     await nextFrame();
   }
-  return openChatApprovalCard(document, approval);
+  if (openChatApprovalCard(document, approval)) return true;
+  // No such row (the ask was answered meanwhile): leave no jump behind for a later render.
+  if (ui.jumpTarget === rowId) ui.jumpTarget = null;
+  return false;
 }

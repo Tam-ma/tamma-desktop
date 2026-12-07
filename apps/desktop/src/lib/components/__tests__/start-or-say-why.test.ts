@@ -14,7 +14,10 @@ import { initialDaemonState, type Effect } from "../../stores/reducer";
 import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { itemAwaitsPerson } from "../../workflows/completion";
-import { placeCards, revealTarget, rowAwaitsPerson } from "../../workflows/chat-cards";
+import { placeCards, rowAwaitsPerson, waitingRows } from "../../workflows/chat-cards";
+
+/** The row the chat brings into view when every waiting row arrives at once: the newest. */
+const newestWaiting = (rows: Parameters<typeof waitingRows>[0]) => waitingRows(rows).at(-1)?.id ?? null;
 import OrcRow from "../canvas/OrcRow.svelte";
 import RightPane from "../right/RightPane.svelte";
 
@@ -121,7 +124,7 @@ describe("a start waiting on the person", () => {
     // Tamma's reply that arrived after it sits below it, as it happened.
     expect(shown.at(-1)).toMatchObject({ kind: "message", text: expect.stringContaining("I'll tell you as soon as") });
     // The chat scrolls to the waiting card, not to the tail.
-    expect(revealTarget(shown).id).toBe(LAST_PROPOSAL);
+    expect(newestWaiting(shown)).toBe(LAST_PROPOSAL);
     // The older proposals were replaced: they no longer wait.
     const older = shown.filter((i) => i.kind === "activity" && i.label === "Superseded by a newer proposal");
     expect(older).toHaveLength(2);

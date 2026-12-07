@@ -16,6 +16,7 @@ import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
 import { normalizeTurnPage } from "../../usage/provider-setup";
 import OrcThread from "../canvas/OrcThread.svelte";
+import OngoingWorkflows from "../nav/OngoingWorkflows.svelte";
 
 const T0 = 1_800_000_000_000;
 
@@ -34,7 +35,11 @@ function approval(requestId: string, requestedAt: number) {
 const rowIds = () => [...screen.getByTestId("orc-stream").querySelectorAll<HTMLElement>("[data-row-id]")].map((r) => r.dataset["rowId"]);
 
 // jsdom has no layout: read the virtualizer's real spacer height and apply its requested offsets.
-function mockLayout(scrollEvents = false) {
+function mockLayout(scrollEvents = false, viewport = 0) {
+  // The stream's own height (jsdom has none): a viewport taller than the thread makes it short.
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute("data-virtual-scroller") ? viewport : 0;
+  });
   vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
     return parseFloat((this.firstElementChild as HTMLElement | null)?.style.height ?? "") || 0;
   });
@@ -51,6 +56,15 @@ function mockLayout(scrollEvents = false) {
     if (scrollEvents) this.dispatchEvent(new Event("scroll"));
   });
 }
+
+/** Lets effects, frames and timers run without reporting a scroll (none happened). */
+async function settleQuiet() {
+  await tick();
+  await vi.advanceTimersByTimeAsync(200);
+  await tick();
+}
+
+const jumpBar = () => screen.queryByTestId("virtual-stream-jump-latest");
 
 async function settleScroll(log: HTMLElement) {
   await tick();
@@ -178,7 +192,123 @@ describe("cards in the main chat", () => {
   });
 });
 
+describe("bringing a waiting card into view (Neon review of 688fb362)", () => {
+  function waitingDevRun(startedAt: number, waitingSince: number | null) {
+    return devRun({ run_id: "dev", kind: "debug", thread_id: "orc:p", project_id: "p", started_at_ms: startedAt,
+      updated_at_ms: waitingSince ?? startedAt, waiting_for_you: waitingSince !== null })!;
+  }
+
+  it("a mid-thread card that starts waiting in a short thread keeps following the tail", async () => {
+    vi.useFakeTimers();
+    mockLayout(false, 2000);
+    daemon.state.threads["p"] = [message(0), message(1), message(2)];
+    devruns.runs = [waitingDevRun(T0 + 500, null)];
+    render(OrcThread);
+    await settleScroll(screen.getByTestId("orc-stream"));
+    expect(rowIds()).toEqual(["m0", "card:devrun:dev", "m1", "m2"]);
+
+    // The run stops to ask. Nothing can scroll in a thread shorter than the view, so no scroll
+    // event comes: the view must not be left thinking the person scrolled away.
+    devruns.runs = [waitingDevRun(T0 + 500, T0 + 5000)];
+    await settleQuiet();
+    expect(jumpBar()).toBeNull();
+    daemon.state.threads["p"].push(message(3));
+    await settleQuiet();
+    expect(jumpBar()).toBeNull();
+    expect(rowIds().at(-1)).toBe("m3");
+  });
+
+  it("a card near the end that starts waiting in a long thread at the bottom keeps following the tail", async () => {
+    vi.useFakeTimers();
+    mockLayout(false, 400);
+    daemon.state.threads["p"] = Array.from({ length: 80 }, (_, i) => message(i));
+    devruns.runs = [waitingDevRun(T0 + 78_500, null)];
+    render(OrcThread);
+    const log = screen.getByTestId("orc-stream");
+    await settleScroll(log);
+    expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+
+    devruns.runs = [waitingDevRun(T0 + 78_500, T0 + 90_000)];
+    await settleQuiet();
+    expect(jumpBar()).toBeNull();
+    daemon.state.threads["p"].push(message(80));
+    await settleQuiet();
+    expect(jumpBar()).toBeNull();
+    expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+  });
+
+  it("a card arriving with an older time than a card already waiting is still brought into view", async () => {
+    vi.useFakeTimers();
+    mockLayout(true);
+    daemon.state.threads["p"] = Array.from({ length: 80 }, (_, i) => message(i));
+    // A notice already waits, newer than the ask that is about to show (its grace delay ended).
+    daemon.callerInfo = [{ id: "turn-1/9", projectId: "p", list: "warn", reason: "auth_challenge", sites: 1, at: T0 + 90_000 }];
+    render(OrcThread);
+    const log = screen.getByTestId("orc-stream");
+    await settleScroll(log);
+    log.scrollTop = 0;
+    await fireEvent.scroll(log);
+    expect(rowIds()).not.toContain("card:approval:turn-1/r1");
+
+    daemon.approvals = [approval("r1", T0 + 40_500)];
+    await settleQuiet();
+    expect(rowIds()).toContain("card:approval:turn-1/r1");
+    expect(within(log).getByTestId("approval-card")).toBeInTheDocument();
+  });
+});
+
+describe("opening a run from the sidebar", () => {
+  it("scrolls the open project's thread to the run's card and does not snap back to the tail", async () => {
+    vi.useFakeTimers();
+    mockLayout(true);
+    // The run started before 80 later messages: at the tail its row is not mounted.
+    daemon.state.threads["p"] = Array.from({ length: 80 }, (_, i) => message(i, T0 + 10_000 + i));
+    devruns.runs = [devRun({ run_id: "dev", kind: "debug", thread_id: "orc:p", project_id: "p", title: "Find the crash",
+      started_at_ms: T0, updated_at_ms: T0 })!];
+    render(OrcThread);
+    render(OngoingWorkflows);
+    const log = screen.getByTestId("orc-stream");
+    await settleScroll(log);
+    expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+    expect(rowIds()).not.toContain("card:devrun:dev");
+
+    // Same project: selecting it again bumps the reset key in the same flush as the jump.
+    await fireEvent.click(screen.getByTestId("nav-ongoing-row"));
+    await settleQuiet();
+    expect(rowIds()).toContain("card:devrun:dev");
+    expect(log.scrollTop).toBeLessThan(log.scrollHeight - log.clientHeight);
+    expect(within(log).getByTestId("devrun-card")).toBeInTheDocument();
+  });
+
+  it("a jump set in the same flush as re-selecting the open project is not undone by the reset", async () => {
+    vi.useFakeTimers();
+    mockLayout(true);
+    daemon.state.threads["p"] = Array.from({ length: 80 }, (_, i) => message(i, T0 + 10_000 + i));
+    devruns.runs = [devRun({ run_id: "dev", kind: "debug", thread_id: "orc:p", project_id: "p", started_at_ms: T0, updated_at_ms: T0 })!];
+    render(OrcThread);
+    const log = screen.getByTestId("orc-stream");
+    await settleScroll(log);
+    expect(rowIds()).not.toContain("card:devrun:dev");
+
+    // Both land before the stream's effects run: the scroll-to effect clears the jump at once,
+    // and the reset that follows must not read that as "no jump" and pin back to the tail.
+    ui.jumpTarget = "card:devrun:dev";
+    daemon.selectProject("p");
+    await settleQuiet();
+    expect(rowIds()).toContain("card:devrun:dev");
+    expect(log.scrollTop).toBeLessThan(log.scrollHeight - log.clientHeight);
+  });
+});
+
 describe("the dock's link to the approval card in the thread", () => {
+  it("leaves no jump behind when the card is gone", async () => {
+    daemon.state.threads["p"] = [message(0)];
+    render(OrcThread);
+    ui.jumpTarget = null;
+    expect(await showChatApprovalCard({ turnId: "turn-1", requestId: "answered" })).toBe(false);
+    expect(ui.jumpTarget).toBeNull();
+  });
+
   it("finds the card inside the stream", () => {
     daemon.state.threads["p"] = [message(0)];
     const ask = approval("r1", T0 + 5_000);
