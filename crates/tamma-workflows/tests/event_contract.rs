@@ -575,6 +575,43 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         .unwrap();
     assert_eq!(committed["outcome"], "committed", "{committed}");
 
+    // Background thread (side quest): start and finish emit ORC.SIDE_QUEST.STARTED / FINISHED.
+    let started_quests: Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let capture = started_quests.clone();
+    wf.set_side_quest_runner(Arc::new(move |project, id| {
+        capture.lock().unwrap().push((project, id));
+    }));
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Running in background.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "background_agent".into(),
+            args: json!({"title": "Status summary", "task": "Check project status."}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 4,
+    });
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "All clear.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 3,
+    });
+    let sq_chat = wf
+        .orc_chat(
+            json!({"text": "check status", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        sq_chat["tool_results"][0]["status"], "completed",
+        "{sq_chat}"
+    );
+    let (sq_project, sq_id) = started_quests.lock().unwrap().pop().unwrap();
+    let sq_done = wf.run_side_quest(&sq_project, &sq_id).unwrap();
+    assert_eq!(sq_done["status"], "completed", "{sq_done}");
+
     // An accepted criterion asks for an exact string the change adds as a literal: the
     // completion check changes it and runs the tests once per change (with the harness's own
     // implementer, not the failing one above).
@@ -739,6 +776,18 @@ fn every_emitted_event_appends_to_a_real_store() {
     assert!(n["projectId"] == "proj" && n["messageId"].is_string() && n["code"] == "failed");
     let d = first("ORC.START.DISMISSED");
     assert!(d["projectId"] == "proj" && d["proposalId"].is_string());
+    let sqs = first("ORC.SIDE_QUEST.STARTED");
+    assert!(
+        sqs["sideQuestId"].is_string()
+            && sqs["projectId"] == "proj"
+            && sqs["tool"] == "background_agent"
+    );
+    let sqf = first("ORC.SIDE_QUEST.FINISHED");
+    assert!(
+        sqf["sideQuestId"] == sqs["sideQuestId"]
+            && sqf["projectId"] == "proj"
+            && sqf["status"] == "completed"
+    );
     let st = first("SUBTHREAD.STEER.SUBMITTED");
     assert!(
         st["subThreadId"].is_string()

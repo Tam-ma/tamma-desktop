@@ -71,6 +71,10 @@ pub const IDENTITY_FIX: &str = r#"Set your name and email for git first: git con
 pub const CHECKPOINT_IDENT_NAME: &str = "Tamma Checkpoint";
 pub const CHECKPOINT_IDENT_EMAIL: &str = "checkpoint@tamma.invalid";
 
+/// Set to "" for every command: `--config-env=<key>=TAMMA_GIT_EMPTY` empties a setting (or
+/// sets a boolean false) whose name holds `=`, which `-c` (cut at the first `=`) cannot name.
+pub(crate) const EMPTY_ENV: &str = "TAMMA_GIT_EMPTY";
+
 /// The system Git binary.
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -540,7 +544,8 @@ impl<'a> GitCmd<'a> {
             .env("GIT_EDITOR", "true")
             .env("GIT_MERGE_AUTOEDIT", "no")
             .env("GIT_ASKPASS", "")
-            .env("SSH_ASKPASS", "");
+            .env("SSH_ASKPASS", "")
+            .env(EMPTY_ENV, "");
         for (k, v) in &self.env {
             cmd.env(k, v);
         }

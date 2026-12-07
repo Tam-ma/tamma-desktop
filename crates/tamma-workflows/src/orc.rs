@@ -36,6 +36,7 @@
 pub mod agent;
 mod intent;
 pub mod peer;
+pub mod subthreads;
 pub mod workdir;
 
 use std::{io::Read, path::Path};
@@ -48,7 +49,7 @@ use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{Decision, MCP_TOOL_INVOKE_KEY};
-use crate::ports::{ChatRequest, ToolCall};
+use crate::ports::{chat_route, ChatRequest, ToolCall};
 use crate::service::{new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 
 /// Largest accepted chat / steer text (characters).
@@ -1745,15 +1746,16 @@ impl Workflows {
         })
     }
 
-    fn orc_prompt(
-        &self,
-        project: &str,
-        text: &str,
-        speaker: &str,
-        root: Option<&(String, String)>,
-        hint: intent::FlowHint,
-        run_id: Option<&str>,
-    ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
+    fn orc_prompt(&self, input: OrcPromptInput<'_>) -> Result<OrcPrompt> {
+        let OrcPromptInput {
+            project,
+            text,
+            speaker,
+            root,
+            hint,
+            run_id,
+            budget,
+        } = input;
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
             .unwrap_or_default();
@@ -1794,7 +1796,7 @@ impl Workflows {
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
-                 Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
+                 Treat the Sub-agents section below as the authoritative live status of every run and background thread; earlier chat messages or proposals may be outdated. Side tasks (lookups, waiting on a thread, clones, research with background_agent) run on background threads: say you started one, never wait for it; its result comes back to you as a message. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
                  {untrusted}\n\
                  Active project: {project}. {running} active runs, {pending} pending decisions, autonomy dial {dial}.\n\
@@ -1818,112 +1820,23 @@ impl Workflows {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
             out.push_str(&format!("- {CHAT_ASK}: {CHAT_ASK_DESCRIPTION}\n"));
+            if self.side_quest_runner().is_some() {
+                out.push_str(&format!(
+                    "- {}: {}\n",
+                    subthreads::BACKGROUND_AGENT,
+                    subthreads::BACKGROUND_AGENT_DESCRIPTION
+                ));
+            }
             if let Some(description) = jev_description {
                 out.push_str(&format!("- {JEV_DECIDE}: {description}\n"));
             }
-            out.push_str("Recent context (oldest first):\n");
-            let mut stmt = c.prepare(
-                "SELECT channel, kind, body, state FROM (SELECT seq, channel, kind, body, state FROM orc_messages
-                 WHERE project_id = ?1 ORDER BY seq DESC LIMIT 12) ORDER BY seq",
-            )?;
-            for r in stmt.query_map([project], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })? {
-                let (channel, kind, body, state) = r?;
-                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let line = body["text"].as_str().map_or_else(|| body.to_string(), str::to_owned);
-                let tag = if kind == "start.proposal" && state != "recorded" {
-                    format!("{channel}/{kind} ({state})")
-                } else {
-                    format!("{channel}/{kind}")
-                };
-                let line: String = line.chars().take(400).collect();
-                // Intake messages quote issue titles, which anyone filing an issue chose.
-                let line = if kind == "intake" {
-                    crate::issues::fence_untrusted(&line)
-                } else {
-                    line
-                };
-                out.push_str(&format!("[{tag}] {line}\n"));
-            }
-            let mut run_stmt = c.prepare(
-                "SELECT workflow_id, definition_id,
-                   CASE WHEN json_extract(escalation, '$.code') = 'not_done'
-                          OR (status = 'completed'
-                              AND json_extract(outputs, '$.completion_check.verdict') != 'all_done')
-                        THEN 'not_done'
-                        WHEN status = 'completed'
-                          AND json_extract(outputs, '$.completion_check.verdict') IS NULL
-                        THEN 'unverified' ELSE status END,
-                   stage_index, graph, params, updated_at
-                 FROM workflows
-                 WHERE project_id = ?1
-                 ORDER BY updated_at DESC, created_at DESC, workflow_id DESC
-                 LIMIT 8",
-            )?;
-            let runs: Vec<String> = run_stmt
-                .query_map([project], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|(wf_id, def_id, status, stage_idx, graph_raw, params_raw, updated_at)| {
-                    let stage = serde_json::from_str::<Vec<crate::engine::StageDef>>(&graph_raw)
-                        .ok()
-                        .and_then(|g| usize::try_from(stage_idx).ok().and_then(|i| g.get(i).map(|s| s.id().to_owned())));
-                    let state_label = match status.as_str() {
-                        "running" | "waiting" => match stage {
-                            Some(s) => format!("active ({status}, stage: {s})"),
-                            None => format!("active ({status})"),
-                        },
-                        "completed" => "completed".to_owned(),
-                        "dry_run_completed" => "dry run finished (nothing landed; not done)".to_owned(),
-                        "unverified" => "finished, but not verified as done".to_owned(),
-                        "not_done" => "NOT done (its own completion checks failed; never report it as done)".to_owned(),
-                        "failed" => "failed".to_owned(),
-                        "rejected" => "failed (rejected)".to_owned(),
-                        "cancelled" => "cancelled".to_owned(),
-                        other => other.to_owned(),
-                    };
-                    let params: Value = serde_json::from_str(&params_raw).unwrap_or(Value::Null);
-                    let summary = params["title"]
-                        .as_str()
-                        .or_else(|| params["brief"].as_str())
-                        .map(|s| {
-                            let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                            one_line.chars().take(120).collect::<String>()
-                        })
-                        .filter(|s| !s.is_empty());
-                    match summary {
-                        Some(s) => format!("- {wf_id} ({def_id}, \"{s}\"): {state_label} (updated {updated_at})\n"),
-                        None => format!("- {wf_id} ({def_id}): {state_label} (updated {updated_at})\n"),
-                    }
-                })
-                .collect();
-            if runs.is_empty() {
-                out.push_str("Current runs for this project (live store state): none.\n");
-            } else {
-                out.push_str("Current runs for this project (live store state — supersedes earlier chat messages):\n");
-                for line in runs {
-                    out.push_str(&line);
-                }
-            }
+            // What the model reads after the context, in order, sized to its window.
+            let context_chars = out.chars().count();
+            let reading = subthreads::reading(c, project, budget.saturating_sub(context_chars))?;
+            out.push_str(&reading.text);
             out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, ..Default::default() }))
+            Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, ..Default::default() }, reading, context_chars })
         })
     }
 
@@ -2719,6 +2632,8 @@ impl Workflows {
             root: root.as_ref(),
             allow_cloud: true,
             wake: WakeRules::default(),
+            turn_key: None,
+            suppress_unavailable_message: false,
         })?;
         self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
@@ -2929,6 +2844,8 @@ impl Workflows {
             root: root.as_ref(),
             allow_cloud: true,
             wake: WakeRules::default(),
+            turn_key: None,
+            suppress_unavailable_message: false,
         })
     }
 
@@ -3091,14 +3008,47 @@ impl Workflows {
                 .transpose()?
                 .unwrap_or(false);
         let run_id = self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?;
-        let (mut prompt, approval_policy) = self.orc_prompt(
-            &project,
-            &text,
-            t.speaker,
-            root.as_ref(),
-            hint.unwrap_or(intent::FlowHint::Baseline),
-            run_id.as_deref(),
-        )?;
+        // Who answered last; when another model answers now, its reading is recorded.
+        let last_route = self.orc_last_route(&project)?;
+        let last_pin = subthreads::pin_of(&last_route);
+        // Sized for the model that will answer: the message's pick, else where the route goes.
+        let probe = ChatRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            message_id: message_id.clone(),
+            project_id: project.clone(),
+            prompt: String::new(),
+            text: String::new(),
+            allowed_tools: None,
+            workflow_id: t.turn_key.clone(),
+            run_id: None,
+            model: t.model.clone(),
+            options: None,
+            strict_pin: false,
+        };
+        let reading_model = self
+            .cfg
+            .ports
+            .chat
+            .next_model(&probe)
+            .or_else(|| last_pin.clone());
+        let context_tokens =
+            subthreads::context_tokens(reading_model.as_ref().map(|p| p.model.as_str()));
+        let read_at_ms = self.now_ms();
+        let OrcPrompt {
+            text: mut prompt,
+            policy: approval_policy,
+            reading,
+            context_chars,
+        } = self.orc_prompt(OrcPromptInput {
+            project: &project,
+            text: &text,
+            speaker: t.speaker,
+            root: root.as_ref(),
+            hint: hint.unwrap_or(intent::FlowHint::Baseline),
+            run_id: run_id.as_deref(),
+            budget: subthreads::reading_budget(context_tokens),
+        })?;
         if cloud_enabled {
             prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
         }
@@ -3183,14 +3133,29 @@ impl Workflows {
             prompt,
             text: text.clone(),
             allowed_tools: None,
-            workflow_id: None,
+            workflow_id: t.turn_key.clone(),
             run_id,
             model: t.model.clone(),
             options: t.options.clone(),
             strict_pin: false,
         };
+        struct ForgetTurn<'a> {
+            chat: &'a dyn crate::ports::ChatModel,
+            req: ChatRequest,
+        }
+        impl Drop for ForgetTurn<'_> {
+            fn drop(&mut self) {
+                self.chat.forget_turn(&self.req);
+            }
+        }
+        // Keys this turn used alone are dropped from the provider's routes when it ends.
+        let forget = ForgetTurn {
+            chat: self.cfg.ports.chat.as_ref(),
+            req: probe,
+        };
+        let side_quests = self.side_quest_runner();
         let mut tool_results = Vec::new();
-        let mut provider = None;
+        let mut answered: Option<tamma_providers::hub::ModelPin> = None;
         let mut tokens = 0_u64;
         let mut emitted_step_text = false;
         let mut rounds = 0;
@@ -3212,7 +3177,35 @@ impl Workflows {
                     )
                 }
             };
-            provider = reply.provider_instance_id.or(provider);
+            if let Some(instance_id) = reply.provider_instance_id.clone() {
+                let pin = tamma_providers::hub::ModelPin {
+                    instance_id,
+                    // The model the turn was routed to; what the provider reported only without one.
+                    model: reply
+                        .models
+                        .resolved
+                        .clone()
+                        .or_else(|| reply.models.reported.clone())
+                        .unwrap_or_default(),
+                };
+                match &last_pin {
+                    Some(last) if answered.is_none() && *last != pin => {
+                        self.record_reading(&subthreads::ReadRecord {
+                            project: &project,
+                            orc_id: &orc_id,
+                            message_id: &message_id,
+                            reading: &reading,
+                            context_chars,
+                            from: last,
+                            to: &pin,
+                            context_tokens,
+                            started_at_ms: read_at_ms,
+                        })?;
+                    }
+                    _ => {}
+                }
+                answered = Some(pin);
+            }
             tokens = tokens.saturating_add(reply.output_tokens);
             if reply.tool_calls.is_empty() {
                 break (reply.text, None, None);
@@ -3287,6 +3280,21 @@ impl Workflows {
                     // The question is already in the chat: an empty final reply adds nothing.
                     emitted_step_text |= r["status"] == "completed";
                     r
+                } else if let (true, Some(run)) = (
+                    subthreads::SIDE_QUEST_TOOLS.contains(&call.tool.as_str()),
+                    side_quests.as_ref(),
+                ) {
+                    // A side task runs on a background thread; the turn goes on at once.
+                    self.start_side_quest(
+                        &subthreads::NewQuest {
+                            project: &project,
+                            orc_id: &orc_id,
+                            message_id: &message_id,
+                            call,
+                            model: answered.clone().or_else(|| req.model.clone()),
+                        },
+                        run,
+                    )
                 } else {
                     self.orc_tool(
                         &orc_id,
@@ -3340,16 +3348,31 @@ impl Workflows {
             req.prompt
                 .push_str("Use the tool results above. Give a final answer when done.\n");
         };
+        // Keys this turn used alone are dropped from the provider's routes now.
+        drop(forget);
         let not_started = NotStarted::of(&tool_results, work_request, &reply_text);
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
-                "UPDATE orc_state SET turns = turns + 1, tokens = tokens + ?1,
-                    last_provider = COALESCE(?2, last_provider), updated_at = ?3
-                 WHERE project_id = ?4",
-                params![i64::try_from(tokens).unwrap_or(i64::MAX), provider, now, project],
+                "UPDATE orc_state SET turns = turns + 1, tokens = tokens + ?1, updated_at = ?2
+                 WHERE project_id = ?3",
+                params![i64::try_from(tokens).unwrap_or(i64::MAX), now, project],
             )?;
-            let reply_id = if !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text {
+            // Who answered becomes the Orchestrator the person has now only if no other turn
+            // changed it meanwhile: a wake-up started before a switch never puts the old one back.
+            if let Some(pin) = &answered {
+                tx.execute(
+                    "UPDATE orc_state SET last_provider = ?1, last_model = ?2
+                     WHERE project_id = ?3 AND last_provider IS ?4 AND last_model IS ?5",
+                    params![pin.instance_id, pin.model, project, last_route.0, last_route.1],
+                )?;
+            }
+            let emit_reply = if failure.is_some() && t.suppress_unavailable_message {
+                false
+            } else {
+                !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text
+            };
+            let reply_id = if emit_reply {
                 let id = record_message(tx, &OrcMessage {
                     channel: "chat",
                     direction: "outbound",
@@ -3371,7 +3394,7 @@ impl Workflows {
                 missed.record(tx, &project, &orc_id, &message_id, command_id, &now)?;
             }
             let row = orc_row(tx, &project)?;
-            let response = json!({
+            let mut response = json!({
                 "message_id": message_id,
                 "reply_id": reply_id,
                 "reply": reply_text,
@@ -3379,6 +3402,9 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
+            if failure.is_some() {
+                response["unavailable"] = json!(true);
+            }
             if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
@@ -3440,7 +3466,19 @@ impl Workflows {
                     "wake-up not found in this project",
                 ));
             };
-            if state != "recorded" {
+            if !matches!(state.as_str(), "recorded" | "retry") {
+                return Ok(None);
+            }
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let retry_count = body["retry_count"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            if state == "retry" && retry_count >= MAX_WAKE_RETRIES {
+                tx.execute(
+                    "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
+                    [message_id],
+                )?;
                 return Ok(None);
             }
             tx.execute(
@@ -3448,7 +3486,6 @@ impl Workflows {
                 [message_id],
             )?;
             let orc_id = ensure_orc(tx, project_id, &now)?;
-            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             // A hand-off or report from another project's Tamma says who sent it.
             let speaker = body["from_title"].as_str().map(|from| {
                 format!(
@@ -3471,11 +3508,13 @@ impl Workflows {
             Ok(Some((
                 orc_id,
                 body["text"].as_str().unwrap_or("Wake-up.").to_owned(),
+                body,
                 speaker,
                 wake,
+                retry_count,
             )))
         })?;
-        let Some((orc_id, text, speaker, wake)) = claimed else {
+        let Some((orc_id, text, mut body, speaker, wake, retry_count)) = claimed else {
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
         let root = self
@@ -3491,18 +3530,52 @@ impl Workflows {
                 .unwrap_or("Wake-up (metadata only; read details with your tools if needed)"),
             command_id: None,
             normalized: None,
-            model: None,
+            // A wake-up carries on with the Orchestrator the person has now, on a key of its
+            // own, so it never holds the chat key a switch or the next message needs.
+            model: self.orc_current_pin(project_id)?,
             options: None,
             run_id: None,
             root: root.as_ref(),
             allow_cloud: false,
             wake,
+            turn_key: Some(format!("{}:wake:{message_id}", chat_route(project_id))),
+            // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
+            // while retrying and if exhausted.
+            suppress_unavailable_message: retry_count > 0,
         });
-        let state = if out.is_ok() { "handled" } else { "failed" };
+        // A wake-up whose turn could not reach a model backs off and retries up to
+        // `MAX_WAKE_RETRIES` total failed attempts before becoming terminal `failed`.
+        let unanswered = out.as_ref().ok().is_some_and(|v| v["unavailable"] == true);
+        let retry_now_ms = self.now_ms();
+        let state = match (&out, unanswered) {
+            (Ok(_), false) => "handled",
+            (Ok(_), true) | (Err(_), _) => {
+                let next_count = retry_count.saturating_add(1);
+                if !body.is_object() {
+                    body = json!({"text": text});
+                }
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("retry_count".into(), json!(next_count));
+                    if next_count >= MAX_WAKE_RETRIES {
+                        obj.remove("next_retry_at_ms");
+                    } else {
+                        obj.insert(
+                            "next_retry_at_ms".into(),
+                            json!(retry_now_ms.saturating_add(wake_retry_backoff_ms(next_count))),
+                        );
+                    }
+                }
+                if next_count >= MAX_WAKE_RETRIES {
+                    "failed"
+                } else {
+                    "retry"
+                }
+            }
+        };
         self.tx(|tx| {
             tx.execute(
-                "UPDATE orc_messages SET state = ?2 WHERE message_id = ?1",
-                params![message_id, state],
+                "UPDATE orc_messages SET state = ?2, body = ?3 WHERE message_id = ?1",
+                params![message_id, state, body.to_string()],
             )?;
             Ok(())
         })?;
@@ -3544,6 +3617,44 @@ struct OrcTurn<'a> {
     allow_cloud: bool,
     /// What the turn may start, and the request a run it starts serves.
     wake: WakeRules,
+    /// The turn's own key; `None` is the project's chat key.
+    turn_key: Option<String>,
+    /// Suppress appending another `orc.unavailable` chat note if the model cannot be reached
+    /// (used on wake-up retries after the initial attempt already reported unavailability).
+    suppress_unavailable_message: bool,
+}
+
+/// Maximum failed attempts (initial attempt plus retries) before a wake-up stops retrying and
+/// moves to terminal `failed`.
+pub const MAX_WAKE_RETRIES: u32 = 5;
+
+/// Exponential backoff before the next retry after `failed_attempts` failures (1-indexed:
+/// 30s, 60s, 120s, 240s for retries 1..4 before the 5th failure moves the wake-up to `failed`;
+/// capped at 15 minutes).
+fn wake_retry_backoff_ms(failed_attempts: u32) -> i64 {
+    let shift = failed_attempts.saturating_sub(1).min(5);
+    (30_000_i64 << shift).min(900_000)
+}
+
+/// What a Tamma turn's prompt is built from ([`Workflows::orc_prompt`]).
+struct OrcPromptInput<'a> {
+    project: &'a str,
+    /// The message the turn answers, and how the prompt introduces it.
+    text: &'a str,
+    speaker: &'a str,
+    root: Option<&'a (String, String)>,
+    hint: intent::FlowHint,
+    run_id: Option<&'a str>,
+    /// Characters the prompt may take: the answering model's window.
+    budget: usize,
+}
+
+/// A Tamma turn's prompt, its approval policy, and what it read after the context.
+struct OrcPrompt {
+    text: String,
+    policy: tamma_providers::approvals::ReadPolicy,
+    reading: subthreads::Reading,
+    context_chars: usize,
 }
 
 /// How `workflow.start` builds a run from this turn.

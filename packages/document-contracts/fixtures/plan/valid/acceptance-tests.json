@@ -1,0 +1,26 @@
+{
+  "description": "Every acceptance criterion has a planned test named with its id.",
+  "input": {
+    "summary": "Implement single-flight refresh with backoff.",
+    "tasks": [
+      {
+        "id": "P1",
+        "title": "Mutex",
+        "files": ["src/auth/refresh.ts"],
+        "testIntent": "Two concurrent refreshes issue one network call.",
+        "dependsOn": []
+      },
+      {
+        "id": "P2",
+        "title": "Backoff",
+        "files": ["src/auth/backoff.ts", "src/auth/refresh.ts"],
+        "testIntent": "Failed refresh waits with jitter.",
+        "dependsOn": ["P1"]
+      }
+    ],
+    "acceptanceTests": [
+      { "criterion": "AC-1", "test": "ac1_concurrent_refreshes_make_one_call" },
+      { "criterion": "AC-2", "test": "ac2_failed_refresh_backs_off_with_jitter" }
+    ]
+  }
+}

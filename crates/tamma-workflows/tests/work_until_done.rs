@@ -303,7 +303,7 @@ fn coding_and_debug_devruns_exceed_old_retry_and_debug_caps_until_green() {
             {"id": "run", "status": "done", "evidence": "ran calc"},
             {"id": "logs", "status": "done", "evidence": "clean logs"},
             {"id": "traces", "status": "n/a", "evidence": "no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "no data"}
+            {"id": "data", "status": "n/a", "evidence": "no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     dev_agent.on(
