@@ -790,9 +790,9 @@ async fn verify_completion(
     }
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(check["verdict"], "all_done", "{check}");
-    // The seven landing checks and the four done gates (tests kept, test count, acceptance
-    // criteria, named run commands).
-    assert_eq!(check["checks"].as_array().unwrap().len(), 11);
+    // The seven landing checks and the five done gates (tests kept, test count, acceptance
+    // criteria, exact strings, named run commands).
+    assert_eq!(check["checks"].as_array().unwrap().len(), 12);
     assert!(result["escalation"].is_null());
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
