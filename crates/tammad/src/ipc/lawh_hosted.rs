@@ -178,8 +178,9 @@ pub(crate) fn configured_origin() -> Option<String> {
 struct SyncState {
     online: bool,
     live: bool,
-    /// Whether the account was signed in when last checked (sign-in / sign-out edges).
-    signed_in: bool,
+    /// The account key when last checked: sign-in, sign-out and a direct switch from one
+    /// account to another are all edges.
+    account_key: Option<String>,
     last_sync_at: Option<i64>,
     last_error: Option<String>,
     content_origin: Option<String>,
@@ -197,6 +198,9 @@ pub struct HostedSync {
     /// Closes the open live socket (sign-out, account or workspace switch).
     live_stop: tokio::sync::Notify,
     run: tokio::sync::Mutex<()>,
+    /// Bumped by opt-out and erasure: a pass started before it stops at its next step and never
+    /// sends, links or pulls again.
+    epoch: std::sync::atomic::AtomicU64,
     state: Mutex<SyncState>,
     principal: Mutex<Option<String>>,
 }
@@ -285,6 +289,7 @@ impl HostedSync {
             kick: tokio::sync::Notify::new(),
             live_stop: tokio::sync::Notify::new(),
             run: tokio::sync::Mutex::new(()),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(SyncState::default()),
             principal: Mutex::new(None),
         }))
@@ -313,19 +318,41 @@ impl HostedSync {
     /// The Tamma account changed (sign-in, sign-out or another account): close the live socket
     /// and forget the hosted workspace right away; the next pass links again if signed in.
     pub(crate) fn account_changed(&self) {
-        let now = self.auth.signed_in();
+        let now = self.current_account();
+        self.fence();
         self.forget_workspace();
-        self.set_state(|s| s.signed_in = now);
+        self.set_state(|s| s.account_key = now);
         self.kick();
     }
 
-    /// Like [`Self::account_changed`], but only when signed-in state flipped (cheap to call on
-    /// every sign-in poll).
+    /// Like [`Self::account_changed`], but only when the account changed: signed in, signed
+    /// out, or another account (cheap to call on every sign-in poll).
     pub(crate) fn check_account(&self) {
-        let now = self.auth.signed_in();
-        if self.snapshot().signed_in != now {
+        if self.snapshot().account_key != self.current_account() {
             self.account_changed();
         }
+    }
+
+    /// The signed-in account's key, `None` when signed out.
+    fn current_account(&self) -> Option<String> {
+        if self.auth.signed_in() {
+            self.auth.account_key()
+        } else {
+            None
+        }
+    }
+
+    /// Stops every pass in flight at its next step (opt-out, erasure, account switch).
+    fn fence(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a pass started at `epoch` for `account` may still talk to the server: nothing
+    /// fenced it, the same account is signed in, and it still has hosted Lawh on.
+    async fn still_on(&self, epoch: u64, account: &str) -> bool {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch
+            && self.current_account().as_deref() == Some(account)
+            && self.opted_in().await
     }
 
     fn forget_workspace(&self) {
@@ -389,10 +416,22 @@ impl HostedSync {
         if enabled {
             self.kick();
         } else {
-            self.forget_workspace();
-            self.set_state(|s| s.last_error = Some(Fail::NotEnabled.code()));
+            self.stop_mirror().await;
         }
         Ok(self.status(principal).await)
+    }
+
+    /// Off: fences every pass in flight, closes the live socket and waits for a running pass
+    /// to stop, so nothing is sent, linked or pulled after this returns.
+    async fn stop_mirror(&self) {
+        self.fence();
+        self.forget_workspace();
+        let _guard = self.run.lock().await;
+        self.forget_workspace();
+        self.set_state(|s| {
+            s.online = false;
+            s.last_error = Some(Fail::NotEnabled.code());
+        });
     }
 
     /// The hosted workspace export and erasure act on: the linked one, else the account's
@@ -402,10 +441,12 @@ impl HostedSync {
         if let Some(link) = self.blocking(move |l| l.hosted_link_for(&who)).await? {
             return Ok(link.remote_tenant);
         }
-        let me = self
-            .request("GET", "/api/me", "", None)
-            .await
-            .map_err(|f| f.code())?;
+        // `provision=0`: asking about data never creates a hosted workspace for it.
+        let me = match self.request("GET", "/api/me", "?provision=0", None).await {
+            Ok(v) => v,
+            Err(Fail::Http(404, _)) => return Err(NO_HOSTED_DATA.into()),
+            Err(f) => return Err(f.code()),
+        };
         me["tenantId"]
             .as_str()
             .filter(|t| !t.is_empty() && t.len() <= 64)
@@ -442,12 +483,10 @@ impl HostedSync {
             Some(_) => return Err("LAWH.INVALID".into()),
             None => export_dir(fallback_dir),
         };
-        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
-        let path = dir.join(format!("tamma-lawh-export-{stamp}.json"));
         let bytes = serde_json::to_vec_pretty(&data).map_err(|_| "LAWH.HOSTED.BAD_RESPONSE")?;
         let size = bytes.len();
-        let target = path.clone();
-        tokio::task::spawn_blocking(move || write_private(&target, &bytes))
+        let stamp = now_ms();
+        let path = tokio::task::spawn_blocking(move || write_export(&dir, stamp, &bytes))
             .await
             .map_err(|_| "LAWH.HOSTED.TASK")?
             .map_err(|_| "LAWH.EXPORT.WRITE_FAILED")?;
@@ -466,18 +505,30 @@ impl HostedSync {
     /// (link, offline queue, hosted state) and turns hosted Lawh off.
     pub(crate) async fn erase(&self, principal: &str, scope: &str) -> Result<Value, String> {
         let key = self.auth.account_key().ok_or("LAWH.SIGNED_OUT")?;
-        let remote = self.data_rights_tenant(principal).await?;
-        let path = match scope {
-            "workspace" => format!("/api/t/{remote}"),
-            _ => format!("/api/t/{remote}/account"),
+        // Off first, and wait for any pass in flight: nothing can send (and so re-create the
+        // workspace) or link again between the server's erasure and the local one.
+        let (who, k) = (principal.to_owned(), key.clone());
+        self.blocking(move |l| l.set_hosted_consent(&who, &k, false))
+            .await?;
+        self.stop_mirror().await;
+        let _guard = self.run.lock().await;
+        let out = match self.data_rights_tenant(principal).await {
+            Ok(remote) => {
+                let path = match scope {
+                    "workspace" => format!("/api/t/{remote}"),
+                    _ => format!("/api/t/{remote}/account"),
+                };
+                match self.request("DELETE", &path, "", None).await {
+                    Ok(out) if out["erased"] == true => out,
+                    Ok(_) => return Err("LAWH.HOSTED.BAD_RESPONSE".into()),
+                    // Already gone on the server: only this computer's copy is left to clear.
+                    Err(Fail::Http(404, _)) => json!({"erased": true, "counts": {}}),
+                    Err(f) => return Err(f.code()),
+                }
+            }
+            Err(code) if code == NO_HOSTED_DATA => json!({"erased": true, "counts": {}}),
+            Err(code) => return Err(code),
         };
-        let out = self
-            .request("DELETE", &path, "", None)
-            .await
-            .map_err(|f| f.code())?;
-        if out["erased"] != true {
-            return Err("LAWH.HOSTED.BAD_RESPONSE".into());
-        }
         let who = principal.to_owned();
         let scope_owned = scope.to_owned();
         let counts = out["counts"].clone();
@@ -577,18 +628,18 @@ impl HostedSync {
     /// One full pass: link, push, pull, resume gates. Returns the status afterwards.
     pub(crate) async fn run_once(&self) -> Result<(), String> {
         let _guard = self.run.lock().await;
-        if !self.auth.signed_in() {
+        self.check_account();
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(account) = self.current_account() else {
             if self.snapshot().remote_tenant.is_some() {
                 self.forget_workspace();
             }
             self.set_state(|s| {
                 s.online = false;
-                s.signed_in = false;
                 s.last_error = Some("LAWH.SIGNED_OUT".into());
             });
             return Err("LAWH.SIGNED_OUT".into());
-        }
-        self.set_state(|s| s.signed_in = true);
+        };
         if !self.opted_in().await {
             // Off (the default): no link, no upload, no feed, no socket.
             if self.snapshot().remote_tenant.is_some() {
@@ -604,7 +655,7 @@ impl HostedSync {
             // Nothing to mirror until Desktop has used Lawh once.
             return Ok(());
         };
-        let out = self.pass(&principal).await;
+        let out = self.pass(&principal, epoch, &account).await;
         match &out {
             Ok(()) => self.set_state(|s| {
                 s.online = true;
@@ -613,7 +664,7 @@ impl HostedSync {
             }),
             Err(f) => {
                 let code = f.code();
-                if matches!(f, Fail::SignedOut) {
+                if matches!(f, Fail::SignedOut | Fail::NotEnabled) {
                     self.forget_workspace();
                 }
                 self.set_state(|s| {
@@ -626,7 +677,13 @@ impl HostedSync {
         out.map_err(|f| f.code())
     }
 
-    async fn pass(&self, principal: &str) -> Result<(), Fail> {
+    /// One pass for `account`, started at `epoch`. Before every step that talks to the server
+    /// or links (the link, each send, each pull) it checks [`Self::still_on`]: an opt-out,
+    /// erasure or account switch meanwhile ends it with [`Fail::NotEnabled`].
+    async fn pass(&self, principal: &str, epoch: u64, account_key: &str) -> Result<(), Fail> {
+        if !self.still_on(epoch, account_key).await {
+            return Err(Fail::NotEnabled);
+        }
         let me = self.request("GET", "/api/me", "", None).await?;
         let remote = me["tenantId"].as_str().unwrap_or_default().to_owned();
         let account = me["account"].as_str().unwrap_or_default().to_owned();
@@ -635,12 +692,18 @@ impl HostedSync {
             .as_str()
             .and_then(validate_origin)
             .filter(|c| *c != self.origin);
+        if !self.still_on(epoch, account_key).await {
+            return Err(Fail::NotEnabled);
+        }
         let p = principal.to_owned();
         let (r, a) = (remote.clone(), account.clone());
         let link = self
             .blocking(move |l| l.hosted_link(&p, &r, &a))
             .await
             .map_err(|c| Fail::Http(0, c))?;
+        if !self.still_on(epoch, account_key).await {
+            return Err(Fail::NotEnabled);
+        }
         let previous = self.snapshot().remote_tenant;
         if previous.is_some_and(|p| p != remote) {
             // Another hosted workspace (account switch): drop the old live socket.
@@ -665,6 +728,9 @@ impl HostedSync {
                 break;
             }
             for op in ops {
+                if !self.still_on(epoch, account_key).await {
+                    return Err(Fail::NotEnabled);
+                }
                 let outcome = self.send_op(&op).await;
                 if let SendOutcome::Transient(code) = &outcome {
                     stalled = Some(code.clone());
@@ -693,6 +759,9 @@ impl HostedSync {
                 })
                 .await
                 .map_err(|c| Fail::Http(0, c))?;
+            if !self.still_on(epoch, account_key).await {
+                return Err(Fail::NotEnabled);
+            }
             let path = format!("/api/t/{remote}/events");
             let page = self
                 .request(
@@ -705,6 +774,9 @@ impl HostedSync {
             let events = page["events"].as_array().cloned().unwrap_or_default();
             let more = page["more"].as_bool().unwrap_or(false);
             if !events.is_empty() {
+                if !self.still_on(epoch, account_key).await {
+                    return Err(Fail::NotEnabled);
+                }
                 let t = tenant.clone();
                 self.blocking(move |l| l.hosted_apply(&t, &events))
                     .await
@@ -916,8 +988,9 @@ impl HostedSync {
         let mut backoff = Duration::from_secs(5);
         loop {
             let remote = self.snapshot().remote_tenant;
-            if let (Some(remote), true) = (remote, self.auth.signed_in()) {
-                if self.live_once(&remote, &shutdown).await {
+            let account = self.current_account();
+            if let (Some(remote), Some(account)) = (remote, account) {
+                if self.opted_in().await && self.live_once(&remote, &account, &shutdown).await {
                     backoff = Duration::from_secs(5);
                 }
                 if shutdown.is_cancelled() {
@@ -933,7 +1006,7 @@ impl HostedSync {
     }
 
     /// One socket session; `true` when it connected.
-    async fn live_once(&self, remote: &str, shutdown: &CancellationToken) -> bool {
+    async fn live_once(&self, remote: &str, account: &str, shutdown: &CancellationToken) -> bool {
         // Registered before connecting, so a sign-out at any point of the session closes it.
         let stopped = self.live_stop.notified();
         tokio::pin!(stopped);
@@ -962,7 +1035,7 @@ impl HostedSync {
         let Ok(Ok((mut socket, _))) = connected else {
             return false;
         };
-        if !self.auth.signed_in() || self.snapshot().remote_tenant.as_deref() != Some(remote) {
+        if !self.live_allowed(remote, account).await {
             let _ = socket.close(None).await;
             return true;
         }
@@ -976,7 +1049,7 @@ impl HostedSync {
                 // Sign-out, account or workspace switch: close now.
                 () = &mut stopped => break,
                 _ = check.tick() => {
-                    if !self.auth.signed_in() || self.snapshot().remote_tenant.as_deref() != Some(remote) {
+                    if !self.live_allowed(remote, account).await {
                         break;
                     }
                 }
@@ -993,6 +1066,42 @@ impl HostedSync {
         self.kick();
         true
     }
+}
+
+impl HostedSync {
+    /// The live socket stays open only for the same account, still opted in, on the same
+    /// hosted workspace.
+    async fn live_allowed(&self, remote: &str, account: &str) -> bool {
+        self.current_account().as_deref() == Some(account)
+            && self.snapshot().remote_tenant.as_deref() == Some(remote)
+            && self.opted_in().await
+    }
+}
+
+/// Error code when the account has no hosted workspace (never opted in, or already erased).
+pub(crate) const NO_HOSTED_DATA: &str = "LAWH.HOSTED.NO_DATA";
+
+/// Saves an export as `tamma-lawh-export-<ms>.json` in `dir`, never replacing a file: a name
+/// already taken (two exports in the same millisecond) gets a `-2`, `-3`… suffix.
+fn write_export(
+    dir: &std::path::Path,
+    stamp_ms: i64,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    for n in 1..=50u32 {
+        let name = if n == 1 {
+            format!("tamma-lawh-export-{stamp_ms}.json")
+        } else {
+            format!("tamma-lawh-export-{stamp_ms}-{n}.json")
+        };
+        let path = dir.join(name);
+        match write_private(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
 }
 
 /// The Downloads folder when there is one, else `fallback` (the daemon's state folder).

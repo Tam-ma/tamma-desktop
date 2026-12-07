@@ -1055,6 +1055,8 @@ export const ar: Record<MessageKey, string> = {
   "webDecisions.erasedWorkspace": "حُذفت بيانات مساحة العمل على الويب. القرارات على الويب متوقفة الآن.",
   "webDecisions.erasedAccount": "حُذفت بياناتك على الويب. القرارات على الويب متوقفة الآن.",
   "webDecisions.failed": "لم ينجح ذلك: {message}",
+  "webDecisions.unavailable": "القرارات على الويب غير متاحة في هذا الإصدار من التطبيق.",
+  "webDecisions.nothing": "لا يوجد شيء من بياناتك على الويب، لذلك لا يوجد ما يُصدَّر.",
   "tammaAi.title": "Tamma AI",
   "tammaAi.body": "اختر أين يخطط Tamma للأعمال متعددة الخطوات.",
   "tammaAi.sent.intro": en["tammaAi.sent.intro"],

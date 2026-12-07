@@ -36,6 +36,10 @@ struct Mock {
     content_on_app_origin: bool,
     /// Hosted erasures served.
     erased: usize,
+    /// The account has no hosted workspace: `/api/me?provision=0` answers 404.
+    unprovisioned: bool,
+    /// Holds every `/api/me` answer this long (a pass caught in flight).
+    me_delay_ms: u64,
 }
 
 impl Mock {
@@ -82,6 +86,9 @@ impl Mock {
         if path == "/api/me" && self.huge {
             // `serve` answers this with an over-cap content length and no body.
             return (200, json!(HUGE));
+        }
+        if path == "/api/me" && self.unprovisioned && query == "provision=0" {
+            return (404, json!({"error": "NOT_FOUND"}));
         }
         if path == "/api/me" {
             return (
@@ -254,10 +261,19 @@ async fn serve(mock: Arc<Mutex<Mock>>) -> String {
                     parts.next().unwrap_or_default().to_owned(),
                     parts.next().unwrap_or_default().to_owned(),
                 );
-                let (status, out) = mock
-                    .lock()
-                    .unwrap()
-                    .handle(&origin, &method, &target, &headers, &body);
+                let (status, out, delay) = {
+                    let mut m = mock.lock().unwrap();
+                    let (status, out) = m.handle(&origin, &method, &target, &headers, &body);
+                    let delay = if target.starts_with("/api/me") {
+                        m.me_delay_ms
+                    } else {
+                        0
+                    };
+                    (status, out, delay)
+                };
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
                 if out == json!(HUGE) {
                     let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", MAX_RESPONSE_BYTES + 1);
                     let _ = sock.write_all(head.as_bytes()).await;
@@ -274,7 +290,8 @@ async fn serve(mock: Arc<Mutex<Mock>>) -> String {
     origin
 }
 
-struct TestAuth(AtomicBool);
+/// Signed in or not, and which account (`None`: the test account).
+struct TestAuth(AtomicBool, Mutex<Option<String>>);
 
 /// The consent key of the test account.
 fn test_key() -> String {
@@ -287,7 +304,8 @@ impl HostedAuth for TestAuth {
     }
 
     fn account_key(&self) -> Option<String> {
-        self.signed_in().then(test_key)
+        self.signed_in()
+            .then(|| self.1.lock().unwrap().clone().unwrap_or_else(test_key))
     }
 
     fn headers<'a>(
@@ -324,7 +342,7 @@ impl Fx {
             dir: tempfile::tempdir().unwrap(),
             mock,
             origin,
-            auth: Arc::new(TestAuth(AtomicBool::new(true))),
+            auth: Arc::new(TestAuth(AtomicBool::new(true), Mutex::new(None))),
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -751,7 +769,8 @@ async fn a_live_socket_closes_on_sign_out() {
     let task = {
         let live = live.clone();
         let stop = stop.clone();
-        tokio::spawn(async move { live.live_once(REMOTE, &stop).await })
+        let account = test_key();
+        tokio::spawn(async move { live.live_once(REMOTE, &account, &stop).await })
     };
     for _ in 0..100 {
         if live.snapshot().live {
@@ -998,5 +1017,207 @@ async fn the_background_sync_stays_dormant_until_the_account_opts_in() {
         }
     }
     assert!(sent, "the opt-in starts the mirror");
+    stop.cancel();
+}
+
+/// A queued publish, and a pass held on `/api/me`: the pass is in flight when the test acts.
+async fn pass_in_flight(
+    fx: &Fx,
+    lawh: &Lawh,
+    sync: &Arc<HostedSync>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    publish(lawh);
+    fx.mock.lock().unwrap().me_delay_ms = 500;
+    let running = {
+        let sync = sync.clone();
+        tokio::spawn(async move { sync.run_once().await })
+    };
+    for _ in 0..100 {
+        if fx
+            .mock
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(_, p, _)| p == "/api/me")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(_, p, _)| p == "/api/me"),
+        "the pass is in flight"
+    );
+    running
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opting_out_during_a_pass_stops_it_before_it_links_or_sends() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    let running = pass_in_flight(&fx, &lawh, &sync).await;
+    sync.set_consent(WHO, &json!({"enabled": false}))
+        .await
+        .unwrap();
+    // `set_consent` returned only after the pass stopped.
+    assert!(running.is_finished());
+    assert_eq!(running.await.unwrap(), Err("LAWH.NOT_ENABLED".into()));
+    assert!(
+        fx.posts("").is_empty(),
+        "nothing was sent after the opt-out"
+    );
+    let s = sync.snapshot();
+    assert_eq!(
+        (s.remote_tenant, s.content_origin, s.live),
+        (None, None, false)
+    );
+    assert_eq!(lawh.hosted_status(WHO).unwrap()["linked"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasing_during_a_pass_never_sends_after_the_erasure() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    let running = pass_in_flight(&fx, &lawh, &sync).await;
+    let out = sync.erase(WHO, "workspace").await.unwrap();
+    assert_eq!(out["erased"], true);
+    assert_eq!(running.await.unwrap(), Err("LAWH.NOT_ENABLED".into()));
+    let log = fx.mock.lock().unwrap().log.clone();
+    let deleted = log
+        .iter()
+        .position(|(m, _, _)| m == "DELETE")
+        .expect("erased on the server");
+    assert!(
+        log[deleted..].iter().all(|(m, _, _)| m != "POST"),
+        "nothing re-created the workspace after the erasure: {log:?}"
+    );
+    assert!(fx.posts("").is_empty());
+    assert!(!sync.opted_in().await);
+    assert_eq!(sync.snapshot().remote_tenant, None);
+    assert_eq!(lawh.hosted_status(WHO).unwrap()["pending"], 0);
+}
+
+#[tokio::test]
+async fn export_and_erasure_never_create_a_hosted_workspace() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open_off();
+    publish(&lawh);
+    fx.mock.lock().unwrap().unprovisioned = true;
+    let dir = fx.dir.path().join("exports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = sync
+        .export(
+            WHO,
+            &json!({"dir": dir.display().to_string()}),
+            fx.dir.path(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e, NO_HOSTED_DATA);
+    // Nothing on the server: erasing clears this computer's copy only.
+    let out = sync.erase(WHO, "workspace").await.unwrap();
+    assert_eq!(out["erased"], true);
+    let log = fx.mock.lock().unwrap().log.clone();
+    assert!(log.iter().all(|(m, _, _)| m == "GET"), "{log:?}");
+    assert_eq!(log.len(), 2, "only the two read-only lookups: {log:?}");
+}
+
+#[test]
+fn two_exports_in_the_same_millisecond_get_two_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_export(dir.path(), 42, b"{}").unwrap();
+    let b = write_export(dir.path(), 42, b"{}").unwrap();
+    assert_ne!(a, b);
+    assert!(b
+        .display()
+        .to_string()
+        .ends_with("tamma-lawh-export-42-2.json"));
+}
+
+/// A websocket server that never sends anything; counts the connections it accepted.
+async fn silent_ws() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            n.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+    (origin, accepted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_socket_needs_the_opt_in() {
+    let fx = Fx::new().await;
+    let (lawh, _sync) = fx.open_off();
+    let (ws_origin, accepted) = silent_ws().await;
+    let live = HostedSync::new(ws_origin, lawh.clone(), fx.auth.clone(), None).unwrap();
+    live.set_state(|s| s.remote_tenant = Some(REMOTE.to_owned()));
+    let stop = CancellationToken::new();
+    {
+        let live = live.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move { live.live_loop(stop).await });
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "no socket while hosted Lawh is off"
+    );
+    assert!(!live.snapshot().live);
+    // An already-open session closes as soon as the account is no longer opted in.
+    let connected = live.live_once(REMOTE, &test_key(), &stop).await;
+    assert!(connected);
+    assert!(!live.snapshot().live);
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in_as_another_account_directly_closes_the_live_socket() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    sync.run_once().await.unwrap();
+    let (ws_origin, _) = silent_ws().await;
+    let live = HostedSync::new(ws_origin, lawh.clone(), fx.auth.clone(), None).unwrap();
+    live.check_account();
+    live.set_state(|s| s.remote_tenant = Some(REMOTE.to_owned()));
+    let stop = CancellationToken::new();
+    let task = {
+        let live = live.clone();
+        let stop = stop.clone();
+        let account = test_key();
+        tokio::spawn(async move { live.live_once(REMOTE, &account, &stop).await })
+    };
+    for _ in 0..100 {
+        if live.snapshot().live {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(live.snapshot().live, "the live socket connected");
+    // Account B replaces account A with no sign-out in between: still signed in throughout.
+    *fx.auth.1.lock().unwrap() = Some(account_key_for("another-subject"));
+    live.check_account();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the socket closed on the account switch")
+        .unwrap();
+    assert!(!live.snapshot().live);
+    assert_eq!(live.snapshot().remote_tenant, None);
     stop.cancel();
 }

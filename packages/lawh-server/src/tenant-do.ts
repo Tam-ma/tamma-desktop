@@ -76,7 +76,7 @@ const SCHEMA = [
      page TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   // Idempotency receipts for API writes (Desktop retries after a lost reply never duplicate).
   `CREATE TABLE IF NOT EXISTS receipts (account TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL,
-     response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (account, op, key))`,
+     response TEXT NOT NULL, created_at INTEGER NOT NULL, ids TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (account, op, key))`,
   // One-time browser sign-in handoffs (only the SHA-256 of the code is stored).
   `CREATE TABLE IF NOT EXISTS handoffs (code_hash TEXT PRIMARY KEY, account TEXT NOT NULL, next TEXT NOT NULL,
      expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)`,
@@ -104,6 +104,12 @@ const ALARM_OPS = new Set(["publish", "answer", "comment", "erase", "erase_accou
 export const SEAT_DEFAULT_ROLE: Role = "manager";
 const HANDOFF_TTL_MS = 2 * 60 * 1000;
 const MAX_EVENTS_PAGE = 200;
+
+/** A stored idempotency receipt: the sealed person part and the plain ids and counters. */
+interface StoredReceipt {
+  response: string;
+  ids: string;
+}
 
 interface DecisionWording {
   readonly question: string;
@@ -200,6 +206,9 @@ export class TenantDO {
     const events = has("events");
     if (!events.has("actor")) this.sql(`ALTER TABLE events ADD COLUMN actor TEXT`);
     if (!events.has("sealed")) this.sql(`ALTER TABLE events ADD COLUMN sealed TEXT`);
+    // Receipts: `response` is only ever written sealed; ids and counters known only inside the
+    // write's transaction go to `ids`.
+    if (!has("receipts").has("ids")) this.sql(`ALTER TABLE receipts ADD COLUMN ids TEXT NOT NULL DEFAULT '{}'`);
     this.sql(`CREATE INDEX IF NOT EXISTS events_actor ON events(actor)`);
     const pages = has("pages");
     if (!pages.has("last_activity_at")) {
@@ -270,9 +279,10 @@ export class TenantDO {
     return `${this.meta("tenant_id") ?? ""}|${scope}|${purpose}`;
   }
 
-  /** Seals `plain` under `account`'s key. */
+  /** Seals `plain` under `account`'s key. A key is only ever created for a current member, so
+   * a write racing an erasure can never bring an erased account's key back. */
   private async sealFor(account: string, purpose: string, plain: string): Promise<string> {
-    const key = await this.dataKey(`account:${account}`, true);
+    const key = await this.dataKey(`account:${account}`, this.role(account) !== null);
     if (!key) throw new Error("data key unavailable");
     return seal(key, plain, this.aad(`account:${account}`, purpose));
   }
@@ -477,9 +487,9 @@ export class TenantDO {
     const events = [];
     for (const e of this.sql(`SELECT seq, kind, project, page, data, created_at, actor, sealed FROM events ORDER BY seq`)) events.push(await this.feedRow(e));
     const receipts = [];
-    for (const r of this.sql(`SELECT account, op, key, response, created_at FROM receipts ORDER BY created_at, account, op, key`)) {
+    for (const r of this.sql(`SELECT account, op, key, response, ids, created_at FROM receipts ORDER BY created_at, account, op, key`)) {
       const account = str(r["account"]);
-      receipts.push({ account, op: str(r["op"]), key: str(r["key"]), at: num(r["created_at"]), response: await this.openReceipt(account, str(r["op"]), str(r["key"]), str(r["response"])) });
+      receipts.push({ account, op: str(r["op"]), key: str(r["key"]), at: num(r["created_at"]), response: await this.openReceipt(account, str(r["op"]), str(r["key"]), { response: str(r["response"]), ids: str(r["ids"] ?? "{}") }) });
     }
     this.state.storage.transactionSync(() => this.audit("export", "member", { pages: pages.length }, now));
     const audit = this.sql(`SELECT action, via, at, counts FROM audit ORDER BY seq`).map((a) => ({
@@ -663,7 +673,7 @@ export class TenantDO {
     if (candidates.length === 0) return;
     const next = Math.max(Math.min(...candidates), now + 1000);
     const current = await this.state.storage.getAlarm();
-    if (current === null || current > next || current < now) await this.state.storage.setAlarm(next);
+    if (current === null || current > next || current <= now) await this.state.storage.setAlarm(next);
   }
 
   /** Durable Object alarm: the retention purge and blob-delete retries. */
@@ -776,6 +786,9 @@ export class TenantDO {
     const digest = idem === null ? "" : JSON.stringify(["publish", project, pageSlug, body["requestDigest"] ?? null]);
     const expected = body["expectedBaseVersion"];
     const versionSealed = await this.sealFor(account, "event", JSON.stringify({ account }));
+    // A publish receipt holds ids and counters only; its sealed part is empty but still bound
+    // to the account's key.
+    const receiptSealed = idem === null ? "" : await this.sealReceipt(account, "publish", idem, {});
     const out = this.state.storage.transactionSync(() => {
       if (this.role(account) === null) return { gone: true as const };
       if (publishId !== null) {
@@ -856,7 +869,7 @@ export class TenantDO {
       const response = { pageId, projectId: str(projectId), version };
       const seq = this.emit("version", project, pageSlug, { version }, account, versionSealed, now);
       const withSeq = { ...response, seq };
-      if (idem !== null) this.storeReceipt(account, "publish", idem, digest, withSeq, now);
+      if (idem !== null) this.storeReceipt(account, "publish", idem, digest, receiptSealed, withSeq, now);
       return withSeq;
     });
     if ("gone" in out) return fail("NOT_FOUND");
@@ -864,34 +877,35 @@ export class TenantDO {
     if ("reused" in out) return fail("CONFLICT", { reason: "RECEIPT_REUSED" });
     if ("conflict" in out) return fail("CONFLICT", { currentVersion: out.conflict });
     if ("replay" in out) return json({ ...(await this.openReceipt(account, "publish", idem ?? "", out.replay)), replayed: true });
-    if (idem !== null) await this.sealReceipt(account, "publish", idem);
     return json(out);
   }
 
   /** `null` when unseen, the stored (possibly sealed) response when replayed, `"reused"` for
    * another request. */
-  private receipt(account: string, op: string, key: string, digest: string): string | "reused" | null {
-    const row = this.sql(`SELECT digest, response FROM receipts WHERE account = ? AND op = ? AND key = ?`, account, op, key)[0];
+  private receipt(account: string, op: string, key: string, digest: string): StoredReceipt | "reused" | null {
+    const row = this.sql(`SELECT digest, response, ids FROM receipts WHERE account = ? AND op = ? AND key = ?`, account, op, key)[0];
     if (!row) return null;
     if (str(row["digest"]) !== digest) return "reused";
-    return str(row["response"]);
+    return { response: str(row["response"]), ids: str(row["ids"] ?? "{}") };
   }
 
-  private async openReceipt(account: string, op: string, key: string, stored: string): Promise<Record<string, unknown>> {
-    const opened = await this.openFor(account, `receipt:${op}:${key}`, stored);
-    return opened ? (JSON.parse(opened) as Record<string, unknown>) : {};
+  /** The receipt's response: its ids and counters plus the opened sealed part ({} once the
+   * account's key was erased). */
+  private async openReceipt(account: string, op: string, key: string, stored: StoredReceipt): Promise<Record<string, unknown>> {
+    const opened = await this.openFor(account, `receipt:${op}:${key}`, stored.response);
+    const ids = JSON.parse(stored.ids || "{}") as Record<string, unknown>;
+    return { ...ids, ...(opened ? (JSON.parse(opened) as Record<string, unknown>) : {}) };
   }
 
-  /** Seals a receipt's stored response right after its commit (receipts hold ids and counts). */
-  private async sealReceipt(account: string, op: string, key: string): Promise<void> {
-    const row = this.sql(`SELECT response FROM receipts WHERE account = ? AND op = ? AND key = ?`, account, op, key)[0];
-    if (!row || str(row["response"]).startsWith("s1.")) return;
-    const sealed = await this.sealFor(account, `receipt:${op}:${key}`, str(row["response"]));
-    this.sql(`UPDATE receipts SET response = ? WHERE account = ? AND op = ? AND key = ? AND response = ?`, sealed, account, op, key, row["response"]);
+  /** Seals the person's part of a receipt before the write's transaction (WebCrypto is
+   * asynchronous), so the stored response is never plaintext, not even for a moment. */
+  private sealReceipt(account: string, op: string, key: string, part: Record<string, unknown>): Promise<string> {
+    return this.sealFor(account, `receipt:${op}:${key}`, JSON.stringify(part));
   }
 
-  private storeReceipt(account: string, op: string, key: string, digest: string, response: unknown, now: number): void {
-    this.sql(`INSERT INTO receipts (account, op, key, digest, response, created_at) VALUES (?, ?, ?, ?, ?, ?)`, account, op, key, digest, JSON.stringify(response), now);
+  /** Stores a receipt: `sealed` from [`sealReceipt`], `ids` the ids and counters of the write. */
+  private storeReceipt(account: string, op: string, key: string, digest: string, sealed: string, ids: Record<string, unknown>, now: number): void {
+    this.sql(`INSERT INTO receipts (account, op, key, digest, response, ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, account, op, key, digest, sealed, JSON.stringify(ids), now);
   }
 
   /** Appends one change to the tenant feed and returns its sequence number. `data` holds ids
@@ -992,6 +1006,8 @@ export class TenantDO {
     // Sealed before the transaction (WebCrypto is asynchronous): notes and the feed's account part.
     const sealedNotes = await this.sealFor(account, `notes:${answerId}`, notes);
     const sealedEvent = await this.sealFor(account, "event", JSON.stringify({ account, notes }));
+    // What the person chose is sealed; the ids and counters are only known inside the transaction.
+    const receiptSealed = idem === null ? "" : await this.sealReceipt(account, "answer", idem, { settledOption: option });
     const out = this.state.storage.transactionSync(() => {
       if (this.role(account) === null) return { gone: true as const };
       if (idem !== null) {
@@ -1008,14 +1024,13 @@ export class TenantDO {
         decisionKey: key, optionId: option, answerSeq: seq + 1, surface, ...(idem === null ? {} : { idempotencyKey: idem }),
       }, account, sealedEvent, now);
       const response = { decisionId, settledOption: option, answerSeq: seq + 1, seq: eventSeq };
-      if (idem !== null) this.storeReceipt(account, "answer", idem, digest, response, now);
+      if (idem !== null) this.storeReceipt(account, "answer", idem, digest, receiptSealed, { decisionId, answerSeq: seq + 1, seq: eventSeq }, now);
       return response;
     });
     if ("gone" in out) return fail("NOT_FOUND");
     if ("reused" in out) return fail("CONFLICT", { reason: "RECEIPT_REUSED" });
     if ("conflict" in out) return fail("CONFLICT", { answerSeq: out.conflict });
     if ("replay" in out) return json({ ...(await this.openReceipt(account, "answer", idem ?? "", out.replay)), replayed: true });
-    if (idem !== null) await this.sealReceipt(account, "answer", idem);
     return json(out);
   }
 
@@ -1162,6 +1177,9 @@ export class TenantDO {
     const jtiExpiresAt = body["jtiExpiresAt"];
     if (!account || !/^[a-z0-9_.-]{1,64}$/.test(account)) return fail("BAD_REQUEST");
     if (jti !== null && (typeof jtiExpiresAt !== "number" || !Number.isSafeInteger(jtiExpiresAt))) return fail("BAD_REQUEST");
+    // `provision: false` (export, erasure): an unknown or erased workspace, or someone who is
+    // not a member, gets 404 and nothing is written (not even the proof id).
+    if (body["provision"] === false && (bound === null || this.role(account) === null)) return fail("NOT_FOUND");
     const now = this.deps.now();
     const out = this.state.storage.transactionSync(() => {
       if (jti !== null) {

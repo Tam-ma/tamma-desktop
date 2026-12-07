@@ -234,8 +234,21 @@ interface Principal {
 
 type AuthResult = Principal | { readonly error: "UNAUTHENTICATED" | "NOT_FOUND" };
 
-async function seatLogin(env: LawhEnv, tenantId: string, account: string, jti: string, now: number): Promise<Response> {
-  return tenantCall(env, tenantId, { op: "seat_login", account, jti, jtiExpiresAt: now + 2 * DPOP_WINDOW_MS });
+async function seatLogin(env: LawhEnv, tenantId: string, account: string, jti: string, now: number, provision: boolean): Promise<Response> {
+  return tenantCall(env, tenantId, { op: "seat_login", account, jti, jtiExpiresAt: now + 2 * DPOP_WINDOW_MS, provision });
+}
+
+/**
+ * Data-rights requests (export, erasure, and `/api/me?provision=0` that Desktop asks before
+ * them) never provision a workspace or join a member: an unknown or erased workspace answers
+ * 404 and no row is written.
+ */
+function provisions(request: Request, url: URL): boolean {
+  if (url.pathname === "/api/me") return url.searchParams.get("provision") !== "0";
+  const t = TENANT_API.exec(url.pathname);
+  if (t && (t[2] === "export" || t[2] === "account")) return false;
+  if (request.method === "DELETE" && /^\/api\/t\/[a-z0-9_-]{1,64}$/.test(url.pathname)) return false;
+  return true;
 }
 
 /** Resolves the caller: a Seat JWT (+ DPoP) first, then a hosted session bearer, then the cookie. */
@@ -249,7 +262,7 @@ async function authenticate(request: Request, env: LawhEnv, url: URL, options: A
       options.now,
     );
     if (!id) return { error: "UNAUTHENTICATED" };
-    const r = await seatLogin(env, id.tenantId, id.account, id.jti, options.now);
+    const r = await seatLogin(env, id.tenantId, id.account, id.jti, options.now, provisions(request, url));
     if (r.status === 401) return { error: "UNAUTHENTICATED" };
     if (!r.ok) return { error: "NOT_FOUND" };
     return { account: id.account, tenantId: id.tenantId, via: "seat", token };
@@ -500,8 +513,9 @@ async function internalErase(request: Request, env: LawhEnv): Promise<Response> 
 
 export async function handleApp(request: Request, env: LawhEnv, options: AppOptions): Promise<Response> {
   const url = new URL(request.url);
-  // HTTPS only: a deployment configured with a plain-http origin serves nothing.
-  if (url.origin !== env.APP_ORIGIN || url.protocol !== "https:") return fail("NOT_FOUND");
+  // HTTPS only: a deployment configured with a plain-http origin serves nothing; and pages must
+  // never share the app's origin (the content worker refuses the same misconfiguration).
+  if (url.origin !== env.APP_ORIGIN || url.protocol !== "https:" || env.CONTENT_ORIGIN === env.APP_ORIGIN) return fail("NOT_FOUND");
   if (url.pathname === "/healthz") return json({ ok: true });
   if (url.pathname === "/internal/erase") return internalErase(request, env);
   if (!url.pathname.startsWith("/api/")) return handleWeb(request, env, url, options);

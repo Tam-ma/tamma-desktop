@@ -4530,7 +4530,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 14] = [
+const SURFACED_CODE_FAMILIES: [&str; 15] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4549,6 +4549,8 @@ const SURFACED_CODE_FAMILIES: [&str; 14] = [
     "TEST_COMMAND.",
     // Settings → Storage: a clear refused because the thing is in use or kept for good.
     "STORAGE.",
+    // Settings → Decisions on the web: export / delete outcomes (e.g. nothing on the web yet).
+    "LAWH.HOSTED.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {

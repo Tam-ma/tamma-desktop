@@ -13,6 +13,9 @@ import { openExternal } from "../shell/open-external";
 import { daemon } from "../stores/daemon.svelte";
 import { lawhAccess } from "./access.svelte";
 
+/** tammad: the account has no hosted workspace, so there is nothing to export. */
+export const NO_HOSTED_DATA = "LAWH.HOSTED.NO_DATA";
+
 export type HostedState = "hosted" | "queued" | "blocked" | "failed" | "local";
 
 export interface HostedView {
@@ -152,6 +155,8 @@ class HostedLawh {
   /** The last data-rights outcome: `erased-workspace`, `erased-account`, or null. */
   erased = $state<"workspace" | "account" | null>(null);
   rightsError = $state<string | null>(null);
+  /** The account has nothing on the web (never turned on, or already deleted). */
+  nothingHosted = $state(false);
 
   /** Turns "Decisions on the web" on or off for this account. Off stops uploads at once. */
   async setChoice(enabled: boolean): Promise<void> {
@@ -177,11 +182,14 @@ class HostedLawh {
     this.busy = true;
     this.rightsError = null;
     this.exportedTo = null;
+    this.nothingHosted = false;
     try {
       const out = rec(await this.call({ op: "lawh_hosted_export" }));
       this.exportedTo = typeof out["path"] === "string" ? out["path"] : null;
     } catch (e) {
-      this.rightsError = toTransportError(e).message;
+      const err = toTransportError(e);
+      if (err.code === NO_HOSTED_DATA) this.nothingHosted = true;
+      else this.rightsError = err.message;
     } finally {
       this.busy = false;
     }

@@ -72,6 +72,9 @@ idempotency receipt are stored sealed with AES-256-GCM:
 - each value is bound to its workspace, key scope and purpose (additional data), so it opens
   nowhere else.
 
+Receipts are sealed before the write that stores them, so their response is never stored in
+plaintext; only ids and counters sit beside it. A key is created only for a current member.
+
 Erasing an account deletes its key; erasing a workspace deletes every key. Rows are also
 hard-deleted, so a copy of an old row cannot be opened either.
 
@@ -110,6 +113,12 @@ hard-deleted, so a copy of an old row cannot be opened either.
   revokes every signed URL and live connection.
 - Erasing an account removes its answers, comments, feed entries, receipts, membership and its
   data key. If it was the last member, the whole workspace is erased.
+- Export, erasure and the lookup Desktop makes before them (`GET /api/me?provision=0`) never
+  create a hosted workspace or add a member: an unknown or erased workspace answers 404 and no
+  row is written. With nothing on the server, Desktop's erase clears only this computer's copy.
+- Erasing turns the switch off first and waits for any sync pass in flight to stop, so nothing
+  is sent (and no workspace re-created) after the server's erasure. A pass also re-checks the
+  switch before linking, before each upload and before each pull.
 - After an erase, Desktop clears the local outbox and hosted mirror for that workspace and turns
   the switch off.
 

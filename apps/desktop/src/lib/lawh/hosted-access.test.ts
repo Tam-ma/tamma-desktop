@@ -18,7 +18,8 @@ import { daemon } from "../stores/daemon.svelte";
 import { initialDaemonState } from "../stores/reducer";
 import { isRightTabEnabled, resolveRightTab, ui } from "../stores/ui.svelte";
 import { lawhAccess } from "./access.svelte";
-import { hostedLawh, normalizeHostedView, syncChip } from "./hosted.svelte";
+import { hostedLawh, NO_HOSTED_DATA, normalizeHostedView, syncChip } from "./hosted.svelte";
+import { TransportError } from "../ipc/transport";
 
 const APP = "https://lawh.example.invalid";
 const CONTENT = "https://content.lawh.example.invalid";
@@ -34,6 +35,7 @@ function reset(): void {
   hostedLawh.erased = null;
   hostedLawh.rightsError = null;
   hostedLawh.busy = false;
+  hostedLawh.nothingHosted = false;
   ui.focusDecision = null;
   i18n.setLocale("en");
 }
@@ -372,6 +374,31 @@ describe("signed in, web decisions off (the default): nothing is sent", () => {
     expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "lawh_hosted_delete_workspace", confirmed: true } });
     expect(lawhAccess.on).toBe(false);
     expect(isRightTabEnabled("lawh", [])).toBe(false);
+  });
+
+  it("without a web address in this build, nothing can be turned on, exported or deleted", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_cmd: string, args: unknown) => {
+      const op = (args as { op: { op: string } }).op;
+      if (op.op === "lawh_hosted_status") return { configured: false, signedIn: true, optedIn: false };
+      return null;
+    }) as never);
+    render(WebDecisionsPanel);
+    expect(await screen.findByTestId("web-decisions-unavailable")).toBeInTheDocument();
+    expect(screen.getByTestId("web-decisions-toggle")).toBeDisabled();
+    for (const id of ["web-decisions-export", "web-decisions-delete-account", "web-decisions-delete-workspace"]) expect(screen.getByTestId(id)).toBeDisabled();
+  });
+
+  it("says plainly when there is nothing on the web to export", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_cmd: string, args: unknown) => {
+      const op = (args as { op: { op: string } }).op;
+      if (op.op === "lawh_hosted_status") return { configured: true, signedIn: true, optedIn: false };
+      if (op.op === "lawh_hosted_export") throw new TransportError(NO_HOSTED_DATA, "hosted Lawh is unavailable");
+      return null;
+    }) as never);
+    render(WebDecisionsPanel);
+    await userEvent.click(screen.getByTestId("web-decisions-export"));
+    expect(await screen.findByTestId("web-decisions-nothing")).toHaveTextContent("nothing to export");
+    expect(screen.queryByTestId("web-decisions-error")).toBeNull();
   });
 
   it("signed out, the switch is disabled and the data controls are hidden", () => {

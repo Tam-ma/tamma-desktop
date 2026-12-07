@@ -419,3 +419,76 @@ describe("crypto-shredding of append-only records", () => {
     expect(feed.events.filter((e) => e["account"] !== undefined).map((e) => e["page"])).toEqual(["fresh"]);
   });
 });
+
+describe("review round 2", () => {
+  it("never writes a receipt's response in plaintext, not even inside the write's transaction", async () => {
+    const a = await seat("alice", "ws-rcpt");
+    const b = await seat("bob", "ws-rcpt");
+    await publish(a);
+    const state = h.tenants.states.get(a.tenant)!;
+    const writes: unknown[][] = [];
+    const exec = state.sql.exec.bind(state.sql);
+    state.sql.exec = ((query: string, ...bindings: unknown[]) => {
+      if (/\b(insert|update)\b[^;]*\breceipts\b/i.test(query)) writes.push(bindings);
+      return exec(query, ...bindings);
+    }) as typeof state.sql.exec;
+    const body = { decisionKey: "acceptance", optionId: "accept", expectedSeq: 0, notes: "quiet", idempotencyKey: "desktop-ans-r" };
+    expect((await b.call(`/api/t/${b.tenant}/p/site/pages/home/answers`, { body })).status).toBe(200);
+    await publish(a, "second", { ...PAGE, idempotencyKey: "desktop-pub-r" });
+    expect(writes.length).toBe(2);
+    for (const w of writes) {
+      const response = w.find((v) => typeof v === "string" && v.startsWith("s1."));
+      expect(response, JSON.stringify(w)).toBeDefined();
+      expect(JSON.stringify(w)).not.toContain("accept\"");
+    }
+    // The plain `ids` column holds ids and counters only; the choice is in the sealed part.
+    const row = state.sql.db.prepare(`SELECT ids FROM receipts WHERE op = 'answer'`).get() as { ids: string };
+    expect(Object.keys(JSON.parse(row.ids) as object).sort()).toEqual(["answerSeq", "decisionId", "seq"]);
+    const replay = (await (await b.call(`/api/t/${b.tenant}/p/site/pages/home/answers`, { body })).json()) as Record<string, unknown>;
+    expect(replay).toMatchObject({ replayed: true, answerSeq: 1, settledOption: "accept" });
+  });
+
+  it("never creates a data key for an account that is not a member (a write racing an erasure)", async () => {
+    const a = await seat("alice", "ws-key");
+    await publish(a);
+    const db = h.tenants.states.get(a.tenant)!.sql.db;
+    const object = h.tenants.instance(a.tenant) as unknown as { sealFor(account: string, purpose: string, plain: string): Promise<string> };
+    await expect(object.sealFor("u-gone", "event", "x")).rejects.toThrow();
+    expect((db.prepare(`SELECT COUNT(*) AS n FROM data_keys WHERE scope = 'account:u-gone'`).get() as { n: number }).n).toBe(0);
+  });
+
+  it("export, erasure and the data-rights lookup never provision a workspace", async () => {
+    const a = await seat("alice", "ws-none");
+    const written = () => {
+      const state = h.tenants.states.get(a.tenant);
+      if (!state) return 0;
+      const db = state.sql.db;
+      const n = (sql: string) => Number((db.prepare(sql).get() as { n: number } | undefined)?.n ?? 0);
+      return n(`SELECT COUNT(*) AS n FROM members`) + n(`SELECT COUNT(*) AS n FROM dpop_jtis`) + n(`SELECT COUNT(*) AS n FROM meta WHERE k = 'tenant_id'`);
+    };
+    expect((await a.call(`/api/me?provision=0`)).status).toBe(404);
+    expect((await a.call(`/api/t/${a.tenant}/export`)).status).toBe(404);
+    expect((await a.call(`/api/t/${a.tenant}`, { method: "DELETE" })).status).toBe(404);
+    expect((await a.call(`/api/t/${a.tenant}/account`, { method: "DELETE" })).status).toBe(404);
+    expect(written()).toBe(0);
+
+    // Provisioned, then erased: the same requests do not bring it back.
+    expect((await a.call(`/api/me`)).status).toBe(200);
+    expect((await a.call(`/api/t/${a.tenant}`, { method: "DELETE" })).status).toBe(200);
+    const db = h.tenants.states.get(a.tenant)!.sql.db;
+    db.exec(`DELETE FROM dpop_jtis`);
+    expect((await a.call(`/api/me?provision=0`)).status).toBe(404);
+    expect((await a.call(`/api/t/${a.tenant}/export`)).status).toBe(404);
+    expect((await a.call(`/api/t/${a.tenant}`, { method: "DELETE" })).status).toBe(404);
+    expect(written()).toBe(0);
+    // A provisioned member's lookup answers normally.
+    expect((await a.call(`/api/me`)).status).toBe(200);
+    expect((await a.call(`/api/me?provision=0`)).status).toBe(200);
+  });
+
+  it("serves nothing when the content origin is the app origin", async () => {
+    const a = await seat("alice", "ws-same");
+    Object.assign(h.env, { CONTENT_ORIGIN: h.env.APP_ORIGIN });
+    expect((await a.call(`/api/me`)).status).toBe(404);
+  });
+});

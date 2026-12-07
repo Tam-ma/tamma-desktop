@@ -544,7 +544,7 @@ export class DemoOps {
         this.lawhOptedIn = op.enabled;
         return this.lawhHostedStatus();
       case "lawh_hosted_export":
-        return { path: "/Users/demo/Downloads/tamma-lawh-export-1765000000.json", pages: 3, bytes: 48_211 };
+        return { path: "~/Downloads/tamma-lawh-export-1765000000.json", pages: 3, bytes: 48_211 };
       case "lawh_hosted_delete_workspace":
       case "lawh_hosted_delete_account":
         this.lawhOptedIn = false;

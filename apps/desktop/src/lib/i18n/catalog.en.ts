@@ -1010,6 +1010,8 @@ export const en = {
   "webDecisions.erasedWorkspace": "The workspace's web data was deleted. Decisions on the web is now off.",
   "webDecisions.erasedAccount": "Your web data was deleted. Decisions on the web is now off.",
   "webDecisions.failed": "That didn't work: {message}",
+  "webDecisions.unavailable": "Decisions on the web isn't available in this version of the app.",
+  "webDecisions.nothing": "Nothing of yours is on the web, so there is nothing to export.",
   "tammaAi.title": "Tamma AI",
   "tammaAi.body": "Who plans each job before the agents start. Either way, your own coding tools do all the work on this computer.",
   "tammaAi.mode": "Planning",

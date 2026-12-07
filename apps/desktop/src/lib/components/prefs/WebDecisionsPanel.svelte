@@ -16,6 +16,10 @@
     if (lawhAccess.signedIn) void hostedLawh.loadChoice();
   });
 
+  /** This build has no web address for decisions: nothing can be turned on, exported or
+   * deleted (turning it off stays possible). */
+  const unavailable = $derived(lawhAccess.signedIn && hostedLawh.status?.configured === false);
+
   /** The erasure waiting for its confirmation, if any. */
   let confirming = $state<"workspace" | "account" | null>(null);
 
@@ -37,17 +41,21 @@
     label={i18n.t("webDecisions.toggle")}
     hint={!lawhAccess.signedIn ? i18n.t("webDecisions.signedOut") : lawhAccess.enabled ? i18n.t("webDecisions.onHint") : i18n.t("webDecisions.offHint")}
     checked={lawhAccess.on}
-    disabled={!lawhAccess.signedIn || hostedLawh.busy}
+    disabled={!lawhAccess.signedIn || hostedLawh.busy || (unavailable && !lawhAccess.enabled)}
     onchange={(v) => void hostedLawh.setChoice(v)}
   />
+
+  {#if unavailable}
+    <p class="text-xs text-muted" role="note" data-testid="web-decisions-unavailable">{i18n.t("webDecisions.unavailable")}</p>
+  {/if}
 
   {#if lawhAccess.signedIn}
     <div class="flex flex-col gap-2 border-t border-line pt-3" data-testid="web-decisions-rights">
       <h3 class="text-xs font-semibold">{i18n.t("webDecisions.yourData")}</h3>
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy} onclick={() => void hostedLawh.exportData()} data-testid="web-decisions-export"><Icon name="arrowDown" size={13} />{i18n.t("webDecisions.export")}</button>
-        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy} onclick={() => (confirming = "account")} data-testid="web-decisions-delete-account"><Icon name="x" size={13} />{i18n.t("webDecisions.deleteAccount")}</button>
-        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy} onclick={() => (confirming = "workspace")} data-testid="web-decisions-delete-workspace"><Icon name="x" size={13} />{i18n.t("webDecisions.deleteWorkspace")}</button>
+        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy || unavailable} onclick={() => void hostedLawh.exportData()} data-testid="web-decisions-export"><Icon name="arrowDown" size={13} />{i18n.t("webDecisions.export")}</button>
+        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy || unavailable} onclick={() => (confirming = "account")} data-testid="web-decisions-delete-account"><Icon name="x" size={13} />{i18n.t("webDecisions.deleteAccount")}</button>
+        <button type="button" class="btn btn-sm" disabled={hostedLawh.busy || unavailable} onclick={() => (confirming = "workspace")} data-testid="web-decisions-delete-workspace"><Icon name="x" size={13} />{i18n.t("webDecisions.deleteWorkspace")}</button>
       </div>
       {#if confirming}
         <div class="flex flex-col gap-2 rounded-md border border-line bg-surface-2 p-2.5 text-xs" role="alertdialog" aria-labelledby="web-decisions-confirm-text" data-testid="web-decisions-confirm" data-scope={confirming}>
@@ -60,6 +68,9 @@
       {/if}
       {#if hostedLawh.exportedTo}
         <p class="select-text break-all text-xs text-ok" role="status" data-testid="web-decisions-exported">{i18n.t("webDecisions.exported", { path: hostedLawh.exportedTo })}</p>
+      {/if}
+      {#if hostedLawh.nothingHosted}
+        <p class="text-xs text-muted" role="status" data-testid="web-decisions-nothing">{i18n.t("webDecisions.nothing")}</p>
       {/if}
       {#if hostedLawh.erased}
         <p class="text-xs text-ok" role="status" data-testid="web-decisions-erased">{i18n.t(hostedLawh.erased === "workspace" ? "webDecisions.erasedWorkspace" : "webDecisions.erasedAccount")}</p>
