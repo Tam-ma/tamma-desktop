@@ -20,6 +20,9 @@ pub fn main() {
     if mode.as_deref() == Some(OsStr::new(probe::MARKER)) {
         std::process::exit(probe::main());
     }
+    if crate::answered_a_list_request("agent_shell_commands") {
+        return;
+    }
     let Some(turn) = Turn::start(false) else {
         return;
     };
