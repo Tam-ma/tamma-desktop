@@ -6667,6 +6667,9 @@ mod tests {
             "node -pe '1'",
             "perl -e 'print 1'",
             "perl -ne 'print' a",
+            // `perl -pi` edits files with inline code (`perl.inplace.eval`), attached too.
+            "perl -i -pe 's/a/b/' a",
+            "perl -pi -es/a/b/ a",
             // Review 4: `node -p` prints what inline code evaluates, and code piped to an
             // interpreter's stdin is inline code too.
             "node -p '1+1'",
