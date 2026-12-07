@@ -1618,9 +1618,41 @@ fn skeleton(text: &str) -> Vec<char> {
     out
 }
 
+/// A currency or unit sign written next to a number: "50.00 €" and "€50.00" are the same
+/// amount with the sign on another side.
+fn unit_sign(c: char) -> bool {
+    matches!(c, '€' | '$' | '£' | '¥' | '₹' | '₩' | '₽' | '¢' | '%')
+}
+
+/// `skeleton` with each currency or unit sign that follows a number moved in front of it
+/// ("50.00€" as "€50.00"). Nothing else moves: letters, numbers and arrows keep their order,
+/// so "Sort Z→A" is not "Sort A→Z" and "$54.25 → €50.00" is not "€50.00 → $54.25".
+fn signs_first(skeleton: &[char]) -> Vec<char> {
+    let mut out: Vec<char> = Vec::with_capacity(skeleton.len());
+    for &c in skeleton {
+        if unit_sign(c) {
+            let mut start = out.len();
+            while start > 0
+                && (out[start - 1].is_ascii_digit() || matches!(out[start - 1], '.' | ','))
+            {
+                start -= 1;
+            }
+            while start < out.len() && !out[start].is_ascii_digit() {
+                start += 1;
+            }
+            if start < out.len() {
+                out.insert(start, c);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Whether `line` writes `exact` in another form: a run of it shows the same characters as
-/// the string, in the same order but with other spaces or invisible characters, or (for a
-/// string of six characters or more) in another order ("50.00 € → 54.25 $"). Where it is
+/// the string, in the same order but with other spaces or invisible characters, or with a
+/// currency or unit sign on the other side of its number ("50.00 € → 54.25 $"). Where it is
 /// written exactly it is not looked at again.
 fn changed_form(exact: &str, line: &str) -> bool {
     let line = line.replace(exact, "\u{1}");
@@ -1629,14 +1661,11 @@ fn changed_form(exact: &str, line: &str) -> bool {
     if want.is_empty() || have.len() < want.len() {
         return false;
     }
-    let sorted = |s: &[char]| {
-        let mut v = s.to_vec();
-        v.sort_unstable();
-        v
-    };
-    let target = sorted(&want);
-    have.windows(want.len())
-        .any(|w| w == want.as_slice() || (want.len() >= 6 && sorted(w) == target))
+    let (want_signs, have_signs) = (signs_first(&want), signs_first(&have));
+    have.windows(want.len()).any(|w| w == want.as_slice())
+        || have_signs
+            .windows(want.len())
+            .any(|w| w == want_signs.as_slice())
 }
 
 /// Words that name a symbol: a sentence about "the arrow" is about "→".
@@ -2145,6 +2174,23 @@ pub fn exact_changes(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    // Each line with every given string written exactly masked, the longest first: one given
+    // string written as given is never another one written wrong ("Sort Z→A" next to
+    // "Sort A→Z"), while a form no one gave is still looked at.
+    let mut exacts: Vec<&str> = given
+        .iter()
+        .map(|(s, _)| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    exacts.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let masked: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            exacts
+                .iter()
+                .fold((*l).to_owned(), |l, e| l.replace(e, "\u{1}"))
+        })
+        .collect();
     for (exact, origin) in given {
         let spaced = exact.contains(' ');
         // A line about "the arrow" is about a string made of symbols and numbers, not about a
@@ -2165,9 +2211,9 @@ pub fn exact_changes(
                             .any(|w| w == *n || w.strip_suffix('s') == Some(*n))
                     }))
         };
-        for line in &lines {
+        for (line, masked) in lines.iter().zip(&masked) {
             let lower = line.to_lowercase();
-            let wrong = changed_form(exact, line)
+            let wrong = changed_form(exact, masked)
                 || (about(line)
                     && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))));
             if wrong {
@@ -2584,6 +2630,20 @@ mod tests {
             kind: SourceKind::Message,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_sign_moves_in_front_of_its_number_and_nothing_else_moves() {
+        let s = |t: &str| signs_first(&skeleton(t)).into_iter().collect::<String>();
+        assert_eq!(s("50.00 € → 54.25 $"), "€50.00→$54.25");
+        assert_eq!(s("€50.00 → $54.25"), "€50.00→$54.25");
+        assert_eq!(s("12,5 %"), "%12,5");
+        assert_eq!(s("Sort Z→A"), "SortZ→A");
+        assert_eq!(s("$ alone"), "$alone");
+        assert!(changed_form("€50.00 → $54.25", "Pay 50.00 € → 54.25 $ now"));
+        assert!(!changed_form("€50.00 → $54.25", "Pay $54.25 → €50.00 now"));
+        assert!(!changed_form("Sort A→Z", "Click Sort Z→A"));
+        assert!(!changed_form("room 12 → 14", "room 14 → 12"));
     }
 
     #[test]
