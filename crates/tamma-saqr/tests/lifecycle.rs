@@ -1095,6 +1095,44 @@ fn a_panicking_command_frees_its_duplicate_and_never_runs_again() {
     );
 }
 
+/// A command cut off in this process (a panic) reads as interrupted at once, before any retry
+/// settles it, as it would after a restart; and its id can't be reused by a read.
+#[test]
+fn a_command_cut_off_in_process_is_interrupted_for_status_and_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let (first, second, third) = (cid(), cid(), cid());
+    for id in [&first, &second, &third] {
+        let mut s = h.session(&phone).unwrap();
+        let cut = std::thread::scope(|scope| {
+            scope
+                .spawn(|| h.send_text(&mut s, "orc.prompt", id, "panic"))
+                .join()
+        });
+        assert!(cut.is_err(), "the executor panicked");
+    }
+    let mut s = h.session(&phone).unwrap();
+    // `command.status` reports the outcome as unknown, not as never sent.
+    assert_eq!(status_of(&h, &mut s, &first)["status"], "interrupted");
+    // A read under a cut-off command's id is a reused id, whichever kind of read.
+    for (id, method) in [(&second, "device.list"), (&third, "remote.ping")] {
+        assert_eq!(
+            h.send_params(&mut s, method, id, json!({}))
+                .err()
+                .map(|e| e.code),
+            Some(codes::COMMAND_ID_REUSED),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        h.recorder.commands.lock().unwrap().len(),
+        3,
+        "each cut-off command ran once"
+    );
+}
+
 #[test]
 fn a_command_cut_off_by_a_restart_is_never_run_again() {
     let dir = tempfile::tempdir().unwrap();

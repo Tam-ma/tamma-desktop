@@ -323,9 +323,6 @@ fn same_digest(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
-/// level, no whitespace. Stored with each receipt so a reused command id can be told apart
-/// from a retry of the same command.
 /// Reads whose results are never stored: running one again is harmless, so they take no
 /// reservation and leave no receipt.
 fn unrecorded_read(method: &str) -> bool {
@@ -347,6 +344,16 @@ fn unrecorded_read(method: &str) -> bool {
 /// `(device_id, command_id)` whose command is no longer running. Returns how many it settled.
 fn settle_reservations(conn: &Connection, only: Option<(&str, &str)>) -> Result<usize> {
     let (device, command) = only.unzip();
+    if only.is_some() {
+        let any: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reservations WHERE device_id = ?1 AND command_id = ?2)",
+            params![device, command],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(0);
+        }
+    }
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT OR IGNORE INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest)
@@ -362,6 +369,9 @@ fn settle_reservations(conn: &Connection, only: Option<(&str, &str)>) -> Result<
     Ok(settled)
 }
 
+/// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
+/// level, no whitespace. Stored with each receipt so a reused command id can be told apart
+/// from a retry of the same command.
 fn request_digest(method: &str, params: &Value) -> String {
     fn canonical(v: &Value, out: &mut String) {
         match v {
@@ -2517,6 +2527,23 @@ impl Saqr {
                         ));
                     }
                 }
+                let key = (command.device_id.clone(), command.command_id.clone());
+                // A run of this id still going: wait for it, then check again from the top (its
+                // receipt, or a revoke). Every method, reads included.
+                let running = self
+                    .in_flight
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .get(&key)
+                    .cloned();
+                if let Some(running) = running {
+                    drop(conn);
+                    running.wait();
+                    continue;
+                }
+                // A reservation with nothing running: an earlier run of this id stopped mid-way
+                // (a panic here, or a restart). It becomes its "interrupted" receipt now.
+                settle_reservations(&conn, Some((&key.0, &key.1)))?;
                 // Every method, reads included, goes through the receipt check: a command id
                 // names one request for good.
                 let existing: Option<(String, Option<String>)> = conn
@@ -2549,6 +2576,17 @@ impl Saqr {
                     "device.list" => Some(self.device_list_locked(&conn)?),
                     "command.status" => {
                         let id = str_param(&command.params, "commandId")?;
+                        // A command cut off in this process reads as interrupted, as it would
+                        // after a restart; one still running has no receipt yet.
+                        let target = (command.device_id.clone(), id.to_owned());
+                        let target_running = self
+                            .in_flight
+                            .lock()
+                            .map_err(|_| poisoned())?
+                            .contains_key(&target);
+                        if !target_running {
+                            settle_reservations(&conn, Some((&target.0, &target.1)))?;
+                        }
                         let stored: Option<String> = conn
                             .query_row(
                                 "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
@@ -2569,21 +2607,11 @@ impl Saqr {
                         json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
                     );
                 }
-                let key = (command.device_id.clone(), command.command_id.clone());
+                // Still under the database lock, so no other run of this id started since the
+                // check above (claims are taken under it).
                 let mut table = self.in_flight.lock().map_err(|_| poisoned())?;
-                if let Some(running) = table.get(&key).cloned() {
-                    drop(table);
-                    drop(conn);
-                    running.wait();
-                    // Check again from the top: the first run's receipt, or a revoke.
-                    continue;
-                }
                 let recorded = !unrecorded_read(&command.method);
                 if recorded {
-                    // A reservation with nothing running: an earlier run stopped mid-way.
-                    if settle_reservations(&conn, Some((&key.0, &key.1)))? > 0 {
-                        continue;
-                    }
                     let interrupted = json!({
                         "commandId": command.command_id,
                         "deviceId": command.device_id,
