@@ -319,7 +319,6 @@ mod tests {
                 "shell.oversize",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
-                "shell.run.unsandboxed",
                 "governance.change"
             ]
         );

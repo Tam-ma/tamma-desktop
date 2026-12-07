@@ -742,17 +742,19 @@ fn a_configured_diff_program_needs_the_flags() {
     );
 }
 
-/// #476: turning the sandbox off is its own action and always asks, whatever the command.
+/// TAM-96 (overriding #476): Tamma strips `dangerouslyDisableSandbox` and never honours it,
+/// so a read chain carrying the flag classifies as `fs.read` and runs at dial 75.
 #[test]
-fn a_read_chain_without_the_sandbox_still_asks() {
+fn a_read_chain_with_unhonoured_sandbox_off_runs_as_fs_read() {
     let run = &*RUN;
     let req = ApprovalRequest {
         input: json!({ "command": "ls; cat package.json", SANDBOX_OFF_FLAG: true }),
         ..bash("")
     };
     let (action, asks) = run.decide(&run.policy(CHECKS), &req);
-    assert_eq!(action, SANDBOX_OFF_ACTION);
-    assert!(asks);
+    assert_eq!(action, "fs.read");
+    assert_ne!(action, SANDBOX_OFF_ACTION);
+    assert!(!asks);
 }
 
 /// A shell request the reader did not read keeps the part that made it so in its audit
@@ -1020,12 +1022,18 @@ fn tabby_currency_must_ask_lines_still_ask() {
         tool_set: None,
     };
     assert!(run.decide(&edits, &ask).1);
-    // The sandbox turned off for one command asks, whatever it runs.
+    // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it runs
+    // as the read command it carries; extra permissions still ask.
     let off = ApprovalRequest {
         input: json!({ "command": run.fill("cd '{WT}' && f=README.md; cat \"$f\""), SANDBOX_OFF_FLAG: true }),
         ..bash("")
     };
-    assert!(run.decide(&sandboxed, &off).1);
+    assert!(!run.decide(&sandboxed, &off).1);
+    let perms = ApprovalRequest {
+        input: json!({ "command": run.fill("cd '{WT}' && f=README.md; cat \"$f\""), "additionalPermissions": { "network": true } }),
+        ..bash("")
+    };
+    assert!(run.decide(&sandboxed, &perms).1);
 }
 
 /// Two read-only lines from the v0.1.44 benchmark that asked as `shell.opaque` (101), each

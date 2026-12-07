@@ -1840,7 +1840,7 @@
       "about": "Run a command without the sandbox, where it can read and change files outside the project.",
       "id": "shell.run.unsandboxed",
       "level": 101,
-      "locked": true
+      "locked": false
     },
     {
       "about": "Delete a remote branch that is unmerged, or that this run did not create.",
