@@ -1,0 +1,166 @@
+//! Provider problems reach the person as the Orchestrator's normal chat message, in the
+//! project they last wrote in, saying what Tamma does about it, and never twice for the same
+//! account state.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::Harness;
+use serde_json::json;
+use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
+use tamma_workflows::ports::ChatReply;
+use tamma_workflows::provider_health::ProviderNotice;
+use tamma_workflows::Workflows;
+
+fn named(id: &str) -> NamedAccount {
+    NamedAccount {
+        account_id: id.into(),
+        provider: id.split('-').next().unwrap().into(),
+        account: id.into(),
+    }
+}
+
+fn out(fallback: Option<NamedAccount>) -> ProviderNotice {
+    ProviderNotice::Issue(AccountHealth {
+        account: named("kimi-code"),
+        enabled: true,
+        issue: Some(HealthIssue::Out),
+        resets_at_ms: Some(1_797_620_400_000),
+        fallback,
+    })
+}
+
+fn chat(h: &Harness, wf: &Workflows, project: &str) {
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Sure.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 3,
+    });
+    wf.orc_chat(
+        json!({"text": "hello", "project_id": project}),
+        "local:test",
+    )
+    .unwrap();
+}
+
+fn health_messages(h: &Harness) -> Vec<serde_json::Value> {
+    h.events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|m| m["kind"] == "provider.health")
+        .collect()
+}
+
+#[test]
+fn nothing_is_posted_before_the_person_has_chatted() {
+    let h = Harness::new();
+    let wf = h.open();
+    assert_eq!(wf.post_provider_notice(&out(None)).unwrap(), None);
+    assert!(health_messages(&h).is_empty());
+}
+
+#[test]
+fn the_notice_goes_to_the_chat_the_person_last_used_and_names_the_fallback() {
+    tamma_providers::limits::set_local_offset_secs(0);
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj-old");
+    chat(&h, &wf, "proj-now");
+    let id = wf
+        .post_provider_notice(&out(Some(named("claude-msd"))))
+        .unwrap()
+        .expect("posted");
+    let msgs = health_messages(&h);
+    assert_eq!(msgs.len(), 1, "one place, not every project: {msgs:?}");
+    let m = &msgs[0];
+    assert_eq!(m["projectId"], "proj-now");
+    assert_eq!(m["author"], "orc");
+    assert_eq!(m["messageId"], id.as_str());
+    assert_eq!(
+        m["text"],
+        "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile."
+    );
+    assert_eq!(m["providerHealth"]["event"], "out");
+    assert_eq!(m["providerHealth"]["fallback"]["accountId"], "claude-msd");
+    assert_eq!(
+        wf.provider_notice_last("KIMI-CODE").unwrap().as_deref(),
+        Some("out")
+    );
+}
+
+#[test]
+fn the_same_state_is_never_reported_twice_in_a_row() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    assert!(wf
+        .post_provider_notice(&out(Some(named("claude-msd"))))
+        .unwrap()
+        .is_none());
+    let back = ProviderNotice::Back {
+        account: named("kimi-code"),
+        switched_back: true,
+    };
+    assert!(wf.post_provider_notice(&back).unwrap().is_some());
+    assert!(wf.post_provider_notice(&back).unwrap().is_none());
+    // Out again after it was back: news.
+    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    let texts: Vec<_> = health_messages(&h)
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts[1], "kimi-code is back; switching back to it.");
+    assert!(
+        texts[0].contains("no other ranked account is ready"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn the_dedupe_survives_a_restart() {
+    let h = Harness::new();
+    {
+        let wf = h.open();
+        chat(&h, &wf, "proj");
+        assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    }
+    let wf = h.open();
+    assert!(wf.post_provider_notice(&out(None)).unwrap().is_none());
+    assert_eq!(health_messages(&h).len(), 1);
+}
+
+#[test]
+fn the_last_state_of_every_account_is_kept_for_a_restart() {
+    let h = Harness::new();
+    let wf = h.open();
+    assert!(wf.provider_notice_states().unwrap().is_empty());
+    chat(&h, &wf, "proj");
+    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    let back = ProviderNotice::Back {
+        account: named("kimi-code"),
+        switched_back: false,
+    };
+    assert!(wf.post_provider_notice(&back).unwrap().is_some());
+    let gemini = ProviderNotice::Issue(AccountHealth {
+        account: named("gemini-ultra"),
+        enabled: true,
+        issue: Some(HealthIssue::Unreachable),
+        resets_at_ms: None,
+        fallback: None,
+    });
+    assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
+    let wf = h.open();
+    let mut states = wf.provider_notice_states().unwrap();
+    states.sort();
+    assert_eq!(
+        states,
+        vec![
+            ("gemini-ultra".into(), "unreachable".into()),
+            ("kimi-code".into(), "back".into()),
+        ]
+    );
+}

@@ -616,8 +616,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         config.decision_engine.clone().unwrap_or(decisions);
     let sandbox = open_sandbox(&config).await;
     server_state.sandbox = sandbox.clone();
+    let health_notices = crate::provider_health::Notifier::start();
     server_state.providers = open_providers(
         &store,
+        health_notices.sender(),
         provider_config,
         decisions.clone(),
         server_state.agent_pids.clone(),
@@ -643,6 +645,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.agent_pids.clone(),
     )
     .await;
+    if let (Some(hub), Some(wf)) = (&server_state.providers, &server_state.workflows) {
+        // Provider problems reach the person as the Orchestrator's chat messages.
+        health_notices.attach(hub, wf);
+    }
     if let Some(wf) = &server_state.workflows {
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
@@ -1242,11 +1248,12 @@ async fn open_workspace(
 /// methods instead of failing daemon startup.
 async fn open_providers(
     store: &Store,
+    health: Option<std::sync::mpsc::Sender<crate::provider_health::Signal>>,
     config: tamma_providers::HubConfig,
     decisions: Arc<dyn tamma_decide::DecisionEngine>,
     agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 ) -> Option<Arc<tamma_providers::ProviderHub>> {
-    let sink = crate::ipc::provider_event_sink(store.clone());
+    let sink = crate::ipc::provider_event_sink(store.clone(), health);
     match tokio::task::spawn_blocking(move || {
         tamma_providers::ProviderHub::open(config, sink, agent_pids)
     })
