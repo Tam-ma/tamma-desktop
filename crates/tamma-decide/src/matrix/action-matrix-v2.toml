@@ -3325,16 +3325,16 @@ note     = "The person's own lines, their order and line endings are kept."
 
 [[action]]
 id       = "net.listen.local"
-level    = 80
-about    = "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run."
-examples = ["npm test (the confirmed test command) whose tests call listen(0)"]
+level    = 40
+about    = "Run local servers and reach them: every agent command may listen on this computer and connect to local servers (HTTP, WebSocket, TCP, UDP, and Unix sockets in the run or scratch folder), so the app it builds can run and be tested."
+examples = ["npm run dev", "python -m http.server 0 --bind 127.0.0.1", "npx playwright test against http://localhost:5173", "cargo run (a server), then curl http://127.0.0.1:8080 in a later command"]
 match    = []
-judged   = true                 # picked by the engine for the confirmed test command after the sandbox refused a listen, never by a rule
+judged   = true                 # never picked by a rule: the turn's sandbox gives it to every command; ACT.SANDBOX.CREATED records it (sandbox.localServers)
 traits   = { group = "ci-and-test", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "network"] }
 app      = "net"
 verb     = ["execute"]
 where    = ["out"]
-note     = "Only for a command that is exactly the project's confirmed test command (`test.run`), and only where the sandbox shares this computer's network (macOS). Every other command keeps the sandbox and its sentinel check. Asked once per run, after the sandbox refused a listen; the answer holds for the rest of the run. While allowed, a test server that listens on all addresses (Node's default) can be reached from the local network while it is up, and the test command can reach other services on this computer's loopback. A setting turns it off."
+note     = "Below the default dial (75), so never asked. Same level as shell.run.sandboxed: the command keeps every other sandbox limit, and outbound connections beyond this computer are judged as before. macOS: the command shares this computer's loopback; Seatbelt can't limit a listener to loopback, so a server that listens on all addresses can be reached from the local network while it is up, and the command can reach other services on this computer's loopback. Linux (full sandbox): the turn's commands share a network of their own, so a server one command starts is reached from the next, and this computer's loopback stays out of reach. A setting turns it off: every command then gets the plain sandbox, with no listening and no loopback."
 
 [[action]]
 id       = "repo.untrack"

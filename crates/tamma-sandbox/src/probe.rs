@@ -13,8 +13,8 @@
 //! [`EXIT_CHECK_FAILED`] and never starts the command: a command only ever runs after every
 //! check passed inside the sandbox.
 //!
-//! `--loopback-open` (set only by the verifier, for a policy with a local test server on a
-//! backend where that reaches this computer's loopback) skips the sentinel check: the command
+//! `--loopback-open` (set only by the verifier, for a policy with local servers on a backend
+//! where they reach this computer's loopback) skips the sentinel check: the command
 //! is meant to reach loopback then. The file checks still run.
 
 use std::ffi::{OsStr, OsString};
@@ -92,7 +92,7 @@ pub(crate) struct ProbeArgs {
     pub canary: PathBuf,
     pub write_canary: PathBuf,
     pub sentinel_port: u16,
-    /// The policy lets the command reach this computer's loopback (a local test server under
+    /// The policy lets the command reach this computer's loopback (local servers under
     /// Seatbelt): skip the sentinel check.
     pub loopback_open: bool,
     pub backend_args: Vec<OsString>,
@@ -231,6 +231,16 @@ pub fn main_with(args: &[OsString]) -> i32 {
         && args[2] == crate::windows::LAUNCH
     {
         return crate::windows::launcher::main_with(&args[3..]);
+    }
+    // Linux: a turn network's holder, and the unconfined step that joins it before bwrap.
+    #[cfg(target_os = "linux")]
+    if args.len() > 2 && args[0] == MARKER && args[1] == VERSION {
+        if args[2] == crate::linux::run_net::HOLD && args.len() == 3 {
+            return crate::linux::run_net::hold_main();
+        }
+        if args[2] == crate::linux::run_net::JOIN {
+            return crate::linux::run_net::join_main(&args[3..]);
+        }
     }
     let Some(a) = parse_args(args) else {
         return EXIT_USAGE;

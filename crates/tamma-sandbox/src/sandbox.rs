@@ -154,9 +154,20 @@ impl Sandbox {
         self.backend.kind()
     }
 
-    /// What a local test server reaches under this sandbox's backend.
+    /// What local servers reach under this sandbox's backend.
     pub fn local_server(&self) -> LocalServerReach {
         self.backend.local_server()
+    }
+
+    /// Starts a turn's own network ([`LocalServerReach::Private`]): every command whose policy
+    /// names it ([`crate::PolicyBuilder::run_network`]) joins it, so a server one command starts
+    /// is reachable from the next. It lasts until the returned value is dropped.
+    #[cfg(target_os = "linux")]
+    pub fn start_run_network(&self) -> Result<crate::linux::RunNetwork, Unavailable> {
+        if self.backend.local_server() != LocalServerReach::Private {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        crate::linux::RunNetwork::start(&self.probe)
     }
 
     /// A command that runs `program args` confined by `policy`. `program` must be absolute.
@@ -182,10 +193,9 @@ impl Sandbox {
         if policy.state_root() != self.state_root {
             return Err(Unavailable::PolicyInvalid);
         }
-        // Only a backend that shares this computer's network has an allowance to give.
-        if policy.network().local_server
-            && self.backend.local_server() != LocalServerReach::HostLoopback
-        {
+        // Local servers need a backend that can give them (the backend checks the details).
+        let reach = self.backend.local_server();
+        if policy.network().local_server && reach == LocalServerReach::Unsupported {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let nonce = nonce()?;
@@ -223,9 +233,9 @@ impl Sandbox {
             canary: self.canary.clone(),
             write_canary,
             sentinel_port,
-            // Only where the allowance really opens this computer's loopback; in a private
+            // Only where local servers really open this computer's loopback; in the turn's own
             // network (bwrap) the sentinel must stay out of reach as for any other command.
-            loopback_open: policy.network().local_server,
+            loopback_open: policy.network().local_server && reach == LocalServerReach::HostLoopback,
             backend_args: Vec::new(),
             mode,
         };
@@ -879,7 +889,7 @@ mod tests {
             },
         )
         .without_home_toolchains()
-        .local_test_server()
+        .local_servers()
         .build()
         .unwrap();
         assert_eq!(

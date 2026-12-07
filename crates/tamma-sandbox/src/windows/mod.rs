@@ -42,6 +42,7 @@ mod acl;
 mod ffi;
 mod job;
 pub(crate) mod launcher;
+mod pipes;
 mod sid;
 mod spawn;
 mod token;
@@ -53,6 +54,7 @@ use std::path::{Path, PathBuf};
 use tamma_core::process::Cmd;
 
 pub use acl::WalkStats;
+pub use pipes::{spawn_with_pipes, PipeEnds, PipedChild};
 pub use sid::ProfileMode;
 
 use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
