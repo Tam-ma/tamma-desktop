@@ -21,9 +21,48 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 | 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person; a known escalation inside it (below) goes to the person as `always_ask` with no model call |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
 | 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | as rule 1 |
+| 3a | `host_process_list` | above the dial with the guard `exceeds_dial`, and every part above the dial is `ps` reading outside the run (`fs.read.outside`, 90), with no extra grant or changed check | the Orchestrator refuses it by rule, with no model call; never the person |
 | 4 | `above_dial` | any other ask above the dial | the person |
 | 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own): policy and scope guards | the person |
+| 5a | `guard_triage` | at or below the dial, the guard is `out_of_scope` and only a soft scope guard holds the call (`ReadPolicy::soft_scope_guard`): a path or folder outside the checkout, no checkout, git reaching past the run, an ambiguous backslash path, a non-POSIX shell, or a read-only step's guard rule 5 could not answer | the Orchestrator's model refuses it with guidance, or passes it to the person (`guard_needs_person`); it is never offered an allow |
+| 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, extra grants, a protected dependency, the access floor, the spend limit): policy and hard guards | the person |
+
+Rule 3a is the supervisor's ruling on host-wide `ps`: it stays at `fs.read.outside` (90), but it
+never reaches the person. The sandbox (Seatbelt) blocks `/bin/ps` anyway, so an allow would only
+fail. The Orchestrator refuses it (`routing.answer: host_process_list`, `decider: orchestrator`,
+`outcome: refuse`, `choice: deny`, `escalate: false`), and the agent is told: "the Orchestrator
+refused it: a list of every process on the machine is outside this step's sandbox, and the sandbox
+blocks ps. To see whether your server is up, check your server by requesting its port, e.g. curl
+localhost:<port>, or use the pid your own command started". Rules 0a and 2 come first, so `sudo
+ps aux` and `ps aux; cat ~/.ssh/id_rsa` still go to the person; so does `ps` beside another part
+above the dial (`ps aux && cat /etc/hosts`: `above_dial`).
+
+Rule 5a is the owner's rule that agents ask the Orchestrator, and only the Orchestrator decides a
+person is needed (supervisor's ruling on Addition 1). The guard partition is
+`AskReason::is_soft_scope_guard`, an exhaustive match: `outside_checkout`, `no_checkout`,
+`git_outside_run`, `shell_outside_checkout`, `non_posix_shell` and `read_only_step` are soft;
+`tool_input_unseen` (a tool that hides its input forces a person), `access_floor`, `spend_over_limit`, `extra_permissions`,
+`check_changed`, `protected_dependency`, `dial`, `always_asks`, `write_then_read`,
+`unknown_tool` and `action_missing` are not. The engine names a scope guard before a forced
+person, so a soft guard is triaged only when nothing else holds the call too: no extra grant, no
+changed check, no forced person (a managed rule, a protected dependency), no always-ask or
+unknown action, no action or part above the dial, and no entry beside it that asks (the access
+floor, the spend limit). The triage runs on the unclear asks' channel (below): its own
+`orc-judge-<uuid>` key, the deadline, the cap on running judges, the call fenced as untrusted
+data, a secret or hidden characters withheld; a judge's own turn is never triaged. The model may
+reply only `{"decision":"deny","guidance":"…"}` or `{"decision":"escalate","reason":"…"}`; there
+is no allow. A deny refuses the call (`routing.rule: guard_triage`, `routing.answer:
+guard_triaged`, `routing.judge.outcome: denied`, `decider: orchestrator`, `outcome: refuse`,
+`choice: deny`, `escalate: false`), and the agent gets "the Orchestrator refused it: the act is
+outside what this step may touch." followed by the model's guidance. The guidance is checked
+whole, never cut or cleaned: one line, at most 400 characters, no control or direction
+characters, nothing redaction would change. It goes to the agent only; the audit keeps the
+engine's words. Anything else (escalate, another decision such as an injected `allow`, an extra
+field, a guidance that fails the check, no judge, a timeout, a failed turn, a busy judge, an
+input too large or withheld) goes to the person as `guard_needs_person`, with `routing.judge`
+saying how the triage went. Its delay is the model path's: it is in `routing.judge.delayMs`
+only, never a top-level `delayMs` or `slow_auto_approval`. The worst a misled model can do is refuse a call the person might
+have allowed.
 
 Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for
 the person, but it is not a risk the rules can weigh. The supervisor's ruling on #587: it is its
@@ -51,7 +90,7 @@ kind, as the person's answer does (shepherd's call), without `routing.judge`.
 
 Every ask records why it asked: exactly one of a `routing.kind` (`always_ask`, `unclear`,
 `unseeable_value`, `agent_question`) or its rule (`above_dial`, `guard_needs_person`,
-`read_only_step`), never both and never neither (shepherd's condition; the owner's rule "record
+`read_only_step`, `host_process_list`, `guard_triage`), never both and never neither (shepherd's condition; the owner's rule "record
 every approval and why it asked"). `unclear` is recorded only for an ask the model was asked
 (supervisor's ruling); one that holds a value nobody can see is `unseeable_value` instead, and one
 it never was for any other reason (no judge attached, as many judge turns running as allowed, an
@@ -71,11 +110,11 @@ Remembered decisions are not consulted yet. When they are, they come after the g
 remembered decision may answer an ask above the dial, but never an always-ask action or an ask
 the rules could not read (`unclear`).
 
-Every rule but `unclear` is a clear case: the decision engine settles it, with no model call,
-within the 100 ms budget. Rule 6 used to be called `unclear` (pending the model); it is policy
-and scope guards (an always-ask rule, a changed project check, a folder or revision the run does
-not own), which the model never sees, so it is `guard_needs_person` again. The unclear asks the
-model maps are rules 1 and 3; see below.
+Every rule but `unclear` and `guard_triage` is a clear case: the decision engine settles it, with
+no model call, within the 100 ms budget. Rule 6 used to be called `unclear` (pending the model);
+it is policy and hard guards (a changed project check, a policy that names the person, extra
+grants), which the model never sees, so it is `guard_needs_person` again. The unclear asks the
+model maps are rules 1 and 3; see below. The soft scope guards it triages are rule 5a.
 
 ## No delay under the threshold
 
@@ -309,7 +348,7 @@ wrote it, with secrets redacted as commands are (the event store is local and re
 but secrets), beside the engine's classification. `reason` is always the engine's words, never the
 model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
 `escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `busy`,
-`unseeable_value`, `too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it. An `unmapped` list is still recorded as the model named it (shepherd's call): each action by its map id (made printable, at 101, when the map lacks it), with the paths and hosts the engine can class. An `unreadable` reply, or one that says the model could not map the call, has no list: `actions` is empty and the reason says so.
+`unseeable_value`, `too_large`, `withheld`, and `denied` for a soft guard's triage, rule 5a), each with the engine's reason, so a card the person answers says why the engine did not clear it. An `unmapped` list is still recorded as the model named it (shepherd's call): each action by its map id (made printable, at 101, when the map lacks it), with the paths and hosts the engine can class. An `unreadable` reply, or one that says the model could not map the call, has no list: `actions` is empty and the reason says so.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The answer's own audit (`decider: "user"`) carries the ask's routing too, so it says why

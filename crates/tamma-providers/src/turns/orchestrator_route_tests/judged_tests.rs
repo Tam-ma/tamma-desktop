@@ -20,14 +20,14 @@ const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt","test"]}]}]}"#;
 
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
-struct FakeJudge {
-    seen: Mutex<Vec<JudgeRequest>>,
+pub(super) struct FakeJudge {
+    pub(super) seen: Mutex<Vec<JudgeRequest>>,
     reply: String,
     hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl FakeJudge {
-    fn new(reply: &str) -> Arc<Self> {
+    pub(super) fn new(reply: &str) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::default(),
             reply: reply.into(),
@@ -36,14 +36,14 @@ impl FakeJudge {
     }
 
     /// A judge that answers only after the returned sender sends or drops.
-    fn held(reply: &str) -> (Arc<Self>, mpsc::Sender<()>) {
+    pub(super) fn held(reply: &str) -> (Arc<Self>, mpsc::Sender<()>) {
         let (release, held) = mpsc::channel();
         let judge = Self::new(reply);
         *judge.hold.lock().unwrap() = Some(held);
         (judge, release)
     }
 
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
 }
@@ -73,7 +73,7 @@ fn turn_decide(turn: &LiveTurn, req: &ApprovalRequest) -> Disposition {
 }
 
 impl Run {
-    fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
+    pub(super) fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
         self.registry.set_approval_judge(judge, deadline);
     }
 }
@@ -90,7 +90,7 @@ fn outside_read(id: &str, path: &Path) -> ApprovalRequest {
 }
 
 /// Asks `req` in a fresh step and returns the turn, the decision and the ask's audit.
-fn ask_in(
+pub(super) fn ask_in(
     run: &Run,
     workflow: &str,
     stage: &str,
@@ -101,7 +101,7 @@ fn ask_in(
 }
 
 /// [`ask_in`] at `dial`.
-fn ask_at(
+pub(super) fn ask_at(
     run: &Run,
     workflow: &str,
     stage: &str,
@@ -874,7 +874,13 @@ struct AskPath {
 /// Whether a routing says exactly one reason it asked: a kind, or an ask-reason rule.
 fn one_reason(routing: &Value) -> bool {
     const KINDS: &[&str] = &["always_ask", "unclear", "unseeable_value", "agent_question"];
-    const REASONS: &[&str] = &["above_dial", "guard_needs_person", "read_only_step"];
+    const REASONS: &[&str] = &[
+        "above_dial",
+        "guard_needs_person",
+        "read_only_step",
+        "host_process_list",
+        "guard_triage",
+    ];
     let kind = routing["kind"].as_str();
     let rule = routing["rule"].as_str().unwrap_or_default();
     kind.is_some_and(|k| KINDS.contains(&k)) != REASONS.contains(&rule)
@@ -882,7 +888,8 @@ fn one_reason(routing: &Value) -> bool {
 
 /// The owner's rule: record every approval and why it asked. Every ask records exactly one of
 /// a routing kind (`always_ask`, `unclear`, `unseeable_value`, `agent_question`) or its ask
-/// reason (`above_dial`, `guard_needs_person`, `read_only_step`), never both and never neither
+/// reason (`above_dial`, `guard_needs_person`, `read_only_step`, `host_process_list`,
+/// `guard_triage`), never both and never neither
 /// (shepherd's condition, kinds as the supervisor ruled). Walks every ask path.
 #[test]
 fn every_ask_records_one_reason_it_asked() {
@@ -897,7 +904,30 @@ fn every_ask_records_one_reason_it_asked() {
         want,
     };
     let implement = |what, req, want| path(what, req, "implement", true, Some(ALLOW), want);
+    const TRIAGE_DENY: &str = r#"{"decision":"deny","guidance":"Stay in the checkout."}"#;
+    const OTHER_COMMIT: &str = "git show 0123456789abcdef0123456789abcdef01234567:SPEC.md";
     let paths = [
+        implement(
+            "host-wide ps",
+            |_| bash("ps", "ps aux"),
+            "host_process_list",
+        ),
+        path(
+            "soft guard, refused",
+            |_| bash("soft-deny", OTHER_COMMIT),
+            "implement",
+            true,
+            Some(TRIAGE_DENY),
+            "guard_triage",
+        ),
+        path(
+            "soft guard, to the person",
+            |_| bash("soft-bad", OTHER_COMMIT),
+            "implement",
+            true,
+            Some(ALLOW),
+            "guard_needs_person",
+        ),
         implement(
             "agent question",
             |_| ApprovalRequest {
