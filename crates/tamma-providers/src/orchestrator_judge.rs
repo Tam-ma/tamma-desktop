@@ -326,11 +326,11 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             return Err("the list names a part the call does not have, or one part twice".into());
         }
         if p.actions.is_empty() {
-            return Err(format!("part {} names no action", p.part).into());
+            return Err(format!("part {} names no action", p.part));
         }
     }
     if let Some(missing) = (1..=expected).find(|n| !seen.contains(n)) {
-        return Err(format!("part {missing} is not mapped").into());
+        return Err(format!("part {missing} is not mapped"));
     }
     let named = list.parts.iter().map(|p| p.actions.len()).sum::<usize>();
     if named > MAX_ACTIONS {
@@ -403,9 +403,10 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             let Some((entry, (level, _))) =
                 found.and_then(|e| Some((e, matrix.effective_level(&e.id)?)))
             else {
-                return Err(
-                    format!("{} is not in the action map", printable_id(&named.action)).into(),
-                );
+                return Err(format!(
+                    "{} is not in the action map",
+                    printable_id(&named.action)
+                ));
             };
             // A write or delete with no target, or a network action with no host, leaves
             // nothing for the rules to class (a read-only step's scope included). A network
@@ -419,7 +420,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             if (network && named.hosts.is_empty())
                 || (mutates && named.paths.is_empty() && named.hosts.is_empty())
             {
-                return Err(format!("{} names no path or host", entry.id).into());
+                return Err(format!("{} names no path or host", entry.id));
             }
             if named.paths.len() + named.hosts.len() > MAX_TARGETS {
                 return Err("an action lists too many targets".into());
