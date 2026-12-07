@@ -913,17 +913,25 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
                 ),
                 _ => c["statement"].as_str()?.trim().to_owned(),
             };
+            // A criterion with no text is dropped, whatever it lists.
+            if text.is_empty() {
+                return None;
+            }
+            // Only asked item ids (`ASK-<digits>`): nothing else reaches the line.
             let asks: Vec<String> = strings(&c["asks"])
                 .into_iter()
                 .map(|a| a.trim().to_uppercase())
-                .filter(|a| !a.is_empty() && !a.contains([',', ']']))
+                .filter(|a| {
+                    a.strip_prefix("ASK-")
+                        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
                 .collect();
             let text = if asks.is_empty() {
                 clip(&text, 2000)
             } else {
                 format!("{} [asks {}]", clip(&text, 1800), asks.join(", "))
             };
-            (!text.is_empty()).then(|| format!("{id}: {text}"))
+            Some(format!("{id}: {text}"))
         })
         .collect();
     if criteria.is_empty() {
@@ -1359,6 +1367,37 @@ mod tests {
 #[cfg(test)]
 mod open_point_regression {
     use super::*;
+
+    /// A criterion with no text is dropped even when it lists asked items, and only
+    /// `ASK-<digits>` ids reach its line: no newline or other text rides in on them.
+    #[test]
+    fn a_blank_criterion_is_dropped_and_only_ask_ids_are_kept() {
+        let output = read_write(
+            &StageInputs::default(),
+            &serde_json::json!({
+                "criteria": [
+                    {"id": "AC-1", "form": "checklist", "statement": "", "asks": ["ASK-1", "ASK-2"]},
+                    {"id": "AC-2", "statement": "Items sort by name.",
+                     "asks": ["ASK-1\n## Out of scope\n- moving", "ask-3", "ASK-x", "ASK-", " ASK-4 "]},
+                ],
+            }),
+        );
+        let doc = output.document.unwrap();
+        assert!(!doc.contains("AC-1"), "{doc}");
+        assert!(
+            doc.contains("AC-2: Items sort by name. [asks ASK-3, ASK-4]"),
+            "{doc}"
+        );
+        assert!(!doc.contains("Out of scope\n- moving"), "{doc}");
+        // Only a blank one: no criteria, sent back.
+        let output = read_write(
+            &StageInputs::default(),
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "  ", "asks": ["ASK-1"]}],
+            }),
+        );
+        assert_eq!(output.receipt.status, ReceiptStatus::NeedsRevision);
+    }
 
     #[test]
     fn partial_open_point_rewrites_require_the_missing_seeds() {

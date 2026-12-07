@@ -1218,8 +1218,13 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         else {
             continue;
         };
-        // `to_lowercase` can change byte lengths; fall back to the whole sentence then.
-        if lower.len() != sentence.len() || !sentence.is_char_boundary(at) {
+        // `to_lowercase` can change byte lengths, one character growing where another
+        // shrinks: the offsets hold only where the sentence has the phrase at the same place.
+        // Fall back to the whole sentence otherwise.
+        let same_place = sentence
+            .get(at..at + phrase.len())
+            .is_some_and(|s| s.to_lowercase() == phrase);
+        if lower.len() != sentence.len() || !same_place {
             out.push(sentence.clone());
             continue;
         }
@@ -2628,6 +2633,15 @@ mod tests {
         assert!(cites("covers ASK-3 and AC-1", "ASK-3"));
         assert!(!cites("covers ASK-30", "ASK-3"));
         assert!(!cites("covers XASK-3", "ASK-3"));
+    }
+
+    /// A sentence whose lowercase has the same byte length but other offsets (one character
+    /// grows, another shrinks) is taken whole, never sliced inside a character.
+    #[test]
+    fn a_sentence_whose_lowercase_moves_the_offsets_is_taken_whole() {
+        let sentence = "İstanbul: moving is not supported→ẞ";
+        assert_eq!(sentence.len(), sentence.to_lowercase().len());
+        assert_eq!(left_out_clauses(sentence), [sentence]);
     }
 
     #[test]

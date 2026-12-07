@@ -199,8 +199,10 @@ pub(crate) fn prove(
             };
             let original = std::fs::read_to_string(file()?)
                 .map_err(|_| format!("Could not read {path} to check an asked string."))?;
-            let mut all_caught = true;
-            for (point, at, c) in points(exact) {
+            let pts = points(exact);
+            // No point to change proves nothing.
+            let mut all_caught = !pts.is_empty();
+            for (point, at, c) in pts {
                 let mutated = mutate(&original, offset + at, c);
                 std::fs::write(file()?, &mutated)
                     .map_err(|_| format!("Could not change {path} to check an asked string."))?;
@@ -375,7 +377,8 @@ fn added_lines(diff: &str) -> Vec<(String, Vec<usize>)> {
                 || l == "new mode 120000"
                 || (l.starts_with("index ") && l.ends_with(" 120000"));
             if let (Some(path), Some(file)) = (l.strip_prefix("+++ "), files.last_mut()) {
-                let path = path.trim().trim_start_matches("b/");
+                let path = path.trim();
+                let path = path.strip_prefix("b/").unwrap_or(path);
                 if !link && path != "/dev/null" && !trusted::is_test_path(path) {
                     file.0 = path.to_owned();
                 }
@@ -609,6 +612,21 @@ mod tests {
             (failed[0].verdict, failed[0].reused),
             (Verdict::BaselineFailed, false)
         );
+    }
+
+    /// A string with no point to change is never proven: nothing ran to show it.
+    #[test]
+    fn a_string_with_no_point_is_not_proven() {
+        let (dir, diff) = checkout(CODE);
+        let mut runs = 0;
+        let mut run = || {
+            runs += 1;
+            outcome(false, "t")
+        };
+        let empty = [(String::new(), "ASK-1".to_owned())];
+        let p = prove_in(&empty, &diff, dir.path(), PASSED, &[], &mut run).unwrap();
+        assert_eq!(p[0].verdict, Verdict::NotProven, "{p:?}");
+        assert_eq!(runs, 0);
     }
 
     /// A failing test's name is kept relative to the checkout, with secrets redacted.
@@ -888,6 +906,9 @@ mod tests {
                 ("src/b.js".to_owned(), vec![0])
             ]
         );
+        // Only the one `b/` prefix is dropped: a folder named `b` is kept.
+        let d = "diff --git a/b/x.js b/b/x.js\n--- /dev/null\n+++ b/b/x.js\n@@ -0,0 +1 @@\n+w\n";
+        assert_eq!(added_lines(d), [("b/x.js".to_owned(), vec![0])]);
         // A removed line that reads like a file header is not one.
         let d = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n--- x\n+++ y\n";
         assert_eq!(added_lines(d), [("src/a.js".to_owned(), vec![0])]);
