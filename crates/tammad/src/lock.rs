@@ -33,12 +33,22 @@ pub enum LockError {
     Io(#[from] io::Error),
 }
 
-/// The held lock. Dropping it releases the lock; [`InstanceLock::release`] also removes
-/// `daemon.pid` first.
+/// The held lock. Dropping it explicitly unlocks and closes the lock file;
+/// [`InstanceLock::release`] also removes `daemon.pid` first.
 #[derive(Debug)]
 pub struct InstanceLock {
     file: File,
     pid_path: PathBuf,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the descriptor. On Unix,
+        // `close()` alone leaves an `flock` held while any duplicate fd (such as a child process
+        // briefly between `fork()` and `execve()` in another thread) still references the same
+        // open file description.
+        let _ = self.file.unlock();
+    }
 }
 
 fn open_private(path: &std::path::Path) -> io::Result<File> {
@@ -77,7 +87,7 @@ impl InstanceLock {
     /// Atomically publishes attach metadata (temp file + rename, `0600`).
     pub fn publish(&mut self, info: &PidInfo) -> io::Result<()> {
         let tmp = self.pid_path.with_extension("pid.tmp");
-        {
+        let write_tmp = (|| -> io::Result<()> {
             let mut f = OpenOptions::new();
             f.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -87,19 +97,32 @@ impl InstanceLock {
             }
             let mut f = f.open(&tmp)?;
             f.write_all(&serde_json::to_vec_pretty(info)?)?;
-            f.sync_all()?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_tmp {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &self.pid_path)?;
+        if let Err(e) = std::fs::rename(&tmp, &self.pid_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         // Also record the pid in the lock file for operators using `lsof`/`fuser`.
-        self.file.set_len(0)?;
-        (&self.file).write_all(format!("{}\n", info.pid).as_bytes())?;
+        if let Err(e) = self
+            .file
+            .set_len(0)
+            .and_then(|()| (&self.file).write_all(format!("{}\n", info.pid).as_bytes()))
+        {
+            let _ = std::fs::remove_file(&self.pid_path);
+            return Err(e);
+        }
         Ok(())
     }
 
     /// Removes `daemon.pid`, then releases the lock.
     pub fn release(self) {
         let _ = std::fs::remove_file(&self.pid_path);
-        let _ = self.file.unlock();
+        // `Drop` explicitly unlocks `self.file` before closing it.
     }
 }
 
@@ -129,5 +152,56 @@ mod tests {
         first.release();
         assert!(!root.pid_path().exists());
         InstanceLock::acquire(&root).unwrap();
+    }
+
+    /// Dropping an `InstanceLock` without calling `release()` (for example, on a failed
+    /// `tammad::start`) must still explicitly unlock the open file description before closing its
+    /// descriptor.
+    ///
+    /// On Unix, a concurrent `fork()`/`posix_spawn()` on another thread duplicates every open
+    /// descriptor into the child until `execve()` closes `O_CLOEXEC` descriptors. Because `flock`
+    /// attaches to the open file description, closing the parent's fd alone leaves the lock held
+    /// until the child finishes `execve()`, causing an immediate retry of `InstanceLock::acquire`
+    /// to fail with `LockError::Held { holder: None }`.
+    #[test]
+    fn drop_releases_lock_even_while_a_duplicate_fd_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(tmp.path()).unwrap();
+        let lock = InstanceLock::acquire(&root).unwrap();
+        // Mirrors a child process briefly holding a duplicate fd to the same open file description
+        // between `fork()` and `execve()`.
+        let duplicate = lock.file.try_clone().unwrap();
+        drop(lock);
+        let reacquired = InstanceLock::acquire(&root).expect(
+            "dropping InstanceLock must explicitly unlock even while a duplicate fd is open",
+        );
+        drop(duplicate);
+        reacquired.release();
+    }
+
+    #[test]
+    fn failed_publish_removes_temp_file_and_drop_releases_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(tmp.path()).unwrap();
+        std::fs::create_dir(root.pid_path()).unwrap();
+        let mut lock = InstanceLock::acquire(&root).unwrap();
+        let err = lock
+            .publish(&PidInfo {
+                pid: 42,
+                version: "test".into(),
+                protocol: tamma_core::PROTOCOL_VERSION,
+                endpoint: root.socket_path(),
+                store_id: "s".into(),
+                started_at: tamma_core::now_rfc3339(),
+            })
+            .unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!root.pid_path().with_extension("pid.tmp").exists());
+        assert!(read_pid_info(&root).is_none());
+        let duplicate = lock.file.try_clone().unwrap();
+        drop(lock);
+        let reacquired = InstanceLock::acquire(&root).unwrap();
+        drop(duplicate);
+        reacquired.release();
     }
 }
