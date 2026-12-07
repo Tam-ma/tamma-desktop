@@ -15,6 +15,7 @@ pub(crate) use normalize::inline_code_flag;
 mod plat_path;
 mod read_meter;
 pub mod risky_services;
+mod tracked;
 
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -51,8 +52,8 @@ pub use matcher::{
     is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
     shell_flat_text, shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts,
     shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet,
-    MatchContext, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall,
-    ACTION_MISSING, SHELL_OPAQUE,
+    MatchContext, OpaqueCause, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers,
+    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
@@ -962,12 +963,12 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 330);
+        assert_eq!(m.actions.len(), 332);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 58);
+        assert_eq!(always_ask_count, 60);
 
         let locked: Vec<&str> = m
             .actions
@@ -980,6 +981,8 @@ mod tests {
             vec![
                 "net.request.local.tamma",
                 "net.request.tamma_token",
+                "shell.invalid",
+                "shell.oversize",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "governance.change",

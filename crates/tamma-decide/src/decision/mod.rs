@@ -685,12 +685,51 @@ pub struct ActionEntry {
     /// Optional structured reason explaining why `force_human`, `out_of_scope`, or `refused` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_reason: Option<DecisionReason>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
     /// `out_of_scope` is set only because a read-only step runs a shell part that changes or
     /// runs something in the folder (no other scope guard failed). Such a request may be
     /// remembered, with the read-only step in its key ([`crate::approval_memory::shape_key`]).
     /// Never serialized: audits are unchanged.
     #[serde(skip)]
     pub read_only_turn: bool,
+}
+
+/// Which of the floor's state-root triggers refused a request, for the decision record. Closed
+/// codes and Tamma's own names only: never a path or a word of the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootTrigger {
+    pub kind: StateRootTriggerKind,
+    /// The state-root entry it matched.
+    pub entry: StateRootEntry,
+    /// The index of the shell part that matched, when one part did (a name in a heredoc body,
+    /// or a path only the parts read together reach, has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateRootTriggerKind {
+    /// The text names Tamma's home variable (`TAMMA_HOME`, `TAMMA_STATE_ROOT`) or labels file.
+    EnvVar,
+    /// A word of the command is a path under the state root, outside the run's own folders.
+    PathWord,
+    /// A program the command runs, or the tool itself, opens such a path.
+    OpenedPath,
+}
+
+/// A state-root entry, redacted to its kind and its name. The name is a variable or file Tamma
+/// itself names, or an entry that exists in the state root (Tamma's own); for anything else it
+/// is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootEntry {
+    /// `variable`, `labels_file`, `root` (the state root itself), `default_root` (`~/.tamma`
+    /// beside another active root), `dir`, `file`, or `other`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 impl ActionEntry {
@@ -703,6 +742,7 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
             read_only_turn: false,
         }
     }
@@ -716,6 +756,7 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
             read_only_turn: false,
         }
     }
@@ -744,6 +785,11 @@ impl ActionEntry {
     pub fn with_refused(mut self, refused: bool, reason: Option<DecisionReason>) -> Self {
         self.refused = refused;
         self.force_reason = reason;
+        self
+    }
+
+    pub fn with_state_root_trigger(mut self, trigger: Option<StateRootTrigger>) -> Self {
+        self.state_root_trigger = trigger;
         self
     }
 
@@ -1377,6 +1423,9 @@ pub struct AuditEvent {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
     /// The remembered decision that answered this request, by its stable id
     /// ([`crate::approval_memory`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1496,6 +1545,7 @@ impl AuditEvent {
             choice: Some(choice),
             shape: None,
             net_target: None,
+            state_root_trigger: None,
             secret_token: None,
             routing: None,
             reason,
@@ -1525,6 +1575,7 @@ impl AuditEvent {
             choice: Some(ChoiceId::allow_once()),
             shape: ask.shape.clone(),
             net_target: None,
+            state_root_trigger: None,
             secret_token: None,
             routing: None,
             reason: DecisionReason::budget_rule(event_id),
@@ -1568,6 +1619,7 @@ impl AuditEvent {
             ask_reason: None,
             shape: None,
             net_target: None,
+            state_root_trigger: None,
             secret_token: None,
             routing: None,
         }
@@ -1617,6 +1669,11 @@ impl AuditEvent {
         if let Some(net_target) = &self.net_target {
             if let Ok(v) = serde_json::to_value(net_target) {
                 obj["net_target"] = v;
+            }
+        }
+        if let Some(trigger) = &self.state_root_trigger {
+            if let Ok(v) = serde_json::to_value(trigger) {
+                obj["state_root_trigger"] = v;
             }
         }
         if let Some(r) = &self.remembered {

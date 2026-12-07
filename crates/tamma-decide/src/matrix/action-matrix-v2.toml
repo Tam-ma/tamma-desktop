@@ -102,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token", "shell.invalid", "shell.oversize"]   # owner answer v2-1: always ask, can never be overridden
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -3829,6 +3829,32 @@ app      = "shell"
 verb     = ["execute"]
 where    = ["any"]
 note     = "Its own action, not shell.run: the program is known, what it runs is not. 101 like unknown, so no dial runs code built at run time. Counted apart from ACTION.MISSING."
+
+[[action]]
+id       = "shell.invalid"
+level    = 101
+about    = "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open."
+examples = ["ls |", "echo 'open", "if true; then ls"]
+judged   = true                 # picked by the shell reader when the text does not parse
+traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "none", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
+locked   = true                 # cannot be overridden
+note     = "Never a bare unknown: the decision's part keeps the parse error (`syntax: …`). 101 and locked, so an unreadable command never runs without a person, at any dial or override. A command a shell accepts is never this action; the reader corpus (crates/tamma-decide/tests/shell_reader_corpus.rs) checks that."
+
+[[action]]
+id       = "shell.oversize"
+level    = 101
+about    = "A shell command past what Tamma reads in one decision: over 256 KB, nested more than 8 deep, more than 256 commands, or more paths than one decision walks."
+examples = ["a 300 KB script pasted into one command"]
+judged   = true                 # picked by the shell reader when a limit is reached
+traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "low", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
+locked   = true                 # cannot be overridden
+note     = "Valid shell Tamma did not read to the end, so it always asks; the part keeps which limit was reached (`limit: …`). Locked like shell.invalid."
 
 [[action]]
 id       = "shell.run"

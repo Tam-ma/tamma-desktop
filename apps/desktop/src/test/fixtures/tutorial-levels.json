@@ -1459,6 +1459,18 @@
       "locked": false
     },
     {
+      "about": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open.",
+      "id": "shell.invalid",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "A shell command past what Tamma reads in one decision: over 256 KB, nested more than 8 deep, more than 256 commands, or more paths than one decision walks.",
+      "id": "shell.oversize",
+      "level": 101,
+      "locked": true
+    },
+    {
       "about": "Any command no more specific rule matches.",
       "id": "shell.run",
       "level": 85,

@@ -486,6 +486,16 @@ fn a_variable_command_is_opaque() {
     assert_eq!(codes(&rep), [Opaque::Dynamic]);
     // Shell Tamma can't read keeps the command map's `unknown` (101), not 85 (H1).
     assert_eq!(rep.level(), 101);
+    // The same outside a branch, and a program that is a variable's value.
+    for hook in ["eval \"$X\"", "\"$X\" --check"] {
+        r.hook(hook);
+        let rep = r.report(false);
+        assert_eq!(codes(&rep), [Opaque::Dynamic], "{hook}");
+        assert_eq!(rep.level(), 101, "{hook}");
+    }
+    // `eval` of literal words is read as those words.
+    r.hook("eval echo hi");
+    assert!(r.report(false).opaque.is_empty());
 }
 
 #[test]

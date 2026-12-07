@@ -448,7 +448,7 @@ fn m13_size_cap_before_lexing() {
     let run = Run::new();
     let big = format!("echo {}", "'a".repeat(200_000));
     let cls = run.bash(&big);
-    assert_eq!(cls.action_id, "unknown");
+    assert_eq!(cls.action_id, "shell.oversize");
     assert_eq!(cls.part_decisions[0].command, "<size>");
 }
 
@@ -995,15 +995,13 @@ fn r3_10_runner_options_before_pytest() {
 fn r3_11_line_breaks_outside_words() {
     let run = Run::new();
     let ctx = run.ctx();
+    // A lone assignment runs nothing: it is read as the no-op `:`.
+    let set = run.bash_in(&ctx, "x='a\nb'");
+    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 1));
     asks(
         &run,
         &ctx,
-        &[
-            "x='a\nb'",
-            "x='a\nb' cat src/a.js",
-            "cat src/a.js > 'a\nb'",
-            "> 'a\nb'",
-        ],
+        &["x='a\nb' cat src/a.js", "cat src/a.js > 'a\nb'", "> 'a\nb'"],
     );
 }
 
@@ -1359,8 +1357,8 @@ fn r4_l2_curl_remote_name_is_a_write() {
 /// tabby-currency v0.1.33, command 3: inline code that starts with a line break is read as
 /// inline code (`shell.run.local`, raised to 85 without a sandbox), not left unread (101). It
 /// still asks at 75; only the reason changes. Only the program text after `node -e`/`--eval`,
-/// `python -c` or `perl -e` is read this way: any other word with a leading line break stays
-/// unread, because the program gets it as text while a shell check would read an option.
+/// `python -c` or `perl -e` is read this way. Any other word with a leading line break is read
+/// whole, as the program gets it (so no check takes it for an option), and raised to 85.
 #[test]
 fn a_leading_line_break_is_read_only_in_inline_code() {
     let run = Run::new();
@@ -1405,7 +1403,9 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         );
     }
     // Neon's commands at 094387e4, plus variants: each program gets the word as text while an
-    // option-reading check would see `--`, `-name`, `-e`, `-m` or a command name. All unread.
+    // option-reading check would see `--`, `-name`, `-e`, `-m` or a command name. Each is read
+    // with the word kept whole (a line break is a space inside it, so no check sees an option),
+    // and the part is raised to `shell.run`'s 85: it asks at 75, under a name of its own.
     let unread = [
         "rg -e x \"\n--\" --pre=sh payload.sh",
         "rg -v $'\\r--' --pre=sh payload.sh",
@@ -1437,10 +1437,12 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
     ];
     for cmd in unread {
         let cls = run.bash(cmd);
-        assert_eq!(
-            cls.level, 101,
-            "{cmd:?}: {} {:?}",
-            cls.action_id, cls.part_decisions
+        assert!(
+            cls.level >= 85 && cls.action_id != "unknown",
+            "{cmd:?}: {} {} {:?}",
+            cls.action_id,
+            cls.level,
+            cls.part_decisions
         );
     }
     // In a verified sandbox it follows the dial like any inline code.
@@ -1516,18 +1518,21 @@ fn inline_code_on_several_lines_reads_as_one_line() {
         &ctx.clone().with_sandbox_verified(true),
         &[several.as_str()],
     );
-    // A line break the program does not own still fails closed: a lone carriage return, code
-    // that starts with `-` once the line breaks go, or a value with a line break.
+    // A line break the program does not own (a lone carriage return, code that starts with `-`
+    // once the line breaks go, a value with a line break) is read with the word kept whole and
+    // asks at 75.
     for cmd in [
         "node -e \"a\rb\nc\"",
         "node -e \"\n-a\nb\"",
         "X=\"a\nb\"; node -e \"$X\"",
     ] {
         let cls = run.bash(cmd);
-        assert_eq!(
-            cls.level, 101,
-            "{cmd:?}: {} {:?}",
-            cls.action_id, cls.part_decisions
+        assert!(
+            cls.level >= 85 && cls.action_id != "unknown",
+            "{cmd:?}: {} {} {:?}",
+            cls.action_id,
+            cls.level,
+            cls.part_decisions
         );
     }
 }

@@ -103,6 +103,17 @@ jobs:
           python3 scripts/test-sync-saas-prompts.py
           python3 scripts/sync-saas-prompts.py check --upstream
 
+  unread-shell-query:
+    name: Unread Shell Watch Query
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # The query a release check runs over a run's event store to list the shell commands
+      # Tamma could not read (scripts/unread-shell.py).
+      - name: Watch query tests
+        run: python3 -I scripts/test-unread-shell.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
