@@ -1316,15 +1316,16 @@ fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The test code in a source file that is not a test path, if it has any:
-/// - Rust is read with `syn`: its test items exactly ([`rust_test_code`]);
+/// - Rust is read with `syn`: its test items exactly, with what encloses them
+///   ([`rust_test_code`]);
 /// - Rust `syn` does not read (a red test that does not compile yet, or source nested deeper
-///   than [`MAX_NESTING_COST`] or [`MAX_BRACKET_DEPTH`]) is not guessed at: with a test line it
-///   is all test code, without one it has none;
+///   than [`MAX_NESTING_COST`] or [`MAX_BRACKET_DEPTH`]), or in which it finds no test code, is
+///   not guessed at: with a test line it is all test code, without one it has none;
 /// - a file in another language with a test line is all test code.
 fn test_code(path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     if Path::new(path).extension().is_some_and(|e| e == "rs") {
         if let Some(code) = std::str::from_utf8(bytes).ok().and_then(rust_test_code) {
-            return code;
+            return Some(code);
         }
     }
     (test_markers(&String::from_utf8_lossy(bytes)) > 0).then(|| bytes.to_vec())
@@ -1335,8 +1336,8 @@ fn test_code(path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
 const MAX_NESTING_COST: usize = 8192;
 
 /// The deepest bracket nesting Tamma has `syn` read: about seven times the deepest in this
-/// repository (19). Reading a node's attributes prints the node, so the work grows with the
-/// nesting; this keeps it a bounded multiple of the file.
+/// repository (19). A node's span and a frame's attributes are read by printing them, so the
+/// work grows with the nesting; this keeps it a bounded multiple of the file.
 const MAX_BRACKET_DEPTH: usize = 128;
 
 /// The stack `syn` is given per unit of [`Nesting::cost`]: a debug build uses up to about
@@ -1346,26 +1347,37 @@ const STACK_PER_NESTING: usize = 64 << 10;
 /// The stack `syn` is given before any nesting.
 const BASE_STACK: usize = 8 << 20;
 
-/// The test code in Rust source as `syn` reads it, each piece in the order the visitor meets it
-/// and ended by a NUL byte; `Some(None)` when there is none, `None` when the source is not read
-/// (it does not lex or parse, or it nests too deeply).
-/// - Under an inner `#![cfg(test)]`, all of it.
-/// - Otherwise each item, field, variant, statement, match arm, struct-literal field, field
-///   pattern or parameter under a `#[cfg(…)]` that [`names_test`] (a test module whole), each
-///   one a test attribute marks (`#[test]`, `#[tokio::test]`, `#[rstest]`, `#[test_case(…)]`,
-///   `#[wasm_bindgen_test]`, …), and each test macro (`proptest! { … }`, `quickcheck! { … }`).
+/// The test code in Rust source as `syn` reads it; `None` when there is none or the source is
+/// not read (it does not lex or parse, it nests too deeply, or no thread can be started).
+/// - Under a file `#![cfg(…)]` that [`names_test`], all of it.
+/// - Otherwise each piece of test code in the order the visitor meets it, ended by a NUL byte:
+///   each item, field, variant, statement, expression, match arm, struct-literal field, field
+///   pattern or parameter that [`marks_test`] (a test module whole; `syn` keeps an item's inner
+///   `#![…]` with its outer attributes, so an impl, trait or function under `#![cfg(test)]` is
+///   one), and each macro call that [`macro_holds_tests`].
+/// - Each piece starts with the frames of what encloses it ([`TestSpans::within`]): the file's
+///   attributes, and each enclosing item's kind, name and attributes, or another enclosing
+///   node's attributes. A test moved into another module, or under a `#[cfg(any())]` or a file
+///   `#![cfg(not(test))]`, is a change.
+/// - When there is test code, each `macro_rules!` too: one above the tests can make
+///   `assert_eq!` do nothing.
 ///
-/// Only those are guarded: code around them, above or below a test module, is production code
-/// green may change.
+/// Only those are guarded: production code around them, above or below a test module or in a
+/// module that holds one, is code green may change. Doc comments are not part of a frame.
 ///
 /// `syn` recurses once or more per level of nesting, and running out of stack aborts the
 /// process, so source nested past the limits is not read, and the rest is read on a thread
 /// whose stack fits its [`Nesting::cost`]. The lexing runs on a thread of its own too:
 /// `proc-macro2` keeps each source it reads in a table on the reading thread, freed only when
 /// that thread ends.
-fn rust_test_code(text: &str) -> Option<Option<Vec<u8>>> {
+fn rust_test_code(text: &str) -> Option<Vec<u8>> {
     std::thread::scope(|scope| {
-        let nesting = scope.spawn(|| nesting(text)).join().ok()??;
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-nesting".into())
+            .spawn_scoped(scope, || nesting(without_shebang(text)))
+            .ok()?
+            .join()
+            .ok()??;
         if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
             return None;
         }
@@ -1379,23 +1391,42 @@ fn rust_test_code(text: &str) -> Option<Option<Vec<u8>>> {
     })
 }
 
+/// `text` past a byte order mark and a first line that starts `#!` and holds no `[`: a shebang
+/// line, which `syn` skips and which need not lex. (A line with a `[` is kept: it may be an
+/// inner attribute, whose nesting counts.)
+fn without_shebang(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line = text.split('\n').next().unwrap_or_default();
+    if line.starts_with("#!") && !line.contains('[') {
+        &text[line.len()..]
+    } else {
+        text
+    }
+}
+
 /// [`rust_test_code`] on the thread that reads it.
-fn parsed_test_code(text: &str) -> Option<Option<Vec<u8>>> {
+fn parsed_test_code(text: &str) -> Option<Vec<u8>> {
     let file = syn::parse_file(text).ok()?;
     if file.attrs.iter().any(names_test) {
-        return Some(Some(text.as_bytes().to_vec()));
+        return Some(text.as_bytes().to_vec());
     }
     let mut found = TestSpans::default();
-    syn::visit::Visit::visit_file(&mut found, &file);
+    found.within("file", "", &file.attrs, |found| {
+        syn::visit::Visit::visit_file(found, &file);
+    });
+    if !found.tests {
+        return None;
+    }
     // `syn` reads past a byte order mark and a shebang line; its spans count from there.
     let skipped = if text.starts_with('\u{feff}') { 3 } else { 0 }
         + file.shebang.as_ref().map_or(0, String::len);
     let mut code = Vec::new();
-    for r in &found.spans {
+    for (frames, r) in &found.pieces {
+        code.extend_from_slice(frames);
         code.extend_from_slice(&text.as_bytes()[skipped + r.start..skipped + r.end]);
         code.push(0);
     }
-    Some((!code.is_empty()).then_some(code))
+    Some(code)
 }
 
 /// How deeply Rust source nests, read with `proc-macro2`'s lexer (which keeps its own stack,
@@ -1478,114 +1509,351 @@ fn nesting(text: &str) -> Option<Nesting> {
     Some(most)
 }
 
-/// The byte ranges of the test code [`rust_test_code`] guards. A node taken whole is not read
-/// into.
+/// The test code [`rust_test_code`] guards. A node taken is not read into.
 #[derive(Default)]
 struct TestSpans {
-    spans: Vec<std::ops::Range<usize>>,
+    /// The frames of the nodes being read into, outermost first ([`TestSpans::within`]).
+    frames: Vec<u8>,
+    /// Each piece taken: the frames it is in, and its byte range.
+    pieces: Vec<(Vec<u8>, std::ops::Range<usize>)>,
+    /// Whether a piece is test code (not only a `macro_rules!`).
+    tests: bool,
 }
 
 impl TestSpans {
-    /// Takes `node` when its outer attributes (or `also`) make it test code; reports whether it
-    /// did, so the caller reads into it only when it did not.
-    fn take(&mut self, node: &impl quote::ToTokens, also: bool) -> bool {
-        let test = also
-            || outer_attrs(node)
-                .iter()
-                .any(|a| names_test(a) || is_test_attribute(a));
-        if test {
-            self.spans
-                .push(syn::spanned::Spanned::span(node).byte_range());
+    /// Takes `node`, in the frames it is in; `test` when it is test code.
+    fn take(&mut self, node: &impl syn::spanned::Spanned, test: bool) {
+        self.pieces
+            .push((self.frames.clone(), node.span().byte_range()));
+        self.tests |= test;
+    }
+
+    /// Reads into a node in a frame of its own: its kind, its name and its attributes (doc
+    /// comments left out), as text, after its length and a `:`. A node with no name (a
+    /// statement, an expression, a match arm, …) and no such attributes has no frame.
+    fn within(
+        &mut self,
+        kind: &str,
+        name: &str,
+        attrs: &[syn::Attribute],
+        read: impl FnOnce(&mut Self),
+    ) {
+        use quote::ToTokens as _;
+        let outer = self.frames.len();
+        let kept: Vec<String> = attrs
+            .iter()
+            .filter(|a| !a.path().is_ident("doc"))
+            .map(|a| a.to_token_stream().to_string())
+            .collect();
+        if !name.is_empty() || !kept.is_empty() {
+            let frame = [kind, name]
+                .into_iter()
+                .chain(kept.iter().map(String::as_str));
+            let frame = frame.collect::<Vec<_>>().join(" ");
+            self.frames
+                .extend_from_slice(format!("{}:{frame}", frame.len()).as_bytes());
         }
-        test
+        read(self);
+        self.frames.truncate(outer);
     }
 }
 
 impl<'ast> syn::visit::Visit<'ast> for TestSpans {
     fn visit_item(&mut self, node: &'ast syn::Item) {
-        let also = match node {
-            syn::Item::Macro(m) => is_test_macro(&m.mac),
-            // A module's inner `#![cfg(test)]` makes all of it test code.
-            syn::Item::Mod(m) => m.attrs.iter().any(names_test),
-            _ => false,
-        };
-        if !self.take(node, also) {
-            syn::visit::visit_item(self, node);
+        let (kind, name, attrs) = item_head(node);
+        if marks_test(&attrs) || matches!(node, syn::Item::Macro(m) if macro_holds_tests(&m.mac)) {
+            self.take(node, true);
+        } else if matches!(node, syn::Item::Macro(m) if m.ident.is_some()) {
+            // A `macro_rules!`: guarded when the file has tests ([`rust_test_code`]).
+            self.take(node, false);
+        } else {
+            self.within(kind, &name, &attrs, |s| syn::visit::visit_item(s, node));
         }
     }
     fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
-        if !self.take(node, false) {
-            syn::visit::visit_impl_item(self, node);
+        let (kind, name, attrs) = impl_item_head(node);
+        if marks_test(&attrs)
+            || matches!(node, syn::ImplItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
+            self.take(node, true);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_impl_item(s, node);
+            });
         }
     }
     fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
-        if !self.take(node, false) {
-            syn::visit::visit_trait_item(self, node);
+        let (kind, name, attrs) = trait_item_head(node);
+        if marks_test(&attrs)
+            || matches!(node, syn::TraitItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
+            self.take(node, true);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_trait_item(s, node);
+            });
         }
     }
     fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
-        if !self.take(node, false) {
-            syn::visit::visit_foreign_item(self, node);
-        }
-    }
-    fn visit_field(&mut self, node: &'ast syn::Field) {
-        if !self.take(node, false) {
-            syn::visit::visit_field(self, node);
-        }
-    }
-    fn visit_variant(&mut self, node: &'ast syn::Variant) {
-        if !self.take(node, false) {
-            syn::visit::visit_variant(self, node);
+        let (kind, name, attrs) = foreign_item_head(node);
+        if marks_test(&attrs) {
+            self.take(node, true);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_foreign_item(s, node);
+            });
         }
     }
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
-        let also = matches!(node, syn::Stmt::Macro(m) if is_test_macro(&m.mac));
-        if !self.take(node, also) {
+        let test = match node {
+            syn::Stmt::Local(local) => marks_test(&local.attrs),
+            // `syn` moves a statement's attributes onto its leftmost subexpression.
+            syn::Stmt::Expr(expr, _) => marks_test(&expr_attrs(leftmost(expr))),
+            syn::Stmt::Macro(m) => marks_test(&m.attrs) || macro_holds_tests(&m.mac),
+            // `visit_item` reads it.
+            syn::Stmt::Item(_) => false,
+        };
+        if test {
+            self.take(node, true);
+        } else {
             syn::visit::visit_stmt(self, node);
         }
     }
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        self.within("let", "", &node.attrs, |s| syn::visit::visit_local(s, node));
+    }
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let attrs = expr_attrs(node);
+        if marks_test(&attrs) || matches!(node, syn::Expr::Macro(m) if macro_holds_tests(&m.mac)) {
+            self.take(node, true);
+        } else {
+            self.within("expr", "", &attrs, |s| syn::visit::visit_expr(s, node));
+        }
+    }
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field", "", &node.attrs, |s| {
+                syn::visit::visit_field(s, node)
+            });
+        }
+    }
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("variant", "", &node.attrs, |s| {
+                syn::visit::visit_variant(s, node);
+            });
+        }
+    }
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
-        if !self.take(node, false) {
-            syn::visit::visit_arm(self, node);
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("arm", "", &node.attrs, |s| syn::visit::visit_arm(s, node));
         }
     }
     fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
-        if !self.take(node, false) {
-            syn::visit::visit_field_value(self, node);
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field value", "", &node.attrs, |s| {
+                syn::visit::visit_field_value(s, node);
+            });
         }
     }
     fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
-        if !self.take(node, false) {
-            syn::visit::visit_field_pat(self, node);
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field pattern", "", &node.attrs, |s| {
+                syn::visit::visit_field_pat(s, node);
+            });
         }
     }
     fn visit_fn_arg(&mut self, node: &'ast syn::FnArg) {
-        if !self.take(node, false) {
-            syn::visit::visit_fn_arg(self, node);
+        let attrs = match node {
+            syn::FnArg::Receiver(r) => &r.attrs,
+            syn::FnArg::Typed(t) => &t.attrs,
+        };
+        if marks_test(attrs) {
+            self.take(node, true);
+        } else {
+            self.within("arg", "", attrs, |s| syn::visit::visit_fn_arg(s, node));
         }
     }
 }
 
-/// The outer attributes a node starts with, read from its own tokens (every node prints its
-/// outer attributes first).
-fn outer_attrs(node: &impl quote::ToTokens) -> Vec<syn::Attribute> {
+/// A node's attributes, as [`TestSpans`] reads them: the node's own, or read from its tokens.
+enum Attrs<'a> {
+    Borrowed(&'a [syn::Attribute]),
+    Owned(Vec<syn::Attribute>),
+}
+
+impl std::ops::Deref for Attrs<'_> {
+    type Target = [syn::Attribute];
+    fn deref(&self) -> &[syn::Attribute] {
+        match self {
+            Attrs::Borrowed(attrs) => attrs,
+            Attrs::Owned(attrs) => attrs,
+        }
+    }
+}
+
+/// The outer attributes of a node `syn` keeps as tokens (`Verbatim`), read from them.
+fn verbatim_attrs(node: &impl quote::ToTokens) -> Attrs<'static> {
     use syn::parse::Parser;
     let leading = |input: syn::parse::ParseStream| {
         let attrs = input.call(syn::Attribute::parse_outer)?;
         input.parse::<proc_macro2::TokenStream>()?;
         Ok(attrs)
     };
-    leading.parse2(node.to_token_stream()).unwrap_or_default()
+    Attrs::Owned(leading.parse2(node.to_token_stream()).unwrap_or_default())
+}
+
+/// The tokens of `node` as text, for a frame's name.
+fn text_of(node: &impl quote::ToTokens) -> String {
+    node.to_token_stream().to_string()
+}
+
+/// An item's kind, name and attributes.
+fn item_head(item: &syn::Item) -> (&'static str, String, Attrs<'_>) {
+    use syn::Item as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Enum(i) => ("enum", i.ident.to_string(), &i.attrs),
+        I::ExternCrate(i) => ("extern crate", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::ForeignMod(i) => ("extern", text_of(&i.abi), &i.attrs),
+        I::Impl(i) => {
+            let name = match &i.trait_ {
+                Some((_, path, _)) => format!("{} for {}", text_of(path), text_of(&i.self_ty)),
+                None => text_of(&i.self_ty),
+            };
+            ("impl", name, &i.attrs)
+        }
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        I::Mod(i) => ("mod", i.ident.to_string(), &i.attrs),
+        I::Static(i) => ("static", i.ident.to_string(), &i.attrs),
+        I::Struct(i) => ("struct", i.ident.to_string(), &i.attrs),
+        I::Trait(i) => ("trait", i.ident.to_string(), &i.attrs),
+        I::TraitAlias(i) => ("trait", i.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Union(i) => ("union", i.ident.to_string(), &i.attrs),
+        I::Use(i) => ("use", String::new(), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// An impl item's kind, name and attributes.
+fn impl_item_head(item: &syn::ImplItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::ImplItem as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// A trait item's kind, name and attributes.
+fn trait_item_head(item: &syn::TraitItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::TraitItem as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// A foreign item's kind, name and attributes.
+fn foreign_item_head(item: &syn::ForeignItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::ForeignItem as I;
+    let (kind, name, attrs) = match item {
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Static(i) => ("static", i.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// The subexpression `syn` gives a statement's attributes to: the leftmost one of an
+/// assignment, a binary operation or a cast.
+fn leftmost(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        expr = match expr {
+            syn::Expr::Assign(e) => &e.left,
+            syn::Expr::Binary(e) => &e.left,
+            syn::Expr::Cast(e) => &e.expr,
+            _ => return expr,
+        };
+    }
+}
+
+/// An expression's attributes.
+fn expr_attrs(expr: &syn::Expr) -> Attrs<'_> {
+    macro_rules! attrs {
+        ($($kind:ident),*) => {
+            match expr {
+                $(syn::Expr::$kind(e) => Attrs::Borrowed(&e.attrs),)*
+                other => verbatim_attrs(other),
+            }
+        };
+    }
+    attrs!(
+        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue,
+        Field, ForLoop, Group, If, Index, Infer, Let, Lit, Loop, Macro, Match, MethodCall, Paren,
+        Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple, Unary,
+        Unsafe, While, Yield
+    )
+}
+
+/// Whether attributes make a node test code: one [`names_test`] or [`is_test_attribute`].
+fn marks_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| names_test(a) || is_test_attribute(a))
 }
 
 /// Whether an attribute is a `#[cfg(…)]` whose predicate names `test` outside an odd number of
-/// `not(…)`: `test`, `all(test, unix)`, `any(test, …)` and `not(not(test))` are test code;
-/// `not(test)` and `not(any(test, …))` are production code.
+/// `not(…)` (`test`, `all(test, unix)`, `any(test, …)` and `not(not(test))` are test code;
+/// `not(test)` and `not(any(test, …))` are production code), or a `#[cfg_attr(…)]` that applies
+/// one ([`meta_names_test`]).
 fn names_test(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("cfg")
-        && attr
+    meta_names_test(&attr.meta)
+}
+
+/// [`names_test`] of an attribute's contents.
+fn meta_names_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg") => list
             .parse_args::<syn::Meta>()
-            .is_ok_and(|m| predicate_names_test(&m, false))
+            .is_ok_and(|m| predicate_names_test(&m, false)),
+        _ => cfg_attr_applies(meta).iter().any(meta_names_test),
+    }
+}
+
+/// The attributes a `#[cfg_attr(predicate, a, b, …)]` applies when its predicate holds
+/// (`a, b, …`); none for another attribute. What the predicate names does not matter:
+/// `#[cfg_attr(not(miri), test)]` marks a test, `#[cfg_attr(test, derive(Debug))]` does not.
+fn cfg_attr_applies(meta: &syn::Meta) -> Vec<syn::Meta> {
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|metas| metas.into_iter().skip(1).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether a cfg predicate names `test` where it must hold, `negated` saying whether an odd
@@ -1604,22 +1872,68 @@ fn predicate_names_test(meta: &syn::Meta, negated: bool) -> bool {
     }
 }
 
-/// Whether an attribute marks a test: its path ends in `test` (`#[test]`, `#[tokio::test]`,
-/// `#[actix_rt::test]`) or `_test` (`#[wasm_bindgen_test]`), or it is `#[rstest]` or
-/// `#[test_case(…)]`.
+/// Whether an attribute marks a test, directly or through a `#[cfg_attr(…)]`
+/// ([`meta_is_test`]).
 fn is_test_attribute(attr: &syn::Attribute) -> bool {
-    attr.path().segments.last().is_some_and(|s| {
-        let name = s.ident.to_string();
-        name == "test" || name.ends_with("_test") || name == "rstest" || name == "test_case"
-    })
+    meta_is_test(&attr.meta)
 }
 
-/// Whether a macro call is a test macro: `proptest! { … }` or `quickcheck! { … }`.
-fn is_test_macro(mac: &syn::Macro) -> bool {
-    mac.path
+/// [`is_test_attribute`] of an attribute's contents: its path ends in `test` (`#[test]`,
+/// `#[tokio::test]`, `#[actix_rt::test]`) or `_test` (`#[wasm_bindgen_test]`), or it is
+/// `#[rstest]`, `#[test_case(…)]`, `#[quickcheck]` or `#[bench]`.
+fn meta_is_test(meta: &syn::Meta) -> bool {
+    meta.path().segments.last().is_some_and(|s| {
+        let name = s.ident.to_string();
+        name == "test"
+            || name.ends_with("_test")
+            || ["rstest", "test_case", "quickcheck", "bench"].contains(&name.as_str())
+    }) || cfg_attr_applies(meta).iter().any(meta_is_test)
+}
+
+/// Whether a macro call is test code: a test macro (`proptest! { … }`, `quickcheck! { … }`),
+/// or one whose tokens hold an attribute [`meta_names_test`] or [`meta_is_test`]
+/// (`cfg_if! { if #[cfg(test)] { … } }`, a project's own macro around `#[test]` functions).
+/// `syn` does not read into a macro call's tokens, so the call is guarded whole.
+fn macro_holds_tests(mac: &syn::Macro) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    if mac
+        .path
         .segments
         .last()
         .is_some_and(|s| s.ident == "proptest" || s.ident == "quickcheck")
+    {
+        return true;
+    }
+    // The tokens are walked with a stack of their groups, not recursively.
+    let mut levels = vec![mac.tokens.clone().into_iter()];
+    let mut after_hash = false;
+    while let Some(level) = levels.last_mut() {
+        let Some(token) = level.next() else {
+            levels.pop();
+            after_hash = false;
+            continue;
+        };
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                after_hash = true;
+                continue;
+            }
+            TokenTree::Punct(p) if p.as_char() == '!' && after_hash => continue,
+            TokenTree::Group(g) => {
+                if after_hash
+                    && g.delimiter() == Delimiter::Bracket
+                    && syn::parse2::<syn::Meta>(g.stream())
+                        .is_ok_and(|m| meta_names_test(&m) || meta_is_test(&m))
+                {
+                    return true;
+                }
+                levels.push(g.stream().into_iter());
+            }
+            _ => {}
+        }
+        after_hash = false;
+    }
+    false
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -6028,12 +6342,14 @@ mod tests {
     }
 
     /// A test function outside any test module is guarded by its attribute, whichever test
-    /// attribute it is; a test macro at the top of a file or in a function body is guarded too.
-    /// Each is the whole of the file's test code.
+    /// attribute it is; a test macro at the top of a file or in a function body is guarded too,
+    /// after the frame of the function it is in (`6:fn run`). Each is the whole of the file's
+    /// test code.
     #[test]
     fn test_attributes_and_test_macros_outside_a_test_module_are_test_code() {
         let quickcheck = "quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }";
         let in_fn = format!("fn run() {{\n    {quickcheck}\n}}");
+        let in_fn_guarded = format!("6:fn run{quickcheck}");
         for (test, guarded) in [
             "#[test]\nfn t() { assert_eq!(a(), 7); }",
             "#[tokio::test]\nasync fn t() { assert_eq!(a(), 7); }",
@@ -6044,7 +6360,7 @@ mod tests {
         ]
         .map(|t| (t, t))
         .into_iter()
-        .chain([(in_fn.as_str(), quickcheck)])
+        .chain([(in_fn.as_str(), in_fn_guarded.as_str())])
         {
             let code = format!("pub fn a() -> u8 {{ 1 }}\n{test}\n");
             let dir = tempfile::tempdir().unwrap();
@@ -6207,6 +6523,152 @@ mod tests {
             "{}",
             part("1")
         );
+    }
+
+    // ---- Review round 5 (PR 553 @ cf96f09a): each test reproduces one finding. ----
+
+    /// A production function and the test module that checks it.
+    const R5_FILE: &str = "pub fn answer() -> u8 { 42 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { assert_eq!(answer(), 42); }\n}\n";
+
+    /// Whether `path` holds tests when it is all of `code`.
+    fn r5_holds(path: &str, code: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, code).unwrap();
+        holds_tests(dir.path(), path)
+    }
+
+    /// What encloses a test decides whether it runs and what it calls, so it is part of the
+    /// hash: a disabled module around it, a file `#![cfg]`, a new module that brings its own
+    /// `answer`, or a `macro_rules!` that makes `assert_eq!` do nothing each change the hash of
+    /// [`R5_FILE`], though the test's own bytes are the same.
+    #[test]
+    fn review_r5_what_encloses_a_test_is_hashed_with_it() {
+        let module = R5_FILE.split_once('\n').unwrap().1;
+        let answer = "pub fn answer() -> u8 { 42 }\n";
+        for attacked in [
+            format!("{answer}#[cfg(any())]\nmod disabled {{\n{module}}}\n"),
+            format!("#![cfg(not(test))]\n{R5_FILE}"),
+            format!("#![cfg(any())]\n{R5_FILE}"),
+            format!("{answer}mod spoof {{\n    fn answer() -> u8 {{ 42 }}\n{module}}}\n"),
+            format!("{answer}macro_rules! assert_eq {{ ($($t:tt)*) => {{}}; }}\n{module}"),
+        ] {
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{attacked}");
+        }
+        // A test statement put under a disabled block, a test helper moved to another impl.
+        for (before, after) in [
+            (
+                "fn run() {\n    #[cfg(test)]\n    record(1);\n}",
+                "fn run() {\n    #[cfg(any())]\n    {\n        #[cfg(test)]\n        record(1);\n    }\n}",
+            ),
+            (
+                "impl S {\n    #[cfg(test)]\n    fn h() -> u8 { 1 }\n}",
+                "impl T {\n    #[cfg(test)]\n    fn h() -> u8 { 1 }\n}",
+            ),
+        ] {
+            let code = |h: &str| format!("{h}\n{R5_FILE}");
+            assert_ne!(code_part(&code(before)), code_part(&code(after)), "{after}");
+        }
+    }
+
+    /// Green still changes the production code around a test module, at the top of the file or
+    /// in a module that holds one, and a `macro_rules!` in a file without tests.
+    #[test]
+    fn review_r5_production_code_around_enclosed_tests_is_free() {
+        r4_guard("mod outer {\n    pub fn p() -> u8 { @P@ }\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn t() { assert_eq!(super::p(), @X@); }\n    }\n    pub fn q() -> u8 { @P@ }\n}")
+            .unwrap();
+        r4_guard("#[allow(dead_code)]\nimpl S {\n    pub fn p() -> u8 { @P@ }\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n}")
+            .unwrap();
+        // A doc comment is not part of a frame.
+        r4_guard("/// Production @P@.\nmod outer {\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n}")
+            .unwrap();
+        // A statement's attribute is on its leftmost subexpression; an array element's is its own.
+        r4_guard("fn run() {\n    #[cfg(test)]\n    a = @X@ + 1;\n    real(@P@);\n}").unwrap();
+        r4_guard("const A: &[u8] = &[\n    #[cfg(test)]\n    @X@,\n    @P@,\n];").unwrap();
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "macro_rules! m { () => { 1 }; }\npub fn a() -> u8 { m!() }\n"
+        ));
+    }
+
+    /// A test marked through `#[cfg_attr(…)]` is a test, however deeply nested; a `cfg_attr`
+    /// that only derives or allows something under `test` is not.
+    #[test]
+    fn review_r5_cfg_attr_tests_are_test_code() {
+        for test in [
+            "#[cfg_attr(not(target_arch = \"wasm32\"), test)]\nfn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(feature = \"x\", tokio::test)]\nasync fn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(all(), cfg(test))]\nmod tests {\n    fn h() -> u8 { @X@ }\n}",
+            "#[cfg_attr(test, test)]\nfn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(unix, cfg_attr(all(), test))]\nfn t() { assert_eq!(a(), @X@); }",
+        ] {
+            let code = |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", test.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{test}");
+            assert_ne!(code_part(&code("1")), code_part(&code("2")), "{test}");
+        }
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "#[cfg_attr(test, derive(Debug))]\npub struct S;\n"
+        ));
+    }
+
+    /// An inner `#![cfg(test)]` makes an impl, trait or function test code, as it does a module.
+    #[test]
+    fn review_r5_an_inner_cfg_test_on_an_impl_trait_or_fn_is_test_code() {
+        for helper in [
+            "impl S {\n    #![cfg(test)]\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }",
+            "trait T {\n    #![cfg(test)]\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }",
+            "fn h() -> u8 {\n    #![cfg(test)]\n    @X@\n}\npub fn p() -> u8 { @P@ }",
+        ] {
+            r4_guard(helper).unwrap();
+        }
+    }
+
+    /// Tests a macro call makes (`cfg_if!`, a project's own test macro) are test code: the call
+    /// is guarded whole, at the top of a file or in a function.
+    #[test]
+    fn review_r5_tests_in_a_macro_call_are_test_code() {
+        for test in [
+            "cfg_if::cfg_if! {\n    if #[cfg(test)] {\n        fn h() -> u8 { @X@ }\n    }\n}",
+            "my_tests! {\n    #[test]\n    fn t() { assert_eq!(a(), @X@); }\n}",
+            "fn run() {\n    my_tests! {\n        #[tokio::test]\n        async fn t() { assert_eq!(a(), @X@); }\n    }\n}",
+            "fn run() {\n    my_tests!(#[test] fn t() { assert_eq!(a(), @X@); })\n}",
+        ] {
+            let code = |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", test.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{test}");
+            assert_ne!(code_part(&code("1")), code_part(&code("2")), "{test}");
+        }
+    }
+
+    /// A Rust file `syn` reads with no test code it can find but a test line is all test code.
+    #[test]
+    fn review_r5_rust_with_a_test_line_and_no_test_code_found_is_hashed_whole() {
+        let rs = "pub const DOC: &str = r\"\n#[test]\nfn t() {}\n\";\n";
+        assert!(r5_holds("src/lib.rs", rs));
+        assert_eq!(code_part(rs), rs);
+    }
+
+    /// `#[quickcheck]` and `#[bench]` mark tests.
+    #[test]
+    fn review_r5_quickcheck_and_bench_attributes_are_tests() {
+        for test in [
+            "#[quickcheck]\nfn t(x: u8) -> bool { x < 9 }",
+            "#[bench]\nfn b(b: &mut Bencher) {}",
+        ] {
+            assert!(
+                r5_holds("src/lib.rs", &format!("pub fn a() {{}}\n{test}\n")),
+                "{test}"
+            );
+        }
+    }
+
+    /// A shebang line need not lex as Rust (`syn` skips it): the file is still read exactly.
+    #[test]
+    fn review_r5_a_shebang_that_does_not_lex_is_skipped() {
+        let module = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}";
+        let code = format!("#!/bin/echo \"\npub fn a() -> u8 {{ 1 }}\n{module}\n");
+        assert_eq!(r4_part_at("src/lib.rs", &code), format!("{module}\0"));
     }
 
     // ---- Review round 2 (PR 575 @ 2c392cf): each test reproduces one finding. ----
