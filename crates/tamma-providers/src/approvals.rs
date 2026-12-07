@@ -5589,13 +5589,16 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
 /// `command` without its shell comments: from an unquoted `#` that starts a word (after
 /// whitespace or `;`, `|`, `&`) to the end of that line. Quotes (`'…'`, `"…"`) and `\` escapes
 /// are respected, so `echo "a #b"` and `echo a\#b` keep their text. Anything whose quoting
-/// this can't follow exactly (`$'…'`, heredocs, backquotes, `$(…)` or `${…}` inside `"…"`)
-/// is left whole: nothing is dropped that might run.
+/// this can't follow exactly (`$'…'`, heredocs, backquotes, `${…}`, `[[ … ]]`, `(( … ))`,
+/// `$(…)` inside `"…"`) is left whole: nothing is dropped that might run.
 fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
     if !command.contains('#')
         || command.contains("$'")
         || command.contains("<<")
         || command.contains('`')
+        || command.contains("${")
+        || command.contains("[[")
+        || command.contains("((")
     {
         return std::borrow::Cow::Borrowed(command);
     }
@@ -5647,7 +5650,8 @@ fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
             }
         }
         out.push(c);
-        word_start = !single && !double && (c.is_whitespace() || ";|&".contains(c));
+        // Only the shell's own blanks and separators start a word (not `\r`, form feed …).
+        word_start = !single && !double && matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&');
     }
     std::borrow::Cow::Owned(out)
 }
@@ -7211,6 +7215,10 @@ mod tests {
             ),
             ("Bash", json!({"command": "echo $'\\'' ' # ' && cat .env"})),
             ("Bash", json!({"command": "echo `echo #` && cat .env"})),
+            ("Bash", json!({"command": "echo ${x:- #}; cat .env"})),
+            ("Bash", json!({"command": "echo \u{000c}#; cat .env"})),
+            ("Bash", json!({"command": "[[ a =~ ( #) ]]; cat .env"})),
+            ("Bash", json!({"command": "(( 1 # )); cat .env"})),
         ] {
             let r = req(tool, &input);
             assert!(reads_secret_file(&r), "{input}");
@@ -7242,9 +7250,11 @@ mod tests {
             "echo \"a #b\" 'c #d'"
         );
         assert_eq!(
-            without_shell_comments("echo a\\#b ${#x} $#"),
-            "echo a\\#b ${#x} $#"
+            without_shell_comments("echo a\\#b $# # c"),
+            "echo a\\#b $# "
         );
+        // `${…}` is never stripped (its quoting can hide a `#`).
+        assert_eq!(without_shell_comments("echo ${#x} # c"), "echo ${#x} # c");
         // The guard's own knowledge lifts a read the matrix would run to `fs.read.secrets`.
         let policy = ReadPolicy {
             dial: 100,
