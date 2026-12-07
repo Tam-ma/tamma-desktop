@@ -1972,6 +1972,41 @@ fn plain_words(value: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(&WORD_BREAK.to_string()))
 }
 
+/// What `seq [FIRST [INCR]] LAST` prints, one number a line, when every argument is a plain
+/// integer (no option, no format, no fraction, no leading zero), `INCR` is not zero, and it
+/// prints from 1 to [`MAX_LOOP_WORDS`] numbers: the counting loops agents write
+/// (`for i in $(seq 1 3)`). Anything else is not known here.
+fn seq_output(args: &[&str]) -> Option<String> {
+    fn int(w: &str) -> Option<i64> {
+        let l = literal(w)?;
+        let digits = l.strip_prefix('-').unwrap_or(&l);
+        let plain = !digits.is_empty()
+            && digits.len() <= 9
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && (digits == "0" || !digits.starts_with('0'))
+            && l != "-0";
+        plain.then(|| l.parse().ok()).flatten()
+    }
+    let nums: Vec<i64> = args.iter().map(|w| int(w)).collect::<Option<_>>()?;
+    let (first, incr, last) = match nums[..] {
+        [last] => (1, 1, last),
+        [first, last] => (first, 1, last),
+        [first, incr, last] => (first, incr, last),
+        _ => return None,
+    };
+    let count = match incr {
+        0 => return None,
+        i if i > 0 && first <= last => (last - first) / i + 1,
+        i if i < 0 && first >= last => (first - last) / -i + 1,
+        _ => return None,
+    };
+    if !(1..=MAX_LOOP_WORDS as i64).contains(&count) {
+        return None;
+    }
+    let out: Vec<String> = (0..count).map(|k| (first + k * incr).to_string()).collect();
+    Some(out.join("\n"))
+}
+
 /// Where a word being expanded sits, for a listing of tracked files ([`State::tracked_listing`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ListingSlot {
@@ -2820,7 +2855,7 @@ impl State {
     }
 
     /// The value of a substitution the pass knows: `mktemp …` (no template path or `-p`), `pwd`,
-    /// and `cat` of a heredoc with no expansion in it.
+    /// `cat` of a heredoc with no expansion in it, and `seq` of plain integers ([`seq_output`]).
     fn known_substitution(&mut self, inner: &str) -> Option<String> {
         let toks = lex(inner.trim())?;
         let toks: Vec<&Tok> = toks.iter().filter(|t| **t != Tok::Newline).collect();
@@ -2844,6 +2879,7 @@ impl State {
                 self.temp_path()
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
+            Some("seq") if toks.len() == words.len() => seq_output(&words[1..]),
             Some("ls" | "git") if self.listings_off => None,
             Some("ls") => {
                 let listed = self.listed_files(&toks);
@@ -3046,13 +3082,18 @@ impl State {
                         && !word.contains(WORD_BREAK);
                     // Outside quotes a value with a space, tab or newline is several words (or,
                     // with `IFS` changed, words not known here), never one quoted word.
-                    let text = known.and_then(|v| {
-                        if !in_double && v.contains(IFS_DEFAULT) {
-                            split.then(|| plain_words(&v)).flatten()
-                        } else {
-                            substitute(&Value::Literal(v), in_double)
-                        }
-                    });
+                    // With `IFS` changed, an unquoted output splits where this pass cannot see,
+                    // even one with no space in it (`IFS=2; … $(seq 123 123)`): not known, as
+                    // for a variable.
+                    let text = known
+                        .filter(|_| in_double || !self.ifs_changed)
+                        .and_then(|v| {
+                            if !in_double && v.contains(IFS_DEFAULT) {
+                                split.then(|| plain_words(&v)).flatten()
+                            } else {
+                                substitute(&Value::Literal(v), in_double)
+                            }
+                        });
                     match text {
                         Some(text) => out.push_str(&text),
                         // Its commands are parts of their own; its output is not known.
@@ -3503,11 +3544,19 @@ impl State {
                 for sub in substitutions(w)? {
                     self.substitution(&sub, depth, parts)?;
                 }
+                // A known output of several words outside quotes (`$(seq 1 3)`) is that many
+                // loop words, as the shell splits it (not with `IFS` changed: see `expand`).
+                let kept = std::mem::replace(&mut self.split_words, true);
                 let v = self.expand(w);
+                self.split_words = kept;
                 if v.len() > MAX_OUTPUT {
                     return self.fail(Why::Limit("a value longer than 256 KB"));
                 }
-                values.push(v);
+                if v.contains(WORD_BREAK) && !w.contains(WORD_BREAK) {
+                    values.extend(v.split(WORD_BREAK).map(str::to_owned));
+                } else {
+                    values.push(v);
+                }
             }
             if values.is_empty() {
                 values.push(String::from("''"));
@@ -6077,6 +6126,18 @@ mod tests {
             let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
             assert!(!joined.contains(" src"), "{c}: {joined}");
         }
+        // A known substitution's output, unquoted, with no space in it: `IFS` still splits it.
+        for (c, known) in [
+            ("IFS=2; for i in $(seq 123 123); do cat $i; done", "cat 123"),
+            (
+                "IFS=x; cat $(cat <<'EOF'\naax/etc/passwd\nEOF\n)",
+                "aax/etc/passwd",
+            ),
+        ] {
+            let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
+            assert!(!joined.contains(known), "{c}: {joined}");
+        }
+        assert!(f("IFS=x; cat \"$(seq 3 3)\"").unwrap().contains("cat 3"));
     }
 
     /// A loop that may run its body more than once reads a name the body assigns as unknown from
@@ -6090,7 +6151,8 @@ mod tests {
             "x=a; while cat $x; do x=/etc; done",
             "x=a; for i; do cat $x; x=/etc; done",
             "x=a; for i in *.js; do cat $x; x=/etc; done",
-            "x=a; for i in $(seq 2); do cat $x; x=/etc; done",
+            "x=a; for i in $(seq 1000); do cat $x; x=/etc; done",
+            "x=a; for i in $(seq 2 | sort); do cat $x; x=/etc; done",
             "x=a; for ((i=0; i<2; i++)); do cat $x; x=/etc; done",
             "x=a; while c; do while d; do cat $x; done; x=/etc; done",
             "x=a; while c; do for i in 1; do cat $x; done; x=/etc; done",
@@ -6101,6 +6163,11 @@ mod tests {
         assert_eq!(
             f("x=a; for i in 1 2; do cat $x; x=/etc; done").unwrap(),
             "cat a ; cat $x"
+        );
+        // A short `seq` of plain integers is that literal list (after its own part).
+        assert_eq!(
+            f("x=a; for i in $(seq 2); do cat $x; x=/etc; done").unwrap(),
+            "seq 2 ; cat a ; cat $x"
         );
         // A counter stays a number on every pass: arithmetic over it is read.
         assert_eq!(
