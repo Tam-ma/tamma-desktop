@@ -93,6 +93,21 @@ struct EraseUser {
     confirmed: bool,
 }
 
+/// A project id names exactly one project: no padding, no blank id, no pattern characters.
+fn require_project_id(id: &str) -> Result<(), RpcError> {
+    let ok = !id.trim().is_empty()
+        && id.trim() == id
+        && !id.contains(['*', '?'])
+        && !id.chars().any(char::is_control);
+    if ok {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        ErrorCode::InvalidParams,
+        "`project_id` must name one project exactly",
+    ))
+}
+
 fn require_confirmed(confirmed: bool) -> Result<(), RpcError> {
     if confirmed {
         return Ok(());
@@ -215,6 +230,7 @@ pub(crate) async fn dispatch(
         }
         Method::EraseProject => {
             let t: EraseProject = params(raw)?;
+            require_project_id(&t.project_id)?;
             require_confirmed(t.confirmed)?;
             let store = state.store.clone();
             let report = blocking(move || {
@@ -615,6 +631,18 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidParams.code());
+        // An id names one project exactly: no blank, padded or pattern ids.
+        for bad in ["", "   ", " A", "A ", "*", "A*", "?", "p?"] {
+            let err = dispatch(
+                &state,
+                &desktop,
+                Method::EraseProject,
+                Some(json!({"project_id": bad, "confirmed": true})),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams.code(), "{bad:?}");
+        }
         assert_eq!(payloads(&state, "A")[0]["name"], "alpha-content");
 
         let report = dispatch(

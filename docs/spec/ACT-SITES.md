@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 400 | 386 |
 | network | 97 | 97 |
-| durable_state | 636 | 252 |
-| **all** | **1136** | **735** |
+| durable_state | 637 | 252 |
+| **all** | **1137** | **735** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -147,7 +147,7 @@ acts **Tamma itself** performs outside a turn.
 | `blob.rs` | `new`: 1 fs_write; `private_create`: 1 fs_write; `remove`: 1 fs_write; `sweep_tmp`: 1 fs_write; `write`: 3 fs_write | none |
 | `migrations.rs` | `migrate_to`: 3 durable_state | none |
 | `projection.rs` | `apply`: 2 durable_state | none |
-| `shred.rs` | `commit`: 7 durable_state; `compact`: 1 durable_state; `create_key`: 1 durable_state | (event via helper) [STORE.SCOPE.SHREDDED, WORKFLOW.START.COMPLETED] |
+| `shred.rs` | `commit`: 8 durable_state; `compact`: 1 durable_state; `create_key`: 1 durable_state | (event via helper) [STORE.SCOPE.SHREDDED, WORKFLOW.START.COMPLETED] |
 | `store.rs` | `backup_to`: 4 durable_state, 1 fs_write; `copy_projection`: 1 durable_state; `ensure_store_id`: 1 durable_state; `evict_expendable`: 1 durable_state; `get_blob`: 2 durable_state; `new`: 2 durable_state; `open_at`: 2 durable_state; `put_blob`: 1 durable_state; `read`: 1 durable_state; `reconcile_blobs`: 1 durable_state; `restore_before`: 2 durable_state; `restrict_permissions`: 1 fs_write | none |
 
 ## The context store (store B): segments, index, blobs, quarantine

@@ -113,6 +113,9 @@ pub enum SnapshotReason {
     GapExceedsBytes,
     /// The cursor is ahead of the committed head (foreign or restored store).
     CursorAhead,
+    /// A project's or person's data was erased since the cursor: events the client already
+    /// holds may now be erased, so it replaces its state.
+    ScopeShredded,
 }
 
 /// Current committed head (`0` for an empty store).
@@ -227,30 +230,48 @@ fn row_to_event(
     })
 }
 
-/// Events (by seq) that belong to the scope `hash`: sealed under it, or plaintext written
-/// before sealing existed that derives to it. Returns `(sealed, legacy)`. Scans the whole log;
-/// only an erase runs it.
+/// The events that belong to one scope (see [`events_in_scope`]).
+pub(crate) struct ScopeEvents {
+    /// Sealed under the scope, under any of its keys.
+    pub sealed: BTreeSet<i64>,
+    /// Of those, sealed under the scope's current key.
+    pub sealed_under_active: u64,
+    /// Plaintext written before sealing existed that derives to the scope.
+    pub legacy: BTreeSet<i64>,
+}
+
+/// Events that belong to the scope `hash`. Scans the whole log; only an erase runs it.
 pub(crate) fn events_in_scope(
     conn: &Connection,
     hash: &str,
-) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
+    active_key: Option<&str>,
+) -> Result<ScopeEvents> {
     let mut stmt = conn.prepare(
         "SELECT seq, type, principal_id,
                 json_extract(payload, '$.__tamma_sealed.scope'),
+                json_extract(payload, '$.__tamma_sealed.kid'),
                 CASE WHEN json_extract(payload, '$.__tamma_sealed') IS NULL THEN payload END
          FROM dcb_events ORDER BY seq",
     )?;
     let mut rows = stmt.query([])?;
-    let (mut sealed, mut legacy) = (BTreeSet::new(), BTreeSet::new());
+    let mut out = ScopeEvents {
+        sealed: BTreeSet::new(),
+        sealed_under_active: 0,
+        legacy: BTreeSet::new(),
+    };
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
         if let Some(scope) = row.get::<_, Option<String>>(3)? {
             if scope == hash {
-                sealed.insert(seq);
+                out.sealed.insert(seq);
+                if active_key.is_some() && row.get::<_, Option<String>>(4)?.as_deref() == active_key
+                {
+                    out.sealed_under_active += 1;
+                }
             }
             continue;
         }
-        let Some(text) = row.get::<_, Option<String>>(4)? else {
+        let Some(text) = row.get::<_, Option<String>>(5)? else {
             continue;
         };
         let event_type = EventType::parse(&row.get::<_, String>(1)?)?;
@@ -260,10 +281,10 @@ pub(crate) fn events_in_scope(
         if derive_scope(&event_type, &tags, &payload, principal.as_deref())
             .is_some_and(|s| s.hash() == hash)
         {
-            legacy.insert(seq);
+            out.legacy.insert(seq);
         }
     }
-    Ok((sealed, legacy))
+    Ok(out)
 }
 
 /// Matching events in `(after, through]`, at most `limit`, with payloads opened.
@@ -425,6 +446,15 @@ pub(crate) fn sync(
     };
     if after_seq > head {
         return snapshot_with(SnapshotReason::CursorAhead);
+    }
+    if after_seq > Seq::ZERO {
+        let shredded = EventFilter {
+            types: vec![EventType::parse(crate::shred::SHREDDED_EVENT)?],
+            tags: Vec::new(),
+        };
+        if first_match(conn, &shredded, after_seq, head)?.is_some() {
+            return snapshot_with(SnapshotReason::ScopeShredded);
+        }
     }
     if count_matching(conn, filter, after_seq, head, REPLAY_WINDOW + 1)? > REPLAY_WINDOW {
         return snapshot_with(SnapshotReason::GapExceedsWindow);

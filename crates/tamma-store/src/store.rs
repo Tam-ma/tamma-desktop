@@ -580,19 +580,28 @@ impl Store {
             conn.pragma_update(None, "secure_delete", "ON")?;
             let result = (|| {
                 let (mut report, victims) = shred::commit(conn, &keys, &scope)?;
-                keys.mark_shredded(&report.scope_hash);
                 let _ = hints.send(report.audit_seq);
+                // Committed: from here on nothing fails the erase; what didn't finish is
+                // logged and reported as `compacted: false`.
+                let mut files_gone = true;
                 for digest in victims {
                     if let Err(e) = files.remove(&digest) {
+                        files_gone = false;
                         tracing::warn!(digest = %digest, error = %e, "failed to unlink an erased blob");
                     }
                 }
-                report.compacted = shred::compact(conn)?;
+                report.compacted = shred::compact(conn) && files_gone;
                 Ok(report)
             })();
             let _ = conn.pragma_update(None, "secure_delete", previous);
             result
         })
+    }
+
+    /// Changes whenever an erase starts or ends. A cache of event payloads kept outside the
+    /// store compares it to know when to read history again, so it keeps nothing erased.
+    pub fn shred_epoch(&self) -> u64 {
+        self.inner.keys.epoch()
     }
 
     /// Erases one project's local data: [`Store::shred_scope`] for `project:<id>`.
@@ -899,9 +908,25 @@ impl Store {
                 }));
                 Ok(BlobLookup::Expired)
             }
-            None => Err(StoreError::Corrupt(format!(
-                "required blob {digest} is missing from disk"
-            ))),
+            None => {
+                // An erase may have removed it (row and file) since the lookup above.
+                let still_indexed = self.read(|c| {
+                    Ok(c.query_row(
+                        "SELECT 1 FROM blobs WHERE digest = ?1",
+                        [digest],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some())
+                })?;
+                if still_indexed {
+                    Err(StoreError::Corrupt(format!(
+                        "required blob {digest} is missing from disk"
+                    )))
+                } else {
+                    Ok(BlobLookup::Missing)
+                }
+            }
         }
     }
 

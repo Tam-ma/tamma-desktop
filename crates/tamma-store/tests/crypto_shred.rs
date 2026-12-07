@@ -13,8 +13,8 @@ use tamma_core::{CommandId, EventFilter, Seq, StoredEvent};
 use tamma_store::migrations;
 use tamma_store::shred::{ERASED_FIELD, SEALED_FIELD, SHREDDED_EVENT};
 use tamma_store::{
-    AppendRequest, BlobLookup, EventQuery, ReplaySession, Retention, ShredScope, Store, StoreError,
-    SyncResponse,
+    AppendRequest, BlobLookup, EventQuery, ReplaySession, Retention, ShredScope, SnapshotReason,
+    Store, StoreError, SyncResponse,
 };
 
 const ALPHA_MARKER: &str = "alpha-confidential-7f3e9c";
@@ -327,7 +327,10 @@ fn shredding_a_project_erases_it_on_disk_and_leaves_other_projects_intact() {
     let events = all_events(&store);
     assert_eq!(events[0].payload[ERASED_FIELD], true);
     assert_eq!(events.last().unwrap().payload["name"], "fresh");
-    assert_ne!(dek(&fx, "project:A").unwrap(), alpha_dek);
+    assert!(
+        dek(&fx, "project:A").unwrap() != alpha_dek,
+        "re-created scope must get a fresh data key"
+    );
     assert_eq!(
         store.state_at(store.head().unwrap()).unwrap().1,
         store.projection_digest().unwrap()
@@ -482,4 +485,236 @@ fn shredding_an_unknown_scope_is_harmless_and_audited() {
         SHREDDED_EVENT
     );
     assert!(store.shred_project("").is_err());
+}
+
+fn blob_ref_count(fx: &Fixture, digest: &str) -> Option<i64> {
+    let conn = Connection::open(fx.db()).unwrap();
+    conn.query_row(
+        "SELECT ref_count FROM blobs WHERE digest = ?1",
+        [digest],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn append_with_blob(store: &Store, event: tamma_core::NewEvent, digest: &str) {
+    store
+        .append(AppendRequest {
+            command: None,
+            boundary: None,
+            events: vec![event],
+            blob_refs: vec![digest.to_owned()],
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_blob_an_unscoped_event_references_outlives_the_erase() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    let blob = store.put_blob(BLOB_MARKER, Retention::Required).unwrap();
+    append_with_blob(
+        &store,
+        ev("LOG.WRITE.COMPLETED", json!({"n": 1}), &[]),
+        &blob.digest,
+    );
+    append_with_blob(&store, project_event("A", "x"), &blob.digest);
+    assert_eq!(blob_ref_count(&fx, &blob.digest), Some(2));
+
+    let report = store.shred_project("A").unwrap();
+    assert_eq!(report.blobs_deleted, 0);
+    assert!(matches!(
+        store.get_blob(&blob.digest).unwrap(),
+        BlobLookup::Present(_)
+    ));
+    // A's reference came off; the unscoped one is left.
+    assert_eq!(blob_ref_count(&fx, &blob.digest), Some(1));
+}
+
+#[test]
+fn a_blob_referenced_before_sealing_existed_outlives_the_erase() {
+    let fx = Fixture::new();
+    let before_sealing = migrations::MIGRATIONS
+        .iter()
+        .position(|(name, _)| *name == "0006_shred_keys")
+        .unwrap();
+    let digest = tamma_store::blob::BlobFiles::new(fx.blobs())
+        .unwrap()
+        .write(BLOB_MARKER)
+        .unwrap()
+        .0;
+    {
+        let mut conn = Connection::open(fx.db()).unwrap();
+        migrations::migrate_to(&mut conn, before_sealing).unwrap();
+        // An event appended before sealing pinned the blob: one reference, no owner row.
+        conn.execute(
+            "INSERT INTO blobs (digest, size, retention_class, ref_count, created_at, last_access)
+             VALUES (?1, ?2, 'required', 1, '2026-01-01T00:00:00.000Z', 1)",
+            rusqlite::params![digest, BLOB_MARKER.len() as i64],
+        )
+        .unwrap();
+    }
+    let store = fx.open();
+    append_with_blob(&store, project_event("A", "x"), &digest);
+    assert_eq!(blob_ref_count(&fx, &digest), Some(2));
+    assert_eq!(store.shred_project("A").unwrap().blobs_deleted, 0);
+    assert!(matches!(
+        store.get_blob(&digest).unwrap(),
+        BlobLookup::Present(_)
+    ));
+    assert_eq!(blob_ref_count(&fx, &digest), Some(1));
+}
+
+#[test]
+fn an_event_names_at_most_one_project() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    let refused = |e: tamma_core::NewEvent| {
+        let err = store.append(AppendRequest::events(vec![e])).unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)), "{err}");
+    };
+    // A tag for one project and a payload for another.
+    refused(ev(
+        "PROJECT.CREATE.COMPLETED",
+        json!({"project_id": "B", "name": "x"}),
+        &[("projectId", "A")],
+    ));
+    refused(ev(
+        "WORKFLOW.START.COMPLETED",
+        json!({"workflow_id": "w", "projectId": "B"}),
+        &[("project", "A")],
+    ));
+    // Two project tags, under the same or different keys.
+    refused(ev(
+        "LOG.WRITE.COMPLETED",
+        json!({}),
+        &[("projectId", "A"), ("projectId", "B")],
+    ));
+    refused(ev(
+        "LOG.WRITE.COMPLETED",
+        json!({}),
+        &[("projectId", "A"), ("project_id", "B")],
+    ));
+    // Two payload fields that disagree.
+    refused(ev(
+        "LOG.WRITE.COMPLETED",
+        json!({"project_id": "A", "projectId": "B"}),
+        &[],
+    ));
+    // The same project named everywhere is one project.
+    append_one(
+        &store,
+        ev(
+            "PROJECT.CREATE.COMPLETED",
+            json!({"project_id": "A", "projectId": "A"}),
+            &[("projectId", "A"), ("project", "A")],
+        ),
+    );
+    store.shred_project("A").unwrap();
+    assert!(store
+        .snapshot()
+        .unwrap()
+        .tables
+        .iter()
+        .all(|t| t.rows.is_empty()));
+}
+
+#[test]
+fn an_erase_counts_only_what_it_made_unreadable() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_one(&store, project_event("A", "one"));
+    append_one(&store, project_event("A", "two"));
+    let first = store.shred_project("A").unwrap();
+    assert!(first.key_destroyed);
+    assert_eq!(first.events_erased, 2);
+
+    // Erasing it again finds nothing left to erase.
+    let again = store.shred_project("A").unwrap();
+    assert!(!again.key_destroyed);
+    assert_eq!(again.events_erased, 0);
+    assert_eq!(again.legacy_events_masked, 0);
+
+    // Used again, then erased again: only the new event counts.
+    append_one(&store, project_event("A", "three"));
+    let third = store.shred_project("A").unwrap();
+    assert!(third.key_destroyed);
+    assert_eq!(third.events_erased, 1);
+}
+
+#[test]
+fn a_cursor_from_before_an_erase_gets_a_snapshot() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_one(&store, project_event("A", ALPHA_MARKER));
+    append_one(&store, project_event("B", BRAVO_MARKER));
+    let cursor = store.head().unwrap();
+    let filter = EventFilter::tagged("projectId", "B").unwrap();
+    store.shred_project("A").unwrap();
+    match store.sync(&filter, cursor).unwrap() {
+        SyncResponse::Snapshot {
+            reason, snapshot, ..
+        } => {
+            assert_eq!(reason, SnapshotReason::ScopeShredded);
+            assert!(!serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains(ALPHA_MARKER));
+        }
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+    // From the erase on, deltas again.
+    let head = store.head().unwrap();
+    append_one(&store, project_event("B", "later"));
+    assert!(matches!(
+        store.sync(&filter, head).unwrap(),
+        SyncResponse::Delta { ref events, .. } if events.len() == 1
+    ));
+}
+
+#[test]
+fn readers_racing_an_erase_never_see_its_plaintext_afterwards() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_one(&store, project_event("keep", BRAVO_MARKER));
+    for round in 0..12 {
+        let project = format!("p{round}");
+        for _ in 0..8 {
+            append_one(&store, workflow_event(&project, &project, ALPHA_MARKER));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (store, stop) = (store.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = all_events(&store);
+                        let _ = store.state_at(store.head().unwrap()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        store.shred_project(&project).unwrap();
+        // Every read that starts after the erase returned sees only tombstones, even while
+        // readers that raced it keep going.
+        for _ in 0..20 {
+            for e in all_events(&store)
+                .iter()
+                .filter(|e| e.tag("projectId") == Some(project.as_str()))
+            {
+                assert_eq!(e.payload[ERASED_FIELD], true, "round {round}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let (snapshot, _) = store.state_at(store.head().unwrap()).unwrap();
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains(ALPHA_MARKER));
+    }
+    assert_eq!(all_events(&store)[0].payload["name"], BRAVO_MARKER);
 }

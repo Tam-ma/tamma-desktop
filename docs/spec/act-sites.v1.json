@@ -4642,7 +4642,7 @@
       "file": "crates/tamma-store/src/shred.rs",
       "function": "commit",
       "kind": "durable_state",
-      "site": "blobs_deleted += tx.execute(\"DELETE FROM blobs WHERE digest = ?1\", [digest])? as u64;"
+      "site": ".execute(params![principal, command_id])? as u64;"
     },
     {
       "count": 1,
@@ -4655,17 +4655,7 @@
       "site": "let key_destroyed = tx.execute(\"DELETE FROM shred_keys WHERE scope_hash = ?1\", [&hash])? > 0;"
     },
     {
-      "count": 1,
-      "events": [
-        "(event via helper)"
-      ],
-      "file": "crates/tamma-store/src/shred.rs",
-      "function": "commit",
-      "kind": "durable_state",
-      "site": "receipts_deleted += tx.execute("
-    },
-    {
-      "count": 1,
+      "count": 2,
       "events": [
         "(event via helper)"
       ],
@@ -4683,6 +4673,16 @@
       "function": "commit",
       "kind": "durable_state",
       "site": "tx.execute(\"DELETE FROM blob_scopes WHERE scope_hash = ?1\", [&hash])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM blobs WHERE digest = ?1\", [&digest])?;"
     },
     {
       "count": 1,

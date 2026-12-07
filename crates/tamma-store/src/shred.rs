@@ -152,6 +152,38 @@ pub fn derive_scope(
         .map(|p| ShredScope::User(p.to_owned()))
 }
 
+/// The `blob_scopes` owner of references made by unscoped events. Never a scope hash, so
+/// never erased: a blob an unscoped event references outlives every scope's erase.
+pub const UNSCOPED_BLOB_OWNER: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Refuses an event that names more than one project across its project tags and payload
+/// fields: it would be sealed under one project while a read model keys it by another, so
+/// erasing either would leave the other's data behind.
+pub fn check_one_project(tags: &[Tag], payload: &Value) -> Result<()> {
+    let mut named: Vec<&str> = tags
+        .iter()
+        .filter(|t| PROJECT_TAG_KEYS.contains(&t.key.as_str()))
+        .map(|t| t.value.as_str())
+        .collect();
+    if let Some(obj) = payload.as_object() {
+        named.extend(
+            PROJECT_PAYLOAD_KEYS
+                .iter()
+                .filter_map(|k| obj.get(*k).and_then(Value::as_str)),
+        );
+    }
+    named.sort_unstable();
+    named.dedup();
+    if named.len() > 1 {
+        return Err(StoreError::Invalid(format!(
+            "an event belongs to one project; this one names {}",
+            named.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses payloads that would pass for an envelope or a tombstone.
 pub fn check_reserved(payload: &Value) -> Result<()> {
     if let Some(obj) = payload.as_object() {
@@ -199,7 +231,10 @@ impl ScopeKey {
 struct KeyringState {
     cache: HashMap<String, Arc<ScopeKey>>,
     shredded: HashSet<String>,
-    /// Bumped by every shred, so a read that began before it never re-caches an erased key.
+    /// Scopes whose erase is running. Until it ends, their keys are never served from or put
+    /// into the cache, and reads decide from their own database snapshot.
+    in_flight: HashSet<String>,
+    /// Bumped when an erase starts and ends, so a read that began before never re-caches a key.
     epoch: u64,
 }
 
@@ -246,44 +281,97 @@ impl Keyring {
     }
 
     fn cached(&self, scope_hash: &str) -> Option<Arc<ScopeKey>> {
-        self.lock().cache.get(scope_hash).cloned()
+        let s = self.lock();
+        if s.in_flight.contains(scope_hash) {
+            return None;
+        }
+        s.cache.get(scope_hash).cloned()
     }
 
-    fn any_shredded(&self) -> bool {
-        !self.lock().shredded.is_empty()
+    /// Whether any scope is erased or being erased (plaintext rows may then need masking).
+    fn any_erasure(&self) -> bool {
+        let s = self.lock();
+        !s.shredded.is_empty() || !s.in_flight.is_empty()
     }
 
-    fn is_shredded(&self, scope_hash: &str) -> bool {
-        self.lock().shredded.contains(scope_hash)
+    /// `Some(true)` erased, `Some(false)` not, `None` an erase is running: ask the snapshot.
+    fn erased_state(&self, scope_hash: &str) -> Option<bool> {
+        let s = self.lock();
+        if s.shredded.contains(scope_hash) {
+            Some(true)
+        } else if s.in_flight.contains(scope_hash) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// Writer only: keys committed by an append.
     fn publish(&self, keys: HashMap<String, Arc<ScopeKey>>) {
-        self.lock().cache.extend(keys);
+        let mut s = self.lock();
+        for (hash, key) in keys {
+            if !s.in_flight.contains(&hash) {
+                s.cache.insert(hash, key);
+            }
+        }
     }
 
-    /// Reader: caches a key it loaded unless a shred ran since `epoch`.
+    /// Reader: caches a key it loaded unless an erase started or ended since `epoch`, or is
+    /// running for this scope.
     fn publish_if(&self, epoch: u64, scope_hash: &str, key: &Arc<ScopeKey>) {
         let mut s = self.lock();
-        if s.epoch == epoch {
+        if s.epoch == epoch && !s.in_flight.contains(scope_hash) {
             s.cache.insert(scope_hash.to_owned(), key.clone());
         }
     }
 
-    /// Writer only: drops a scope's key from memory (wiped once no read holds it).
-    fn forget(&self, scope_hash: &str) {
+    /// Writer only: starts erasing a scope. Its key leaves memory (wiped once no read holds
+    /// it) and stays out until the returned guard ends the erase.
+    fn begin_erase(&self, scope_hash: &str) -> EraseGuard<'_> {
         let mut s = self.lock();
         s.epoch = s.epoch.wrapping_add(1);
         s.cache.remove(scope_hash);
+        s.in_flight.insert(scope_hash.to_owned());
+        EraseGuard {
+            keys: self,
+            scope_hash: scope_hash.to_owned(),
+            committed: false,
+        }
     }
+}
 
-    /// Writer only, after the shred committed.
-    pub(crate) fn mark_shredded(&self, scope_hash: &str) {
-        let mut s = self.lock();
-        s.epoch = s.epoch.wrapping_add(1);
-        s.cache.remove(scope_hash);
-        s.shredded.insert(scope_hash.to_owned());
+/// An erase in progress. [`EraseGuard::committed`] marks the scope erased; dropping it without
+/// that (the transaction rolled back) only ends the erase.
+pub(crate) struct EraseGuard<'k> {
+    keys: &'k Keyring,
+    scope_hash: String,
+    committed: bool,
+}
+
+impl EraseGuard<'_> {
+    fn committed(mut self) {
+        self.committed = true;
     }
+}
+
+impl Drop for EraseGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.keys.lock();
+        s.epoch = s.epoch.wrapping_add(1);
+        s.cache.remove(&self.scope_hash);
+        if self.committed {
+            s.shredded.insert(self.scope_hash.clone());
+        }
+        s.in_flight.remove(&self.scope_hash);
+    }
+}
+
+fn shredded_in_snapshot(conn: &Connection, scope_hash: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM shredded_scopes WHERE scope_hash = ?1")?
+        .query_row([scope_hash], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 fn load_key(conn: &Connection, scope_hash: &str) -> Result<Option<Arc<ScopeKey>>> {
@@ -300,20 +388,17 @@ fn load_key(conn: &Connection, scope_hash: &str) -> Result<Option<Arc<ScopeKey>>
         return Ok(None);
     };
     if raw.len() != KEY_LEN {
-        return Err(StoreError::Corrupt(format!(
-            "data key {key_id} has the wrong length"
-        )));
+        return Err(StoreError::Corrupt(
+            "a stored data key has the wrong length".into(),
+        ));
     }
     let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
     bytes.copy_from_slice(&raw);
     Ok(Some(Arc::new(ScopeKey { key_id, bytes })))
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut out = [0u8; N];
-    getrandom::getrandom(&mut out)
-        .map_err(|e| StoreError::Corrupt(format!("no system randomness: {e}")))?;
-    Ok(out)
+fn fill_random(out: &mut [u8]) -> Result<()> {
+    getrandom::getrandom(out).map_err(|e| StoreError::Corrupt(format!("no system randomness: {e}")))
 }
 
 fn aad(
@@ -377,7 +462,8 @@ impl<'k> Sealer<'k> {
         let plain = Zeroizing::new(serde_json::to_vec(payload)?);
         let hash = scope.hash();
         let key = self.key_for(conn, &scope, &hash)?;
-        let nonce = random::<NONCE_LEN>()?;
+        let mut nonce = [0u8; NONCE_LEN];
+        fill_random(&mut nonce)?;
         let ad = aad(
             event_id,
             &event.event_type,
@@ -414,7 +500,8 @@ impl<'k> Sealer<'k> {
 }
 
 fn create_key(conn: &Connection, scope: &ShredScope, hash: &str) -> Result<Arc<ScopeKey>> {
-    let bytes = Zeroizing::new(random::<KEY_LEN>()?);
+    let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+    fill_random(&mut bytes[..])?;
     let key_id = Uuid::new_v4().to_string();
     conn.prepare_cached(
         "INSERT INTO shred_keys (scope, scope_hash, key_id, key_bytes, created_at)
@@ -520,12 +607,18 @@ impl<'k> Opener<'k> {
         let Some(raw) = envelope(&stored) else {
             // Plaintext: either unscoped, or written before sealing existed. Only a row of an
             // erased scope is masked, so skip deriving while nothing was ever erased.
-            if self.erasing.is_none() && !self.keys.any_shredded() {
+            if self.erasing.is_none() && !self.keys.any_erasure() {
                 return Ok(stored);
             }
             if let Some(scope) = derive_scope(id.event_type, id.tags, &stored, id.principal) {
                 let hash = scope.hash();
-                if self.is_erasing(&hash) || self.keys.is_shredded(&hash) {
+                let erased = self.is_erasing(&hash)
+                    || match self.keys.erased_state(&hash) {
+                        Some(erased) => erased,
+                        // An erase is running: this read's snapshot decides.
+                        None => shredded_in_snapshot(conn, &hash)?,
+                    };
+                if erased {
                     return Ok(tombstone(&hash));
                 }
             }
@@ -584,8 +677,8 @@ pub struct ShredReport {
     pub projection_rows_removed: u64,
     /// Seq of the `STORE.SCOPE.SHREDDED` audit event.
     pub audit_seq: Seq,
-    /// The WAL was truncated and the database vacuumed with no reader in the way, so no
-    /// freed page still holds erased bytes.
+    /// The WAL was truncated and the database vacuumed with no reader in the way, and every
+    /// erased blob file was unlinked, so no erased byte is left behind on disk.
     pub compacted: bool,
 }
 
@@ -610,11 +703,20 @@ pub(crate) fn commit(
     scope: &ShredScope,
 ) -> Result<(ShredReport, Vec<String>)> {
     let hash = scope.hash();
+    // From here until the erase ends, no read serves this scope's key from memory or caches it.
+    let guard = keys.begin_erase(&hash);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let (sealed, legacy) = query::events_in_scope(&tx, &hash)?;
+    let active_key: Option<String> = tx
+        .query_row(
+            "SELECT key_id FROM shred_keys WHERE scope_hash = ?1",
+            [&hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let erased_before = shredded_in_snapshot(&tx, &hash)?;
+    let found = query::events_in_scope(&tx, &hash, active_key.as_deref())?;
     let key_destroyed = tx.execute("DELETE FROM shred_keys WHERE scope_hash = ?1", [&hash])? > 0;
-    keys.forget(&hash);
     tx.execute(
         "INSERT INTO shredded_scopes (scope_hash, shredded_at) VALUES (?1, ?2)
          ON CONFLICT (scope_hash) DO UPDATE SET shredded_at = excluded.shredded_at",
@@ -631,30 +733,53 @@ pub(crate) fn commit(
         let by_person = matches!(scope, ShredScope::User(p) if *p == principal);
         let touched = match (first, last) {
             (Some(first), Some(last)) if first <= last => {
-                sealed.range(first..=last).next().is_some()
-                    || legacy.range(first..=last).next().is_some()
+                found.sealed.range(first..=last).next().is_some()
+                    || found.legacy.range(first..=last).next().is_some()
             }
             _ => false,
         };
         if by_person || touched {
-            receipts_deleted += tx.execute(
-                "DELETE FROM command_receipts WHERE principal_id = ?1 AND command_id = ?2",
-                params![principal, command_id],
-            )? as u64;
+            receipts_deleted += tx
+                .prepare_cached(
+                    "DELETE FROM command_receipts WHERE principal_id = ?1 AND command_id = ?2",
+                )?
+                .execute(params![principal, command_id])? as u64;
         }
     }
 
-    // Blobs only this scope referenced; content shared with another scope stays theirs.
-    let victims: Vec<String> = tx
-        .prepare(
-            "SELECT digest FROM blob_scopes WHERE scope_hash = ?1
-             AND digest NOT IN (SELECT digest FROM blob_scopes WHERE scope_hash <> ?1)",
-        )?
-        .query_map([&hash], |r| r.get(0))?
+    // Blobs: this scope's references come off each blob's count. A blob goes only when no
+    // other scope links it and no reference is left that this scope doesn't own (one from an
+    // unscoped event, or from before sealing existed). Shared content stays.
+    let linked: Vec<(String, i64)> = tx
+        .prepare("SELECT digest, ref_count FROM blob_scopes WHERE scope_hash = ?1")?
+        .query_map([&hash], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut blobs_deleted = 0u64;
-    for digest in &victims {
-        blobs_deleted += tx.execute("DELETE FROM blobs WHERE digest = ?1", [digest])? as u64;
+    let mut victims = Vec::new();
+    for (digest, own) in linked {
+        let others: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blob_scopes WHERE digest = ?1 AND scope_hash <> ?2",
+            params![digest, hash],
+            |r| r.get(0),
+        )?;
+        let total: Option<i64> = tx
+            .query_row(
+                "SELECT ref_count FROM blobs WHERE digest = ?1",
+                [&digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(total) = total else {
+            continue;
+        };
+        if others == 0 && total <= own {
+            tx.execute("DELETE FROM blobs WHERE digest = ?1", [&digest])?;
+            victims.push(digest);
+        } else {
+            tx.execute(
+                "UPDATE blobs SET ref_count = MAX(ref_count - ?2, 0) WHERE digest = ?1",
+                params![digest, own],
+            )?;
+        }
     }
     tx.execute("DELETE FROM blob_scopes WHERE scope_hash = ?1", [&hash])?;
 
@@ -685,10 +810,16 @@ pub(crate) fn commit(
         scope_kind: scope.kind().to_owned(),
         scope_hash: hash.clone(),
         key_destroyed,
-        events_erased: sealed.len() as u64,
-        legacy_events_masked: legacy.len() as u64,
+        // Only what this erase made unreadable: envelopes under the key it deleted, and
+        // plaintext rows a previous erase of the scope had not already hidden.
+        events_erased: found.sealed_under_active,
+        legacy_events_masked: if erased_before {
+            0
+        } else {
+            found.legacy.len() as u64
+        },
         receipts_deleted,
-        blobs_deleted,
+        blobs_deleted: victims.len() as u64,
         projection_rows_removed: rows_before.saturating_sub(rows_after),
         audit_seq: Seq::ZERO,
         compacted: false,
@@ -718,20 +849,31 @@ pub(crate) fn commit(
     )?;
     report.audit_seq = stored.event.seq;
     tx.commit()?;
+    guard.committed();
     sealer.publish();
     Ok((report, victims))
 }
 
 /// Truncates the WAL and vacuums, so no WAL frame or free page keeps erased bytes. Returns
-/// whether both checkpoints ran with no reader in the way.
-pub(crate) fn compact(conn: &Connection) -> Result<bool> {
-    let truncate = |c: &Connection| -> Result<i64> {
-        Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?)
+/// whether both checkpoints ran with no reader in the way. The erase has already committed, so
+/// a failure here is logged and reported as `false`, never as a failed erase.
+pub(crate) fn compact(conn: &Connection) -> bool {
+    let run = || -> Result<bool> {
+        let truncate = |c: &Connection| -> Result<i64> {
+            Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?)
+        };
+        let first = truncate(conn)?;
+        conn.execute_batch("VACUUM")?;
+        let second = truncate(conn)?;
+        Ok(first == 0 && second == 0)
     };
-    let first = truncate(conn)?;
-    conn.execute_batch("VACUUM")?;
-    let second = truncate(conn)?;
-    Ok(first == 0 && second == 0)
+    match run() {
+        Ok(clean) => clean,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not compact the store after an erase");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -782,5 +924,46 @@ mod tests {
         assert!(check_reserved(&json!({ERASED_FIELD: true})).is_err());
         assert!(check_reserved(&json!({"ok": 1})).is_ok());
         assert!(is_erased(&tombstone("h")));
+    }
+
+    fn key() -> Arc<ScopeKey> {
+        Arc::new(ScopeKey {
+            key_id: "k".into(),
+            bytes: Zeroizing::new([7u8; KEY_LEN]),
+        })
+    }
+
+    #[test]
+    fn an_erase_in_flight_keeps_its_key_out_of_the_cache_until_it_ends() {
+        let keys = Keyring::default();
+        keys.publish(HashMap::from([("h".to_owned(), key())]));
+        assert!(keys.cached("h").is_some());
+
+        let guard = keys.begin_erase("h");
+        assert!(keys.cached("h").is_none());
+        assert_eq!(keys.erased_state("h"), None, "the snapshot decides");
+        assert!(keys.any_erasure());
+        // A reader that loaded the key from a snapshot taken before the commit, even with the
+        // current epoch, can't put it back; neither can an append.
+        keys.publish_if(keys.epoch(), "h", &key());
+        keys.publish(HashMap::from([("h".to_owned(), key())]));
+        assert!(keys.cached("h").is_none());
+
+        let epoch = keys.epoch();
+        guard.committed();
+        assert_eq!(keys.erased_state("h"), Some(true));
+        // A reader that started before the erase ended can't cache what it loaded.
+        keys.publish_if(epoch, "h", &key());
+        assert!(keys.cached("h").is_none());
+    }
+
+    #[test]
+    fn a_rolled_back_erase_only_ends() {
+        let keys = Keyring::default();
+        drop(keys.begin_erase("h"));
+        assert_eq!(keys.erased_state("h"), Some(false));
+        assert!(!keys.any_erasure());
+        keys.publish_if(keys.epoch(), "h", &key());
+        assert!(keys.cached("h").is_some());
     }
 }

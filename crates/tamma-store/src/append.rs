@@ -107,6 +107,7 @@ pub fn prepare(req: &mut AppendRequest) -> Result<()> {
     for event in &mut req.events {
         event.validate()?;
         shred::check_reserved(&event.payload)?;
+        shred::check_one_project(&event.tags, &event.payload)?;
         // `STORE.*` events (an erase's audit record) are written by the store itself only.
         if event.event_type.aggregate() == "STORE" {
             return Err(StoreError::Invalid(format!(
@@ -278,11 +279,14 @@ pub(crate) fn insert_event(
     })
 }
 
-/// Records which scopes referenced each blob, so erasing a scope can remove its blobs.
+/// Records which scopes referenced each blob, and how often, so erasing a scope removes only
+/// the blobs no one else references. Each scope among an append's events owns that append's
+/// reference; an unscoped event's reference goes to [`shred::UNSCOPED_BLOB_OWNER`], which no
+/// erase ever removes.
 fn link_blobs(conn: &Connection, digests: &[String], scopes: &[String]) -> Result<()> {
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO blob_scopes (digest, scope_hash) VALUES (?1, ?2)
-         ON CONFLICT (digest, scope_hash) DO NOTHING",
+        "INSERT INTO blob_scopes (digest, scope_hash, ref_count) VALUES (?1, ?2, 1)
+         ON CONFLICT (digest, scope_hash) DO UPDATE SET ref_count = ref_count + 1",
     )?;
     for digest in digests {
         for scope in scopes {
@@ -369,6 +373,8 @@ pub(crate) fn commit(
             if !scopes.contains(&scope) {
                 scopes.push(scope);
             }
+        } else if !scopes.iter().any(|s| s == shred::UNSCOPED_BLOB_OWNER) {
+            scopes.push(shred::UNSCOPED_BLOB_OWNER.to_owned());
         }
         stored.push(inserted.event);
     }
