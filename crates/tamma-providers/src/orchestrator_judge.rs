@@ -1016,7 +1016,7 @@ fn runs_elsewhere(ask: &Ask<'_>) -> bool {
         }
         let there = ask
             .root
-            .and_then(|r| tamma_core::paths::canonicalize(&r.join(dir)).ok());
+            .and_then(|r| tamma_core::paths::canonicalize(r.join(dir)).ok());
         here.is_none() || there != here
     })
 }
