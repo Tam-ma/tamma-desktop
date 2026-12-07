@@ -292,7 +292,8 @@ pub struct SessionsClosed {
     pub revoked_device: Option<String>,
 }
 
-/// Called with the sessions' memory lock held: it must not call back into [`Saqr`].
+/// Called after the sessions are dropped, with no Saqr lock held, so it may call back into
+/// [`Saqr`] (see `the_closed_sessions_hook_may_call_back_into_saqr`).
 pub type SessionsClosedHook = Arc<dyn Fn(&SessionsClosed) + Send + Sync>;
 
 /// One executing command. Set to done (and waiters woken) when its claim is dropped.
