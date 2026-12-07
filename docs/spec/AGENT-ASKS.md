@@ -222,7 +222,7 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   model maps the outer action to a project glob
   the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
   any text and is never bounded. A redirection anywhere in the command (`<f $(ls)`, which may
-  stand before the program), `coproc`, a keyword's flag (`time -p`) and a versioned interpreter
+  stand before the program), `coproc`, `time` (`time -p`) and a versioned interpreter
   (`python3.12`, `lua5.4`, `node22`) count as running the output too. A glob is classed as the rules class a `Glob` call on its fixed
   folder (`src`), which scans it for secrets and links out, and by what the links under it lead
   to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the project
@@ -239,8 +239,8 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
 - **The list's verb never lowers a target.** Every path the list names is also classed as a
   write to it (a file in it, for a folder) in an editing step, so a protected path
   (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
-  name the list gives only as a host (`opencode.json`), a file in a glob's fixed folder even
-  before it exists (`.claude/**`), and every file and folder under that folder at any depth,
+  name the list gives only as a host (`opencode.json`), every file and folder under a glob's fixed
+  folder at any depth (a glob whose folder does not exist yet asks, as the rules cannot resolve it),
   since a folder the glob matches can be written into (`.git/*` matches `hooks`); a glob
   reaching more than 1,000 is refused. A host is classed
   as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when

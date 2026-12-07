@@ -2339,8 +2339,9 @@ fn a_port_before_a_path_is_the_hosts() {
     assert_eq!(query.outcome, JudgeOutcome::UnseeableValue, "{query:?}");
 }
 
-/// Round 3, finding 4. A glob whose folder does not exist yet still stands for a write to it,
-/// and a folder a glob matches stands for everything a write into it could reach.
+/// Round 3, finding 4. A glob whose folder does not exist yet is never cleared (the rules ask
+/// about a folder they cannot resolve), and a folder a glob matches stands for everything a
+/// write into it could reach.
 #[test]
 fn a_glob_over_a_missing_or_matched_folder_is_classed_as_a_write_into_it() {
     let f = Fixture::new();
@@ -2372,6 +2373,18 @@ fn a_glob_over_a_missing_or_matched_folder_is_classed_as_a_write_into_it() {
     std::fs::write(f.root.path().join(".git/hooks/pre-commit"), "x").unwrap();
     assert_ne!(read(".*"), JudgeOutcome::Allowed);
     assert_ne!(read(".git/*"), JudgeOutcome::Allowed);
+    // Deeper than the glob reaches: `*` matches `sub`, and a write into it may reach
+    // `sub/opencode.json` (the agent's permissions, 101), though `sub` itself is plain.
+    let deep = Fixture::new();
+    std::fs::create_dir_all(deep.root.path().join("sub")).unwrap();
+    std::fs::write(deep.root.path().join("sub/opencode.json"), "{}").unwrap();
+    let req = ApprovalRequest {
+        input: json!({ "pattern": "*" }),
+        tool_name: "FrobTool".into(),
+        ..bash("")
+    };
+    let mapped = deep.map(&req, &list(&[&[("fs.read", &["*"], &[])]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
     // A project glob with nothing protected under it still runs.
     assert_eq!(read("src/*"), JudgeOutcome::Allowed);
 }

@@ -857,7 +857,7 @@ fn is_runner(name: &str) -> bool {
 
 /// Whether `marked` (a string with its substitutions marked [`SUBSTITUTED`]) runs a
 /// substitution's output: one in a command's program word (`$(ls)`, `./$(ls)`, after
-/// assignments, a keyword or a flag of one: `CI=1 $(ls)`, `if $(ls)`, `time -p $(ls)`), any in
+/// assignments or a keyword: `CI=1 $(ls)`, `if $(ls)`, `coproc $(ls)`), any in
 /// a command with a redirection (which may stand before the program: `<f $(ls)`), or any in a
 /// command with a runner in it.
 fn runs_output(marked: &str) -> bool {
@@ -868,9 +868,9 @@ fn runs_output(marked: &str) -> bool {
             let mut words = seg
                 .split(|c: char| c.is_whitespace() || "'\"".contains(c))
                 .filter(|w| !w.is_empty());
-            let program = words.clone().find(|w| {
-                !COMMAND_PREFIXES.contains(w) && !is_assignment(w) && !w.starts_with('-')
-            });
+            let program = words
+                .clone()
+                .find(|w| !COMMAND_PREFIXES.contains(w) && !is_assignment(w));
             seg.contains(['<', '>'])
                 || program.is_some_and(|w| w.contains(SUBSTITUTED))
                 || words.any(|w| is_runner(w.rsplit('/').next().unwrap_or(w)))
@@ -1238,21 +1238,21 @@ struct GlobWalk {
 /// each is classed on its own, on the asking turn's time.
 const MAX_GLOB_WRITE_PROBES: usize = 1_000;
 
-/// The writes a glob path stands for: one to a file in its fixed folder, whether or not it
-/// exists yet (`.claude/**` before `.claude` does), and, since a folder the glob matches can be
-/// written into at any depth, one to each file under that folder and to a file in each folder
-/// under it ([`write_probe`]). `None` when the glob is refused, or reaches more than
-/// [`MAX_GLOB_WRITE_PROBES`].
+/// The writes a glob path stands for: since a folder the glob matches can be written into at
+/// any depth, one to each file under its fixed folder and to a file in each folder there, the
+/// fixed folder included ([`write_probe`]). A fixed folder that does not exist yet adds none:
+/// the rules cannot resolve the glob's folder, so its read asks. `None` when the glob is
+/// refused, or reaches more than [`MAX_GLOB_WRITE_PROBES`].
 fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
     let glob = Glob::of(path);
     let walk = glob_walk(root, &root.join(&glob.fixed), MAX_GLOB_DEPTH, true).ok()?;
     if walk.inside.len() > MAX_GLOB_WRITE_PROBES {
         return None;
     }
-    let fixed = format!("{}/tamma-write-probe", glob.fixed.trim_end_matches('/'));
     Some(
-        std::iter::once(fixed)
-            .chain(walk.inside.iter().map(|(rel, folder)| {
+        walk.inside
+            .iter()
+            .map(|(rel, folder)| {
                 let rel = rel.to_string_lossy();
                 let rel = if rel.is_empty() { "." } else { &rel };
                 if *folder {
@@ -1260,7 +1260,7 @@ fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
                 } else {
                     rel.to_owned()
                 }
-            }))
+            })
             .collect(),
     )
 }
