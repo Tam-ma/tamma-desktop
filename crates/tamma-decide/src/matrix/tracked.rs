@@ -17,20 +17,36 @@ const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const MAX_NAMES: usize = 1 << 14;
 const MAX_LISTING_BYTES: usize = 256 * 1024;
 
-/// Environment variables that change which repository, index or work tree git reads, or add
-/// config. Set in this process (which the agent's shell inherits), the listing isn't known.
-const GIT_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
+/// The `GIT_…` environment variables git reads only to ask for a password, name an author,
+/// open an editor or a pager, or take a lock: none changes what `git ls-files` prints. Any
+/// other one set in this process (which the agent's shell inherits) may name another
+/// repository, index, work tree or config (`GIT_DIR`, `GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_KEY_0`, …), so the listing isn't known.
+const GIT_ENV_HARMLESS: &[&str] = &[
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_MERGE_AUTOEDIT",
+    "GIT_OPTIONAL_LOCKS",
 ];
+
+/// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in this process.
+fn git_env_set() -> bool {
+    std::env::vars_os().any(|(k, _)| {
+        let k = k.to_string_lossy();
+        k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
+    })
+}
 
 /// A regular file's mode in the index (git records only these two).
 const MODE_FILE: u32 = 0o100_644;
@@ -39,15 +55,21 @@ const MODE_EXEC: u32 = 0o100_755;
 /// The names `git ls-files` prints when run in `cwd`, in its order, when each is a plain,
 /// tracked regular file under `cwd` that exists as one now.
 pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
-    if GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+    if git_env_set() {
         return None;
     }
     if !cwd.is_absolute() {
         return None;
     }
     let (root, gitdir) = discover(cwd)?;
-    let common = match read_small(&gitdir.join("commondir"), 4096) {
-        Some(c) => {
+    // A `commondir` there that can't be read as one (a link, too long) is not passed over.
+    let commondir = gitdir.join("commondir");
+    let common = match std::fs::symlink_metadata(&commondir)
+        .ok()
+        .map(|_| read_small(&commondir, 4096))
+    {
+        Some(None) => return None,
+        Some(Some(c)) => {
             let c = Path::new(c.trim_end_matches(['\n', '\r']));
             if c.is_absolute() {
                 c.to_path_buf()
@@ -139,6 +161,8 @@ fn read_small(path: &Path, limit: u64) -> Option<String> {
 /// format, and no line continued onto the next (which this reading doesn't follow).
 fn config_ok(text: &str) -> bool {
     let mut section = String::new();
+    // Git skips a byte order mark before the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(['#', ';']) {
@@ -154,6 +178,12 @@ fn config_ok(text: &str) -> bool {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if section.starts_with("include") {
+                return false;
+            }
+            // Git reads a key on the header's own line (`[core] worktree = /`): any text after
+            // the header but a comment is not read here.
+            let after = rest.split_once(']').map_or("", |(_, a)| a).trim();
+            if !(after.is_empty() || after.starts_with(['#', ';'])) {
                 return false;
             }
             continue;
@@ -229,14 +259,24 @@ fn parse_index(data: &[u8]) -> Option<Vec<(String, u32)>> {
 }
 
 /// `cwd` below `root`, as the path prefix the index's names under it start with (`""` at the
-/// top, else `a/b/`).
+/// top, else `a/b/`), when the top and every folder from it down to `cwd` is a real folder,
+/// no link: `cd LINK` names a folder lexically that git reads where the link leads.
 fn relative_prefix(cwd: &Path, root: &Path) -> Option<String> {
     let rel = cwd.strip_prefix(root).ok()?;
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !real_dir(root) {
+        return None;
+    }
+    let mut at = root.to_path_buf();
     let mut prefix = String::new();
     for c in rel.components() {
         let Component::Normal(part) = c else {
             return None;
         };
+        at.push(part);
+        if !real_dir(&at) {
+            return None;
+        }
         prefix.push_str(part.to_str()?);
         prefix.push('/');
     }
@@ -380,7 +420,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_index_the_work_tree_and_the_worktree_config_each_must_agree() {
-        if GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+        if git_env_set() {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -423,10 +463,29 @@ mod tests {
         std::fs::remove_file(repo.join("a.js")).unwrap();
         std::fs::write(repo.join("a.js"), "a\n").unwrap();
         assert!(tracked_files(&repo).is_some());
+        // A `commondir` this reading can't follow (a link, or too long) is not passed over.
+        let commondir = repo.join(".git/commondir");
+        std::os::unix::fs::symlink(outside.join("b.js"), &commondir).unwrap();
+        assert_eq!(tracked_files(&repo), None);
+        std::fs::remove_file(&commondir).unwrap();
+        std::fs::write(&commondir, ".".repeat(5000)).unwrap();
+        assert_eq!(tracked_files(&repo), None);
+        std::fs::remove_file(&commondir).unwrap();
+        assert!(tracked_files(&repo).is_some());
+        // A folder on the way to the command's folder, below the top, is a link.
+        std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
+        assert_eq!(tracked_files(&repo.join("src-link")), None);
+        // The top itself reached through a link.
+        std::os::unix::fs::symlink(&repo, top.join("repo-link")).unwrap();
+        assert_eq!(tracked_files(&top.join("repo-link")), None);
+        assert!(tracked_files(&repo.join("src")).is_some());
         // A folder on the way is now a link to a folder outside.
         std::fs::remove_dir_all(repo.join("src")).unwrap();
         std::os::unix::fs::symlink(&outside, repo.join("src")).unwrap();
         assert_eq!(tracked_files(&repo), None);
+        // The command's own folder is that link (`cd src`): git lists `b.js` there, which the
+        // link leads outside to.
+        assert_eq!(tracked_files(&repo.join("src")), None);
     }
 
     #[test]
@@ -446,6 +505,15 @@ mod tests {
             "[includeIf \"gitdir:/\"]\n\tpath = x\n",
             "[extensions]\n\tobjectformat = sha256\n",
             "[core]\n\tx = a \\\n",
+            // A key on the header's own line, as git reads it.
+            "[core] worktree = /etc\n",
+            "[core]worktree=/etc\n",
+            "[core] bare = true\n",
+            "[extensions] objectFormat = sha256\n",
+            "[include] path = x\n",
+            // A byte order mark git skips before the first section.
+            "\u{feff}[core]\n\tworktree = /etc\n",
+            "\u{feff}[include]\n\tpath = x\n",
         ] {
             assert!(!config_ok(c), "{c:?}");
         }

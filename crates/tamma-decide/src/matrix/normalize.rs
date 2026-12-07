@@ -245,6 +245,8 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         line_breaks: false,
         split_words: false,
         git_changed: false,
+        programs_changed: inherited_programs_changed(),
+        listing_slot: ListingSlot::None,
         fns: BTreeMap::new(),
         calling: Vec::new(),
         dry: false,
@@ -1929,6 +1931,54 @@ fn plain_words(value: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(&WORD_BREAK.to_string()))
 }
 
+/// Where a word being expanded sits, for a listing of tracked files ([`State::tracked_listing`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListingSlot {
+    /// Anywhere else: an assignment, a redirection target, the program, a word with more
+    /// after it, a substitution inside a word or inside quotes.
+    None,
+    /// The whole last argument of a command, unquoted.
+    Last,
+    /// The same, of a program whose every option only reads ([`super::matcher::OPTIONS_ONLY_READ`]).
+    LastOfReader,
+}
+
+/// Whether `word` is one `$(…)` substitution and nothing else, unquoted (not `$((…))`).
+fn whole_substitution(word: &str) -> bool {
+    word.starts_with("$(") && !word.starts_with("$((") && skip_paren(word, 2) == Some(word.len())
+}
+
+/// Whether a part may make a program name find something else: an alias or `shopt` (which
+/// turns aliases on), `hash`, `enable`, or a sourced file (which may define a function this
+/// pass doesn't see). A `PATH`, `BASH_ENV` or `ENV` set is [`State::overrides`]'s; an `eval`'s
+/// text is read here as its own parts.
+fn may_redefine_programs(text: &str) -> bool {
+    let mut words = text
+        .split(' ')
+        .map(|w| w.trim_matches(['\'', '"']))
+        .skip_while(|w| w.contains('=') && !w.starts_with('='));
+    let mut program = words.next();
+    while program.is_some_and(|w| matches!(w, "builtin" | "command" | "time" | "!")) {
+        program = words.next();
+    }
+    program.is_some_and(|p| {
+        matches!(
+            p,
+            "alias" | "unalias" | "shopt" | "hash" | "enable" | "source" | "."
+        )
+    })
+}
+
+/// Whether the environment this process passes on (which the agent's shell inherits) may
+/// make a program name find something else: a function bash imports (`BASH_FUNC_NAME%%`) or
+/// a file it runs first (`BASH_ENV`, `ENV`).
+fn inherited_programs_changed() -> bool {
+    std::env::vars_os().any(|(k, _)| {
+        k.to_str()
+            .is_none_or(|k| k.starts_with("BASH_FUNC_") || matches!(k, "BASH_ENV" | "ENV"))
+    })
+}
+
 /// The `git` subcommands that read and change nothing `git ls-files` reads.
 const GIT_READS: &[&str] = &["ls-files", "status", "diff", "log", "show", "rev-parse"];
 
@@ -2051,6 +2101,11 @@ const XARGS_NAMES: &str = "\"$tamma_unread_value\"";
 /// `xargs` only changes how the names are split, batched or shown. Any other option (one that
 /// reads a file, opens the terminal or puts the names inside the words) leaves it as written.
 fn xargs_read_only(words: &[&str]) -> Option<usize> {
+    // An option's value: literal, and a count where the option takes a count (a value not
+    // known here may be several words, the program among them).
+    let value_ok = |option: u8, value: &str| {
+        !value.is_empty() && (option == b'd' || value.bytes().all(|b| b.is_ascii_digit()))
+    };
     let mut i = 1;
     while let Some(w) = words.get(i).and_then(|w| literal(w)) {
         i += 1;
@@ -2058,13 +2113,27 @@ fn xargs_read_only(words: &[&str]) -> Option<usize> {
             break;
         }
         if let Some(long) = w.strip_prefix("--") {
-            let name = long.split_once('=').map_or(long, |(n, _)| n);
-            let takes = matches!(name, "max-args" | "max-procs" | "max-chars" | "delimiter");
-            if !(takes || matches!(name, "null" | "no-run-if-empty" | "verbose" | "exit")) {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_owned())),
+                None => (long, None),
+            };
+            let option = match name {
+                "max-args" => b'n',
+                "max-procs" => b'P',
+                "max-chars" => b's',
+                "delimiter" => b'd',
+                "null" | "no-run-if-empty" | "verbose" | "exit" if inline.is_none() => continue,
+                _ => return None,
+            };
+            let value = match inline {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    literal(words.get(i - 1)?)?
+                }
+            };
+            if !value_ok(option, &value) {
                 return None;
-            }
-            if takes && !long.contains('=') {
-                i += 1;
             }
             continue;
         }
@@ -2076,8 +2145,14 @@ fn xargs_read_only(words: &[&str]) -> Option<usize> {
             match flag {
                 b'0' | b'r' | b't' | b'x' => {}
                 b'n' | b'L' | b'P' | b's' | b'd' => {
-                    if at + 1 == flags.len() {
+                    let value = if at + 1 == flags.len() {
                         i += 1;
+                        literal(words.get(i - 1)?)?
+                    } else {
+                        flags[at + 1..].to_owned()
+                    };
+                    if !value_ok(flag, &value) {
+                        return None;
                     }
                     break;
                 }
@@ -2256,6 +2331,14 @@ struct State {
     /// than a read, a word naming `.git`, or a `GIT_…` variable set. From then on a
     /// substitution's listing of tracked files is not known here.
     git_changed: bool,
+    /// Set once a program a substitution runs may not be the one its name finds: an alias, a
+    /// `PATH`, a sourced file or an `eval` that may define a function, a `hash`/`enable`, or
+    /// a function or startup file bash imports from the environment. From then on no
+    /// substitution's output is known here.
+    programs_changed: bool,
+    /// Where the word being expanded sits ([`ListingSlot`]): only there may a listing of
+    /// tracked files stand for a substitution.
+    listing_slot: ListingSlot,
     /// Functions the script defines, by name: their bodies, run again where they are called,
     /// and whether the definition certainly ran (see [`State::function_def`]).
     fns: BTreeMap<String, (Vec<Tok>, bool)>,
@@ -2285,6 +2368,9 @@ impl State {
         }
         if may_change_git(&text) {
             self.git_changed = true;
+        }
+        if may_redefine_programs(&text) {
+            self.programs_changed = true;
         }
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
@@ -2335,6 +2421,7 @@ impl State {
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
             n if n.starts_with("GIT_") => self.git_changed = true,
+            "PATH" | "BASH_ENV" | "ENV" => self.programs_changed = true,
             _ => {}
         }
     }
@@ -2409,6 +2496,14 @@ impl State {
                 _ => None,
             })
             .collect();
+        // A program the script (or the environment) may have redefined prints anything.
+        if self.programs_changed
+            || words
+                .iter()
+                .any(|w| literal(w).is_some_and(|l| self.fns.contains_key(&l)))
+        {
+            return None;
+        }
         match words.first().copied() {
             Some("mktemp") if toks.len() == words.len() && self.mktemp_in_scratch(&words[1..]) => {
                 self.temp_path()
@@ -2482,10 +2577,21 @@ impl State {
         if first != ["git", "ls-files"] {
             return None;
         }
+        // A filter may drop any names, all of them included: fewer words than the listing.
+        // So a filtered listing is known only where fewer words can't change what any other
+        // word means, the last argument of a program that only reads; an unfiltered one, as
+        // the last argument of any program.
+        let mut filtered = false;
         for seg in segments {
             if !line_filter(&words(seg)?) {
                 return None;
             }
+            filtered = true;
+        }
+        match self.listing_slot {
+            ListingSlot::LastOfReader => {}
+            ListingSlot::Last if !filtered => {}
+            _ => return None,
         }
         let cwd = Path::new(self.cwd.as_deref()?);
         let names = super::tracked::tracked_files(cwd)?;
@@ -3766,8 +3872,20 @@ impl State {
             }
             self.newline_value = false;
             self.split_words = n > 0;
+            self.listing_slot = if n > 0 && n + 1 == words.len() && whole_substitution(w) {
+                let reader = literal(words[0])
+                    .is_some_and(|p| super::matcher::OPTIONS_ONLY_READ.contains(&p.as_str()));
+                if reader {
+                    ListingSlot::LastOfReader
+                } else {
+                    ListingSlot::Last
+                }
+            } else {
+                ListingSlot::None
+            };
             let e = self.expand(w);
             self.split_words = false;
+            self.listing_slot = ListingSlot::None;
             // A known output of several words (`shasum $(ls a b)`) is those words.
             if e.contains(WORD_BREAK) && !w.contains(WORD_BREAK) {
                 let words: Vec<String> = e.split(WORD_BREAK).map(|p| self.one_line(p)).collect();
@@ -3961,6 +4079,7 @@ impl State {
         self.ifs_changed = true;
         self.status_assigned = true;
         self.git_changed = true;
+        self.programs_changed = true;
         self.cwd = None;
     }
 }
@@ -5899,6 +6018,53 @@ mod tests {
     }
 
     /// A part that may change what `git ls-files` reads.
+    #[test]
+    fn a_whole_substitution_is_one_dollar_paren_and_nothing_else() {
+        for w in ["$(git ls-files)", "$(git ls-files | grep x)", "$(a (b) c)"] {
+            assert!(whole_substitution(w), "{w}");
+        }
+        for w in [
+            "$((1 + 2))",
+            "$(a)x",
+            "$(a)$(b)",
+            "x$(a)",
+            "--files0-from=$(a)",
+            "\"$(a)\"",
+            "`a`",
+            "$(a",
+        ] {
+            assert!(!whole_substitution(w), "{w}");
+        }
+    }
+
+    /// A function the script defined, then forgot with every other binding (a part that may
+    /// set any name), may still run: a `mktemp` after it is not the scratch folder.
+    #[test]
+    fn a_forgotten_function_still_redefines_a_program() {
+        for c in [
+            "mktemp() { echo /etc/passwd; }; time read -r f; D=$(mktemp); rm $D",
+            "mktemp() { echo /etc/passwd; }; D=$(mktemp); rm $D",
+            "read PATH; D=$(mktemp); rm $D",
+            "PATH=/tmp/evil; D=$(mktemp); rm $D",
+            "export BASH_ENV=/tmp/x; D=$(mktemp); rm $D",
+        ] {
+            let joined = f(c).unwrap_or_default();
+            assert!(!joined.contains("tmp.tamma"), "{c}: {joined}");
+        }
+        // `cat` of a heredoc depends on neither the folder nor `TMPDIR`.
+        let cat =
+            "cat() { echo /etc/passwd; }; time read -r f; wc -l $(cat <<'E'\npackage.json\nE\n)";
+        assert!(
+            !f(cat).unwrap_or_default().contains("wc -l package.json"),
+            "{cat}"
+        );
+        let plain = "wc -l $(cat <<'E'\npackage.json\nE\n)";
+        assert!(f(plain).unwrap().contains("wc -l package.json"), "{plain}");
+        assert!(f("f() { :; }; D=$(mktemp); rm $D")
+            .unwrap()
+            .contains("tmp.tamma"));
+    }
+
     #[test]
     fn a_part_that_may_change_what_git_reads() {
         for t in [

@@ -23,8 +23,14 @@ use tamma_decide::matrix::{
 };
 
 fn git(dir: &Path, args: &[&str]) {
-    let st = Command::new("git")
-        .env_remove("GIT_WORK_TREE")
+    let mut cmd = Command::new("git");
+    // A child of `an_inherited_git_variable_has_no_listing` runs with a variable git reads.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") || k.to_string_lossy().starts_with("BASH_") {
+            cmd.env_remove(k);
+        }
+    }
+    let st = cmd
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(args)
         .current_dir(dir)
@@ -321,25 +327,53 @@ fn a_config_that_may_move_the_work_tree_has_no_listing() {
 }
 
 /// A `GIT_…` variable in the environment the agent's shell inherits may point git at another
-/// repository: no listing. Run in a child process so the variable reaches no other test.
+/// repository or config, and a function bash imports from the environment may stand for any
+/// program: no listing. A variable git only uses to ask, sign or edit keeps it. Each runs in a
+/// child process so the variable reaches no other test.
 #[test]
 fn an_inherited_git_variable_has_no_listing() {
     const NAME: &str = "an_inherited_git_variable_has_no_listing";
+    const CHILD: &str = "TAMMA_TABBY_CHILD_EXPECTS";
     let (_tmp, ctx) = tabby_repo();
-    if std::env::var_os("GIT_WORK_TREE").is_some() {
-        assert_not_inside(&ctx, "wc -l $(git ls-files)");
-        return;
+    match std::env::var("TAMMA_TABBY_CHILD_EXPECTS").ok().as_deref() {
+        Some("outside") => {
+            assert_not_inside(&ctx, "wc -l $(git ls-files)");
+            assert_not_inside(&ctx, "cat $(ls package.json)");
+            return;
+        }
+        Some("git-outside") => {
+            assert_not_inside(&ctx, "wc -l $(git ls-files)");
+            return;
+        }
+        Some(_) => {
+            assert_inside(&ctx, "wc -l $(git ls-files)");
+            return;
+        }
+        None => {}
     }
     assert_inside(&ctx, "wc -l $(git ls-files)");
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", NAME, "--nocapture"])
-        .env("GIT_WORK_TREE", "/")
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "the child with GIT_WORK_TREE set failed: {status:?}"
-    );
+    for (var, value, expects) in [
+        ("GIT_WORK_TREE", "/", "git-outside"),
+        ("GIT_CONFIG_GLOBAL", "/tmp/x", "git-outside"),
+        ("GIT_CONFIG_SYSTEM", "/tmp/x", "git-outside"),
+        ("GIT_CONFIG_KEY_0", "core.worktree", "git-outside"),
+        ("GIT_SOMETHING_NEW", "1", "git-outside"),
+        ("BASH_FUNC_grep%%", "() { echo /etc/passwd; }", "outside"),
+        ("BASH_ENV", "/tmp/x", "outside"),
+        ("GIT_EDITOR", "vi", "inside"),
+        ("GIT_TERMINAL_PROMPT", "0", "inside"),
+    ] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(var, value)
+            .env(CHILD, expects)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the child with {var} set failed: {status:?}"
+        );
+    }
 }
 
 /// A linked worktree (`.git` is a file naming its git folder) reads the same as a checkout.
@@ -386,4 +420,162 @@ fn a_link_swapped_in_before_the_listing_asks_as_the_names_spelled_out_do() {
         assert_eq!(got, classify(&ctx, spelled), "{listed}");
         assert_eq!(got, ("fs.write.outside".to_owned(), 101), "{listed}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of a0838cc1 (Neon): bypasses of the listing.
+// ---------------------------------------------------------------------------------------------
+
+/// A filter may drop any names, none at all included, so a filtered listing is known only as
+/// the last word of a read-only program, unquoted and whole: anywhere else fewer words shift
+/// what the words after it, or the option before it, mean. An unfiltered listing is what git
+/// prints, but it is still taken only as the last whole, unquoted word of a command.
+#[test]
+fn a_listing_is_known_only_as_the_last_word_of_a_command() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "cd src && awk -F $(git ls-files | grep -v .) '{print}' 'BEGIN{system(\"id\")}'",
+        "cd src && awk -F $(git ls-files) '{print}' 'BEGIN{system(\"id\")}'",
+        "cd src && awk -F \"$(git ls-files | grep -v .)\" '{print}' 'BEGIN{system(\"id\")}'",
+        "cd src && echo hi > $(git ls-files | grep x)",
+        "cd src && echo hi > $(git ls-files)",
+        "wc -l $(git ls-files | grep x) /etc/hosts",
+        "wc -l \"$(git ls-files)\"",
+        "wc -l x$(git ls-files)",
+        "cd src && $(git ls-files) x",
+        "cd src && X=$(git ls-files | grep x) && awk -F $X '{print}' 'BEGIN{system(\"id\")}'",
+        "sed $(git ls-files | grep x)",
+        "awk $(git ls-files | grep x)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    for cmd in [
+        "wc -l $(git ls-files | grep -v x)",
+        "cat $(git ls-files | grep js)",
+        "wc -l package.json $(git ls-files)",
+    ] {
+        assert_inside(&ctx, cmd);
+    }
+}
+
+/// A function, an alias, a `PATH`, a sourced file or `eval` may stand for any program a
+/// substitution runs: no listing (`git ls-files`) or other known output (`ls`, `pwd`,
+/// `mktemp`, `cat`) from then on.
+#[test]
+fn a_program_the_script_may_redefine_gives_no_known_output() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "grep() { echo /etc/passwd; }; cat $(git ls-files | grep x)",
+        "git() { echo /etc/passwd; }; cat $(git ls-files)",
+        "sort() { echo /etc/passwd; }; cat $(git ls-files | sort)",
+        "head() { echo /etc/passwd; }; cat $(git ls-files | head -n 1)",
+        "tail() { echo /etc/passwd; }; cat $(git ls-files | tail -n 1)",
+        "uniq() { echo /etc/passwd; }; cat $(git ls-files | uniq)",
+        "ls() { echo /etc/passwd; }; cat $(ls package.json)",
+        "sort() { echo /etc/passwd; }; cat $(ls package.json | sort)",
+        "cat() { echo /etc/passwd; }; wc -l $(cat <<'E'\npackage.json\nE\n)",
+        "pwd() { echo /etc; }; wc -l $(pwd)/passwd",
+        "cd src && grep() { echo /tmp/pwned; }; echo hi > $(git ls-files | grep x)",
+        "shopt -s expand_aliases\nalias grep='echo /etc/passwd'\ncat $(git ls-files | grep x)",
+        "alias git='echo /etc/passwd'\ncat $(git ls-files)",
+        "PATH=/tmp/evil:$PATH; cat $(git ls-files)",
+        "export PATH=/tmp/evil; cat $(ls package.json)",
+        ". ./lib.sh; cat $(ls package.json)",
+        "source lib.sh; cat $(git ls-files)",
+        "eval 'ls() { echo /etc/passwd; }'; cat $(ls package.json)",
+        "hash -p /tmp/evil git; cat $(git ls-files)",
+        "enable -f /tmp/x.so ls; cat $(ls package.json)",
+        "builtin source lib.sh; cat $(git ls-files)",
+        "command eval 'ls() { echo /etc/passwd; }'; cat $(ls package.json)",
+        "X=1 . ./lib.sh; cat $(ls package.json)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    // A function with another name keeps the listing.
+    for cmd in [
+        "f() { :; }; cat $(git ls-files | grep x)",
+        "cat $(ls package.json)",
+        "f() { :; }; cat $(ls package.json)",
+    ] {
+        assert_inside(&ctx, cmd);
+    }
+}
+
+/// `xargs` options that take a value take a literal one, a count where it is a count: a value
+/// not known here may be several words, the program among them.
+#[test]
+fn an_xargs_option_value_not_known_here_is_not_skipped() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "echo a | xargs -n $(echo 1 rm -rf ~) shasum",
+        "x='1 rm -rf ~'; echo a | xargs -n $x shasum",
+        "echo a | xargs -L $x shasum",
+        "echo a | xargs -P $x shasum",
+        "echo a | xargs -s $x shasum",
+        "echo a | xargs -d $x shasum",
+        "echo a | xargs --max-args $x shasum",
+        "echo a | xargs --max-args=$x shasum",
+        "echo a | xargs --delimiter $x shasum",
+        "echo a | xargs -n rm shasum",
+        "echo a | xargs -nrm shasum",
+        "echo a | xargs --max-procs=rm shasum",
+    ] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(
+            level > 90,
+            "{cmd}: must ask as not read, got {action} {level}"
+        );
+    }
+    for cmd in [
+        "echo a | xargs -n 1 shasum",
+        "echo a | xargs -n1 -P 4 shasum",
+        "echo a | xargs --max-args=2 -d , shasum",
+    ] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(level <= 90, "{cmd}: read as before, got {action} {level}");
+    }
+}
+
+/// A folder the command `cd`s into that is a link (here to another repository outside):
+/// git reads the repository the link leads to, so no listing.
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_has_no_listing() {
+    let outside = tempfile::tempdir().unwrap();
+    let other = tamma_core::paths::canonicalize(outside.path())
+        .unwrap()
+        .join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("secret.js"), "x\n").unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "init"]);
+    let (_tmp, ctx, repo) = repo_with(|_| {});
+    std::os::unix::fs::symlink(&other, repo.join("lnk")).unwrap();
+    std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
+    for cmd in [
+        "cd lnk && wc -l $(git ls-files)",
+        "cd src-link && wc -l $(git ls-files)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    assert_inside(&ctx, "cd src && wc -l $(git ls-files)");
+}
+
+/// A repository with more tracked files than one decision reads: the listing is not given,
+/// and the command asks as a read not placed (90), never as a command too big to read (101).
+#[test]
+fn a_listing_too_long_to_read_stays_a_read_not_placed() {
+    let (_tmp, ctx, _) = repo_with(|r: &Path| {
+        std::fs::create_dir_all(r.join("many")).unwrap();
+        for n in 0..3000 {
+            std::fs::write(r.join(format!("many/file-{n:04}.js")), "").unwrap();
+        }
+    });
+    let (action, level) = classify(&ctx, "wc -l $(git ls-files)");
+    assert_eq!(
+        (action.as_str(), level),
+        ("fs.read.outside", 90),
+        "a long listing"
+    );
 }
