@@ -2020,13 +2020,18 @@ fn more_wrappers_and_elevating_programs_are_read() {
     );
 }
 
-/// Finding 2. The environment floor guards a call the rules could not read: a cluster command
-/// beside an unread one is the person's, not the model's.
+/// Finding 2. The environment floor guards a call the rules could not read: an opaque call
+/// reaching an agent session's transcripts is the person's, not the model's.
 #[test]
 fn the_environment_floor_keeps_an_unclear_call_from_the_judge() {
     let f = Fixture::new();
-    let req = bash("frobnicate --all; kubectl delete pod x");
-    assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Person);
-    let req = bash("frobnicate --all");
-    assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Judge);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
+    let transcript = home.path().join(".claude/projects/a.jsonl");
+    let req = bash(&format!("printf x | xargs cat {}", transcript.display()));
+    let plain = bash("printf x | xargs cat src/a.txt");
+    crate::env_access::with_transcripts_home_for_test(Some(home.path()), || {
+        assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Person);
+        assert_eq!(routed_in(&f, &plain, Some(f.root.path())), RouteTo::Judge);
+    });
 }
