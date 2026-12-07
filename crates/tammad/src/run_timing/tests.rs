@@ -849,6 +849,87 @@ fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
 const GRIDCALC_46: &str = include_str!("fixtures/gridcalc-sort-v0146.events.json");
 const GRIDCALC_46_WF: &str = "wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6";
 
+/// The same recorded run as the Orchestrator now answers it (#578): its two below-dial asks
+/// from read-only steps (`shell.run.local`, `out_of_scope`) are answered by the Orchestrator at
+/// once, with no card. The run's record changes only there: the escalated audit becomes the
+/// Orchestrator's decision, and the card's ask, its answer and the person's audit are gone.
+/// Those two are counted as the Orchestrator's decisions, not as waits on the person.
+#[test]
+fn asks_the_orchestrator_answers_are_its_decisions_not_waits_on_the_person() {
+    let mut events: Vec<Value> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let audit = |e: &Value| e["type"] == "DECISION.AUDIT.MADE";
+    let asked: Vec<String> = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["escalate"] == true
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["767", "775"]);
+    // Each ask's card: the streamed ask right after the audit, and its answer.
+    let card = ["768", "771", "776", "779"];
+    for seq in card {
+        let e = events.iter().find(|e| e["seq"] == seq).unwrap();
+        let ty = &e["payload"]["event"]["type"];
+        assert!(
+            ty == "approval_requested" || ty == "approval_resolved",
+            "{e}"
+        );
+    }
+    events.retain(|e| {
+        let answered_by_person = audit(e)
+            && e["payload"]["actionId"] == "shell.run.local"
+            && e["payload"]["decider"] == "user";
+        !answered_by_person && !card.contains(&e["seq"].as_str().unwrap())
+    });
+    for e in events
+        .iter_mut()
+        .filter(|e| asked.contains(&e["seq"].as_str().unwrap().to_owned()))
+    {
+        // One answered within the accepted delay (100 ms), one over it.
+        let delay = if e["seq"] == "767" { 3 } else { 250 };
+        let p = e["payload"].as_object_mut().unwrap();
+        p.insert("delayMs".into(), json!(delay));
+        p.insert("escalate".into(), json!(false));
+        p.insert("decider".into(), json!("orchestrator"));
+        p.insert("choice".into(), json!("allow_once"));
+        p.insert("reasonCode".into(), json!("orchestrator_allowed"));
+        p.insert("guard".into(), json!("out_of_scope"));
+        p.insert(
+            "routing".into(),
+            json!({"to": "orchestrator", "rule": "read_only_step", "guard": "out_of_scope", "answer": "local_run"}),
+        );
+    }
+    let events: Vec<StoredEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let t = build(GRIDCALC_46_WF, &events).unwrap();
+    assert_adds_up(&t);
+    // 9 waits on the person (11 before), none of them the Orchestrator's.
+    assert_eq!(t.person.tool_approvals, 9);
+    assert!(!t
+        .delays
+        .iter()
+        .any(|d| d.kind == "tool_approval" && d.cause.starts_with("shell.run.local")));
+    let answered: u32 = t
+        .phases
+        .iter()
+        .map(|p| p.orchestrator_answered_tool_calls)
+        .sum();
+    assert_eq!(answered, 2);
+    // An automatic answer over the accepted delay is a defect the timing view counts.
+    let slow: u32 = t.phases.iter().map(|p| p.slow_auto_approvals).sum();
+    assert_eq!(slow, 1);
+    // As recorded, nothing was the Orchestrator's.
+    let recorded: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let before = build(GRIDCALC_46_WF, &recorded).unwrap();
+    assert_eq!(before.person.tool_approvals, 11);
+    assert!(before
+        .phases
+        .iter()
+        .all(|p| p.orchestrator_answered_tool_calls == 0));
+}
+
 #[test]
 fn the_third_recorded_run_agrees_with_the_supervisor_s_rows() {
     let events: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
@@ -1906,6 +1987,27 @@ fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
         .all(|w| w[0].started_at_ms <= w[1].started_at_ms));
     assert!(t.notes.iter().any(|n| n.code == "truncated"));
     assert_eq!(t.buckets.total(), t.wall_ms);
+}
+
+#[test]
+fn an_orchestrators_reading_after_a_switch_shows_as_tamma_time() {
+    use tamma_workflows::orc::subthreads::CONTEXT_READ;
+    // The daemon reads only these types from the store.
+    assert!(TYPES.contains(&CONTEXT_READ));
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        turn(2, 10, 10, "t1"),
+        ev(
+            3,
+            CONTEXT_READ,
+            40,
+            json!({"workflowId": "wf-x", "item": "sub_agents"}),
+        ),
+        turn(4, 60, 10, "t2"),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let line = t.delays.iter().find(|d| d.kind == "tamma").unwrap();
+    assert_eq!((line.ms, line.cause.as_str()), (30_000, CONTEXT_READ));
 }
 
 #[test]

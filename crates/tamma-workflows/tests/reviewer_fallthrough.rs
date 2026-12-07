@@ -21,8 +21,9 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
     serde_json::from_value(v).unwrap()
 }
 
-/// As in the benchmark: Claude Opus wrote the plan; the reviewers ranked are an opencode local
-/// model first, then Claude Sonnet.
+/// Claude Opus wrote the plan; the reviewers ranked are another company's model first, then
+/// Claude Sonnet. (The benchmark ranked a local 7B model first; a review prompt and its reply no
+/// longer fit one, so it is skipped before it is tried.)
 fn rig(dir: &std::path::Path) -> (Arc<ScriptedFactory>, HubAgent) {
     let factory = ScriptedFactory::new();
     let mut config = HubConfig::new(dir.join("providers"));
@@ -43,7 +44,7 @@ fn rig(dir: &std::path::Path) -> (Arc<ScriptedFactory>, HubAgent) {
     })))
     .unwrap();
     hub.register(spec(json!({
-        "instance_id": "opencode", "driver": "opencode", "models": ["ollama/qwen2.5:7b"],
+        "instance_id": "codex", "driver": "codex", "models": ["gpt-6.2-sol"],
     })))
     .unwrap();
     hub.register(spec(json!({
@@ -52,7 +53,7 @@ fn rig(dir: &std::path::Path) -> (Arc<ScriptedFactory>, HubAgent) {
     })))
     .unwrap();
     hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
-        {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+        {"instance_id": "codex", "model": "gpt-6.2-sol"},
         {"instance_id": "claude", "model": "sonnet"},
     ]}]})))
     .unwrap();
@@ -79,6 +80,7 @@ fn plan_review() -> AgentRequest {
         brief: "Review the plan.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,
@@ -95,11 +97,11 @@ fn an_unavailable_reviewer_model_gives_way_and_the_next_reviewer_completes_the_r
     let dir = tempfile::tempdir().unwrap();
     let (factory, agent) = rig(dir.path());
     factory
-        .account("opencode")
+        .account("codex")
         .fail_next_turn(ProviderError::new(ErrorKind::Unknown, UNAVAILABLE));
     let output = agent.run(&plan_review()).unwrap();
     assert_eq!(output.provider_instance_id.as_deref(), Some("claude"));
-    assert_eq!(factory.account("opencode").counters().turns, 1);
+    assert_eq!(factory.account("codex").counters().turns, 1);
     assert_eq!(factory.account("claude").counters().turns, 1);
 }
 
@@ -107,7 +109,7 @@ fn an_unavailable_reviewer_model_gives_way_and_the_next_reviewer_completes_the_r
 fn with_no_reviewer_left_the_review_fails_saying_so() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, agent) = rig(dir.path());
-    for id in ["opencode", "claude"] {
+    for id in ["codex", "claude"] {
         factory
             .account(id)
             .fail_next_turn(ProviderError::new(ErrorKind::Unknown, UNAVAILABLE));
@@ -119,7 +121,7 @@ fn with_no_reviewer_left_the_review_fails_saying_so() {
             .starts_with("No reviewer is left to take the review"),
         "{error:?}"
     );
-    assert!(error.message.contains(&format!("opencode: {UNAVAILABLE}")));
+    assert!(error.message.contains(&format!("codex: {UNAVAILABLE}")));
     assert!(error.message.contains(&format!("claude: {UNAVAILABLE}")));
     assert!(!error.retryable, "{error:?}");
 }
@@ -128,12 +130,10 @@ fn with_no_reviewer_left_the_review_fails_saying_so() {
 fn a_request_refused_as_invalid_fails_at_once_without_trying_another_reviewer() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, agent) = rig(dir.path());
-    factory
-        .account("opencode")
-        .fail_next_turn(ProviderError::new(
-            ErrorKind::InvalidRequest,
-            "HTTP 400: messages: field required",
-        ));
+    factory.account("codex").fail_next_turn(ProviderError::new(
+        ErrorKind::InvalidRequest,
+        "HTTP 400: messages: field required",
+    ));
     let error = agent.run(&plan_review()).unwrap_err();
     // Its own reason, not `unknown`: nothing continues the run on its own over a bad request.
     assert_eq!(

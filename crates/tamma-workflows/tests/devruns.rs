@@ -185,7 +185,7 @@ fn script_coding_rest(agent: &ScriptedDevAgent, greens: usize) {
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
             {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     agent.on(
@@ -401,6 +401,76 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
         "self_review",
         &["request", "plan", "design_notes", "diff", "checks"],
     );
+}
+
+/// A read-only step must not change the run's worktree, but a local run the Orchestrator
+/// allowed can (until the sandbox mounts the run folder read-only). Tamma diffs the worktree
+/// around each read-only step, records what changed as an event, and tells verify and
+/// self-review so they report it. Steps that may edit record nothing.
+#[test]
+fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
+    let f = fx();
+    let wf = f.open();
+    // Design is read-only. Its local runs, which the Orchestrator allows, left `x.txt` in the
+    // run's worktree and emptied the tracked README.md, as an allowed
+    // `node -e "require('fs').writeFileSync('README.md','')"` does.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[("x.txt", "left by a local run\n"), ("README.md", "")],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion",
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let changed = f.h.events_of(tamma_workflows::read_only_watch::EVENT);
+    assert_eq!(
+        changed.len(),
+        1,
+        "only the read-only step's change: {changed:?}"
+    );
+    let e = &changed[0];
+    assert_eq!(e["stage"], "design", "{e}");
+    assert_eq!(e["paths"], json!(["README.md", "x.txt"]), "{e}");
+    assert_eq!(e["pathCount"], 2, "{e}");
+    assert_eq!(e["headMoved"], false, "{e}");
+    assert_eq!(e["projectId"], "proj", "{e}");
+    for stage in [coding::VERIFY, coding::SELF_REVIEW] {
+        let call = f
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.stage == stage)
+            .unwrap();
+        assert!(
+            call.prompt
+                .contains(tamma_workflows::read_only_watch::NOTE_HEADING)
+                && call.prompt.contains("- design: \"README.md\"; \"x.txt\""),
+            "{stage} is not told what the read-only step changed:\n{}",
+            call.prompt
+        );
+    }
+    // Steps that may edit, and read-only steps that changed nothing, are not told.
+    for call in f.agent.calls() {
+        if call.stage != coding::VERIFY && call.stage != coding::SELF_REVIEW {
+            assert!(
+                !call
+                    .prompt
+                    .contains(tamma_workflows::read_only_watch::NOTE_HEADING),
+                "{}",
+                call.stage
+            );
+        }
+    }
 }
 
 /// The coding run's steps get the accepted plan and test spec whole, as every other stage does
@@ -2974,6 +3044,65 @@ fn the_person_runs_a_held_step_again_after_checking_the_workspace() {
     assert_eq!(design_prompts(&f.agent).len(), 2);
 }
 
+/// Only a much weaker model is left for a coding step (#540): the step holds with that reason
+/// (never an empty reply or a spent attempt) until the person runs it again.
+#[test]
+fn a_step_left_with_only_a_weaker_model_holds_until_the_person_runs_it_again() {
+    holds_until_run_again(
+        tamma_workflows::ports::WEAKER_MODEL_ONLY,
+        "Only a much weaker model is left.",
+    );
+}
+
+/// A coding step whose prompt fits no available model's window (#540) holds the same way,
+/// with the hub's words, instead of being read as an empty reply.
+#[test]
+fn a_step_too_big_for_every_window_holds_until_the_person_runs_it_again() {
+    holds_until_run_again(
+        tamma_workflows::ports::CONTEXT_TOO_SMALL,
+        "The prompt needs about 20000 tokens but the largest available model holds 8192.",
+    );
+}
+
+fn holds_until_run_again(code: &str, message: &str) {
+    let f = fx();
+    let wf = f.open();
+    let weaker = tamma_workflows::ports::PortError {
+        reason: Some(code.into()),
+        ..tamma_workflows::ports::PortError::fatal(message)
+    };
+    f.agent.fail(Kind::Coding, coding::DESIGN, weaker);
+    design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let held = get(&wf, &id);
+    assert_eq!(held["status"], "active", "{held}");
+    assert_eq!(held["last_error_code"], code, "{held}");
+    assert_eq!(held["last_error"], message, "{held}");
+    assert_eq!(
+        held["stage"],
+        coding::DESIGN,
+        "no attempt was spent: {held}"
+    );
+    // Further drives and a restart do not run it again.
+    wf.devrun_drive(&id).unwrap();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["last_error_code"], code);
+
+    wf.devruns_retry(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 2, "the step ran again");
+    assert_eq!(get(&wf, &id)["stage"], coding::RED);
+}
+
 /// A held run the person cancelled is over: running its step again is refused and starts no
 /// turn.
 #[test]
@@ -3332,7 +3461,7 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
         {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
         {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
         {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-        {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
     ]});
     green();
     f.agent.on(
@@ -3503,7 +3632,7 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
             {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     f.runner.push(0, PASS4); // baseline before red
@@ -3576,7 +3705,7 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
             {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     f.runner.push(0, PASS4); // baseline before red
@@ -3818,7 +3947,7 @@ fn verify_reply() -> Value {
         {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
         {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
         {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-        {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
     ]})
 }
 
@@ -4254,6 +4383,148 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     let done = get(&wf, &id);
     assert_eq!(done["status"], "completed", "{done}");
     assert!(done["summary"]["red_refused"].is_null(), "{done}");
+}
+
+fn prompts_at(agent: &ScriptedDevAgent, stage: &str) -> Vec<String> {
+    agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == stage)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+/// An n/a on error handling, logging or data holds only with a reason Tamma checks: the
+/// design's bare "logging: n/a" and verify's "writes no data" over a change that saves are both
+/// sent back, each with a note that says why.
+#[test]
+fn an_na_tamma_cannot_check_sends_the_step_back_with_why() {
+    let f = fx();
+    let wf = f.open();
+    let mut design = ok_checks_coding(coding::DESIGN);
+    design[2] =
+        json!({"id": "logging", "status": "n/a", "evidence": "no logger: lint forbids console"});
+    // Design changes no files: "nothing that writes or fails is touched" has no change to
+    // check against there.
+    design[4] = json!({"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}});
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": design}),
+    );
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\npub fn save_greeting() { std::fs::write(\"greeting\", greet()).ok(); }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    let mut verify = ok_checks_coding(coding::VERIFY);
+    verify[6] = json!({"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}});
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": verify}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(coding::required_checks(coding::DESIGN)[2], "logging");
+    assert_eq!(coding::required_checks(coding::DESIGN)[4], "data");
+    assert_eq!(coding::required_checks(coding::VERIFY)[6], "data");
+    let design = prompts_at(&f.agent, coding::DESIGN);
+    assert_eq!(design.len(), 2);
+    assert!(
+        design[1].contains("`logging` n/a was not accepted: it has no reason Tamma can check."),
+        "{}",
+        design[1]
+    );
+    assert!(
+        design[1].contains("`data` n/a was not accepted: at design there is no change yet"),
+        "{}",
+        design[1]
+    );
+    let verify = prompts_at(&f.agent, coding::VERIFY);
+    assert_eq!(verify.len(), 2);
+    assert!(
+        verify[1].contains("`data` n/a was not accepted: the change touches code that writes or fails: `src/greet.rs` changes a line with fs::."),
+        "{}",
+        verify[1]
+    );
+    assert_eq!(get(&wf, &id)["status"], "completed");
+}
+
+/// A cargo run that names each test it ran: two old tests before red.
+const BEFORE_NAMED: &str = "test totals::adds ... ok\ntest totals::subtracts ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored";
+/// Red adds two tests and one of them already passes.
+const RED_ONE_PASSES: &str = "test totals::adds ... ok\ntest totals::subtracts ... ok\ntest greet_test::greets ... ok\ntest greet_test::greets_twice ... FAILED\n\nfailures:\n    greet_test::greets_twice\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored";
+
+/// In a benchmark run the agent re-ran the tests and grepped them to learn which new test
+/// already passed. The next attempt is now told, from Tamma's own run.
+#[test]
+fn red_is_told_which_new_tests_already_pass() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    }
+    f.runner.push(0, BEFORE_NAMED);
+    for _ in 0..3 {
+        f.runner.push(101, RED_ONE_PASSES);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["summary"]["red_refused"], "tests_already_pass", "{r}");
+    let prompts = red_prompts(&f.agent);
+    assert!(
+        prompts[1].contains("`greet_test::greets` (a new test that passes without the change)"),
+        "{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("`greet_test::greets_twice`"),
+        "{}",
+        prompts[1]
+    );
+    assert!(!prompts[1].contains("`totals::adds`"), "{}", prompts[1]);
 }
 
 /// The roombook red run itself, through the driver: `node --test` output, and a test file whose

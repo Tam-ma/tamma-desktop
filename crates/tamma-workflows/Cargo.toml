@@ -31,6 +31,7 @@ thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
 serde_yaml_ng.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -48,7 +49,9 @@ tamma-workflows = { path = ".", features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
+socket2.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

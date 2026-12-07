@@ -223,7 +223,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.routing.switching.set",
             json!({"mode": "auto_within_tier", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false}),
         ),
-        // Turning local test servers on or off (the off switch for `net.listen.local`).
+        // Turning local servers on or off (the off switch for `net.listen.local`).
         (
             "provider.sandbox.local_server.set",
             json!({"enabled": true}),

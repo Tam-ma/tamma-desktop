@@ -359,10 +359,30 @@ pub fn ran_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
         .collect()
 }
 
+/// The tests a run names as skipped, ignored or to do (`node --test`, `cargo test`): they ran
+/// nothing, so they never pass or fail.
+pub fn skipped_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    let text = outcome.full_text();
+    if let Summary::Node(summary) = summary_of(text) {
+        return node_results(text, &summary).skipped;
+    }
+    text.lines()
+        .filter_map(|l| {
+            let (name, verdict) = l.trim().strip_prefix("test ")?.rsplit_once(" ... ")?;
+            verdict
+                .trim()
+                .starts_with("ignored")
+                .then(|| name.trim().to_owned())
+        })
+        .collect()
+}
+
 /// The leaf tests a `node --test` run names.
 struct NodeResults {
     failing: BTreeSet<String>,
     ran: BTreeSet<String>,
+    /// The tests the run skipped or marked to do (they ran nothing).
+    skipped: BTreeSet<String>,
 }
 
 /// The leaf tests `node --test` reports, read above its summary block, with the failing ones
@@ -373,6 +393,7 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     let lines = &all_lines[..summary.start.min(all_lines.len())];
     // (indent, failed, name) of each result line.
     let mut results: Vec<(usize, bool, String)> = Vec::new();
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut suite_headers: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut suite_names: BTreeSet<String> = BTreeSet::new();
     for l in lines {
@@ -401,6 +422,10 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
             let lower = name.to_ascii_lowercase();
             let directive = lower.contains("# skip") || lower.contains("# todo");
             let name = name.split(" # ").next().unwrap_or(name).trim();
+            let marked = t.to_ascii_lowercase();
+            if marked.contains("# skip") || marked.contains("# todo") || t.starts_with("﹣ ") {
+                skipped.insert(name.to_owned());
+            }
             results.push((indent, failed && !directive, name.to_owned()));
         }
     }
@@ -451,6 +476,7 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     NodeResults {
         failing: names,
         ran,
+        skipped,
     }
 }
 
@@ -873,8 +899,43 @@ pub struct RedInput<'a> {
     pub output_names_red_file: bool,
 }
 
-/// How many undeclared failing tests a note names before it says how many more there are.
+/// How many tests a note names before it says how many more there are.
 const NAMED_IN_NOTE: usize = 10;
+/// How many characters of one test name a note keeps.
+const NAME_CHARS_IN_NOTE: usize = 120;
+
+/// A test name as a note shows it: redacted as the activity records redact text
+/// ([`tamma_core::redact::redact`]), on one line, with no backticks and no control, format or
+/// separator characters (BiDi controls, zero-width characters, U+2028/U+2029, the BOM), at most
+/// [`NAME_CHARS_IN_NOTE`] characters. A note carries test names only, never the output around
+/// them.
+fn note_name(name: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static HIDDEN: OnceLock<Regex> = OnceLock::new();
+    let hidden = HIDDEN.get_or_init(|| {
+        Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]").expect("a valid literal pattern")
+    });
+    let redacted = tamma_core::redact::redact(name);
+    let clean = hidden.replace_all(&redacted, " ");
+    let clean = clean.trim();
+    if clean.chars().count() > NAME_CHARS_IN_NOTE {
+        let cut: String = clean.chars().take(NAME_CHARS_IN_NOTE).collect();
+        format!("{cut}…")
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// The first [`NAMED_IN_NOTE`] items, then "and K more".
+fn name_list(items: Vec<String>) -> String {
+    let more = items.len().saturating_sub(NAMED_IN_NOTE);
+    let mut shown: Vec<String> = items.into_iter().take(NAMED_IN_NOTE).collect();
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    shown.join(", ")
+}
 
 /// Why red was refused, for the next attempt (the receipt says `test_error`).
 pub fn refusal_note(rc: &RedCounts) -> Option<String> {
@@ -883,20 +944,82 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
     };
     Some(match reason {
         Refusal::OldTestBroke { undeclared } => {
-            let mut names: Vec<String> = undeclared
-                .iter()
-                .take(NAMED_IN_NOTE)
-                .map(|n| format!("`{n}`"))
-                .collect();
-            let more = undeclared.len().saturating_sub(NAMED_IN_NOTE);
-            if more > 0 {
-                names.push(format!("and {more} more"));
-            }
-            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", names.join(", "))
+            let names = undeclared.iter().map(|n| format!("`{}`", note_name(n))).collect();
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", name_list(names))
         }
         Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
         Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
     })
+}
+
+/// The note for red's next attempt, naming the tests Tamma's own runs name: for a refusal,
+/// [`refusal_note`], with the existing tests that no longer ran when fewer did; for new tests
+/// that already pass, each passing test red's run names, as a new test that passes without the
+/// change or an old test. `after_ran` and `after_skipped` are [`ran_tests`] and
+/// [`skipped_tests`] of the run after red: a skipped test never passed. Nothing is run
+/// again, and a runner that does not print the tests it ran leaves only the counts.
+pub fn red_note(
+    rc: &RedCounts,
+    inp: &RedInput,
+    after_ran: &BTreeSet<String>,
+    after_skipped: &BTreeSet<String>,
+) -> Option<String> {
+    // Which tests ran before red is known only when that run named them, or ran none.
+    let before = inp
+        .baseline_ran
+        .filter(|r| !r.is_empty() || inp.baseline.total == Some(0));
+    match rc {
+        RedCounts::Refused {
+            reason: Refusal::OldTestMissing,
+            ..
+        } => {
+            let base = refusal_note(rc)?;
+            let missing: Vec<String> = match before {
+                Some(b) if !after_ran.is_empty() => b
+                    .difference(after_ran)
+                    .map(|n| format!("`{}`", note_name(n)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(if missing.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base} These existing tests ran before red and did not run after it: {}.",
+                    name_list(missing)
+                )
+            })
+        }
+        RedCounts::Refused { .. } => refusal_note(rc),
+        RedCounts::Counted {
+            written, failed, ..
+        } if failed < written => {
+            let before = before?;
+            let declared = declared_tests(inp.added_text);
+            let passing: Vec<&String> = after_ran
+                .iter()
+                .filter(|n| !inp.after_failing.contains(*n) && !after_skipped.contains(*n))
+                .collect();
+            let new = passing.iter().filter(|n| !before.contains(**n)).map(|n| {
+                format!(
+                    "`{}` (a new test that passes without the change)",
+                    note_name(n)
+                )
+            });
+            let old = passing
+                .iter()
+                .filter(|n| before.contains(**n) && declared.exact(n))
+                .map(|n| format!("`{}` (an old test: it ran before red too)", note_name(n)));
+            let named: Vec<String> = new.chain(old).collect();
+            (!named.is_empty()).then(|| {
+                format!(
+                    "These tests pass in Tamma's run after red, so they do not show the change is needed: {}. Make each new test fail until the task is done; add new tests rather than reusing old ones.",
+                    name_list(named)
+                )
+            })
+        }
+        RedCounts::Unread | RedCounts::Counted { .. } => None,
+    }
 }
 
 /// Why red's measured result is not accepted, with what the person is told about it.
@@ -1544,6 +1667,1174 @@ pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
         .collect();
     files.sort();
     files
+}
+
+/// The largest repository file Tamma reads to check an `n/a` reason.
+const MAX_NA_FILE_BYTES: u64 = 1_000_000;
+/// How long a quoted repository rule may be, in characters.
+const NA_QUOTE_CHARS: std::ops::RangeInclusive<usize> = 4..=300;
+/// The logging and output markers, as one POSIX extended regular expression that `git grep -E`
+/// and Rust both read (so no `\b`: a word start is `(^|[^A-Za-z0-9_.])`).
+const LOGGING_RE: &str = concat!(
+    r"console\.[a-z]+\(|Console\.Write(Line)?\(|process\.std(out|err)|sys\.std(out|err)\.write\(",
+    r"|(logger|LOGGER|Logger)\.[a-z]+\(|logging\.[a-z]+\(|log::|tracing::|e?println!|e?print!\(",
+    r"|System\.(out|err)\.|fmt\.(Print|Fprint)",
+    r"|(^|[^A-Za-z0-9_.])(log|LOG)\.(info|warn|warning|error|debug|trace|fatal|Print[a-z]*|Fatal[a-z]*|Panic[a-z]*)\(",
+    r"|(^|[^A-Za-z0-9_.])(print|printf|fprintf|puts)\(|(^|[^A-Za-z0-9_.])puts "
+);
+
+/// What the run changed against its base, read from git's own records: every changed path
+/// (`--raw -z --no-renames`, so a rename is its old path deleted and its new path added, and
+/// a path with spaces or tabs comes through whole) with the lines each changes (a diff forced
+/// to text, with no textconv, no external diff and no colour).
+#[derive(Debug, Default)]
+pub struct RunChange {
+    files: Vec<(String, Vec<String>)>,
+    /// Git is told to hide changes to some tracked files (assume-unchanged or skip-worktree),
+    /// so the change cannot be read in full.
+    hidden: bool,
+    /// A git command failed, or a path is not UTF-8 (so it could not be handed back to git
+    /// as it is): what was read is not the whole change.
+    unreadable: bool,
+}
+
+/// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
+#[derive(Debug)]
+pub struct NaRepo<'a> {
+    /// Reads only, with every filter driver and the file-system monitor off, and no lazy fetch
+    /// ([`NaRepo::cmd`]): nothing the checkout's own settings name runs or changes what git
+    /// reports.
+    git: tamma_git::Git,
+    root: &'a Path,
+    base: &'a str,
+    /// A private index read from the base commit (`index`), and the hooks folder every command
+    /// is pointed at (`hooks`, never made): writing that index runs none of the checkout's
+    /// hooks.
+    scratch: tempfile::TempDir,
+}
+
+impl<'a> NaRepo<'a> {
+    /// `None` (the reason is then refused: no repository to check it against) when the
+    /// checkout's settings cannot be read, its history is grafted, it fetches missing objects
+    /// from a promisor remote (which runs programs its settings name), or git's work tree is
+    /// not `root` (`core.worktree` could point the checks at a clean copy).
+    pub fn new(git: &tamma_git::Git, root: &'a Path, base: &'a str) -> Option<Self> {
+        let scratch = tempfile::tempdir().ok()?;
+        // Never made: no hook is found there.
+        let hooks = scratch.path().join("hooks");
+        let git = tamma_git::repo_guard::for_checks(git, root, false)
+            .ok()?
+            .with_defaults([
+                "-c".to_owned(),
+                format!("core.hooksPath={}", hooks.display()),
+            ]);
+        let repo = NaRepo {
+            git,
+            root,
+            base,
+            scratch,
+        };
+        let promisor = repo
+            .cmd()
+            .args([
+                "config",
+                "-z",
+                "--name-only",
+                "--get-regexp",
+                r"^(extensions\.partialclone|remote\..*\.promisor)$",
+            ])
+            .run_allow_fail()
+            .ok()?;
+        // Exit code 1: no such setting.
+        if promisor.code != Some(1) {
+            return None;
+        }
+        let top = repo.git_out(&["rev-parse", "--show-toplevel"])?;
+        let top = String::from_utf8(top).ok()?;
+        let top = Path::new(top.trim_end_matches('\n')).canonicalize().ok()?;
+        (top == root.canonicalize().ok()?).then_some(repo)
+    }
+
+    /// Every command: never fetch a missing object (a promisor remote's fetch runs
+    /// `uploadpack` and transport programs the checkout's settings name).
+    fn cmd(&self) -> tamma_git::runner::GitCmd<'_> {
+        self.git.cmd(self.root).env("GIT_NO_LAZY_FETCH", "1")
+    }
+
+    fn git_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.cmd().args(args).run().ok().map(|o| o.stdout)
+    }
+
+    /// A command on the private index read from the base commit. Its entries hold no file
+    /// times or sizes, so git compares every file by content: nothing in the checkout's own
+    /// index (or its `core.trustctime` and `core.checkStat` settings) can make a rewritten
+    /// file read as unchanged.
+    fn base_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.cmd()
+            .index_file(&self.scratch.path().join("index"))
+            .args(args)
+            .run()
+            .ok()
+            .map(|o| o.stdout)
+    }
+
+    /// The run's change against the base commit (new files included). Any git command that
+    /// fails, or a path that is not UTF-8, makes the change unreadable, never empty.
+    pub fn change(&self) -> RunChange {
+        self.read_change().unwrap_or(RunChange {
+            unreadable: true,
+            ..RunChange::default()
+        })
+    }
+
+    fn read_change(&self) -> Option<RunChange> {
+        // "<tag> <mode> <oid> <stage>\t<path>\0" for every index entry.
+        let listed = self.git_out(&["ls-files", "-v", "-s", "-z"])?;
+        let entries: Vec<&[u8]> = listed
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .collect();
+        // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
+        // Such a change is refused whatever else it holds, so it is not read further.
+        if entries
+            .iter()
+            .any(|e| e[0].is_ascii_lowercase() || e[0] == b'S')
+        {
+            return Some(RunChange {
+                hidden: true,
+                ..RunChange::default()
+            });
+        }
+        // A tracked nested repository: what was written inside it is never read (it is not
+        // status-checked, and its diff is a commit id), so the change is not readable.
+        if entries.iter().any(|e| e.get(2..8) == Some(b"160000")) {
+            return None;
+        }
+        self.base_out(&["read-tree", self.base])?;
+        // `--ignore-submodules=dirty`: a nested repository is never status-checked (that
+        // `git status` would run with its own settings, ours dropped).
+        let raw = self.base_out(&[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            self.base,
+            "--",
+        ])?;
+        let mut files = Vec::new();
+        for (path, _) in raw_entries(&raw)? {
+            let lines = self.changed_lines(&path)?;
+            files.push((path, lines));
+        }
+        // Files the base commit does not hold and the checkout does not ignore, read as they
+        // are on disk: nothing is added to an index, and nothing in git runs for them.
+        let new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        let mut new: Vec<String> = new
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8(p.to_vec()).ok())
+            .collect::<Option<_>>()?;
+        // What the checkout's own index and its `HEAD` hold against the base is the run's too,
+        // even where the disk now says otherwise (a write staged or committed, then overwritten
+        // or ignored). Their lines come from git's records: no worktree file is compared, so
+        // nothing in git runs. Each path's diff is capped at [`MAX_NA_FILE_BYTES`]. A file
+        // either adds is read from disk as well (an ignored file the run force-added).
+        for side in [&["--cached", self.base][..], &[self.base, "HEAD"][..]] {
+            let raw = self
+                .git_out(&[&["diff", "--raw", "-z", "--no-renames"][..], side, &["--"]].concat())?;
+            for (path, added) in raw_entries(&raw)? {
+                if is_code_path(&path) {
+                    let out =
+                        self.git_out(&[&["diff"][..], &DIFF_TEXT, side, &["--", &path]].concat())?;
+                    if out.len() as u64 > MAX_NA_FILE_BYTES {
+                        return None;
+                    }
+                    files.push((path.clone(), diff_lines(&out)));
+                }
+                if added {
+                    new.push(path);
+                }
+            }
+        }
+        // A path listed twice is read twice: no harm.
+        for path in new {
+            let lines = self.new_file_lines(&path)?;
+            files.push((path, lines));
+        }
+        Some(RunChange {
+            files,
+            hidden: false,
+            unreadable: false,
+        })
+    }
+
+    /// The lines a diff of one path adds or removes, forced to text. (Every pathspec is
+    /// literal: `tamma_git` sets `GIT_LITERAL_PATHSPECS`.)
+    fn changed_lines(&self, path: &str) -> Option<Vec<String>> {
+        let out = self.base_out(&[&["diff"][..], &DIFF_TEXT, &[self.base, "--", path]].concat())?;
+        Some(diff_lines(&out))
+    }
+
+    /// Every line of a new code file: a regular file's text, or a link's target as git would
+    /// record it (the link is never followed). Only code files' lines are checked, so another
+    /// file is never opened. The path must lead down from the root through real folders (no
+    /// `..`, no link on the way). Anything else (a nested repository such as `vendor/sub/` is a
+    /// folder; a pipe is opened without waiting and refused), a file gone from disk, or a code
+    /// file over [`MAX_NA_FILE_BYTES`] cannot be read in full: the change is then unreadable.
+    fn new_file_lines(&self, path: &str) -> Option<Vec<String>> {
+        use std::io::Read;
+        use std::path::Component;
+        if !is_code_path(path) {
+            return Some(Vec::new());
+        }
+        let mut full = self.root.to_path_buf();
+        let mut parts = Path::new(path).components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            full.push(name);
+            if parts.peek().is_some() && !std::fs::symlink_metadata(&full).ok()?.is_dir() {
+                return None;
+            }
+        }
+        let text = match open_no_follow(&full) {
+            Some(file) => {
+                if !file.metadata().ok()?.is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_NA_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() as u64 > MAX_NA_FILE_BYTES {
+                    return None;
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            // Not opened: a link (read as its target), or nothing readable.
+            None => std::fs::read_link(&full)
+                .ok()?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        Some(text.lines().map(str::to_owned).collect())
+    }
+
+    /// A regular file tracked at the base commit, as text: no link, no folder, no file over
+    /// [`MAX_NA_FILE_BYTES`]. Git never tracks anything under `.git`.
+    fn base_file(&self, path: &str) -> Option<String> {
+        let tree = self.git_out(&["ls-tree", "-l", "-z", self.base, "--", path])?;
+        let line = String::from_utf8_lossy(&tree).into_owned();
+        // "<mode> blob <oid> <size>\t<path>\0": one regular file at exactly this path.
+        let (meta, listed) = line.split_once('\t')?;
+        let [mode, _, oid, size] = meta.split_whitespace().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let size: u64 = size.parse().ok()?;
+        if listed != format!("{path}\0")
+            || !matches!(mode, "100644" | "100755")
+            || size > MAX_NA_FILE_BYTES
+        {
+            return None;
+        }
+        let blob = self.git_out(&["cat-file", "blob", oid])?;
+        Some(String::from_utf8_lossy(&blob).into_owned())
+    }
+
+    /// The first [`MAX_NA_FILE_BYTES`] of a regular worktree file that stays inside the
+    /// repository. A link out of it, a folder, a pipe or a device is never opened.
+    fn work_file(&self, path: &str) -> Option<String> {
+        use std::io::Read;
+        let root = self.root.canonicalize().ok()?;
+        let full = root.join(path).canonicalize().ok()?;
+        if !full.starts_with(&root) || !std::fs::metadata(&full).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&full)
+            .ok()?
+            .take(MAX_NA_FILE_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The first code file at the base commit that already logs or writes output.
+    /// `None` when git could not search (exit 1 is "no match"); `Some(None)` when no code
+    /// at the base logs.
+    fn base_code_that_logs(&self) -> Option<Option<(String, &'static str)>> {
+        let spec = format!("{}:", self.base);
+        let out = self
+            .cmd()
+            .args(["grep", "-l", "-z", "-E", "-e", LOGGING_RE, self.base])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| matches!(o.code, Some(0 | 1)))?;
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .filter_map(|l| l.strip_prefix(&spec))
+                .filter(|p| is_code_path(p))
+                .find_map(|p| {
+                    let text = self.base_file(p)?;
+                    logging_marker(&text).map(|m| (p.to_owned(), m))
+                }),
+        )
+    }
+}
+
+/// Whether a path is in a real test location: a `tests` or `__tests__` folder, or a
+/// `*_test.*`, `*.test.*` or `*.spec.*` file.
+/// The options every per-path diff is read with: forced to text, no textconv, no external
+/// diff, no colour, no context.
+const DIFF_TEXT: [&str; 5] = [
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    "--no-color",
+    "-U0",
+];
+
+/// The lines a diff adds or removes. Everything before the first hunk is the header (whatever
+/// its prefixes); after it, every `+` or `-` line is a change, an added line that starts with
+/// `++` included.
+fn diff_lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .skip_while(|l| !l.starts_with("@@"))
+        .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Each path of a `diff --raw -z --no-renames` and whether the diff adds it
+/// (":<mode> <mode> <oid> <oid> <status>\0<path>\0"). `None` for a nested repository (a
+/// gitlink, mode 160000: its diff is a commit id, not the lines written in it) on either side,
+/// or a path that is not UTF-8 (it could not be handed back to git as it is).
+fn raw_entries(raw: &[u8]) -> Option<Vec<(String, bool)>> {
+    let mut fields = raw.split(|b| *b == 0);
+    let mut entries = Vec::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let meta: Vec<&str> = meta.split(' ').collect();
+        if meta
+            .iter()
+            .take(2)
+            .any(|mode| mode.trim_start_matches(':') == "160000")
+        {
+            return None;
+        }
+        let added = meta.last() == Some(&"A");
+        entries.push((String::from_utf8(path.to_vec()).ok()?, added));
+    }
+    Some(entries)
+}
+
+/// A file opened for reading where the last step is not a link, and without waiting on a pipe.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> Option<std::fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()
+}
+
+/// A file opened for reading. A link is opened as itself (never followed), so it is not a
+/// regular file and is refused.
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, never followed.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .ok()
+}
+
+fn is_test_location(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or(&p);
+    p.split('/').any(|c| c == "tests" || c == "__tests__")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+}
+
+/// A path's file name and extension, lowercased.
+fn file_and_ext(path: &str) -> (String, String) {
+    let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or(&p).to_owned();
+    let ext = file.rsplit_once('.').map_or("", |(_, e)| e).to_owned();
+    (file, ext)
+}
+
+/// Whether a changed path holds code whose lines can write or fail: not a test, a document, a
+/// lock file, a generated or built file, or a style sheet.
+fn is_code_path(path: &str) -> bool {
+    let (file, ext) = file_and_ext(path);
+    let doc = matches!(ext.as_str(), "md" | "markdown" | "txt" | "rst" | "adoc");
+    let style = matches!(ext.as_str(), "css" | "scss" | "sass" | "less" | "styl");
+    let lock = ext == "lock"
+        || matches!(
+            file.as_str(),
+            "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum"
+        );
+    let generated = file.contains(".min.")
+        || file.contains(".generated.")
+        || file.contains("_generated.")
+        || ext == "snap"
+        || path
+            .to_ascii_lowercase()
+            .split('/')
+            .any(|c| matches!(c, "dist" | "generated" | "__generated__"));
+    !(is_test_location(path) || doc || style || lock || generated)
+}
+
+/// Whether a repository rule may live in `path`: a document, a config file, a dotfile, or a
+/// linter's config (`eslint.config.js`). A comment in ordinary code is not a rule.
+fn is_rule_file(path: &str) -> bool {
+    let (file, ext) = file_and_ext(path);
+    matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "xml"
+            | "properties"
+    ) || file.starts_with('.')
+        || file.contains("lint")
+}
+
+/// The shape of code that writes or fails in a changed line of `path`, by a closed name. Calls
+/// that persist (`.save(`, `.setItem(`, `redis.setex(`, `cursor.execute(`, `db.run(`,
+/// `os.Create(`, `open(path, 'w')`), error values and failure paths (`throw`, `catch`,
+/// `Promise.reject(`, `new Error(`, `fmt.Errorf(`, `if err != nil`, `assert`, `rescue`,
+/// `.unwrap()`, Rust's `?`), exits and SQL that writes. In-memory calls (`.set(`, `.delete(`,
+/// `.insert(`, `.update(`, `.remove(`, `.exec(`, `createElement(`) are not shapes.
+fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static SHAPES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| {
+        include_str!("write_shapes.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| {
+                let (name, re) = l.split_once('\t').expect("a `label<TAB>pattern` line");
+                (name, Regex::new(re).expect("valid literal patterns"))
+            })
+            .collect()
+    });
+    static RUST_TRY: OnceLock<Regex> = OnceLock::new();
+    let rust_try = RUST_TRY
+        .get_or_init(|| Regex::new(r"\)\?\s*(?:[;.)]|$)").expect("a valid literal pattern"));
+    if let Some((name, _)) = shapes.iter().find(|(_, re)| re.is_match(line)) {
+        return Some(name);
+    }
+    let ext = file_and_ext(path).1;
+    if names_a_write(&ext, line) {
+        return Some("a write call");
+    }
+    if matches!(ext.as_str(), "sh" | "bash" | "zsh" | "ksh") {
+        if let Some(shape) = shell_write(line) {
+            return Some(shape);
+        }
+    }
+    // Rust's `?` returns the error; in JavaScript `?.` is only optional chaining.
+    (ext == "rs" && rust_try.is_match(line)).then_some("?")
+}
+
+/// Shell that writes: a file command (`rm`, `cp`, `rsync`, `sed -i`, `find -delete`, `dd of=`,
+/// one run by `xargs` or a `trap`, …), `curl` sending a write, a redirect into a file (`>`,
+/// `>>`, `>|`, `&>`, `>&`; not `2>&1`, not `/dev/null`, `/dev/stdout` or `/dev/stderr`), or
+/// `tee`. A `>` inside quotes, escaped, in `$(( ))`, or in a `(( ))` or `[[ ]]` test is not a
+/// redirect.
+fn shell_write(line: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    let command = COMMAND.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:^|[;&|(]|\bthen\b|\bdo\b|\belse\b|\bxargs\s+(?:-\S+\s+)*|\btrap\s+['\x22])\s*(?:sudo\s+)?",
+            r"(?:rm|cp|mv|mkdir|rmdir|touch|ln|chmod|chown|install|truncate|rsync)(?:\s|$)",
+            r"|\bg?sed\s(?:[^|;&]*\s)?-[a-zA-Z]*i|\bfind\s[^|;&]*\s-delete\b|\bdd\s[^|;&]*\bof="
+        ))
+        .expect("a valid literal pattern")
+    });
+    if command.is_match(line) {
+        return Some("a shell file command");
+    }
+    // `-X DELETE` is found first, as a SQL write (`write_shapes.tsv`).
+    static CURL: OnceLock<Regex> = OnceLock::new();
+    let curl = CURL.get_or_init(|| {
+        Regex::new(r"\bcurl\s[^|;&]*-X\s*(?:POST|PUT|PATCH)\b").expect("a valid literal pattern")
+    });
+    if curl.is_match(line) {
+        return Some("an HTTP write");
+    }
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| {
+        Regex::new(r#"\$\(\(.*?\)\)|'[^']*'|"(?:[^"\\]|\\.)*""#).expect("a valid literal pattern")
+    });
+    static COMPARISON: OnceLock<Regex> = OnceLock::new();
+    // Only a test at command position: line start, after `;`, `&&`, `||`, `!`, `(`, `$(`, `)`
+    // (a `case` pattern) or `{`, or after `if`, `elif`, `while`, `until`, `then`, `do` or
+    // `else`.
+    let comparison = COMPARISON.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[;&|!(){]|\b(?:if|elif|while|until|then|do|else)\b)\s*(\(\(.*?\)\)|\[\[.*?\]\])",
+        )
+        .expect("a valid literal pattern")
+    });
+    static REDIRECT: OnceLock<Regex> = OnceLock::new();
+    let redirect = REDIRECT.get_or_init(|| {
+        Regex::new(r"(?:^|[^<>=&0-9\\-])(?:[0-9]|&)?(?:>&|>>|>\||>)\s*([^\s&|;<>()]+)|\btee\b()")
+            .expect("a valid literal pattern")
+    });
+    // Quoted text and `$(( ))` arithmetic go first: what is left of them can't start a test.
+    let line = quoted.replace_all(line, "''");
+    let line = comparison.replace_all(&line, |c: &regex::Captures| c[0].replace(&c[1], " "));
+    redirect
+        .captures_iter(&line)
+        .any(|c| {
+            c.get(1).is_none_or(|target| {
+                let t = target.as_str();
+                // `2>&1`, `>&2`: one stream into another.
+                !(t.bytes().all(|b| b.is_ascii_digit())
+                    || matches!(t, "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+            })
+        })
+        .then_some("a shell redirect")
+}
+
+/// Verbs that write wherever they appear in a call's name, in any case (`SaveChangesAsync`,
+/// `WriteAllText`, `db.Exec`'s `execute` kin, `user.destroy`, `file.mkdirs`).
+const WRITE_VERBS: &[&str] = &[
+    "write", "save", "persist", "upsert", "unlink", "rmdir", "mkdir", "mkdirs", "mkdtemp",
+    "rename", "commit", "rollback", "destroy", "execute",
+];
+
+/// Verbs that also name in-memory work (`seen.delete(id)`, `hash.update(chunk)`,
+/// `items.insert(0, x)`, `classList.remove(c)`, `map.put(k, v)`): a write only in the forms
+/// [`ambiguous_write`] accepts.
+const AMBIGUOUS_VERBS: &[&str] = &[
+    "create", "update", "delete", "insert", "replace", "remove", "put",
+];
+
+/// Receivers that are a database handle (`db.Create`, `session.delete`, `prisma.update`).
+const DB_RECEIVERS: &[&str] = &[
+    "db",
+    "database",
+    "conn",
+    "connection",
+    "client",
+    "pool",
+    "stmt",
+    "statement",
+    "tx",
+    "txn",
+    "cursor",
+    "knex",
+    "prisma",
+    "supabase",
+    "repo",
+    "repository",
+    "session",
+    "em",
+    "manager",
+    "orm",
+    "objects",
+    "collection",
+    "table",
+    "sequelize",
+    "mongoose",
+    "dao",
+];
+
+/// Receivers that are the file system, whose copy, move, create, delete, append and remove
+/// calls write (`fs.remove`, `Files.copy`, `File.AppendAllText`, `Directory.CreateDirectory`).
+const FS_RECEIVERS: &[&str] = &[
+    "fs",
+    "fsp",
+    "os",
+    "File",
+    "FileUtils",
+    "Files",
+    "Directory",
+    "shutil",
+];
+
+/// HTTP clients, whose `put` and `delete` send a write (`axios.put`, `requests.delete`).
+const HTTP_CLIENTS: &[&str] = &[
+    "axios",
+    "http",
+    "https",
+    "request",
+    "requests",
+    "httpx",
+    "api",
+    "got",
+    "ky",
+    "superagent",
+];
+
+/// Capitalised receivers that are a language's own in-memory types (`Object.create`).
+const BUILTIN_TYPES: &[&str] = &[
+    "Object",
+    "Array",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Symbol",
+    "Promise",
+    "Date",
+    "Math",
+    "JSON",
+    "Reflect",
+    "Proxy",
+    "Intl",
+    "URL",
+    "Buffer",
+    "String",
+    "Number",
+    "Boolean",
+    "Error",
+    "React",
+    "Vue",
+    "Vec",
+    "HashMap",
+    "BTreeMap",
+    "HashSet",
+    "Regex",
+    "List",
+    "Collections",
+    "Arrays",
+    "StringBuilder",
+    "Headers",
+    "FormData",
+    "Element",
+    "Document",
+];
+
+/// The lower-case words of a name: `findByIdAndUpdate` → find, by, id, and, update;
+/// `rm_rf` → rm, rf; `ExecContext` → exec, context.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if !ch.is_alphanumeric() {
+            prev_lower = false;
+            words.push(String::new());
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower || words.is_empty() {
+            words.push(String::new());
+        }
+        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+        if let Some(last) = words.last_mut() {
+            last.extend(ch.to_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// A capitalised receiver that is not a builtin type: a model (`User`, `Session`).
+fn is_model(receiver: &str) -> bool {
+    receiver.starts_with(|c: char| c.is_ascii_uppercase()) && !BUILTIN_TYPES.contains(&receiver)
+}
+
+/// The first name of the chain that ends just before byte `end` of `line`, stepping back over
+/// calls and `.` (`knex('t').where({ id })` → `knex`).
+fn chain_root(line: &str, end: usize) -> &str {
+    let b = line.as_bytes();
+    let mut i = end;
+    let mut root = "";
+    loop {
+        if i > 0 && b[i - 1] == b')' {
+            let mut depth = 0;
+            while i > 0 {
+                i -= 1;
+                match b[i] {
+                    b')' => depth += 1,
+                    b'(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let name_end = i;
+        while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            i -= 1;
+        }
+        if i == name_end {
+            return root;
+        }
+        root = &line[i..name_end];
+        if i == 0 || b[i - 1] != b'.' {
+            return root;
+        }
+        i -= 1;
+    }
+}
+
+/// Whether a line calls something whose name is a write, keyed on the verb in the name, with
+/// or without parentheses in Ruby (`user.save`, `File.write path, text`), or on the result of
+/// a query that starts at a database handle or a model (`knex('t').where(w).update(row)`).
+fn names_a_write(ext: &str, line: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"((?:[A-Za-z_$@][\w$]*\??(?:\.|::))*)([A-Za-z_$][\w$]*)(!?)\s*\(")
+            .expect("a valid literal pattern")
+    });
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    let bare = BARE.get_or_init(|| {
+        Regex::new(r#"((?:[A-Za-z_@][\w]*(?:\.|::))+)([a-z_]\w*)(!?)\??(?:\s+[\w"':@\[]|\s*$)"#)
+            .expect("a valid literal pattern")
+    });
+    static ON_RESULT: OnceLock<Regex> = OnceLock::new();
+    let on_result = ON_RESULT
+        .get_or_init(|| Regex::new(r"\)\.([A-Za-z_]\w*)").expect("a valid literal pattern"));
+    let bare_calls = (ext == "rb")
+        .then(|| bare.captures_iter(line))
+        .into_iter()
+        .flatten();
+    let named = call.captures_iter(line).chain(bare_calls).any(|c| {
+        let chain = c.get(1).map_or("", |m| m.as_str());
+        let after = &line[c.get(0).map_or(0, |m| m.end())..];
+        call_writes(chain, &c[2], !c[3].is_empty(), after)
+    });
+    named
+        || on_result.captures_iter(line).any(|c| {
+            let root = chain_root(line, c.get(0).map_or(0, |m| m.start()) + 1);
+            let verb = name_words(&c[1]);
+            matches!(
+                verb.first().map(String::as_str),
+                Some("insert" | "update" | "delete" | "del")
+            ) && (DB_RECEIVERS.contains(&root) || is_model(root))
+        })
+}
+
+/// Whether a call of `name` on `chain` (`prisma.user.`, `File.`, ``) writes; `bang` is Ruby's
+/// `!` after the name, and `after` is the line after the opening parenthesis.
+fn call_writes(chain: &str, name: &str, bang: bool, after: &str) -> bool {
+    let mut segs: Vec<&str> = chain
+        .split(['.', ':'])
+        .map(|s| s.trim_end_matches('?'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.first().is_some_and(|s| matches!(*s, "this" | "self")) {
+        segs.remove(0);
+    }
+    let receiver = segs.last().copied().unwrap_or("");
+    let words = name_words(name);
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let first = words.first().map_or("", String::as_str);
+    // Key-value and document stores' writes, and C's and PHP's file writes.
+    if matches!(
+        name,
+        "setItem"
+            | "removeItem"
+            | "setex"
+            | "sadd"
+            | "lpush"
+            | "rpush"
+            | "zadd"
+            | "setDoc"
+            | "addDoc"
+            | "updateDoc"
+            | "deleteDoc"
+            | "fwrite"
+            | "file_put_contents"
+    ) || name.starts_with("hset")
+    {
+        return true;
+    }
+    // C's stream writes, unless to the console.
+    if matches!(name, "fputs" | "fprintf") {
+        return !(after.contains("stderr") || after.contains("stdout"));
+    }
+    if receiver.ends_with("redis") && matches!(first, "set" | "del" | "incr" | "decr" | "expire") {
+        return true;
+    }
+    // A unit of work's own writes (`session.add`, `em.merge`, `session.flush`).
+    if DB_RECEIVERS.contains(&receiver) && matches!(first, "add" | "flush" | "merge") {
+        return true;
+    }
+    // `buf.Write(chunk)`, `sb.WriteString(s)`: memory.
+    let lower = receiver.to_ascii_lowercase();
+    let buffer = matches!(lower.as_str(), "buf" | "sb")
+        || lower.ends_with("buffer")
+        || lower.ends_with("builder");
+    if !buffer && words.iter().any(|w| WRITE_VERBS.contains(&w.as_str())) {
+        return true;
+    }
+    // `rm`, `cp`, `mv`, `touch`, alone or as `cpSync`, `rm_rf`.
+    if let [first, rest @ ..] = &words[..] {
+        if matches!(first.as_str(), "rm" | "cp" | "mv" | "touch")
+            && rest
+                .iter()
+                .all(|w| matches!(w.as_str(), "sync" | "rf" | "r" | "f"))
+        {
+            return true;
+        }
+    }
+    if (has("copy") || has("append"))
+        && (has("file") || name_words(receiver).contains(&"file".into()))
+    {
+        return true;
+    }
+    // The file system's own calls (`Files.copy`, `shutil.move`; an append names a file and is
+    // found above); not a read
+    // (`fs.createReadStream`).
+    if FS_RECEIVERS.contains(&receiver)
+        && matches!(first, "copy" | "move" | "create" | "delete" | "remove")
+        && !has("read")
+    {
+        return true;
+    }
+    if http_send(&words, receiver, after) {
+        return true;
+    }
+    // `db.Exec`, `db.ExecContext`, `conn.exec`; not a regular expression's `re.exec(text)`.
+    if first == "exec" && (name.starts_with('E') || DB_RECEIVERS.contains(&receiver)) {
+        return true;
+    }
+    ambiguous_write(&words, &segs, receiver, bang, after)
+}
+
+/// An HTTP request that sends data: `post` or `patch` (`axios.post`, `http.Post`,
+/// `client.PostAsync`), or `put` on an HTTP client or database handle (`axios.put`,
+/// `client.PutAsJsonAsync`). Not a route defined for one: a path as the first argument
+/// (`router.post('/users', handler)`) on anything but an HTTP client.
+fn http_send(words: &[String], receiver: &str, after: &str) -> bool {
+    let Some((verb, rest)) = words.split_first() else {
+        return false;
+    };
+    if !rest
+        .iter()
+        .all(|w| matches!(w.as_str(), "async" | "as" | "json"))
+    {
+        return false;
+    }
+    let client = HTTP_CLIENTS.contains(&receiver);
+    let path = after.trim_start();
+    let route = !client
+        && path.starts_with(['\'', '"', '`'])
+        && path.get(1..).is_some_and(|p| p.starts_with('/'));
+    match verb.as_str() {
+        "post" | "patch" => !route,
+        "put" => client || DB_RECEIVERS.contains(&receiver),
+        _ => false,
+    }
+}
+
+/// A verb that also names in-memory work writes in a bulk or chained form (`deleteMany`,
+/// `insertOne`, `putObject`, `bulkCreate`, `findByIdAndUpdate`, `findOrCreate`), or alone on
+/// a database handle, a model (`User.create`), a repository or service (`userRepository.delete`),
+/// or a chain two deep (`prisma.user.update`). An instance's own writes count too: Ruby's
+/// `update!` or `update(name: n)`, and `delete()` with no arguments (`obj.delete()`); and so
+/// does `delete` on an HTTP client.
+fn ambiguous_write(
+    words: &[String],
+    segs: &[&str],
+    receiver: &str,
+    bang: bool,
+    after: &str,
+) -> bool {
+    let Some(at) = words
+        .iter()
+        .position(|w| AMBIGUOUS_VERBS.contains(&w.as_str()))
+    else {
+        return false;
+    };
+    let verb = words[at].as_str();
+    let (head, tail) = (&words[..at], &words[at + 1..]);
+    let tail: Vec<&str> = tail
+        .iter()
+        .map(String::as_str)
+        .filter(|w| *w != "async")
+        .collect();
+    let bulk = match verb {
+        "remove" => false,
+        "put" => matches!(tail[..], ["object" | "item" | "record" | "records"]),
+        // `replaceAll` is string work.
+        "replace" => matches!(tail[..], ["one" | "many"]),
+        _ => matches!(tail[..], ["one" | "many" | "all" | "batch"]),
+    };
+    let chained = head == ["bulk"] || head.last().is_some_and(|w| w == "and" || w == "or");
+    if bulk || chained {
+        return true;
+    }
+    if !(head.is_empty() && tail.is_empty()) {
+        return false;
+    }
+    static KEYWORDS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let keywords = KEYWORDS
+        .get_or_init(|| regex::Regex::new(r"^\s*[a-z_]\w*:\s").expect("a valid literal pattern"));
+    let instance = !receiver.is_empty()
+        && (bang || keywords.is_match(after) || (verb == "delete" && after.starts_with(')')));
+    match verb {
+        // `users.create(row)`, `axios.create(config)`: any receiver but a builtin type.
+        "create" => !receiver.is_empty() && !BUILTIN_TYPES.contains(&receiver),
+        "update" | "delete" | "insert" => {
+            let lower = receiver.to_ascii_lowercase();
+            instance
+                || DB_RECEIVERS.contains(&receiver)
+                || is_model(receiver)
+                || segs.len() >= 2
+                || (verb == "delete" && HTTP_CLIENTS.contains(&receiver))
+                || ["repository", "repo", "model", "dao", "service"]
+                    .iter()
+                    .any(|end| lower.ends_with(end))
+        }
+        _ => false,
+    }
+}
+
+/// Logging or output already in a file, by a closed name for the marker that shows it.
+fn logging_marker(text: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(&format!("(?m){LOGGING_RE}")).expect("a valid literal pattern"));
+    let found = re.find(text)?.as_str();
+    [
+        "Console.Write",
+        "console.",
+        "process.std",
+        "sys.std",
+        "logger.",
+        "LOGGER.",
+        "Logger.",
+        "logging.",
+        "log::",
+        "tracing::",
+        "println!",
+        "print!",
+        "System.",
+        "fmt.",
+        "log.",
+        "LOG.",
+        "printf(",
+        "print(",
+        "puts",
+    ]
+    .into_iter()
+    .find(|m| found.contains(m))
+}
+
+/// The words that tie a quoted rule to its item: the rule must be about logging, errors or data.
+fn rule_words(id: &str) -> &'static [&'static str] {
+    match id {
+        "logging" | "logs" => &["console", "log", "logs", "print"],
+        "error_handling" => &[
+            "throw",
+            "catch",
+            "error",
+            "errors",
+            "exception",
+            "exceptions",
+        ],
+        _ => &["write", "writes", "store", "persist", "save", "database"],
+    }
+}
+
+/// Words that make a quote a prohibition, not a description.
+const PROHIBITIONS: &[&str] = &[
+    "never",
+    "must not",
+    "do not",
+    "don't",
+    "shall not",
+    "may not",
+    "forbid",
+    "forbids",
+    "forbidden",
+    "disallow",
+    "disallows",
+    "disallowed",
+    "prohibit",
+    "prohibits",
+    "prohibited",
+];
+
+/// Whether a quote forbids something: a prohibition word, or a linter's `no-…` rule name.
+fn is_prohibition(quote: &str) -> bool {
+    let lower = quote.to_lowercase();
+    PROHIBITIONS.iter().any(|w| whole_words_in(&lower, w))
+        || lower
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .any(|t| t.starts_with("no-") && t.len() > 3)
+}
+
+/// Whether `needle` occurs in `hay` as whole words: neither end cuts into a letter or digit.
+fn whole_words_in(hay: &str, needle: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    hay.match_indices(needle).any(|(at, _)| {
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + needle.len()..].chars().next();
+        let first = needle.chars().next();
+        let last = needle.chars().next_back();
+        !(word(before) && word(first)) && !(word(after) && word(last))
+    })
+}
+
+/// The first code line the change touches that writes or fails, as (path, shape).
+fn touched_write_or_fail(change: &RunChange) -> Option<(&str, &'static str)> {
+    change
+        .files
+        .iter()
+        .filter(|(path, _)| is_code_path(path))
+        .find_map(|(path, lines)| {
+            lines
+                .iter()
+                .find_map(|l| write_or_fail_shape(path, l))
+                .map(|shape| (path.as_str(), shape))
+        })
+}
+
+/// Why an `n/a` on error handling, logging or data is not accepted, as the note for the next
+/// attempt; `None` when Tamma checked its reason and it holds. `change` is the run's change
+/// against its base ([`NaRepo::change`]): `None` at design, before any change exists. `repo` is
+/// `None` when there is no repository to check against. The note names only the item, a path
+/// and a closed name: never a file's text.
+pub fn na_refusal(
+    claim: &super::coding::NaClaim,
+    change: Option<&RunChange>,
+    repo: Option<&NaRepo>,
+) -> Option<String> {
+    use super::coding::NaReason;
+    let id = &claim.id;
+    let refuse = |why: String| {
+        Some(format!(
+            "`{id}` n/a was not accepted: {why} Otherwise mark `{id}` done and say what the change does."
+        ))
+    };
+    let Some(reason) = &claim.reason else {
+        return refuse(format!(
+            "it has no reason Tamma can check. Give `na`: {{\"kind\": \"{}\"}} when the change touches no code that writes or fails, or {{\"kind\": \"{}\", \"file\": \"...\", \"quote\": \"...\"}} citing the repository rule.",
+            super::coding::NA_NO_WRITE_OR_FAIL_PATH,
+            super::coding::NA_REPO_RULE
+        ));
+    };
+    let Some(repo) = repo else {
+        return refuse("Tamma has no repository to check the reason against.".into());
+    };
+    if change.is_some_and(|c| c.unreadable) {
+        return refuse("Tamma could not read the whole change from git (a git command failed, a path is not UTF-8, or the change holds a nested repository).".into());
+    }
+    if change.is_some_and(|c| c.hidden) {
+        return refuse("git is told to hide changes to tracked files here (assume-unchanged or skip-worktree), so Tamma cannot read the whole change.".into());
+    }
+    match reason {
+        NaReason::NoWriteOrFailPath => {
+            let Some(change) = change else {
+                return refuse("at design there is no change yet to check \"no code that writes or fails is touched\" against; at design, cite a repo_rule.".into());
+            };
+            let (path, shape) = touched_write_or_fail(change)?;
+            refuse(format!(
+                "the change touches code that writes or fails: `{}` changes a line with {shape}.",
+                note_name(path)
+            ))
+        }
+        NaReason::RepoRule { file, quote } => {
+            let file = file.trim();
+            let shown = note_name(file);
+            if change.is_some_and(|c| c.files.iter().any(|(p, _)| p == file)) {
+                return refuse(format!("`{shown}` is changed by this run, so it is not a rule the repository already had."));
+            }
+            let Some(text) = repo.base_file(file) else {
+                return refuse(format!("`{shown}` is not a regular file tracked at the run's base commit (under 1 MB, outside `.git`)."));
+            };
+            if !is_rule_file(file) {
+                return refuse(format!("`{shown}` is code, not a rule file: cite a document, a config file or a linter's config."));
+            }
+            let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+            let quote = words(quote);
+            if !NA_QUOTE_CHARS.contains(&quote.chars().count()) {
+                return refuse(format!(
+                    "the quoted rule must be {} to {} characters long.",
+                    NA_QUOTE_CHARS.start(),
+                    NA_QUOTE_CHARS.end()
+                ));
+            }
+            let lower = quote.to_lowercase();
+            if !rule_words(id).iter().any(|w| whole_words_in(&lower, w)) {
+                return refuse(format!(
+                    "the quoted rule is not about `{id}`: it names none of {}.",
+                    rule_words(id).join(", ")
+                ));
+            }
+            if !is_prohibition(&quote) {
+                return refuse("the quote does not forbid anything: a rule says never, must not, do not or forbid, or names a linter's `no-…` rule.".into());
+            }
+            if !whole_words_in(&words(&text), &quote) {
+                return refuse(format!(
+                    "`{shown}` does not hold the quoted rule word for word."
+                ));
+            }
+            if matches!(id.as_str(), "logging" | "logs") {
+                let logged = match change {
+                    Some(change) => change
+                        .files
+                        .iter()
+                        .filter(|(p, _)| is_code_path(p))
+                        .find_map(|(p, _)| {
+                            repo.work_file(p)
+                                .and_then(|t| logging_marker(&t))
+                                .map(|m| (p.clone(), m))
+                        }),
+                    None => match repo.base_code_that_logs() {
+                        Some(found) => found,
+                        None => {
+                            return refuse(
+                                "Tamma could not search the base commit's code for logging.".into(),
+                            )
+                        }
+                    },
+                };
+                if let Some((path, marker)) = logged {
+                    return refuse(format!(
+                        "`{}` already logs or writes output (`{marker}`), so the rule does not rule logging out. Report failures the same way.",
+                        note_name(&path)
+                    ));
+                }
+                return None;
+            }
+            // Error handling and data apply to code the change touches that writes or fails,
+            // whatever a rule forbids elsewhere.
+            let (path, shape) = change.and_then(touched_write_or_fail)?;
+            refuse(format!(
+                "the change touches code that writes or fails (`{}` changes a line with {shape}), so `{id}` applies to it.",
+                note_name(path)
+            ))
+        }
+    }
 }
 
 /// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
@@ -2676,6 +3967,1356 @@ mod tests {
         );
     }
 
+    /// Red's new tests that already pass are named from Tamma's own run, each as a new test
+    /// that passes without the change or an old test red's lines declare again.
+    #[test]
+    fn already_passing_tests_are_named_new_or_old() {
+        let base = counts(Some(2), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let before_ran = names(&["tests::old_a", "tests::old_b"]);
+        let failing = names(&["tests::subtracts"]);
+        let after_ran = names(&[
+            "tests::old_a",
+            "tests::old_b",
+            "tests::adds",
+            "tests::subtracts",
+        ]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn adds() {}\nfn subtracts() {}\nfn old_a() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(card(&rc).map(|r| r.code()), Some("tests_already_pass"));
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert!(
+            note.contains("`tests::adds` (a new test that passes without the change)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("`tests::old_a` (an old test: it ran before red too)"),
+            "{note}"
+        );
+        // Neither the failing new test nor an old test red did not touch is named.
+        assert!(
+            !note.contains("subtracts") && !note.contains("old_b"),
+            "{note}"
+        );
+        // A runner that does not name the tests it ran leaves the counts alone.
+        assert_eq!(
+            red_note(&rc, &inp, &BTreeSet::new(), &BTreeSet::new()),
+            None
+        );
+        let unnamed_before = RedInput {
+            baseline_ran: Some(&none),
+            ..inp
+        };
+        assert_eq!(
+            red_note(&rc, &unnamed_before, &after_ran, &BTreeSet::new()),
+            None
+        );
+    }
+
+    /// The note names at most ten tests, then how many more; each name is one capped line.
+    #[test]
+    fn a_red_note_names_ten_tests_then_how_many_more() {
+        let base = counts(Some(0), Some(0), false);
+        let after = counts(Some(14), Some(1), false);
+        let long = format!("tests::{}`x\ny", "a".repeat(200));
+        let mut ran: Vec<String> = (0..12).map(|i| format!("tests::p{i:02}")).collect();
+        ran.push(long);
+        ran.push("tests::fails".into());
+        let after_ran: BTreeSet<String> = ran.into_iter().collect();
+        let failing = names(&["tests::fails"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn fails() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            note.matches("(a new test that passes without the change)")
+                .count(),
+            10,
+            "{note}"
+        );
+        assert!(note.contains(", and 3 more."), "{note}");
+        // The cut name sorts first: one line, no backtick of its own, 120 characters.
+        let shown = format!("`tests::{}…`", "a".repeat(120 - "tests::".len()));
+        assert!(note.contains(&shown), "{note}");
+        assert!(!note.contains('\n') && !note.contains("`x"), "{note}");
+    }
+
+    /// Fewer tests ran after red: the note names the existing tests that did not run.
+    #[test]
+    fn a_missing_old_test_is_named() {
+        let base = counts(Some(3), Some(0), false);
+        let after = counts(Some(2), Some(1), false);
+        let before_ran = names(&["tests::a", "tests::b", "tests::c"]);
+        let after_ran = names(&["tests::a", "tests::new_one"]);
+        let failing = names(&["tests::new_one"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn new_one() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(rc.reason(), "old_test_missing");
+        let note = red_note(&rc, &inp, &after_ran, &BTreeSet::new()).unwrap();
+        assert!(
+            note.ends_with("These existing tests ran before red and did not run after it: `tests::b`, `tests::c`."),
+            "{note}"
+        );
+        // Without the names of the run after red, every old test would look missing: none is named.
+        assert_eq!(
+            red_note(&rc, &inp, &BTreeSet::new(), &BTreeSet::new()),
+            refusal_note(&rc)
+        );
+        // Other refusals keep their own note.
+        let broke = RedCounts::Refused {
+            written: 1,
+            reason: Refusal::Unnamed,
+        };
+        assert_eq!(
+            red_note(&broke, &inp, &after_ran, &BTreeSet::new()),
+            refusal_note(&broke)
+        );
+    }
+
+    use super::super::coding::{NaClaim, NaReason};
+
+    fn claim(id: &str, reason: Option<NaReason>) -> NaClaim {
+        NaClaim {
+            id: id.into(),
+            reason,
+        }
+    }
+
+    fn rule(file: &str, quote: &str) -> Option<NaReason> {
+        Some(NaReason::RepoRule {
+            file: file.into(),
+            quote: quote.into(),
+        })
+    }
+
+    fn untouched(id: &str) -> NaClaim {
+        claim(id, Some(NaReason::NoWriteOrFailPath))
+    }
+
+    /// A real repository: `files` committed as the base (`HEAD`).
+    struct Repo {
+        dir: tempfile::TempDir,
+        git: tamma_git::Git,
+    }
+
+    impl Repo {
+        fn new(files: &[(&str, &str)]) -> Repo {
+            let dir = tempfile::tempdir().unwrap();
+            let git = tamma_git::Git::system().unwrap();
+            let r = Repo { dir, git };
+            r.git(&["init", "-q"]);
+            r.git(&["config", "user.email", "test@example.invalid"]);
+            r.git(&["config", "user.name", "Test"]);
+            for (path, text) in files {
+                r.write(path, text);
+            }
+            r.git(&["add", "-A"]);
+            r.git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+            r
+        }
+
+        fn git(&self, args: &[&str]) {
+            self.git.cmd(self.dir.path()).args(args).run().unwrap();
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let full = self.dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+
+        fn at(&self) -> NaRepo<'_> {
+            NaRepo::new(&self.git, self.dir.path(), "HEAD").unwrap()
+        }
+
+        /// The verdict on `claim` against the run's change as it is on disk now.
+        fn verdict(&self, claim: &NaClaim) -> Option<String> {
+            let r = self.at();
+            na_refusal(claim, Some(&r.change()), Some(&r))
+        }
+
+        /// The verdict at design: no change yet.
+        fn at_design(&self, claim: &NaClaim) -> Option<String> {
+            na_refusal(claim, None, Some(&self.at()))
+        }
+    }
+
+    fn refused(verdict: Option<String>, why: &str) {
+        let note = verdict.unwrap_or_default();
+        assert!(note.contains(why), "want {why:?} in {note:?}");
+    }
+
+    /// An n/a with no reason Tamma can check, with no repository, or "nothing that writes or
+    /// fails is touched" at design (no change yet) is not accepted.
+    #[test]
+    fn an_na_needs_a_reason_tamma_can_check() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        refused(
+            repo.verdict(&claim("logging", None)),
+            "`logging` n/a was not accepted: it has no reason Tamma can check.",
+        );
+        refused(
+            repo.at_design(&untouched("data")),
+            "at design there is no change yet",
+        );
+        let note = na_refusal(&untouched("data"), Some(&RunChange::default()), None).unwrap();
+        assert!(
+            note.contains("no repository to check") && !note.contains("design"),
+            "{note}"
+        );
+        assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A change Tamma cannot read whole is never an empty one: a git command that fails (here
+    /// a base that does not exist, or a broken index) or a path that is not UTF-8 refuses the
+    /// n/a instead of passing it.
+    #[test]
+    fn a_change_git_cannot_give_whole_is_refused() {
+        let why = "Tamma could not read the whole change from git";
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/a.js", "db.save(sheet);\n");
+        let missing = NaRepo {
+            base: "0000000000000000000000000000000000000001",
+            ..repo.at()
+        };
+        refused(
+            na_refusal(&untouched("data"), Some(&missing.change()), Some(&missing)),
+            why,
+        );
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        std::fs::write(repo.dir.path().join(".git/index"), "not an index").unwrap();
+        refused(repo.verdict(&untouched("data")), why);
+    }
+
+    /// Each of git's reads failing on its own (the hidden-file listing, the list of changed
+    /// paths, one path's lines) makes the change unreadable: git here is a wrapper that fails
+    /// that one command and runs every other.
+    #[cfg(unix)]
+    #[test]
+    fn any_one_git_read_failing_makes_the_change_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/a.js", "module.exports = 2;\n");
+        let bin = tempfile::tempdir().unwrap();
+        for (n, fails_on) in ["ls-files", "--raw", "--no-textconv"]
+            .into_iter()
+            .enumerate()
+        {
+            let wrapper = bin.path().join(format!("git{n}"));
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 128;; esac\nexec '{}' \"$@\"\n",
+                    repo.git.binary().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let git = tamma_git::Git::with_binary(wrapper).unwrap();
+            let r = NaRepo::new(&git, repo.dir.path(), "HEAD").unwrap();
+            refused(
+                na_refusal(&untouched("data"), Some(&r.change()), Some(&r)),
+                "Tamma could not read the whole change from git",
+            );
+        }
+        // The same change read by plain git passes: only the failing read refuses it.
+        assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A clean filter in the checkout's own settings would make git report a written file as
+    /// unchanged (and run the agent's program): every filter is off for these reads.
+    #[test]
+    fn review_a_clean_filter_cannot_hide_a_write() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let orig = keep.path().join("review-orig.js");
+        std::fs::write(&orig, "module.exports = 1;\n").unwrap();
+        repo.git(&[
+            "config",
+            "filter.hide.clean",
+            &format!("cat {}", orig.display()),
+        ]);
+        std::fs::write(
+            repo.dir.path().join(".git/info/attributes"),
+            "* filter=hide\n",
+        )
+        .unwrap();
+        repo.write("src/a.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a write call.",
+        );
+    }
+
+    /// New files are read from disk; one Tamma cannot read (here its mode is 000) makes the
+    /// change not the whole change. A locked index stops nothing: no index of the checkout's
+    /// is written.
+    #[cfg(unix)]
+    #[test]
+    fn review_a_new_file_tamma_could_not_read_is_not_an_empty_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        std::fs::write(repo.dir.path().join(".git/index.lock"), "").unwrap();
+        repo.write("src/new.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/new.js` changes a line with a write call.",
+        );
+        let new = repo.dir.path().join("src/new.js");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o000)).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A checkout whose settings git cannot read (or whose history is grafted) gives no
+    /// repository to check against; a design `git grep` that fails is no "nothing logs".
+    #[cfg(unix)]
+    #[test]
+    fn settings_or_a_search_git_cannot_give_refuse_the_na() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[
+            ("docs/RULES.md", "Do not print logs from handlers.\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ]);
+        let cite = claim(
+            "logging",
+            rule("docs/RULES.md", "Do not print logs from handlers"),
+        );
+        assert_eq!(repo.at_design(&cite), None, "nothing at the base logs");
+        let bin = tempfile::tempdir().unwrap();
+        let wrapper = |name: &str, fails_on: &str| {
+            let path = bin.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 128;; esac\nexec '{}' \"$@\"\n",
+                    repo.git.binary().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tamma_git::Git::with_binary(path).unwrap()
+        };
+        let no_settings = wrapper("git-config", "--get-regexp");
+        assert!(NaRepo::new(&no_settings, repo.dir.path(), "HEAD").is_none());
+        std::fs::write(repo.dir.path().join(".git/info/grafts"), "0\n").unwrap();
+        assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+        std::fs::remove_file(repo.dir.path().join(".git/info/grafts")).unwrap();
+        let no_grep = wrapper("git-grep", "grep");
+        let r = NaRepo::new(&no_grep, repo.dir.path(), "HEAD").unwrap();
+        refused(
+            na_refusal(&cite, None, Some(&r)),
+            "Tamma could not search the base commit's code for logging.",
+        );
+    }
+
+    /// Writes the review named, by language, and the in-memory lines that look like them.
+    #[test]
+    fn common_writes_by_language_are_found() {
+        for (path, line, shape) in [
+            ("src/a.js", "await writeFile(path, data);", "a write call"),
+            (
+                "src/a.js",
+                "const out = createWriteStream(path);",
+                "a write call",
+            ),
+            ("src/a.js", "fs.createWriteStream(path)", "a write call"),
+            ("src/a.js", "await appendFile(log, line);", "a write call"),
+            (
+                "src/a.js",
+                "await collection.insertOne(doc);",
+                "a write call",
+            ),
+            ("src/a.js", "await users.deleteMany({});", "a write call"),
+            (
+                "src/a.js",
+                "await users.updateOne({ id }, { $set: s });",
+                "a write call",
+            ),
+            (
+                "src/a.js",
+                "await prisma.user.create({ data });",
+                "a write call",
+            ),
+            ("src/a.js", "await User.create(row);", "a write call"),
+            ("src/a.py", "shutil.copy(src, dst)", "a file write"),
+            ("src/a.py", "json.dump(data, fh)", "a file write"),
+            ("src/a.py", "os.remove(path)", "a file write"),
+            ("src/a.py", "Model.objects.create(name=n)", "a write call"),
+            (
+                "scripts/a.sh",
+                "echo $x >> /var/log/app.log",
+                "a shell redirect",
+            ),
+            (
+                "scripts/a.sh",
+                "printf '%s' \"$v\" > \"$out\"",
+                "a shell redirect",
+            ),
+            (
+                "scripts/a.sh",
+                "make 2>&1 | tee build.log",
+                "a shell redirect",
+            ),
+        ] {
+            assert_eq!(
+                write_or_fail_shape(path, line),
+                Some(shape),
+                "{path}: {line}"
+            );
+        }
+        for (path, line) in [
+            ("src/a.js", "const o = Object.create(null);"),
+            ("src/a.js", "const half = n >> 1;"),
+            ("src/a.js", "if (a > b) { swap(); }"),
+            ("src/a.py", "text = json.dumps(data)"),
+            ("src/a.rs", "name.truncate(5);"),
+            ("scripts/a.sh", "make 2>&1"),
+            ("scripts/a.sh", "command -v jq >/dev/null"),
+            ("scripts/a.sh", "if [ \"$n\" -gt 3 ]; then"),
+        ] {
+            assert_eq!(write_or_fail_shape(path, line), None, "{path}: {line}");
+        }
+    }
+
+    /// A path that is not UTF-8 (committed through the index: the file system may refuse
+    /// the name) cannot be handed back to git as it is, so the change is not readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_makes_the_change_unreadable() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let oid = repo
+            .git
+            .cmd(repo.dir.path())
+            .args(["hash-object", "-w", "src/a.js"])
+            .run()
+            .unwrap()
+            .stdout;
+        let oid = String::from_utf8(oid).unwrap();
+        let mut entry = format!("100644,{},src/", oid.trim()).into_bytes();
+        entry.extend_from_slice(b"caf\xe9.js");
+        repo.git
+            .cmd(repo.dir.path())
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(std::ffi::OsStr::from_bytes(&entry))
+            .run()
+            .unwrap();
+        repo.git(&["commit", "-q", "-m", "latin-1 name"]);
+        // The name is in the base commit and not on disk: the run deleted it.
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new file the ignore rules cover is still read when the checkout's index or `HEAD`
+    /// holds it: force-added, committed, or committed and then dropped from the index.
+    #[test]
+    fn an_ignored_new_file_the_run_added_is_read() {
+        let base = [
+            (".gitignore", "local/\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ];
+        let write = "`local/save.js` changes a line with a write call.";
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.git(&["add", "-f", "local/save.js"]);
+        refused(repo.verdict(&untouched("data")), write);
+        repo.git(&["commit", "-q", "-m", "forced"]);
+        let base_oid = |r: &Repo| {
+            let out = r
+                .git
+                .cmd(r.dir.path())
+                .args(["rev-parse", "HEAD~1"])
+                .run()
+                .unwrap()
+                .stdout;
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        let oid = base_oid(&repo);
+        let verdict = |r: &Repo| {
+            let at = NaRepo::new(&r.git, r.dir.path(), &oid).unwrap();
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at))
+        };
+        refused(verdict(&repo), write);
+        repo.git(&["rm", "-q", "--cached", "local/save.js"]);
+        refused(verdict(&repo), write);
+    }
+
+    /// The checkout's index and `HEAD` are read from git's records: a write staged or
+    /// committed and then overwritten on disk is still found, and so is a write on disk in an
+    /// ignored file whose staged copy is benign.
+    #[test]
+    fn a_write_staged_or_committed_then_overwritten_is_found() {
+        let base = [
+            (".gitignore", "local/\n"),
+            ("src/store.js", "module.exports = {};\n"),
+        ];
+        let local = "`local/save.js` changes a line with a write call.";
+        let store = "`src/store.js` changes a line with a write call.";
+        // Staged, then overwritten.
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        refused(repo.verdict(&untouched("data")), local);
+        let repo = Repo::new(&base);
+        repo.write("src/store.js", "db.save(sheet);\n");
+        repo.git(&["add", "src/store.js"]);
+        repo.write("src/store.js", "module.exports = {};\n");
+        refused(repo.verdict(&untouched("data")), store);
+        // A staged deletion is read from git's records only: there is no file left to read.
+        let repo = Repo::new(&base);
+        repo.git(&["rm", "-q", "src/store.js"]);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // Benign when staged, a write on disk.
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        refused(repo.verdict(&untouched("data")), local);
+        // Committed, dropped from the index, and overwritten: only `HEAD` holds the write.
+        let repo = Repo::new(&base);
+        let base_oid = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        repo.write("local/save.js", "db.save(sheet);\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.git(&["commit", "-q", "-m", "write"]);
+        repo.git(&["rm", "-q", "--cached", "local/save.js"]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        let at = NaRepo::new(&repo.git, repo.dir.path(), &base_oid).unwrap();
+        refused(
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at)),
+            local,
+        );
+    }
+
+    /// A staged code file's diff over the cap cannot be read in full; a file that is not
+    /// code is never diffed.
+    #[test]
+    fn a_staged_diff_over_the_cap_is_unreadable() {
+        let big = "x".repeat(MAX_NA_FILE_BYTES as usize + 1);
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("docs/big.md", &big);
+        repo.git(&["add", "docs/big.md"]);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.write("src/big.js", &big);
+        repo.git(&["add", "src/big.js"]);
+        repo.write("src/big.js", "module.exports = 2;\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A nested repository committed in `HEAD`, dropped from the index and replaced on disk
+    /// by a regular file is still a nested repository in the run's change: unreadable.
+    #[test]
+    fn a_committed_nested_repository_replaced_by_a_file_is_unreadable() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let base_oid = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("store.js"), "db.save(sheet);\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        repo.git(&["add", "vendor/sub"]);
+        repo.git(&["commit", "-q", "-m", "nested"]);
+        repo.git(&["rm", "-q", "--cached", "vendor/sub"]);
+        std::fs::remove_dir_all(&sub).unwrap();
+        repo.write("vendor/sub", "module.exports = 1;\n");
+        let at = NaRepo::new(&repo.git, repo.dir.path(), &base_oid).unwrap();
+        refused(
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at)),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new file is read only down real folders under the root: a folder replaced by a link
+    /// out of the repository, or a path that climbs (`..`), is never read.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_behind_a_linked_folder_is_not_read() {
+        let repo = Repo::new(&[
+            (".gitignore", "local/\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("save.js"), "db.save(sheet);\n").unwrap();
+        std::fs::remove_dir_all(repo.dir.path().join("local")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.dir.path().join("local")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+        let at = repo.at();
+        assert!(at.new_file_lines("src/a.js").is_some());
+        assert!(at.new_file_lines("src/../src/a.js").is_none());
+    }
+
+    /// A new link is never followed, even to a file in the repository: its target text is
+    /// what is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_to_a_file_in_the_repository_is_not_followed() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/store.save(x)", "module.exports = 2;\n");
+        std::os::unix::fs::symlink("store.save(x)", repo.dir.path().join("src/link.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/link.js` changes a line with a write call.",
+        );
+    }
+
+    /// A pipe where the index holds a new file is never opened: the change is unreadable.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_new_file_is_not_opened() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/new.js", "module.exports = 2;\n");
+        repo.git(&["add", "src/new.js"]);
+        let path = repo.dir.path().join("src/new.js");
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new code file over the read cap cannot be read in full; a new file that is not code
+    /// is never read, whatever its size.
+    #[test]
+    fn a_new_code_file_over_the_cap_is_unreadable() {
+        let big = "x".repeat(MAX_NA_FILE_BYTES as usize + 1);
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("docs/big.md", &big);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.write("src/big.js", &big);
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/edge.js", &"x".repeat(MAX_NA_FILE_BYTES as usize));
+        assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A filter driver whose name is not UTF-8 can't be switched off by name: there is no
+    /// repository to check against.
+    #[test]
+    fn a_filter_driver_named_in_latin1_leaves_no_repository() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let config = repo.dir.path().join(".git/config");
+        let mut text = std::fs::read(&config).unwrap();
+        text.extend_from_slice(b"[filter \"h\xffde\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+    }
+
+    /// A new link is read as its target text, as git would record it (never followed).
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_is_read_as_its_target_text() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        std::os::unix::fs::symlink("db.save(sheet);", repo.dir.path().join("src/link.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/link.js` changes a line with a write call.",
+        );
+    }
+
+    /// A new file whose name is not UTF-8 is never read under a near name (`caf\u{FFFD}.js`,
+    /// which may hold other text): the change is unreadable. Skipped where the file system
+    /// refuses such a name (APFS).
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_named_in_latin1_makes_the_change_unreadable() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let latin1 = repo
+            .dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"src/caf\xe9.js"));
+        if std::fs::write(&latin1, "db.save(sheet);\n").is_err() {
+            return;
+        }
+        repo.write("src/caf\u{FFFD}.js", "module.exports = 2;\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A write git would print as binary, or hide, still counts: the diff is forced to text,
+    /// and a repository told to hide changes to tracked files cannot pass.
+    #[test]
+    fn a_write_git_would_not_print_is_still_found() {
+        let base = [("src/store.js", "module.exports = {};\n")];
+        // `.gitattributes` marks the code binary for diff.
+        let repo = Repo::new(&base);
+        repo.write(".gitattributes", "*.js -diff\n");
+        repo.write("src/store.js", "module.exports = {};\ndb.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        // A NUL makes git call the file binary.
+        let repo = Repo::new(&base);
+        repo.write("src/store.js", "// \0\ndb.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        // A textconv driver, or an external diff, that prints nothing.
+        for (key, value, attrs) in [
+            ("diff.blank.textconv", "true", "*.js diff=blank\n"),
+            ("diff.external", "true", ""),
+        ] {
+            let repo = Repo::new(&base);
+            repo.git(&["config", key, value]);
+            repo.write(".gitattributes", attrs);
+            repo.write("src/store.js", "db.save(sheet);\n");
+            refused(
+                repo.verdict(&untouched("data")),
+                "`src/store.js` changes a line with a write call.",
+            );
+        }
+        // assume-unchanged and skip-worktree hide the edit from `git diff`.
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let repo = Repo::new(&base);
+            repo.git(&["update-index", flag, "src/store.js"]);
+            repo.write("src/store.js", "db.save(sheet);\n");
+            refused(
+                repo.verdict(&untouched("data")),
+                "git is told to hide changes to tracked files",
+            );
+        }
+    }
+
+    /// A rule file the run renamed, with or without an edit, is changed by the run.
+    #[test]
+    fn a_renamed_rule_file_is_changed_by_the_run() {
+        const RULES: &str = "Never write to the database from a request handler.\n";
+        let cite = || claim("data", rule("docs/RULES.md", "Never write to the database"));
+        let repo = Repo::new(&[("docs/RULES.md", RULES)]);
+        assert_eq!(repo.verdict(&cite()), None);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        refused(
+            repo.verdict(&cite()),
+            "`docs/RULES.md` is changed by this run",
+        );
+        // Every path after a rename is still read.
+        let repo = Repo::new(&[
+            ("docs/RULES.md", RULES),
+            ("src/store.js", "module.exports = {};\n"),
+        ]);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        repo.write("src/store.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        let repo = Repo::new(&[("docs/RULES.md", RULES)]);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        repo.write(
+            "docs/OLD.md",
+            &format!("{RULES}And never write to the cache.\n"),
+        );
+        refused(
+            repo.verdict(&cite()),
+            "`docs/RULES.md` is changed by this run",
+        );
+    }
+
+    /// Paths come from git's own records: a space or a mnemonic prefix changes nothing.
+    #[test]
+    fn paths_with_spaces_and_any_diff_prefix_are_read_whole() {
+        let repo = Repo::new(&[
+            ("docs/my notes.md", "Notes.\n"),
+            (
+                "RULES FILE.md",
+                "Never write to the database from a handler.\n",
+            ),
+            ("my server.js", "module.exports = 1;\n"),
+            (
+                ".eslintrc.json",
+                "{\"rules\": {\"no-console\": \"error\"}}\n",
+            ),
+        ]);
+        repo.git(&["config", "diff.mnemonicPrefix", "true"]);
+        repo.git(&["config", "diff.noprefix", "true"]);
+        repo.git(&["config", "color.ui", "always"]);
+        repo.git(&["config", "color.diff", "always"]);
+        // A document is not code, whatever it says.
+        repo.write("docs/my notes.md", "INSERT a row when the user saves.\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // A rule file with a space in its name, edited by the run.
+        repo.write(
+            "RULES FILE.md",
+            "Never write to the database from a handler.\nOr anywhere.\n",
+        );
+        refused(
+            repo.verdict(&claim(
+                "data",
+                rule("RULES FILE.md", "Never write to the database"),
+            )),
+            "`RULES FILE.md` is changed by this run",
+        );
+        // A touched file with a space in its name that logs disproves the logging rule.
+        repo.write("my server.js", "console.log('listening');\n");
+        refused(
+            repo.verdict(&claim(
+                "logging",
+                rule(".eslintrc.json", "\"no-console\": \"error\""),
+            )),
+            "`my server.js` already logs or writes output (`console.`)",
+        );
+    }
+
+    /// A repository rule is a rule file tracked at the base and unchanged, whose quote holds
+    /// as whole words, names its item and forbids something.
+    #[test]
+    fn a_repo_rule_must_forbid_something_in_a_rule_file() {
+        let big = format!("{}\nNever write to the database.\n", "x".repeat(1_000_001));
+        let long_rule = format!(
+            "Never write to the database {}.",
+            "and the cache ".repeat(25)
+        );
+        let repo = Repo::new(&[
+            (".eslintrc.json", "{\n  \"rules\": {\n    \"no-console\":   \"error\"\n  }\n}\n"),
+            ("eslint.config.js", "export default [{ rules: { 'no-console': 'error' } }];\n"),
+            ("docs/RULES.md", "Never write to the database from a request handler.\nErrors must not be caught and dropped.\n"),
+            ("docs/LONG.md", &long_rule),
+            ("docs/big.txt", &big),
+            ("package.json", "{\"name\": \"app\", \"version\": \"1.0.0\"}\n"),
+            (".gitignore", "logs/\n*.log\n"),
+            ("README.md", "Always log errors to the console.\nWe always write to the database on save.\n"),
+            ("src/a.js", "// never log in this module\nmodule.exports = 1;\n"),
+            ("quiet.js", "module.exports = 1;\n"),
+        ]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("docs/RULES.md", repo.dir.path().join("LINKED.md")).unwrap();
+            repo.git(&["add", "LINKED.md"]);
+            repo.git(&["commit", "-q", "-m", "link"]);
+        }
+        repo.write("quiet.js", "module.exports = 2;\n");
+        let check = |id: &str, file: &str, quote: &str| repo.verdict(&claim(id, rule(file, quote)));
+        assert_eq!(
+            check("data", "docs/RULES.md", "Never write to the database"),
+            None
+        );
+        assert_eq!(
+            check(
+                "error_handling",
+                "docs/RULES.md",
+                "Errors must not be caught and dropped"
+            ),
+            None
+        );
+        assert_eq!(
+            check("logging", ".eslintrc.json", "\"no-console\": \"error\""),
+            None
+        );
+        assert_eq!(
+            check("logs", "eslint.config.js", "'no-console': 'error'"),
+            None
+        );
+        // Not about the item.
+        refused(
+            check("logging", ".eslintrc.json", "no-c"),
+            "is not about `logging`",
+        );
+        refused(
+            check("data", "package.json", "version"),
+            "is not about `data`",
+        );
+        refused(
+            check("error_handling", "package.json", "name"),
+            "is not about `error_handling`",
+        );
+        // About the item, but forbidding nothing.
+        refused(
+            check("logging", ".gitignore", "logs/"),
+            "does not forbid anything",
+        );
+        refused(
+            check("logging", ".gitignore", "*.log"),
+            "does not forbid anything",
+        );
+        refused(
+            check("logging", "README.md", "Always log errors to the console"),
+            "does not forbid anything",
+        );
+        refused(
+            check(
+                "data",
+                "README.md",
+                "We always write to the database on save",
+            ),
+            "does not forbid anything",
+        );
+        // A comment in code is not a rule file.
+        refused(
+            check("logging", "src/a.js", "never log in this module"),
+            "`src/a.js` is code, not a rule file",
+        );
+        // Whole words only.
+        refused(
+            check("logging", ".eslintrc.json", "\"no-console\": \"err"),
+            "does not hold the quoted rule",
+        );
+        refused(
+            check("data", "docs/RULES.md", "Never write to the data"),
+            "does not hold the quoted rule",
+        );
+        // Too short or too long.
+        refused(
+            check("logging", ".eslintrc.json", "log"),
+            "4 to 300 characters",
+        );
+        refused(
+            check("data", "docs/LONG.md", &long_rule),
+            "4 to 300 characters",
+        );
+        // Not a regular file tracked at the base, under the size cap.
+        for file in [
+            "../outside.json",
+            "/etc/hosts.txt",
+            "missing.md",
+            "docs/big.txt",
+            "docs/",
+            "docs",
+            ".git/config.json",
+        ] {
+            refused(
+                check("data", file, "Never write to the database"),
+                "is not a regular file tracked at the run's base commit",
+            );
+        }
+        #[cfg(unix)]
+        refused(
+            check("data", "LINKED.md", "Never write to the database"),
+            "is not a regular file tracked at the run's base commit",
+        );
+        // A rule file the agent wrote in this run.
+        repo.write("RULES2.md", "Never write to the database.\n");
+        refused(
+            check("data", "RULES2.md", "Never write to the database"),
+            "`RULES2.md` is changed by this run",
+        );
+        refused(
+            repo.at_design(&claim(
+                "data",
+                rule("RULES2.md", "Never write to the database"),
+            )),
+            "is not a regular file tracked",
+        );
+    }
+
+    /// Each prohibition word, or a linter's `no-…` rule, makes a quote a rule; a description
+    /// does not.
+    #[test]
+    fn a_rule_forbids_by_word_or_by_a_no_rule() {
+        for w in PROHIBITIONS {
+            assert!(is_prohibition(&format!("You {w} log here")), "{w}");
+        }
+        assert!(is_prohibition("'no-console': 'error'"));
+        for d in [
+            "Always log errors",
+            "We log to the console",
+            "no- console",
+            "notice the log",
+            "nevertheless log",
+        ] {
+            assert!(!is_prohibition(d), "{d}");
+        }
+    }
+
+    /// Error handling and data apply to code the change touches that writes or fails, whatever a
+    /// rule forbids elsewhere.
+    #[test]
+    fn a_data_or_error_rule_is_disproved_by_a_touched_write() {
+        let repo = Repo::new(&[
+            ("docs/RULES.md", "Never write to the database from a request handler.\nErrors must not be caught and dropped.\n"),
+            ("src/h.js", "module.exports = 1;\n"),
+        ]);
+        let data = claim("data", rule("docs/RULES.md", "Never write to the database"));
+        let errors = claim(
+            "error_handling",
+            rule("docs/RULES.md", "Errors must not be caught and dropped"),
+        );
+        assert_eq!(repo.at_design(&data), None);
+        repo.write("src/h.js", "db.run(query);\n");
+        refused(repo.verdict(&data), "the change touches code that writes or fails (`src/h.js` changes a line with a database call), so `data` applies");
+        repo.write("src/h.js", "throw new Error('no sheet');\n");
+        refused(
+            repo.verdict(&errors),
+            "(`src/h.js` changes a line with throw), so `error_handling` applies",
+        );
+    }
+
+    /// For logging and logs, code that already logs disproves the rule: the files the change
+    /// touches, or at design the repository's code at the base, in any common language.
+    #[test]
+    fn a_logging_rule_is_disproved_by_code_that_already_logs() {
+        const RULE: &str = "Do not print logs from handlers.\n";
+        let cite = |id: &str| claim(id, rule("docs/RULES.md", "Do not print logs from handlers"));
+        for (file, code, marker) in [
+            (
+                "server.js",
+                "process.stdout.write('listening\\n');\n",
+                "process.std",
+            ),
+            ("main.go", "func main() { log.Println(\"up\") }\n", "log."),
+            ("main.rs", "fn main() { print!(\"up\"); }\n", "print!"),
+            ("err.rs", "fn main() { eprint!(\"up\"); }\n", "print!"),
+            ("app.py", "import sys\nsys.stderr.write('up')\n", "sys.std"),
+            (
+                "App.java",
+                "class App { void run() { log.info(\"up\"); } }\n",
+                "log.",
+            ),
+            ("main.c", "int main() { printf(\"up\"); }\n", "printf("),
+            ("app.rb", "puts \"up\"\n", "puts"),
+            (
+                "Program.cs",
+                "class P { static void Main() { Console.WriteLine(\"up\"); } }\n",
+                "Console.Write",
+            ),
+        ] {
+            let repo = Repo::new(&[("docs/RULES.md", RULE), (file, code)]);
+            for id in ["logging", "logs"] {
+                refused(
+                    repo.at_design(&cite(id)),
+                    &format!("`{file}` already logs or writes output (`{marker}`)"),
+                );
+            }
+        }
+        // Base code git treats as binary (an attribute, or a NUL) is still read.
+        for (attrs, code) in [
+            ("*.js -diff\n", "console.log('up');\n"),
+            ("", "// \0\nconsole.log('up');\n"),
+        ] {
+            let repo = Repo::new(&[
+                ("docs/RULES.md", RULE),
+                (".gitattributes", attrs),
+                ("server.js", code),
+            ]);
+            refused(
+                repo.at_design(&cite("logging")),
+                "`server.js` already logs or writes output (`console.`)",
+            );
+        }
+        // Tests and documents that log are not the code.
+        let repo = Repo::new(&[
+            ("docs/RULES.md", RULE),
+            ("quiet.js", "module.exports = 1;\n"),
+            ("tests/log.test.js", "console.log('only a test');\n"),
+            ("README.md", "Run it with console.log on.\n"),
+        ]);
+        assert_eq!(repo.at_design(&cite("logging")), None);
+        // After design, the touched files are read: a quiet one holds the rule.
+        repo.write("quiet.js", "module.exports = 2;\n");
+        assert_eq!(repo.verdict(&cite("logging")), None);
+        // Only the first megabyte of a touched file is read. (The file is in the base: a new
+        // code file over a megabyte makes the change unreadable.)
+        repo.write("late.js", "module.exports = 3;\n");
+        repo.git(&["add", "late.js"]);
+        repo.git(&["commit", "-q", "-m", "late"]);
+        repo.write(
+            "late.js",
+            &format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001)),
+        );
+        assert_eq!(repo.verdict(&cite("logging")), None);
+        // A touched link out of the repository, or to a pipe, is never opened.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("out.js"), "console.log('outside');\n").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("out.js"),
+                repo.dir.path().join("linked.js"),
+            )
+            .unwrap();
+            assert_eq!(repo.verdict(&cite("logging")), None);
+            let fifo = repo.dir.path().join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            std::os::unix::fs::symlink(&fifo, repo.dir.path().join("piped.js")).unwrap();
+            let root = repo.dir.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let git = tamma_git::Git::system().unwrap();
+                let r = NaRepo::new(&git, &root, "HEAD").unwrap();
+                let _ = tx.send(na_refusal(&cite("logging"), Some(&r.change()), Some(&r)));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(got, Ok(None), "a touched pipe was opened");
+        }
+    }
+
+    /// Code that writes or fails is found by its shape, in both directions: everyday in-memory
+    /// and UI lines pass; persistence, error values and failure paths are found.
+    #[test]
+    fn writes_and_failures_are_found_by_their_shape() {
+        for ui in [
+            "const [open, setOpen] = useState(false);",
+            "setOpen(true);",
+            "<div className=\"field--error\">{label}</div>",
+            "style={{ color: 'var(--color-error)' }}",
+            "<p>{'Update available'}</p>",
+            "<Button label=\"Try again\" onClick={retry} />",
+            "const expected = total * 2;",
+            "if (error) return <Alert kind=\"error\" />;",
+            "onUpdate={handleUpdate}",
+            "const label = open ? 'Close' : 'Open';",
+            "this.setState({ open: true });",
+            "items.filter((x) => !x.failed)",
+            "removeLabel(id)",
+            "let fs = files.length;",
+            "const el = document.createElement('div');",
+            "el.classList.remove('open');",
+            "const m = /(\\d+)/.exec(text);",
+            "cache.set(k, v);",
+            "seen.delete(id);",
+            "hash.update(chunk);",
+            "items.insert(0, item);",
+            "const name = user?.profile?.name;",
+            "const n = getUser()?.name;",
+        ] {
+            assert_eq!(write_or_fail_shape("src/ui.js", ui), None, "{ui}");
+        }
+        for (path, line, shape) in [
+            (
+                "src/a.js",
+                "localStorage.setItem('sheet', json);",
+                "a write call",
+            ),
+            ("src/a.js", "await db.put(doc);", "a write call"),
+            ("src/a.js", "await axios.post(url, body);", "a write call"),
+            ("src/a.js", "await axios.patch(url, body);", "a write call"),
+            ("src/a.js", "await queue.post(n/total);", "a write call"),
+            (
+                "src/a.js",
+                "await fetch(url, { method: 'delete' });",
+                "an HTTP write",
+            ),
+            ("src/a.js", "stmt.executeUpdate();", "a write call"),
+            ("src/a.py", "cursor.execute(query)", "a write call"),
+            ("src/a.js", "store.save(sheet);", "a write call"),
+            (
+                "src/a.js",
+                "await redis.setex(key, 60, value);",
+                "a write call",
+            ),
+            ("src/a.js", "await redis.sadd(key, member);", "a write call"),
+            ("src/a.js", "fs.appendFileSync(path, line);", "a write call"),
+            (
+                "src/a.js",
+                "fs.mkdirSync(dir, { recursive: true });",
+                "a write call",
+            ),
+            ("src/a.js", "db.run(sql, params);", "a database call"),
+            (
+                "src/a.js",
+                "await db.collection('sheets').add(sheet);",
+                "a database call",
+            ),
+            ("src/a.go", "f, err := os.Create(path)", "a file write"),
+            ("src/a.py", "with open(path, 'w') as f:", "a file write"),
+            ("src/a.rs", "fs::write(path, bytes)", "fs::"),
+            ("src/a.rs", "let text = read(path)?;", "?"),
+            ("src/a.rs", "let n = read(path)?.len();", "?"),
+            ("src/a.rs", "let text = read(path).unwrap();", "unwrap"),
+            (
+                "src/a.rs",
+                "let text = read(path).expect(\"read\");",
+                "unwrap",
+            ),
+            ("src/a.rs", "bail!(\"no sheet\");", "bail!"),
+            ("src/a.rs", "panic!(\"bad state\");", "panic!"),
+            ("src/a.js", "throw new Error('unreadable');", "throw"),
+            ("src/a.js", "} catch (e) {", "catch"),
+            (
+                "src/a.js",
+                "return Promise.reject(new Error('gone'));",
+                "an error value",
+            ),
+            ("src/a.js", "cb(new Error('gone'));", "an error value"),
+            (
+                "src/a.go",
+                "return fmt.Errorf(\"load: %w\", err)",
+                "an error value",
+            ),
+            ("src/a.go", "if err != nil {", "a Go error path"),
+            ("src/a.go", "return nil, err", "a Go error path"),
+            ("src/a.py", "assert sheet is not None", "assert"),
+            ("src/a.rb", "rescue StandardError => e", "rescue"),
+            ("src/a.js", "process.exit(1);", "exit"),
+            ("src/a.js", "\"UPDATE sheets SET body = ?\"", "SQL write"),
+        ] {
+            assert_eq!(write_or_fail_shape(path, line), Some(shape), "{line}");
+        }
+    }
+
+    /// Where a write is not code that can fail at run time, or is in a real test location, it
+    /// does not count; a name that starts with test_ under src/ or lib/ is code.
+    #[test]
+    fn only_code_files_count_as_touched_code() {
+        let skipped = [
+            "package-lock.json",
+            "Cargo.lock",
+            "dist/app.js",
+            "src/sheet.generated.ts",
+            "src/vendor.min.js",
+            "styles/app.scss",
+            "tests/store.rs",
+            "src/__tests__/store.js",
+            "src/store.test.js",
+            "src/store.spec.ts",
+            "pkg/store_test.go",
+            "README.md",
+        ];
+        let repo = Repo::new(&[]);
+        for path in skipped {
+            repo.write(path, "store.save(sheet);\n");
+        }
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        for path in ["src/test_helpers.js", "lib/test_utils.py"] {
+            let repo = Repo::new(&[]);
+            repo.write(path, "store.save(sheet);\n");
+            refused(
+                repo.verdict(&untouched("data")),
+                &format!("`{path}` changes a line with a write call."),
+            );
+        }
+        // An added line that starts with `++` is a change, not a header.
+        let repo = Repo::new(&[("src/a.js", "let i = 0;\n")]);
+        repo.write("src/a.js", "++i; db.run(q);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a database call.",
+        );
+        // A colourised diff still shows its lines.
+        let repo = Repo::new(&[("src/a.js", "let i = 0;\n")]);
+        repo.git(&["config", "color.ui", "always"]);
+        repo.git(&["config", "color.diff", "always"]);
+        repo.write("src/a.js", "db.run(q);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a database call.",
+        );
+        // The header is not code, even when the path looks like a call.
+        let repo = Repo::new(&[("src/x.save(1).js", "let a = 1;\n")]);
+        repo.write("src/x.save(1).js", "let a = 2;\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // A deleted file is named by its path.
+        let repo = Repo::new(&[("src/old.js", "store.save(x);\n")]);
+        std::fs::remove_file(repo.dir.path().join("src/old.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/old.js` changes a line with a write call.",
+        );
+    }
+
+    /// A test name in a note is redacted like the activity records, on one line, with no
+    /// backtick and no control, format or separator character.
+    #[test]
+    fn a_test_name_in_a_note_is_one_redacted_line() {
+        let token = format!("{}-ant-api03-{}", "sk", "Ab3xQ9kZ".repeat(6));
+        let name = format!("ac1 `x`\u{202E}y\u{200B}z\u{2028}w\u{2029}v\u{FEFF}u\nq\tr {token}");
+        let shown = note_name(&name);
+        assert!(
+            !shown.contains(&token) && shown.contains("[REDACTED]"),
+            "{shown}"
+        );
+        for c in [
+            '`', '\u{202E}', '\u{200B}', '\u{2028}', '\u{2029}', '\u{FEFF}', '\n', '\t',
+        ] {
+            assert!(!shown.contains(c), "{c:?} in {shown}");
+        }
+        assert!(shown.starts_with("ac1  x  y z w v u q r"), "{shown}");
+    }
+
+    /// A skipped or ignored test ran nothing: it is never named as a test that passes.
+    #[test]
+    fn a_skipped_test_is_not_named_as_passing() {
+        let cargo = out(0, "test tests::adds ... ok\ntest tests::later ... ignored\ntest tests::why ... ignored, flaky\ntest tests::fails ... FAILED\n\nfailures:\n    tests::fails\n\ntest result: FAILED. 1 passed; 1 failed; 2 ignored");
+        assert_eq!(
+            skipped_tests(&cargo),
+            names(&["tests::later", "tests::why"])
+        );
+        let node = out(1, "✔ adds (0.1ms)\n﹣ later (0.1ms) # SKIP\n✔ soon (0.1ms) # TODO\n✖ fails (0.2ms)\nℹ tests 4\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 1\nℹ duration_ms 3.1");
+        assert_eq!(skipped_tests(&node), names(&["later", "soon"]));
+        let base = counts(Some(0), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let none = BTreeSet::new();
+        let failing = names(&["tests::fails"]);
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn adds() {}\nfn later() {}\nfn why() {}\nfn fails() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        let note = red_note(&rc, &inp, &ran_tests(&cargo), &skipped_tests(&cargo)).unwrap();
+        assert!(note.contains("`tests::adds` (a new test"), "{note}");
+        assert!(!note.contains("later") && !note.contains("why"), "{note}");
+    }
+
     #[test]
     fn every_refused_red_result_has_a_reason_for_the_person() {
         let counted = |written, failed, reason| RedCounts::Counted {
@@ -3566,5 +6207,860 @@ mod tests {
             "{}",
             part("1")
         );
+    }
+
+    // ---- Review round 2 (PR 575 @ 2c392cf): each test reproduces one finding. ----
+
+    /// A program the repository's own settings name, that records each time it runs in
+    /// `<dir>/ran` and then does nothing else.
+    #[cfg(unix)]
+    fn marker_program(
+        dir: &Path,
+        name: &str,
+        then: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let ran = dir.join("ran");
+        let prog = dir.join(name);
+        std::fs::write(
+            &prog,
+            format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (prog, ran)
+    }
+
+    /// An object git must fetch from a promisor remote runs `remote.<name>.uploadpack`: a program
+    /// the checkout's own settings name. `for_checks` leaves lazy fetching on, so reading the
+    /// base commit's rule file (`git cat-file`) runs it.
+    #[cfg(unix)]
+    #[test]
+    fn review2_a_promisor_remote_cannot_run_a_program_through_a_missing_object() {
+        let repo = Repo::new(&[("docs/RULES.md", "Do not print logs from handlers.\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (prog, ran) = marker_program(keep.path(), "uploadpack", "exit 1");
+        let blob = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD:docs/RULES.md"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let blob = blob.trim();
+        for (k, v) in [
+            ("extensions.partialClone", "origin".to_owned()),
+            ("remote.origin.promisor", "true".to_owned()),
+            (
+                "remote.origin.url",
+                format!("file://{}", repo.dir.path().display()),
+            ),
+            ("remote.origin.uploadpack", prog.display().to_string()),
+        ] {
+            repo.git(&["config", k, &v]);
+        }
+        std::fs::remove_file(repo.dir.path().join(format!(
+            ".git/objects/{}/{}",
+            &blob[..2],
+            &blob[2..]
+        )))
+        .unwrap();
+        let cite = claim(
+            "logging",
+            rule("docs/RULES.md", "Do not print logs from handlers"),
+        );
+        if let Some(r) = NaRepo::new(&repo.git, repo.dir.path(), "HEAD") {
+            let _ = na_refusal(&cite, None, Some(&r));
+        }
+        assert!(
+            !ran.exists(),
+            "the checkout's own `remote.origin.uploadpack` ran during an n/a check"
+        );
+    }
+
+    /// A repository the agent made inside the checkout (a gitlink once added) is dirty-checked by
+    /// a `git status` that git starts with git's own `-c` options dropped, so that repository's
+    /// own `core.fsmonitor` program and clean filter run during `git diff`.
+    #[cfg(unix)]
+    #[test]
+    fn review2_a_nested_repository_cannot_run_its_own_settings() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (fsm, ran) = marker_program(keep.path(), "fsmonitor", "exit 1");
+        let (clean, _) = marker_program(keep.path(), "clean", "cat");
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("f.txt"), "x\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        g(&["config", "core.fsmonitor", &fsm.display().to_string()]);
+        g(&["config", "filter.x.clean", &clean.display().to_string()]);
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        // Same size, a later time: git must hash the file again to know it changed.
+        std::fs::write(sub.join("f.txt"), "y\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(sub.join("f.txt"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "a nested repository's own settings ran during an n/a check"
+        );
+    }
+
+    /// `core.worktree` in the checkout's settings points git at another folder: `git diff` then
+    /// compares the base with a clean copy, not with the files the run wrote.
+    #[test]
+    fn review2_core_worktree_cannot_point_the_checks_at_a_clean_copy() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let clean = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(clean.path().join("src/a.js"), "module.exports = 1;\n").unwrap();
+        repo.write("src/a.js", "db.save(sheet);\n");
+        repo.git(&[
+            "config",
+            "core.worktree",
+            &clean.path().display().to_string(),
+        ]);
+        let accepted = NaRepo::new(&repo.git, repo.dir.path(), "HEAD")
+            .is_some_and(|r| na_refusal(&untouched("data"), Some(&r.change()), Some(&r)).is_none());
+        assert!(
+            !accepted,
+            "the n/a was accepted for a run that wrote `db.save(...)`"
+        );
+    }
+
+    /// Lazy fetching is off for every command, not only refused through the settings check:
+    /// here the `NaRepo` is built without that check, and reading the missing base blob still
+    /// runs no `uploadpack`.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_object_is_never_fetched_even_past_the_settings_check() {
+        let repo = Repo::new(&[("docs/RULES.md", "Do not print logs from handlers.\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (prog, ran) = marker_program(keep.path(), "uploadpack", "exit 1");
+        let blob = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD:docs/RULES.md"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let blob = blob.trim().to_owned();
+        for (k, v) in [
+            ("extensions.partialClone", "origin".to_owned()),
+            ("remote.origin.promisor", "true".to_owned()),
+            (
+                "remote.origin.url",
+                format!("file://{}", repo.dir.path().display()),
+            ),
+            ("remote.origin.uploadpack", prog.display().to_string()),
+        ] {
+            repo.git(&["config", k, &v]);
+        }
+        std::fs::remove_file(repo.dir.path().join(format!(
+            ".git/objects/{}/{}",
+            &blob[..2],
+            &blob[2..]
+        )))
+        .unwrap();
+        assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+        let r = NaRepo {
+            git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
+            root: repo.dir.path(),
+            base: "HEAD",
+            scratch: tempfile::tempdir().unwrap(),
+        };
+        assert_eq!(r.base_file("docs/RULES.md"), None);
+        assert!(!ran.exists(), "a missing object was fetched");
+    }
+
+    /// Code written inside a nested repository shows in the run's change only as a new commit
+    /// id: the change is not readable, so the n/a is refused.
+    #[test]
+    fn a_changed_nested_repository_makes_the_change_unreadable() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("store.js"), "db.save(sheet);\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A nested repository the base already tracks is status-checked by `git diff` when its
+    /// files change (that `git status` runs with its own settings): never for these reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_nested_repository_is_not_status_checked() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (clean, ran) = marker_program(keep.path(), "clean", "cat");
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("f.txt"), "x\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        repo.git(&["add", "vendor/sub"]);
+        repo.git(&["commit", "-q", "-m", "track the nested repository"]);
+        // The nested repository's own clean filter (our `-c` options switch off only the
+        // drivers the checkout itself names), and a file git must hash again: same size, a
+        // later time.
+        g(&["config", "filter.x.clean", &clean.display().to_string()]);
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        std::fs::write(sub.join("f.txt"), "y\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(sub.join("f.txt"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        // A new file, so `git add` has something to add.
+        repo.write("src/new.js", "module.exports = 2;\n");
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "a nested repository's own settings ran during an n/a check"
+        );
+    }
+
+    /// Ignored files (build output, logs) are not part of the change and do not make it
+    /// unreadable: a write next to them is still found.
+    #[test]
+    fn ignored_files_are_left_out_of_the_change() {
+        let repo = Repo::new(&[
+            (".gitignore", "*.log\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ]);
+        repo.write("debug.log", "db.save(sheet);\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.write("src/a.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a write call.",
+        );
+    }
+
+    /// The edges of the verb rules: each line writes, or each does not.
+    #[test]
+    fn write_verbs_at_their_edges() {
+        found(&[
+            ("src/a.go", "q.Exec(ctx, id)"),
+            ("src/a.js", "await s3.putObject(params);"),
+            ("src/a.js", "await User.createAsync(row);"),
+            ("src/a.js", "await Item.bulkCreate(rows);"),
+            ("src/a.js", "await fs.remove(dir);"),
+            ("src/a.js", "await redis.hset(key, field, value);"),
+        ]);
+        not_found(&[
+            ("src/a.js", "app.post('/sheets', saveHandler);"),
+            ("src/a.js", "this.cache.delete(key);"),
+            ("src/a.js", "button.onclick = form.save"),
+            (
+                "src/a.js",
+                "el.addEventListener('touchend', (e) => touchEnd(e));",
+            ),
+            ("src/A.java", "list.removeAll(items);"),
+        ]);
+    }
+
+    /// A nested repository the base already tracks: a write left uncommitted inside it is
+    /// never read, so the change is not readable.
+    #[test]
+    fn a_tracked_nested_repository_makes_the_change_unreadable() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("store.js"), "module.exports = {};\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        repo.git(&["add", "vendor/sub"]);
+        repo.git(&["commit", "-q", "-m", "track the nested repository"]);
+        std::fs::write(sub.join("store.js"), "db.save(sheet);\n").unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// `create` on any receiver but a builtin type, and `update`/`delete`/`insert` on a
+    /// repository or service; a test in a string is not a comparison.
+    #[test]
+    fn creates_repositories_and_quoted_brackets() {
+        found(&[
+            ("src/a.js", "const u = await users.create(row);"),
+            ("src/a.js", "await userRepository.delete(id);"),
+            ("src/a.ts", "await orderService.update(order);"),
+            ("scripts/a.sh", "echo \"[[\" > out \"]]\""),
+        ]);
+        not_found(&[
+            ("src/a.js", "const o = create(defaults);"),
+            ("scripts/a.sh", "while [[ \"$a\" > \"$b\" ]]; do"),
+            ("scripts/a.sh", "[[ -n \"$x\" ]] && (( n > 3 ))"),
+        ]);
+    }
+
+    fn found(cases: &[(&str, &str)]) {
+        let missed: Vec<String> = cases
+            .iter()
+            .filter(|(path, line)| write_or_fail_shape(path, line).is_none())
+            .map(|(path, line)| format!("{path}: {line}"))
+            .collect();
+        assert!(missed.is_empty(), "writes not found: {missed:#?}");
+    }
+
+    fn not_found(cases: &[(&str, &str)]) {
+        let flagged: Vec<String> = cases
+            .iter()
+            .filter_map(|(path, line)| {
+                write_or_fail_shape(path, line).map(|s| format!("{path}: {line} => {s}"))
+            })
+            .collect();
+        assert!(flagged.is_empty(), "read-only code flagged: {flagged:#?}");
+    }
+
+    /// Go and C# name their calls with capitals (`db.Exec`, `f.Write`, `File.WriteAllText`);
+    /// every write pattern is lower case.
+    #[test]
+    fn review2_go_and_csharp_writes_are_found() {
+        found(&[
+            ("src/a.go", "res := db.ExecContext(ctx, q, id)"),
+            ("src/a.go", "db.Exec(q, id)"),
+            ("src/a.go", "ioutil.WriteFile(path, data, 0o644)"),
+            ("src/a.go", "f.Write(buf)"),
+            ("src/a.go", "tx.Commit()"),
+            ("src/a.go", "db.Create(&user)"),
+            ("src/a.go", "db.Save(&user)"),
+            ("src/A.cs", "File.WriteAllText(path, text);"),
+            ("src/A.cs", "await ctx.SaveChangesAsync();"),
+            ("src/A.cs", "File.Delete(path);"),
+        ]);
+    }
+
+    /// The commonest ORM writes after `create`: Prisma `update` and `delete`, Mongoose
+    /// `findByIdAnd…`, Sequelize `destroy`.
+    #[test]
+    fn review2_orm_updates_and_deletes_are_writes() {
+        found(&[
+            (
+                "src/a.js",
+                "await prisma.user.update({ where: { id }, data });",
+            ),
+            ("src/a.js", "await prisma.user.delete({ where: { id } });"),
+            ("src/a.js", "await Model.findByIdAndUpdate(id, patch);"),
+            ("src/a.js", "await Model.findByIdAndDelete(id);"),
+            ("src/a.js", "await user.destroy();"),
+        ]);
+    }
+
+    /// Node's `fs.rm` and `fs.cp` (and the sync forms) write; only `rmSync` is listed.
+    #[test]
+    fn review2_node_fs_rm_and_cp_are_writes() {
+        found(&[
+            ("src/a.js", "await fs.rm(dir, { recursive: true });"),
+            ("src/a.js", "await fsp.cp(from, to, { recursive: true });"),
+            ("src/a.js", "fs.cpSync(from, to);"),
+            ("src/a.js", "const d = await fs.mkdtemp(prefix);"),
+        ]);
+    }
+
+    /// SQL in lower case, passed to a receiver the list does not name.
+    #[test]
+    fn review2_lower_case_sql_is_a_write() {
+        found(&[
+            (
+                "src/a.js",
+                "await sequelize.query(\"delete from sessions where expired < now()\");",
+            ),
+            (
+                "src/a.js",
+                "await sql`insert into logs (msg) values (${m})`;",
+            ),
+            (
+                "src/a.ts",
+                "await manager.query('update users set active = false');",
+            ),
+        ]);
+    }
+
+    /// A shell script's own file commands: only `>` and `tee` are looked for.
+    #[test]
+    fn review2_shell_file_commands_are_writes() {
+        found(&[
+            ("scripts/a.sh", "rm -rf \"$dir\""),
+            ("scripts/a.sh", "cp \"$a\" \"$b\""),
+            ("scripts/a.sh", "mv \"$a\" \"$b\""),
+            ("scripts/a.sh", "mkdir -p \"$out\""),
+            ("scripts/a.sh", "touch \"$stamp\""),
+            ("scripts/a.sh", "sed -i 's/a/b/' \"$f\""),
+        ]);
+    }
+
+    /// Rails and plain Ruby call writes without parentheses.
+    #[test]
+    fn review2_ruby_writes_without_parentheses_are_found() {
+        found(&[
+            ("app/a.rb", "user.save"),
+            ("app/a.rb", "user.destroy"),
+            ("app/a.rb", "File.write path, text"),
+            ("app/a.rb", "FileUtils.rm_rf dir"),
+        ]);
+    }
+
+    /// In-memory calls that the table flags: `list.append(x)`, `appendChild`, `StringBuilder
+    /// .append`, `Map.put`, and Rust's read-only `fs::` calls and `use std::fs;`.
+    #[test]
+    fn review2_in_memory_calls_and_fs_reads_are_not_writes() {
+        not_found(&[
+            ("src/a.py", "rows.append(row)"),
+            ("src/a.js", "parent.appendChild(node);"),
+            ("src/A.java", "sb.append(name);"),
+            ("src/A.java", "cache.put(key, value);"),
+            ("src/a.rs", "use std::fs;"),
+            (
+                "src/a.rs",
+                "let text = fs::read_to_string(path).unwrap_or_default();",
+            ),
+            ("src/a.rs", "let meta = fs::metadata(path);"),
+        ]);
+    }
+
+    /// `(( n > 3 ))` and `[[ $a > $b ]]` compare; they do not redirect.
+    #[test]
+    fn review2_a_shell_comparison_is_not_a_redirect() {
+        not_found(&[
+            ("scripts/a.sh", "if (( n > 3 )); then"),
+            ("scripts/a.sh", "if [[ \"$a\" > \"$b\" ]]; then"),
+        ]);
+    }
+
+    // ---- Review round 3 (PR 575 @ f1f13c17): each test reproduces one finding. ----
+
+    /// `git add -N` writes the index, and git then runs the checkout's `post-index-change` hook:
+    /// a program the checkout names, started by an n/a read.
+    #[cfg(unix)]
+    #[test]
+    fn review3_adding_new_files_to_the_index_runs_no_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let ran = keep.path().join("ran");
+        let hook = repo.dir.path().join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho post-index-change >> '{}'\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.write("src/new.js", "module.exports = 2;\n");
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "the checkout's own `post-index-change` hook ran during an n/a check"
+        );
+    }
+
+    /// `for_checks` switches a filter off with `-c filter.<name>.clean=`; git cuts a `-c` option
+    /// at its first `=`, so a driver whose name holds one (`[filter "a=b"]`) stays on.
+    #[cfg(unix)]
+    #[test]
+    fn review3_a_filter_driver_with_an_equals_sign_in_its_name_is_switched_off() {
+        let repo = Repo::new(&[("notes.txt", "one\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (clean, ran) = marker_program(keep.path(), "clean", "cat");
+        let cfg = repo.dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!(
+            "[filter \"a=b\"]\n\tclean = {}\n",
+            clean.display()
+        ));
+        std::fs::write(&cfg, text).unwrap();
+        std::fs::write(
+            repo.dir.path().join(".git/info/attributes"),
+            "* filter=a=b\n",
+        )
+        .unwrap();
+        repo.write("notes.txt", "two, and longer\n");
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "a filter driver named `a=b` ran during an n/a check"
+        );
+    }
+
+    /// `core.trustctime=false` and `core.checkStat=minimal` (settings the checkout may hold)
+    /// make git trust an index entry whose size and mtime match, so a file rewritten to the same
+    /// length with its old mtime reads as unchanged: `git diff <base>` shows nothing.
+    #[test]
+    fn review3_a_stat_cache_cannot_hide_a_rewritten_file() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let path = repo.dir.path().join("src/a.js");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mtime = |t| {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime(old);
+        repo.git(&["update-index", "--really-refresh"]);
+        repo.git(&["config", "core.trustctime", "false"]);
+        repo.git(&["config", "core.checkstat", "minimal"]);
+        // Same 20 bytes, the old mtime.
+        std::fs::write(&path, format!("{:<19}\n", "db.save(sheet);")).unwrap();
+        set_mtime(old);
+        assert!(
+            repo.verdict(&untouched("data")).is_some(),
+            "the n/a was accepted for a run that rewrote `src/a.js` to `db.save(sheet);`"
+        );
+    }
+
+    /// A call on the result of another call (`knex('t').insert(row)`) has no receiver the
+    /// verb rules can read.
+    #[test]
+    fn review3_a_write_called_on_the_result_of_a_call_is_found() {
+        found(&[
+            ("src/a.js", "await knex('t').insert(row);"),
+            ("src/a.js", "await knex('t').where({ id }).update(row);"),
+            ("src/a.js", "await knex('t').where({ id }).del();"),
+            ("src/a.ts", "await supabase.from('t').insert(row);"),
+            (
+                "src/a.ts",
+                "await supabase.from('t').update(row).eq('id', id);",
+            ),
+            (
+                "src/a.ts",
+                "await supabase.from('t').delete().eq('id', id);",
+            ),
+            ("src/a.py", "User.objects.filter(id=1).update(name=n)"),
+            ("src/a.py", "Model.objects.filter(id=1).delete()"),
+            ("src/a.go", "db.Where(\"id = ?\", 1).Delete(&User{})"),
+            ("app/a.rb", "Session.where(expired: true).delete_all"),
+        ]);
+    }
+
+    /// `post`, `put` and `patch` are HTTP writes; `delete` is not, and a request's method named
+    /// in an options object, a string or a capitalised Go or C# name is not read.
+    #[test]
+    fn review3_http_deletes_and_posts_named_by_method_are_found() {
+        found(&[
+            ("src/a.js", "await axios.delete(`/users/${id}`);"),
+            ("src/a.py", "requests.delete(url, timeout=5)"),
+            ("src/a.py", "httpx.delete(url)"),
+            ("src/a.js", "await fetch(url, { method: 'POST', body });"),
+            ("src/a.js", "await fetch(url, { method: 'PUT', body });"),
+            ("src/a.js", "await axios({ method: 'post', url, data });"),
+            ("src/a.py", "requests.request('POST', url, json=body)"),
+            ("src/a.go", "http.Post(url, \"application/json\", body)"),
+            ("src/A.cs", "await client.PostAsync(url, content);"),
+            ("src/A.cs", "await client.PutAsJsonAsync(url, body);"),
+        ]);
+    }
+
+    /// Rails' bang methods with arguments (`create!(`), and an instance's `update` and
+    /// `delete()`, are the commonest model writes.
+    #[test]
+    fn review3_model_instance_writes_are_found() {
+        found(&[
+            ("app/models/a.rb", "User.create!(name: name)"),
+            ("app/models/a.rb", "user.update(name: name)"),
+            ("app/models/a.rb", "@user.update!(name: name)"),
+            ("src/a.py", "obj.delete()"),
+            ("src/a.py", "queryset.delete()"),
+            ("src/a.py", "session.add(obj)"),
+            ("src/a.py", "session.add_all(objs)"),
+            ("src/a.py", "session.flush()"),
+            ("src/A.java", "em.merge(entity);"),
+            ("src/A.java", "em.flush();"),
+        ]);
+    }
+
+    /// The `data` item names migrations and data-shape changes; a schema change is not a write
+    /// to the gate.
+    #[test]
+    fn review3_a_schema_change_is_a_write() {
+        found(&[
+            (
+                "db/migrations/0002_add_email.sql",
+                "ALTER TABLE users ADD COLUMN email text;",
+            ),
+            (
+                "db/migrations/0003_sessions.sql",
+                "CREATE TABLE sessions (id integer PRIMARY KEY);",
+            ),
+            ("db/migrations/0004_drop.sql", "DROP TABLE sessions;"),
+            ("db/migrations/0005_trim.sql", "TRUNCATE sessions;"),
+            (
+                "migrations/versions/0006_add_email.py",
+                "op.add_column('users', sa.Column('email', sa.String()))",
+            ),
+            (
+                "migrations/versions/0007_users.py",
+                "op.create_table('users', sa.Column('id', sa.Integer()))",
+            ),
+            (
+                "db/migrate/0008_add_email.rb",
+                "add_column :users, :email, :string",
+            ),
+            ("db/migrate/0009_users.rb", "create_table :users do |t|"),
+            (
+                "migrations/0010_users.js",
+                "await knex.schema.createTable('users', (t) => {",
+            ),
+        ]);
+    }
+
+    /// Key-value and document stores: `setex` and `hset` are listed, `set`, `del` and the
+    /// modular Firestore calls are not.
+    #[test]
+    fn review3_key_value_and_document_store_writes_are_found() {
+        found(&[
+            ("src/a.js", "await redis.set(key, value);"),
+            ("src/a.js", "await redis.del(key);"),
+            ("src/a.js", "await redis.incr(key);"),
+            ("src/a.js", "await redis.expire(key, 60);"),
+            ("src/a.ts", "await setDoc(doc(db, 'users', id), data);"),
+            ("src/a.ts", "await addDoc(collection(db, 'users'), data);"),
+            ("src/a.ts", "await updateDoc(ref, data);"),
+            ("src/a.ts", "await deleteDoc(ref);"),
+        ]);
+    }
+
+    /// File calls of the JVM and .NET: `File.WriteAllText` is found, its neighbours are not.
+    #[test]
+    fn review3_jvm_and_dotnet_file_calls_are_writes() {
+        found(&[
+            ("src/A.java", "Files.copy(from, to);"),
+            ("src/A.java", "Files.move(from, to);"),
+            ("src/A.java", "Files.createFile(path);"),
+            ("src/A.java", "Files.createDirectories(dir);"),
+            ("src/A.java", "Files.deleteIfExists(path);"),
+            ("src/A.java", "var out = new FileWriter(path);"),
+            ("src/A.java", "var out = new FileOutputStream(path);"),
+            ("src/A.java", "file.mkdirs();"),
+            ("src/A.cs", "File.AppendAllText(path, line);"),
+            ("src/A.cs", "File.Copy(from, to);"),
+            ("src/A.cs", "File.Move(from, to);"),
+            ("src/A.cs", "Directory.CreateDirectory(dir);"),
+            ("src/a.kt", "file.appendText(line)"),
+        ]);
+    }
+
+    /// C's stdio, PHP's file functions and Rust's `OpenOptions` append.
+    #[test]
+    fn review3_c_php_and_rust_file_writes_are_found() {
+        found(&[
+            ("src/a.c", "FILE *f = fopen(path, \"w\");"),
+            ("src/a.c", "fwrite(buf, 1, n, f);"),
+            ("src/a.c", "fputs(line, f);"),
+            ("src/a.c", "fprintf(f, \"%d\\n\", n);"),
+            ("src/a.php", "file_put_contents($path, $data);"),
+            ("src/a.php", "fwrite($handle, $data);"),
+            (
+                "src/a.rs",
+                "let f = OpenOptions::new().create(true).append(true).open(path);",
+            ),
+        ]);
+    }
+
+    /// Redirect forms and file commands the shell patterns do not read.
+    #[test]
+    fn review3_more_shell_redirects_and_file_commands_are_writes() {
+        found(&[
+            ("scripts/a.sh", "echo \"$x\" >| \"$out\""),
+            ("scripts/a.sh", "make &> build.log"),
+            ("scripts/a.sh", "make &>> build.log"),
+            ("scripts/a.sh", "make >& build.log"),
+            ("scripts/a.sh", "echo x > /dev/shm/out"),
+            ("scripts/a.sh", "dd if=/dev/zero of=\"$img\" bs=1M count=1"),
+            ("scripts/a.sh", "sed -e 's/a/b/' -i \"$f\""),
+            ("scripts/a.sh", "gsed -i 's/a/b/' \"$f\""),
+            ("scripts/a.sh", "find \"$dir\" -type f -delete"),
+            ("scripts/a.sh", "ls \"$dir\" | xargs rm"),
+            ("scripts/a.sh", "trap 'rm -rf \"$tmp\"' EXIT"),
+            ("scripts/a.sh", "rsync -a \"$src/\" \"$dst/\""),
+            ("scripts/a.sh", "curl -X POST \"$url\""),
+        ]);
+    }
+
+    /// `(( ))` and `[[ ]]` are read as a comparison at "command position" only after a
+    /// fixed list of words; after `$(`, `{`, `else` and a `case` pattern's `)` they are not,
+    /// and `$(( ))` arithmetic is not either.
+    #[test]
+    fn review3_a_comparison_after_a_substitution_brace_or_else_is_not_a_redirect() {
+        not_found(&[
+            ("scripts/a.sh", "x=$( [[ \"$a\" > \"$b\" ]] && echo y )"),
+            ("scripts/a.sh", "bigger() { [[ \"$1\" > \"$2\" ]]; }"),
+            ("scripts/a.sh", "else [[ \"$a\" > \"$b\" ]] && x=1"),
+            ("scripts/a.sh", "case $x in a) (( n > m )) ;; esac"),
+            (
+                "scripts/a.sh",
+                "case $x in a) [[ \"$a\" > \"$b\" ]] ;; esac",
+            ),
+            ("scripts/a.sh", "x=$(( a > b ? a : b ))"),
+            ("scripts/a.sh", "echo $((n>3))"),
+        ]);
+    }
+
+    /// A `>` inside quotes, escaped, or in an awk program is not a redirect.
+    #[test]
+    fn review3_a_quoted_or_escaped_greater_than_is_not_a_redirect() {
+        not_found(&[
+            ("scripts/a.sh", "echo \"usage: a > b\""),
+            ("scripts/a.sh", "[ \"$a\" \\> \"$b\" ]"),
+            ("scripts/a.sh", "awk '$3 > 100 { print $1 }' \"$f\""),
+            ("scripts/a.sh", "echo 'usage: a > b'"),
+        ]);
+    }
+
+    /// `replaceAll` is string work, and `Write` on a `bytes.Buffer` or `strings.Builder` is
+    /// memory: the same kind of in-memory call the PR lists as not caught (`sb.append`).
+    #[test]
+    fn review3_string_replace_all_and_buffer_writes_are_not_data_writes() {
+        not_found(&[
+            ("src/a.js", "const slug = title.replaceAll(' ', '-');"),
+            (
+                "src/A.java",
+                "String slug = title.replaceAll(\" \", \"-\");",
+            ),
+            ("src/a.go", "buf.Write(chunk)"),
+            ("src/a.go", "sb.WriteString(name)"),
+        ]);
+    }
+
+    /// Only `app`, `router`, `server` and `route` are exempt as a route's receiver.
+    #[test]
+    fn review3_a_route_defined_on_any_router_is_not_a_write() {
+        not_found(&[
+            ("src/a.js", "userRouter.post('/', createUser);"),
+            ("src/a.js", "fastify.post('/users', handler);"),
+            ("src/a.js", "adminRouter.patch('/:id', updateUser);"),
+        ]);
+    }
+
+    /// Rows of `write_shapes.tsv` that no test reads (deleting each leaves every test green):
+    /// Python's `raise`, `try:` and `except`, and Rust's `Err(`. These pass on f1f13c17; they
+    /// fail when the row is deleted.
+    #[test]
+    fn review3_python_failure_paths_and_rust_err_are_found() {
+        found(&[
+            ("src/a.py", "raise ValueError(message)"),
+            ("src/a.py", "    try:"),
+            ("src/a.py", "except KeyError:"),
+            ("src/a.rs", "return Err(Error::Missing);"),
+        ]);
+    }
+
+    /// Entries that no test reads: a database call named for what it writes
+    /// (`db.insertUser(`), the one-segment receivers `manager`, `orm`, `table` and `objects` (`dao` only for `put`; its `update`/`delete` are found by the name suffix) and
+    /// `objects`, and the HTTP clients `superagent`, `https` and `request`. These pass on
+    /// f1f13c17; each fails when its entry is deleted.
+    #[test]
+    fn review3_listed_receivers_and_named_database_calls_are_found() {
+        found(&[
+            ("src/a.js", "await db.insertUser(user);"),
+            ("src/a.js", "await db.updateUser(user);"),
+            ("src/a.js", "await db.deleteUser(id);"),
+            ("src/a.js", "await db.createUser(user);"),
+            ("src/a.java", "manager.update(entity);"),
+            ("src/a.java", "orm.delete(entity);"),
+            ("src/a.js", "table.insert(row);"),
+            ("src/a.java", "dao.put(item);"),
+            ("src/a.py", "objects.update(name=n)"),
+            ("src/a.js", "superagent.put(url, body);"),
+            ("src/a.js", "https.put(options, body);"),
+            ("src/a.js", "request.put(url, body);"),
+        ]);
+    }
+
+    /// The edges of this round's rules: each line writes, or each does not.
+    #[test]
+    fn review3_fix_edges() {
+        found(&[
+            ("scripts/a.sh", "curl -X PUT \"$url\""),
+            ("scripts/a.sh", "curl -X PATCH \"$url\""),
+            ("scripts/a.sh", "curl -X DELETE \"$url\""),
+            (
+                "db/migrations/1.sql",
+                "alter table users add column email text;",
+            ),
+            ("db/migrations/2.sql", "create table sessions (id integer);"),
+            ("db/migrations/3.sql", "drop table sessions;"),
+            ("db/migrations/4.sql", "truncate sessions;"),
+            ("db/migrate/5.rb", "drop_table :users"),
+            ("db/migrate/6.rb", "rename_column :users, :a, :b"),
+            ("db/migrate/7.rb", "remove_column :users, :email"),
+            ("db/migrate/8.rb", "change_column :users, :email, :text"),
+            ("db/migrate/9.rb", "add_index :users, :email"),
+            ("src/a.js", "await fetch(url, { method: 'PATCH', body });"),
+            ("src/a.js", "await fetch(url, { method: 'DELETE' });"),
+            ("src/a.py", "requests.request('PUT', url, json=body)"),
+            ("src/a.js", "await redis.decr(key);"),
+            (
+                "src/a.rs",
+                "let f = OpenOptions::new().write(true).open(path);",
+            ),
+            ("src/a.js", "await axios.post('/api/users', body);"),
+            ("src/a.js", "await queue.post('jobs', job);"),
+            ("app/models/a.rb", "@user.update!(attrs)"),
+            ("src/a.js", "await users.replaceOne({ id }, doc);"),
+        ]);
+        not_found(&[
+            ("scripts/a.sh", "echo \"$msg\" >/dev/stderr"),
+            ("scripts/a.sh", "echo \"$msg\" >/dev/stdout"),
+            ("scripts/a.sh", "echo \"a \\\" > b\""),
+            ("src/a.js", "const v = await redis.get(key);"),
+            ("src/a.c", "fprintf(stderr, \"%s\\n\", msg);"),
+            ("src/a.c", "fputs(msg, stdout);"),
+            ("src/a.go", "outBuffer.Write(chunk)"),
+            ("src/a.go", "nameBuilder.WriteString(name)"),
+            ("src/a.js", "const s = fs.createReadStream(path);"),
+            (
+                "src/a.js",
+                "const h = crypto.createHash('sha256').update(data).digest('hex');",
+            ),
+            ("src/a.js", "chart.update();"),
+            ("src/a.ts", "  update(name: string): void {"),
+            ("src/a.js", "window.postMessage(data, '*');"),
+        ]);
     }
 }

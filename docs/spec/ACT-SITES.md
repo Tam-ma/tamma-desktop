@@ -59,9 +59,9 @@ acts **Tamma itself** performs outside a turn.
 |---|---:|---:|
 | spawn | 3 | 0 |
 | fs_write | 392 | 382 |
-| network | 101 | 101 |
-| durable_state | 599 | 235 |
-| **all** | **1095** | **718** |
+| network | 97 | 97 |
+| durable_state | 603 | 236 |
+| **all** | **1095** | **715** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -78,11 +78,19 @@ acts **Tamma itself** performs outside a turn.
 
 ## Turn sandbox: profile, launcher, scratch folder
 
-`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it, ACT.SANDBOX.LOOSENED when a call runs with a local test server; denied operations inside the OS sandbox are a gap: no act event yet; Tamma's own sandbox ticket files, tickets folder and launcher state (written, redeemed, removed) are a gap: no act event yet: not an agent act.
+`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged; sandbox.localServers says what its commands get for local servers), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a gap: no act event yet.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `sandbox.rs` | `drop`: 8 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 14 fs_write; `redeem_ticket`: 2 fs_write; `take_local_server_ticket`: 1 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_ticket`: 1 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+| `sandbox.rs` | `drop`: 6 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 10 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+
+## Approval journal: records journaled before the answer, under the state root
+
+`crates/tamma-providers/src/turns/store_writer.rs`. **Event after:** gap: no act event yet: approval journal under the state root, internal record keeping (the records it holds are the store events themselves), not an agent act.
+
+| File | Function: sites | Event today |
+|---|---|---|
+| `turns/store_writer.rs` | `open`: 2 fs_write; `open_append`: 1 fs_write; `restrict`: 1 fs_write; `temp_for`: 2 fs_write; `tidy_with`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
@@ -156,7 +164,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none |
+| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -190,9 +198,10 @@ acts **Tamma itself** performs outside a turn.
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |
 | `net_hosts.rs` | `governance_hosts_clear`: 1 durable_state; `governance_hosts_grant`: 1 durable_state; `governance_hosts_revoke`: 1 durable_state; `open`: 1 durable_state; `record_caller_ask`: 3 durable_state | NET.CALLER_INFO.ASKED, NET.CALLER_INFO.CLEARED, NET.HOST.GRANTED, NET.HOST.REVOKED |
-| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 1 durable_state; `orc_wake`: 3 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.STATE.TERMINAL] |
+| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.STATE.TERMINAL] |
 | `orc/agent.rs` | `record`: 1 durable_state | none |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
+| `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 | `policy.rs` | `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |
@@ -204,7 +213,7 @@ acts **Tamma itself** performs outside a turn.
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
 | `tutorial.rs` | `seed_finished`: 2 durable_state, 1 fs_write; `store`: 1 durable_state | none |
-| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `drop`: 1 network; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_static_server`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
+| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
 | `watch.rs` | `github_nudge`: 1 durable_state; `wake_project`: 4 durable_state; `watch_cancel_for`: 1 durable_state; `watch_create`: 1 durable_state; `watch_recover`: 1 durable_state | (event via helper), ORC.TRIGGER.INTERRUPTED, ORC.TRIGGER.RECEIVED, ORC.WATCH.CANCELLED, ORC.WATCH.CREATED |
 
 ## Threads: tree, prompts, transfer
@@ -235,7 +244,7 @@ acts **Tamma itself** performs outside a turn.
 | `db.rs` | `open`: 4 durable_state, 2 fs_write | none |
 | `events.rs` | `emit`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) [CONNECTOR.SYNC.STARTED] |
 | `http/https.rs` | `<module>`: 2 network; `builder`: 1 network; `loopback_fixture`: 2 network | none |
-| `juice/oauth.rs` | `<module>`: 1 network; `bind_loopback`: 1 network; `form`: 1 network | none |
+| `juice/oauth.rs` | `<module>`: 1 network; `form`: 1 network | none |
 | `juice/outcome.rs` | `is_juice_https`: 1 network | none |
 | `service/accounts.rs` | `account_bind`: 3 durable_state; `account_remove`: 4 durable_state | CONNECTOR.ACCOUNT.CHANGED |
 | `service/forge.rs` | `create_one_pr`: 2 durable_state; `ingest_checks`: 1 durable_state; `merge_one`: 1 durable_state; `reconcile_outbox_row`: 6 durable_state; `upsert_pr`: 1 durable_state | (event via helper), PR.LINK.CHANGED, PR.MERGE.SETTLED, PR.READINESS.CHANGED [CI.ATTEMPT.CHANGED, CI.RERUN.REQUESTED, CONNECTOR.SYNC.COMMITTED, PR.REPLY.POSTED, PR.REVIEW.POSTED] |
@@ -301,9 +310,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `browser/cdp.rs` | `connect`: 1 network | none |
 | `browser/fake.rs` | `set_cookie`: 1 fs_write | none |
-| `browser/headless.rs` | `spawn_and_wait_cdp`: 1 fs_write | none |
 | `browser/profile.rs` | `create_private_dir`: 1 fs_write; `delete`: 1 fs_write; `open`: 1 fs_write; `remove_dir_all_with_retry`: 1 fs_write; `restrict`: 1 fs_write; `write_metadata`: 1 fs_write | none |
 | `device/platforms.rs` | `screenshot`: 1 fs_write | none |
 | `xcode.rs` | `write_log`: 3 fs_write | none [XCODE.COMMAND.ADMITTED, XCODE.COMMAND.COMPLETED, XCODE.COMMAND.FAILED, XCODE.CREDENTIAL.ESCALATED, XCODE.SIGNING.ESCALATED] |
@@ -325,6 +332,7 @@ acts **Tamma itself** performs outside a turn.
 | `paths.rs` | `open`: 2 fs_write; `secure_dir`: 1 fs_write | none |
 | `private_dir.rs` | `ensure_real_root`: 1 fs_write; `remove_private_dir`: 1 fs_write | none |
 | `spawn_retry.rs` | `write_executable`: 2 fs_write | none |
+| `tamma_ports.rs` | `drop`: 1 fs_write; `publish`: 1 fs_write; `write_ports`: 2 fs_write | none |
 | `unattended.rs` | `create_private`: 2 fs_write; `init_with`: 5 fs_write; `remove_if_present`: 1 fs_write; `restrict_dir`: 1 fs_write; `seal`: 1 fs_write; `write_atomic`: 3 fs_write | none |
 
 ## Terminals

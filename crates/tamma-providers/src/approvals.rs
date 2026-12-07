@@ -11,8 +11,8 @@ use tamma_decide::{
     decision::{
         AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent,
         AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
-        DecisionModule, DecisionReason, DecisionRequest, LocalContext, ReasonCode, RulesDecider,
-        ALWAYS_HUMAN,
+        DecisionModule, DecisionReason, DecisionRequest, LocalContext, OrchestratorAnswer,
+        ReasonCode, RulesDecider, ALWAYS_HUMAN,
     },
     matrix::{
         classify_call, classify_call_with_map, classify_step,
@@ -57,8 +57,6 @@ pub enum AskReason {
     ShellOutsideCheckout,
     /// A shell other than a POSIX one, which is never split into parts.
     NonPosixShell,
-    /// The call turns the sandbox off.
-    SandboxOff,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
     ActionMissing,
     /// The tool asks for network access or permissions beyond the sandbox.
@@ -69,10 +67,6 @@ pub enum AskReason {
     AccessFloor,
     /// The project is past its monthly spend limit.
     SpendOverLimit,
-    /// Fast decisions tightened a call the rules would run.
-    FastDecisions,
-    /// The decision model escalated a call the rules would run.
-    DeciderEscalated,
 }
 
 impl AskReason {
@@ -90,16 +84,33 @@ impl AskReason {
             Self::ProtectedDependency => "protected_dependency",
             Self::ShellOutsideCheckout => "shell_outside_checkout",
             Self::NonPosixShell => "non_posix_shell",
-            Self::SandboxOff => "sandbox_off",
             Self::ActionMissing => "action_missing",
             Self::ExtraPermissions => "extra_permissions",
             Self::CheckChanged => "check_changed",
             Self::AccessFloor => "access_floor",
             Self::SpendOverLimit => "spend_over_limit",
-            Self::FastDecisions => "fast_decisions",
-            Self::DeciderEscalated => "decider_escalated",
         }
     }
+}
+
+/// A request as the rules classified it ([`ReadPolicy::classify`]).
+#[derive(Debug, Clone)]
+pub struct Classified {
+    pub request: DecisionRequest,
+    /// Why the rules ask, when they do.
+    pub reason: Option<AskReason>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLASSIFIER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a request has been classified on this thread (tests count the classifier
+/// runs one approval makes).
+#[cfg(test)]
+pub(crate) fn classifier_runs() -> usize {
+    CLASSIFIER_RUNS.with(std::cell::Cell::get)
 }
 
 /// What the rules do with a tool call before any decider: run it, or ask and why.
@@ -196,7 +207,7 @@ pub struct ReadPolicy {
     /// Known worktrees of the project for pre-existing project-server recognition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_worktrees: Vec<PathBuf>,
-    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay ports).
     #[serde(skip)]
     pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
     /// When the run started (in the same monotonic unit as the listener probe).
@@ -217,6 +228,21 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`, so custom
+    /// Claude config directories outside `~/.claude*` are also fenced by the transcript floor
+    /// and eligible for the active session's own read-only `tool-results/` carve-out.
+    #[serde(default, skip)]
+    pub claude_config_dir: Option<PathBuf>,
+    /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
+    /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
+    /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
+    /// while keeping all other transcript paths refused at level 101.
+    #[serde(default, skip)]
+    pub harness_session_id: Option<String>,
+    /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
+    /// turn, so one approval does not start `git` for each place that asks it.
+    #[serde(default, skip)]
+    pub checkout_memo: crate::project_checks::CheckoutMemo,
 }
 
 impl ReadPolicy {
@@ -269,13 +295,31 @@ impl ReadPolicy {
 
     /// Whether the rules run the request within the dial, or ask, and which guard asked.
     pub fn baseline(&self, root: Option<&Path>, req: &ApprovalRequest) -> Baseline {
-        let (decision_req, reason) = self.classify_decision_inner("", "", root, req);
-        let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
+        self.baseline_of(&self.classify("", "", root, req))
+    }
+
+    /// [`Self::baseline`] of a request already classified.
+    pub fn baseline_of(&self, classified: &Classified) -> Baseline {
+        let decision = DecisionModule::with_rules(self.dial).decide(&classified.request);
         if decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once()) {
             Baseline::Run
         } else {
-            Baseline::Ask(reason)
+            Baseline::Ask(classified.reason)
         }
+    }
+
+    /// One classification of `req` ([`Self::classify_decision`]) and, when the rules ask, why.
+    /// The approval path classifies a request once and reads its baseline and its audit from
+    /// this.
+    pub fn classify(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Classified {
+        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
+        Classified { request, reason }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -345,8 +389,11 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> (DecisionRequest, Option<AskReason>) {
+        #[cfg(test)]
+        CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
+        let secret_token = crate::tool_actions::secret_token(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
             ToolAction::Request(r) => (r, None),
             ToolAction::Own(own) => (req, Some(*own)),
@@ -654,7 +701,15 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                // Each form the pattern's braces expand to is a target of its own:
+                // `classify_read` follows only groups with a comma, so `{.env}` would stay
+                // literal and miss the secrets rule. In scope, the pattern passed
+                // `relative_glob`, so its braces can be followed.
+                let pats = eff_req.input[pat_key]
+                    .as_str()
+                    .and_then(glob_alternatives)
+                    .unwrap_or_default();
+                for pat in &pats {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -711,7 +766,10 @@ impl ReadPolicy {
                     };
                     let mut targets = vec![from.to_owned()];
                     if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
-                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                        // As written, and each of its forms (`{.env}` is `.env`).
+                        for form in std::iter::once(pat.to_owned()).chain(glob_forms(pat)) {
+                            targets.push(Path::new(from).join(form).to_string_lossy().into_owned());
+                        }
                     }
                     targets.iter().fold(outside, |cls, path| {
                         let read = classify_call(
@@ -938,22 +996,10 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
-                // Turning the sandbox off is its own action whatever the command is: the card
-                // and the audit name it, and no rule for the ordinary command answers it. The
-                // command's own parts stay in the shape.
-                let sandbox_off = disables_sandbox(req);
-                if sandbox_off {
-                    let off = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: SANDBOX_OFF_ACTION.into(),
-                        },
-                    );
-                    cls.action_id = off.action_id;
-                    cls.about = off.about;
-                    cls.level = cls.level.max(off.level);
-                }
+                // Tamma never honours `dangerouslyDisableSandbox` (the Claude driver strips it
+                // before execution via `without_sandbox_escape`, and Tamma's OS sandbox stays on;
+                // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
+                // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
@@ -991,9 +1037,7 @@ impl ReadPolicy {
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if sandbox_off {
-                    Some((Some(AskReason::SandboxOff), ReasonCode::PolicyHumanRequired))
-                } else if cls.action_missing() {
+                let forced = if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if shell_forces_human(req) {
@@ -1098,6 +1142,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, target),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1152,6 +1198,7 @@ impl ReadPolicy {
                     .collect(),
                 parts: shape_parts,
                 net_target,
+                secret_token,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -1188,15 +1235,30 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         ) {
-            MountedTmpRequest::PassThrough(r) => {
-                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
-            }
-            MountedTmpRequest::Translated(r) => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
-            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
+            MountedTmpRequest::PassThrough(r) => crate::env_access::denied(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
@@ -1301,52 +1363,6 @@ impl ReadPolicy {
         grant_ok && !self.floor_holds(root, req)
     }
 
-    /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
-    /// else, from the run folder: the only request a local test server (`net.listen.local`)
-    /// may go with. One plain command: no variable in front, no pipe, no second command, no
-    /// redirection, nothing that asks for more than the sandbox. Returns the command's full
-    /// text, which a ticket is minted for.
-    pub fn confirmed_test_command(
-        &self,
-        root: Option<&Path>,
-        req: &ApprovalRequest,
-    ) -> Option<String> {
-        let req = &*crate::tool_actions::canonical(req);
-        if !crate::env_access::is_shell(req)
-            || !posix_shell(req)
-            || shell_forces_human(req)
-            || self.refused(root, req)
-        {
-            return None;
-        }
-        // The full text, never a shortened one: a long command can't hide a second one past
-        // the cut.
-        let canonical_root = root.and_then(|r| tamma_core::paths::canonicalize(r).ok())?;
-        let command = crate::env_access::shell_command_text(req)?;
-        let words = shlex::split(&command)?;
-        let one_plain = matches!(
-            command_list(&command, true).as_deref(),
-            Some([(Condition::Always, stages)]) if stages.len() == 1 && stages[0] == words.join(" ")
-        );
-        if !one_plain
-            || words.first().is_none_or(|w| is_env_assignment(w))
-            || !self
-                .confirmed_commands(&canonical_root)
-                .iter()
-                .any(|c| same_command(c, &words))
-        {
-            return None;
-        }
-        // The matcher agrees: every entry is `test.run` (so the command ran from the run
-        // folder itself, where a confirmed command counts), none refused or out of scope.
-        let decision = self.classify_decision("", "", root, req);
-        let all_test_run = decision
-            .action
-            .all_entries()
-            .all(|e| e.action_id == "test.run" && !e.refused && !e.out_of_scope && !e.force_human);
-        all_test_run.then_some(command)
-    }
-
     /// True when the environment floor puts this request before a person at this policy's
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
@@ -1375,6 +1391,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
@@ -1382,6 +1400,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
@@ -1391,7 +1411,7 @@ impl ReadPolicy {
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
-    /// did not ask to disable or widen it.
+    /// did not ask for extra network or permission grants beyond it.
     fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
         self.sandbox_verified && !shell_forces_human(req)
     }
@@ -1400,6 +1420,120 @@ impl ReadPolicy {
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let req = &*crate::tool_actions::canonical(req);
         self.scope_kind(root, req) != ScopeKind::OutOfScope
+    }
+
+    /// The Orchestrator's answer when the read-only step is the only thing that keeps `req`
+    /// out of scope: the same request would be in scope for a step that may edit. `None` when
+    /// the step may edit, or when some other guard (a path outside the run, a changed check, a
+    /// revision the run does not own) also holds.
+    ///
+    /// A write that lands only in the run's temp folder, or a local run that writes nothing
+    /// outside it, fits a read-only step. A write to a project file does not.
+    pub fn read_only_step_answer(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<OrchestratorAnswer> {
+        if self.worktree_edits {
+            return None;
+        }
+        let req = &*crate::tool_actions::canonical(req);
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        if editing.scope_kind(root, req) != ScopeKind::Mutating {
+            return None;
+        }
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => scoped_path(&root, &root, s)?,
+            None => root.clone(),
+        };
+        let scratch = self.validated_scratch(&root);
+        let in_scratch = |p: &str| {
+            scratch.as_deref().is_some_and(|s| writable(s, &cwd, p))
+                || (self.sandbox_verified
+                    && self.private_tmp_mounted
+                    && looks_like_tmp_path(p)
+                    && !targets_known_root(p, Some(&root), scratch.as_deref(), &[])
+                    && writable_sandboxed_tmp(scratch.as_deref(), p))
+        };
+        let project_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" => {
+                !req.input["file_path"].as_str().is_some_and(in_scratch)
+            }
+            "apply_patch" => req.input["changes"].as_array().is_none_or(|changes| {
+                changes.iter().any(|change| {
+                    let outside =
+                        |v: &serde_json::Value| !v.is_null() && !v.as_str().is_some_and(in_scratch);
+                    outside(&change["path"])
+                        || ["move_path", "movePath"]
+                            .iter()
+                            .any(|key| outside(&change["kind"][*key]))
+                })
+            }),
+            // Only the shell is left: `scope_kind` is `Mutating` for nothing else.
+            _ => {
+                let command = req.input["command"].as_str()?;
+                self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
+            }
+        };
+        // A shell line that writes nothing outside the temp folder and runs nothing (its parts
+        // are file actions, none executes) only writes scratch files.
+        let scratch_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" | "apply_patch" => true,
+            _ => {
+                let parts = editing.classify_decision("", "", Some(&root), req);
+                let actions: Option<Vec<_>> = parts
+                    .action
+                    .all_entries()
+                    .map(|e| shipped_matrix().action_by_id(&e.action_id))
+                    .collect();
+                actions.is_some_and(|actions| {
+                    let verbs = || actions.iter().flat_map(|a| a.verb.iter());
+                    verbs().all(|v| *v != ActionVerb::Execute)
+                        && verbs().any(|v| matches!(v, ActionVerb::Write | ActionVerb::Delete))
+                })
+            }
+        };
+        Some(if project_write {
+            OrchestratorAnswer::ProjectWrite
+        } else if scratch_write {
+            OrchestratorAnswer::ScratchWrite
+        } else {
+            OrchestratorAnswer::LocalRun
+        })
+    }
+
+    /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
+    /// classified again as if the temp folder were the whole run, so a write into the checkout
+    /// lands outside it. With no temp folder, any write counts.
+    fn shell_writes_outside_scratch(
+        &self,
+        cwd: &Path,
+        scratch: Option<&Path>,
+        command: &str,
+        editing: &ReadPolicy,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+            .with_cwd(cwd)
+            .with_sandbox_verified(editing.effective_sandbox_verified(req))
+            .with_net(self.net.policy());
+        if let Some(raw) = run {
+            ctx = ctx.with_scratch_root(raw);
+        }
+        let cls = self.classify_shell(&ctx, command);
+        shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix().action_by_id(id).is_none_or(|a| {
+                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                        && (run.is_none() || *w != ActionWhere::In)
+                })
+            })
+        })
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
@@ -1541,14 +1675,13 @@ impl ReadPolicy {
         let Some(base_oid) = checks.base_oid.as_deref() else {
             return false;
         };
-        if let Some(reviewed) = checks.reviewed_checkout.as_ref() {
-            return reviewed.matches(root);
-        }
-        crate::project_checks::worktree_clean_at_base(
-            root,
-            base_oid,
-            checks.ignored_baseline.as_ref(),
-        )
+        let reviewed = checks.reviewed_checkout.as_deref();
+        let baseline = checks.ignored_baseline.as_ref();
+        self.checkout_memo
+            .clean(root, base_oid, baseline, reviewed, || match reviewed {
+                Some(reviewed) => reviewed.matches(root),
+                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+            })
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
@@ -1605,9 +1738,10 @@ impl ReadPolicy {
     }
 
     /// The run's validated scratch folder relative to a canonical run `root`: never a folder
-    /// that holds `root`.
+    /// that holds `root`, nor one inside it (that is project files).
     fn validated_scratch(&self, root: &Path) -> Option<PathBuf> {
-        self.scratch().filter(|s| !root.starts_with(s))
+        self.scratch()
+            .filter(|s| !root.starts_with(s) && !s.starts_with(root))
     }
 
     /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto
@@ -2280,12 +2414,18 @@ impl ReadPolicy {
                 tamma_core::paths::canonicalize(&s)
                     .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
             });
-        self.read_roots
+        let mut out: Vec<PathBuf> = self
+            .read_roots
             .iter()
+            .cloned()
+            .chain(crate::env_access::own_session_tool_results_dirs(
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ))
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
-                let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
+                let real = tamma_core::paths::canonicalize(&r).ok()?;
+                (real == tamma_core::paths::simplified(&r) && real.is_dir()).then_some(real)
             })
             .filter(|r| {
                 if root.starts_with(r) || r.starts_with(root) {
@@ -2298,7 +2438,10 @@ impl ReadPolicy {
                     Some(_) => true,
                 }
             })
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The read roots the state-root floor lets a request name: for a tool that only reads,
@@ -2553,9 +2696,8 @@ pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
             .unwrap_or_default()
     };
     Some(format!(
-        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}",
         req.tool_name,
-        extra("dangerouslyDisableSandbox"),
         extra("additionalPermissions"),
         extra("networkApprovalContext"),
     ))
@@ -2587,30 +2729,19 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
     paid(&entry.action_id) || parts.iter().any(|p| paid(&p.action_id))
 }
 
-/// The action a local test server for the confirmed test command is.
-pub const LOCAL_SERVER_ACTION: &str = "net.listen.local";
-
-/// `net.listen.local`'s level and label from the shipped matrix (always ask if it is missing).
-pub fn local_server_action() -> (u8, String) {
-    shipped_matrix().action_by_id(LOCAL_SERVER_ACTION).map_or(
-        (
-            tamma_decide::decision::ALWAYS_HUMAN,
-            LOCAL_SERVER_ACTION.to_owned(),
-        ),
-        |a| (a.level, a.about.clone()),
-    )
-}
-
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
 
-/// The action a request to run a command without the sandbox is, whatever command it carries.
+/// The action recorded on `ACT.SANDBOX.BYPASSED` (`honored: false`) and Codex permission-widening
+/// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified
+/// as the command it carries, not as this action.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 
-/// True when the request asks to run its command with the sandbox turned off. Any value other
-/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
-/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
+/// True when the request carries a `dangerouslyDisableSandbox` flag requesting the sandbox be
+/// turned off. Any value other than an absent flag, `null` or `false` counts (for example the
+/// string `"true"`), so `ACT.SANDBOX.BYPASSED` (`honored: false`) records it and
+/// [`without_sandbox_escape`] strips it before execution.
 pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
     !matches!(
         req.input.get(SANDBOX_OFF_FLAG),
@@ -2694,8 +2825,9 @@ fn ask_reason_of(
     (level > dial).then_some(reason)
 }
 
-/// A shell request asking for more than the run's own folder gives (network approval, extra
-/// permissions, no sandbox) always asks.
+/// A shell request asking for extra network or permission grants beyond the sandbox always asks.
+/// `dangerouslyDisableSandbox` is not listed here because Tamma strips it unconditionally before
+/// execution (`without_sandbox_escape`) and never honours it.
 fn shell_forces_human(req: &ApprovalRequest) -> bool {
     req.input
         .get("networkApprovalContext")
@@ -2704,7 +2836,6 @@ fn shell_forces_human(req: &ApprovalRequest) -> bool {
             .input
             .get("additionalPermissions")
             .is_some_and(|v| !v.is_null())
-        || disables_sandbox(req)
 }
 
 /// A generic Windows shell (PowerShell, cmd) quotes and redirects differently from the POSIX
@@ -3664,12 +3795,195 @@ fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
-/// and no drive or home spelling.
-fn relative_glob(pattern: &str) -> bool {
+/// and no drive or home spelling, in every form its braces expand to. Glob syntax that could
+/// move the root another way (an extglob group, a character class that can match `.`, a
+/// separator or `:`, a folder part such as `.?` or `.*` that a shell or libc glob matches to
+/// `..`, or leading whitespace before a root) is not followed, so such a pattern counts as
+/// leaving the folder.
+pub(crate) fn relative_glob(pattern: &str) -> bool {
+    glob_alternatives(pattern).is_some_and(|alts| alts.iter().all(|p| plain_relative_glob(p)))
+}
+
+/// One brace-free form of a search pattern stays under its folder.
+fn plain_relative_glob(pattern: &str) -> bool {
     !pattern.is_empty()
+        && !climbs_out(pattern)
+        && !pattern.starts_with(char::is_whitespace)
         && !pattern.starts_with(['/', '\\', '~', '$', '%'])
         && !pattern.contains(':')
-        && !pattern.split(['/', '\\']).any(|part| part == "..")
+        && !["@(", "!(", "+(", "*(", "?("]
+            .iter()
+            .any(|g| pattern.contains(g))
+        && narrow_classes(pattern)
+}
+
+/// Whether a pattern can climb out of its folder through `..`: a `..` part, or a folder part
+/// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
+/// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
+/// `.[.]/x`, `.@(.)/x`), or that opens with an extglob group, whose body may hold that `.`
+/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`.
+/// Both readings of `\` are checked: a separator (Windows) and an escape (POSIX, where
+/// `.\./x` is `../x`).
+pub(crate) fn climbs_out(pattern: &str) -> bool {
+    let unescape = |part: &str| {
+        let mut out = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let windows: Vec<String> = pattern.split(['/', '\\']).map(str::to_owned).collect();
+    let posix: Vec<String> = pattern.split('/').map(unescape).collect();
+    [windows, posix].iter().any(|parts| {
+        parts.iter().any(|p| p == "..")
+            || parts[..parts.len() - 1].iter().any(|p| {
+                matches!(
+                    p.as_bytes(),
+                    [b'.', b'.' | b'?' | b'*' | b'[' | b'@' | b'!' | b'+', ..]
+                        | [b'@' | b'!' | b'+' | b'*' | b'?', b'(', ..]
+                )
+            })
+    })
+}
+
+/// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: closed, not
+/// negated, and each range runs within digits, lowercase or uppercase letters. A wider class
+/// could match `.`, a separator or `:` and so spell a `..`, a root or a drive. A `]` right
+/// after the `[` is a member, as glob engines read it, so `[]/.]` is refused.
+fn narrow_classes(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while chars.by_ref().any(|c| c == '[') {
+        let mut class: Vec<char> = Vec::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == ']' && !class.is_empty() {
+                closed = true;
+                break;
+            }
+            class.push(c);
+        }
+        if !closed || matches!(class.first(), Some('!' | '^')) {
+            return false;
+        }
+        let mut i = 0;
+        while i < class.len() {
+            let c = class[i];
+            if class.get(i + 1) == Some(&'-') && i + 2 < class.len() {
+                let end = class[i + 2];
+                let same_kind = (c.is_ascii_digit() && end.is_ascii_digit())
+                    || (c.is_ascii_lowercase() && end.is_ascii_lowercase())
+                    || (c.is_ascii_uppercase() && end.is_ascii_uppercase());
+                if !same_kind {
+                    return false;
+                }
+                i += 3;
+            } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The most forms a pattern's braces may expand to before it is judged as leaving its folder.
+const MAX_GLOB_ALTERNATIVES: usize = 64;
+/// The longest pattern whose braces are followed.
+const MAX_GLOB_PATTERN_LEN: usize = 1024;
+/// The most partial forms (duplicates included) expanding one pattern may visit, so that
+/// repeated or nested groups cannot make the gate do unbounded work.
+const MAX_GLOB_EXPANSION_STEPS: usize = 4096;
+
+/// Every form a search pattern's braces expand to (`src/*.{ts,tsx}` is `src/*.ts` and
+/// `src/*.tsx`), or `None` when its braces cannot be followed: unbalanced, a `..` sequence
+/// such as `{a..z}` (a character range can spell `.` and `/`), more than
+/// [`MAX_GLOB_ALTERNATIVES`] forms, a pattern over [`MAX_GLOB_PATTERN_LEN`], or more than
+/// [`MAX_GLOB_EXPANSION_STEPS`] steps of work.
+pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > MAX_GLOB_PATTERN_LEN {
+        return None;
+    }
+    let mut work = vec![pattern.to_owned()];
+    let mut out: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+    while let Some(form) = work.pop() {
+        steps += 1;
+        if steps > MAX_GLOB_EXPANSION_STEPS {
+            return None;
+        }
+        match first_brace_group(&form)? {
+            None => {
+                if !out.contains(&form) {
+                    if out.len() == MAX_GLOB_ALTERNATIVES {
+                        return None;
+                    }
+                    out.push(form);
+                }
+            }
+            // Pushed last-first so the forms come out left to right.
+            Some((head, parts, tail)) => {
+                for part in parts.iter().rev() {
+                    if part.contains("..") {
+                        return None;
+                    }
+                    work.push(format!("{head}{part}{tail}"));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every form a pattern's braces expand to; when they cannot be followed (unbalanced, too
+/// many), the pieces between them instead, as a shell expands the groups it can and leaves
+/// the rest (`{.env,x` holds `.env`).
+pub(crate) fn glob_forms(pattern: &str) -> Vec<String> {
+    glob_alternatives(pattern)
+        .unwrap_or_else(|| pattern.split(['{', ',', '}']).map(str::to_owned).collect())
+}
+
+/// A pattern's first top-level brace group as (text before, its comma-separated parts, text
+/// after); `Some(None)` when it has no braces, `None` when they are unbalanced.
+fn first_brace_group(pattern: &str) -> Option<Option<(String, Vec<String>, String)>> {
+    let b: Vec<char> = pattern.chars().collect();
+    let Some(open) = b.iter().position(|&c| c == '{') else {
+        return (!pattern.contains('}')).then_some(None);
+    };
+    let mut depth = 0usize;
+    let mut bounds = vec![open];
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            ',' if depth == 1 => bounds.push(i),
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    bounds.push(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    // The loop ended on the closing `}` (depth is back to 0), which it pushed last.
+    let close = bounds[bounds.len() - 1];
+    let parts = bounds
+        .windows(2)
+        .map(|w| b[w[0] + 1..w[1]].iter().collect())
+        .collect();
+    Some(Some((
+        b[..open].iter().collect(),
+        parts,
+        b[close + 1..].iter().collect(),
+    )))
 }
 
 /// True when `dir` is a real folder (not a link) holding only real folders and plain files
@@ -5773,12 +6087,15 @@ mod tests {
         for extra in [
             json!({"additionalPermissions": {}}),
             json!({"networkApprovalContext": {}}),
-            json!({"dangerouslyDisableSandbox": true}),
         ] {
             req.input = extra;
             req.input["command"] = json!("ls | wc -l");
             assert!(!policy.allows(Some(&root), &req));
         }
+        // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+        // classifies as the command it carries.
+        req.input = json!({"command": "ls | wc -l", "dangerouslyDisableSandbox": true});
+        assert!(policy.allows(Some(&root), &req));
         req.input = json!({"command":"ls | wc -l","cwd":tmp.path()});
         assert!(!policy.allows(Some(&root), &req));
         req.tool_name = "Read".into();
@@ -7063,13 +7380,14 @@ fn v2_shell_decides_live_part_by_part() {
         }))
     ));
 
-    // A request that asks for the network or for no sandbox always asks.
+    // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+    // classifies as the command it carries (`fs.read` for `ls`).
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
-    let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
-    // No sandbox is its own level-101 action (`shell.run.unsandboxed`).
-    assert_eq!(d.action_id, SANDBOX_OFF_ACTION);
-    assert_eq!(d.reason.code(), ReasonCode::AlwaysHuman);
+    let (d, _) = policy(75).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
+    assert_eq!(d.action_id, "fs.read");
+    assert_eq!(d.outcome, DecisionOutcome::Proceed);
+    // A request that asks for extra network or permission grants always asks.
     let mut net_wide = bash("ls");
     net_wide.input["networkApprovalContext"] = json!({"host": "example.com"});
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
@@ -7077,9 +7395,9 @@ fn v2_shell_decides_live_part_by_part() {
 
     // M12: an "allow for this session" never answers a request that must ask a person: it
     // has no grant key, and the policy re-checks it (and ACTION.MISSING) every time.
-    assert!(session_grant_key(&wide).is_none());
     let p75 = policy(75);
-    assert!(!p75.session_grant_applies(Some(root.path()), &wide));
+    assert_eq!(session_grant_key(&wide), session_grant_key(&bash("ls")));
+    assert!(p75.session_grant_applies(Some(root.path()), &wide));
     assert!(!p75.session_grant_applies(Some(root.path()), &bash("frobnicate --all")));
     assert!(p75.session_grant_applies(Some(root.path()), &bash("ls")));
     let mut net = bash("ls");
@@ -8704,6 +9022,8 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+#[cfg(test)]
+mod read_only_step_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -8802,13 +9122,6 @@ mod ask_reasons {
                 r,
                 bash("cat a\\b.txt"),
                 AskReason::ShellOutsideCheckout,
-            ),
-            (
-                "sandbox off",
-                policy(75, true),
-                r,
-                tool("Bash", json!({"command": "ls", SANDBOX_OFF_FLAG: true})),
-                AskReason::SandboxOff,
             ),
             (
                 "action missing",
@@ -9282,91 +9595,16 @@ mod ask_reasons {
             AskReason::ProtectedDependency,
             AskReason::ShellOutsideCheckout,
             AskReason::NonPosixShell,
-            AskReason::SandboxOff,
             AskReason::ActionMissing,
             AskReason::ExtraPermissions,
             AskReason::CheckChanged,
             AskReason::AccessFloor,
             AskReason::SpendOverLimit,
-            AskReason::FastDecisions,
-            AskReason::DeciderEscalated,
         ];
         let codes: BTreeSet<&str> = all.iter().map(|r| r.code()).collect();
         assert_eq!(codes.len(), all.len());
         for r in all {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
-        }
-    }
-}
-
-#[cfg(test)]
-mod local_server_command_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn bash(command: &str) -> ApprovalRequest {
-        ApprovalRequest {
-            request_id: "r".into(),
-            tool_name: "Bash".into(),
-            input: json!({"command": command}),
-            tool_use_id: None,
-            suggestions: None,
-            tool_set: None,
-        }
-    }
-
-    /// A run root with an npm test script and a `pyproject.toml`, and a policy that confirmed
-    /// `commands`.
-    fn confirmed(commands: &[&[&str]]) -> (tempfile::TempDir, PathBuf, ReadPolicy) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            json!({"scripts": {"test": "node --test"}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
-        let policy = ReadPolicy {
-            dial: 50,
-            worktree_edits: true,
-            commands: commands
-                .iter()
-                .map(|c| c.iter().map(|w| (*w).to_owned()).collect())
-                .collect(),
-            ..Default::default()
-        };
-        (tmp, root, policy)
-    }
-
-    #[test]
-    fn the_ticket_is_for_the_full_command_text() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"]]);
-        let long = format!("npm test{}", " ".repeat(20_000));
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash(&long))
-                .as_deref(),
-            Some(long.as_str()),
-            "the text a ticket is minted for is the whole command, never a shortened one"
-        );
-    }
-
-    #[test]
-    fn only_one_plain_command_gets_a_ticket() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"], &["pytest", "-k", "a or b"]]);
-        // The guard is what refuses these: each still splits into the confirmed words.
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash("npm test"))
-                .as_deref(),
-            Some("npm test")
-        );
-        for command in ["npm test # hi", "npm test\n", "pytest -k 'a or b'"] {
-            assert_eq!(
-                policy.confirmed_test_command(Some(&root), &bash(command)),
-                None,
-                "{command:?} is not one plain command"
-            );
         }
     }
 }

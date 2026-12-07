@@ -15,7 +15,7 @@
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
-//! | `provider.sandbox.local_server` / `.set` | Whether a confirmed test command may run a local test server (action `net.listen.local`), and what the sandbox can give it; set is the off switch (Desktop session only) |
+//! | `provider.sandbox.local_server` / `.set` | Whether agent commands may run local servers and reach them (action `net.listen.local`, on by default, never asked), and what the sandbox gives them; set is the off switch (Desktop session only) |
 //! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
@@ -109,6 +109,37 @@ fn require_ranking(
         Some(hub) => hub.require_rankings(project, only).map_err(hub_error),
         None => Ok(()),
     }
+}
+
+/// Who the provider turns' records are appended as: the receipts of their commands.
+const APPROVALS_PRINCIPAL: &str = "tammad.approvals";
+
+/// The provider turns' store append for their writer: the store's own answer, so a failed
+/// append is retried and reported. A record with a receipt is appended as that command, so a
+/// record the journal replays after the store already took it is stored once.
+pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer::StoreAppend {
+    Arc::new(
+        move |r: &tamma_providers::turns::store_writer::StoreRecord| {
+            let tags: Vec<(&str, &str)> = r
+                .tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let command = r.receipt.map(|command_id| tamma_store::CommandIdentity {
+                principal: tamma_core::PrincipalId::new(APPROVALS_PRINCIPAL)
+                    .expect("APPROVALS_PRINCIPAL is a valid principal ID"),
+                command_id,
+                digest: tamma_core::RequestDigest::compute("approval.record", &r.to_value()),
+            });
+            super::workspace::try_record_as(
+                &store,
+                command,
+                &r.event_type,
+                r.payload.clone(),
+                &tags,
+            )
+        },
+    )
 }
 
 /// Appends hub events to the store (failures are logged; the hub state is authoritative).

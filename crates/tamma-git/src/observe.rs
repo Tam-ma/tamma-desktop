@@ -51,8 +51,8 @@ struct Dirty {
     code: String,
     /// The original path of a rename.
     from: Option<String>,
-    /// `(size, modified ns)` of the file, `None` when it is gone.
-    print: Option<(u64, u128)>,
+    /// The file's fingerprint, `None` when it is gone.
+    print: Option<Print>,
 }
 
 /// A checkout's state at one moment.
@@ -375,14 +375,29 @@ fn tail_lines(path: &Path, since: u64) -> Vec<String> {
     lines
 }
 
-fn fingerprint(path: &Path) -> Option<(u64, u128)> {
+/// A file's size and modification time and, on unix, its change time and file id: a program
+/// can set a file's modification time back, but not its change time, so an edit that keeps the
+/// size and the modification time still changes the print. (Windows has no such time.)
+type Print = (u64, u128, i128, u64);
+
+fn fingerprint(path: &Path) -> Option<Print> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     let ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    Some((meta.len(), ns))
+    #[cfg(unix)]
+    let (changed, id) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            meta.ino(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (changed, id) = (0, 0);
+    Some((meta.len(), ns, changed, id))
 }
 
 fn parse_status(

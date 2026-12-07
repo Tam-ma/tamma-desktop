@@ -240,6 +240,10 @@ pub struct InstanceUpdateSpec {
     pub models: Option<Vec<String>>,
     #[serde(default)]
     pub default_model: Option<String>,
+    /// The context window, in tokens, Tamma assumes for every model of this account:
+    /// `Some(0)` clears it; `Some(n)` sets `config.context_tokens`; `None` leaves it unchanged.
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
 }
 
 /// The persisted registry.
@@ -455,6 +459,15 @@ impl Registry {
                 }
             }
         }
+        if spec
+            .context_tokens
+            .is_some_and(|w| w > crate::suggestions::MAX_CONTEXT_TOKENS)
+        {
+            return Err(HubError::invalid(format!(
+                "`context_tokens` must be at most {}",
+                crate::suggestions::MAX_CONTEXT_TOKENS
+            )));
+        }
         if let Some(models) = &spec.models {
             if models.len() > 256 {
                 return Err(HubError::invalid("at most 256 models per account"));
@@ -558,6 +571,23 @@ impl Registry {
                 if let Some(obj) = inst.config.as_object_mut() {
                     obj.insert("binary".into(), Value::String(trimmed.to_owned()));
                 }
+                changed = true;
+            }
+        }
+        if let Some(window) = spec.context_tokens {
+            let current = inst.config.get("context_tokens").cloned();
+            let next = (window > 0).then(|| Value::from(window));
+            if current != next {
+                // A config that is not an object starts over as one.
+                let mut obj = match std::mem::take(&mut inst.config) {
+                    Value::Object(obj) => obj,
+                    _ => serde_json::Map::new(),
+                };
+                match next {
+                    Some(v) => obj.insert("context_tokens".into(), v),
+                    None => obj.remove("context_tokens"),
+                };
+                inst.config = Value::Object(obj);
                 changed = true;
             }
         }
@@ -819,6 +849,7 @@ mod tests {
                 accent_color: Some("#2563EB".into()),
                 binary: Some("/opt/homebrew/bin/claude".into()),
                 models: Some(vec!["claude-sonnet-4-6".into()]),
+                context_tokens: Some(32_768),
             })
             .unwrap();
         assert_eq!(updated.display_name, "Claude Work");
@@ -829,6 +860,7 @@ mod tests {
             Some("/opt/homebrew/bin/claude")
         );
         assert_eq!(updated.models, vec!["claude-sonnet-4-6"]);
+        assert_eq!(updated.config["context_tokens"], 32_768);
         assert_eq!(updated.config_generation, 2);
 
         // Stale generation is rejected.
@@ -858,11 +890,49 @@ mod tests {
                 expected_generation: Some(2),
                 accent_color: Some("".into()),
                 binary: Some("".into()),
+                context_tokens: Some(0),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(cleared.accent_color, None);
         assert_eq!(cleared.config.get("binary"), None);
+        assert_eq!(cleared.config.get("context_tokens"), None);
         assert_eq!(cleared.config_generation, 3);
+        // Past the largest allowed window: refused, nothing changes.
+        let err = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                context_tokens: Some(u64::MAX),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.message.contains("at most 10000000"), "{}", err.message);
+        // The same window again changes nothing.
+        let same = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                context_tokens: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(same.config_generation, 3);
+    }
+
+    #[test]
+    fn a_window_on_a_config_that_is_not_an_object_starts_one() {
+        let mut r = Registry::default();
+        r.create(spec("claude-work", "claudeAgent"), 1).unwrap();
+        r.get_mut("claude-work").unwrap().config = Value::from("not an object");
+        let updated = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                context_tokens: Some(32_768),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            updated.config,
+            serde_json::json!({ "context_tokens": 32_768 })
+        );
     }
 }

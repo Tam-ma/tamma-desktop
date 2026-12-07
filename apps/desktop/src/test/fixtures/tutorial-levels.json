@@ -1231,9 +1231,9 @@
       "locked": false
     },
     {
-      "about": "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run.",
+      "about": "Run local servers and reach them: every agent command may listen on this computer and connect to local servers (HTTP, WebSocket, TCP, UDP, and Unix sockets in the run or scratch folder), so the app it builds can run and be tested.",
       "id": "net.listen.local",
-      "level": 80,
+      "level": 40,
       "locked": false
     },
     {
@@ -1828,7 +1828,7 @@
       "about": "Run a command without the sandbox, where it can read and change files outside the project.",
       "id": "shell.run.unsandboxed",
       "level": 101,
-      "locked": true
+      "locked": false
     },
     {
       "about": "Delete a remote branch that is unmerged, or that this run did not create.",

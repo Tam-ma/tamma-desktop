@@ -280,19 +280,25 @@ pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
 const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
 
-/// Whether the run holds its step: the last turn's outcome is unknown, so it may have changed
-/// the workspace, and the step is not replayed until the person runs it again
-/// (`devruns.retry`). The drive loop stops on it and `devruns.retry` lifts only this hold.
+/// Whether the run holds its step until the person runs it again (`devruns.retry`): the last
+/// turn's outcome is unknown, so it may have changed the workspace, or only a much weaker
+/// model was left for it ([`crate::ports::WEAKER_MODEL_ONLY`]), which the person decides on, or
+/// the prompt fits no available model's window ([`crate::ports::CONTEXT_TOO_SMALL`]).
+/// The drive loop stops on it and `devruns.retry` lifts only this hold.
 fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     Ok(row.status == status::ACTIVE
         && row.phase == phase::STEP
         && row.pending_receipt.is_none()
         && row.last_error.is_some()
-        && store::data(conn, &row.run_id)?
-            .facts
-            .last_error_code
-            .as_deref()
-            == Some(RECONCILE_TURN))
+        && matches!(
+            store::data(conn, &row.run_id)?
+                .facts
+                .last_error_code
+                .as_deref(),
+            Some(
+                RECONCILE_TURN | crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL
+            )
+        ))
 }
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
@@ -1645,6 +1651,13 @@ impl Workflows {
         let env_note = approval_policy.environment_facts_note(Some(&root));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // Verify and self-review report what a read-only step changed in the run folder.
+        if kind == Kind::Coding && matches!(stage.as_str(), coding::VERIFY | coding::SELF_REVIEW) {
+            if let Some(note) = self.read(|c| crate::read_only_watch::brief_note(c, &work_id))? {
+                prompt.push_str("\n\n");
+                prompt.push_str(&note);
+            }
+        }
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -1672,7 +1685,31 @@ impl Workflows {
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let before = (!turn.approval_policy.worktree_edits)
+            .then(|| {
+                git.as_ref()
+                    .and_then(|g| crate::read_only_watch::Snapshot::take(g, &root))
+            })
+            .flatten();
         let reply = agent.turn(&turn);
+        if let (Some(before), Some(g)) = (&before, git.as_ref()) {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &turn.workflow_id,
+                            project_id: &turn.project_id,
+                            stage: &turn.stage,
+                            dev_run_id: Some(&row.run_id),
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
         // Cancelled during the turn: nothing is measured or recorded.
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
@@ -1701,6 +1738,26 @@ impl Workflows {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
+            // Only a much weaker model is left, or the prompt fits no model's window: the step
+            // holds, with the reason, until the person runs it again ([`held`]); it is never an
+            // empty reply or a failed attempt.
+            Err(e)
+                if matches!(
+                    e.reason.as_deref(),
+                    Some(crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL)
+                ) =>
+            {
+                let code = if e.reason.as_deref() == Some(crate::ports::WEAKER_MODEL_ONLY) {
+                    crate::ports::WEAKER_MODEL_ONLY
+                } else {
+                    crate::ports::CONTEXT_TOO_SMALL
+                };
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    code,
                     e.message,
                 ));
             }
@@ -1739,6 +1796,7 @@ impl Workflows {
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
+                na_claims: Vec::new(),
             }
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
@@ -1771,6 +1829,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
+                &parsed.na_claims,
             )?,
             Kind::Debug => self.measure_debug(
                 work.as_ref(),
@@ -1947,7 +2006,29 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
+        na_claims: &[coding::NaClaim],
     ) -> Result<()> {
+        // An n/a on error handling, logging or data holds only with a reason Tamma checked
+        // here; one that does not is recorded as failed, and the note says why.
+        if !na_claims.is_empty() {
+            let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+            let repo = git.and_then(|git| trusted::NaRepo::new(git, root, &base));
+            // Design changes no files: there is no change to check yet.
+            let change = match &repo {
+                Some(r) if stage != coding::DESIGN => Some(r.change()),
+                _ => None,
+            };
+            let mut notes = Vec::new();
+            for claim in na_claims {
+                if let Some(note) = trusted::na_refusal(claim, change.as_ref(), repo.as_ref()) {
+                    stages::set_check(receipt, facts, stage, &claim.id, false, &note);
+                    notes.push(note);
+                }
+            }
+            if !notes.is_empty() {
+                facts.notes = Some(clip(&notes.join("\n"), coding::MAX_NOTES_CHARS));
+            }
+        }
         let red_hash = |facts: &Facts| red_hash(root, facts);
         // After Tamma's own lint run rewrote the guarded tests, a step that left them as the
         // linter did reports verify's hash (`Facts::lint_red_hash`).
@@ -2051,7 +2132,7 @@ impl Workflows {
                 let baseline_ran: Option<std::collections::BTreeSet<String>> =
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
-                let rc = trusted::red_counts(&trusted::RedInput {
+                let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
@@ -2061,14 +2142,20 @@ impl Workflows {
                     added_text: &added_text,
                     only_tests_changed,
                     output_names_red_file,
-                });
+                };
+                let rc = trusted::red_counts(&red_input);
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.tests_written = rc.tests_written();
                 c.tests_failed = rc.tests_failed();
-                // The receipt's reasons are a closed set; a refusal's own reason reaches the
-                // next attempt as a note.
+                // The receipt's reasons are a closed set; a refusal's own reason, and the
+                // tests the run names for it, reach the next attempt as a note.
                 c.fail_reason = Some(rc.receipt_reason().into());
-                if let Some(note) = trusted::refusal_note(&rc) {
+                let after_ran = after.as_ref().map(trusted::ran_tests).unwrap_or_default();
+                let after_skipped = after
+                    .as_ref()
+                    .map(trusted::skipped_tests)
+                    .unwrap_or_default();
+                if let Some(note) = trusted::red_note(&rc, &red_input, &after_ran, &after_skipped) {
                     facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
