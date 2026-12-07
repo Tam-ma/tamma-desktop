@@ -90,6 +90,15 @@ pub enum Lit {
 }
 
 impl Lit {
+    /// The literal as JSON text (`true`, `3`, `"x"`).
+    pub fn json(&self) -> String {
+        match self {
+            Lit::Int(i) => i.to_string(),
+            Lit::Str(s) => format!("{s:?}"),
+            Lit::Bool(b) => b.to_string(),
+        }
+    }
+
     fn matches(&self, v: &Value) -> bool {
         match (self, v) {
             (Lit::Int(i), Value::Number(n)) => n.as_f64() == Some(*i as f64),
@@ -261,7 +270,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_SMALL",
                     at(),
-                    format!("expected at least {min} characters"),
+                    format!("expected at least {min} characters (got {len})"),
                     true,
                 ));
             }
@@ -269,7 +278,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} characters"),
+                    format!("expected at most {max} characters (got {len})"),
                     true,
                 ));
             }
@@ -387,7 +396,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_SMALL",
                     at(),
-                    format!("expected at least {min} items"),
+                    format!("expected at least {min} items (got {})", items.len()),
                     true,
                 ));
             }
@@ -395,7 +404,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} items"),
+                    format!("expected at most {max} items (got {})", items.len()),
                     true,
                 ));
             }
@@ -432,20 +441,88 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
             }
         }
         Shape::Union(options) => {
-            let any = options.iter().any(|o| {
-                let mut scratch = Vec::new();
-                check(o, Some(value), ptr, &mut scratch);
-                scratch.is_empty()
-            });
-            if !any {
+            let tried: Vec<(&Shape, Vec<Violation>)> = options
+                .iter()
+                .map(|o| {
+                    let mut scratch = Vec::new();
+                    check(o, Some(value), ptr, &mut scratch);
+                    (o, scratch)
+                })
+                .collect();
+            if !tried.iter().any(|(_, scratch)| scratch.is_empty()) {
+                let forms: Vec<String> = options.iter().map(form).collect();
+                let here = at();
+                let got = match value {
+                    Value::Object(m) if m.is_empty() => "it has no members".to_owned(),
+                    Value::Object(m) => {
+                        let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                        // An object with exactly one form's members fails inside that form:
+                        // say what is wrong there, not only which forms exist.
+                        let inside = tried.iter().find_map(|(o, scratch)| match o {
+                            Shape::Obj(fields)
+                                if fields.iter().all(|f| !f.required || m.contains_key(f.name))
+                                    && m.keys()
+                                        .all(|k| fields.iter().any(|f| f.name == k.as_str())) =>
+                            {
+                                let wrong: Vec<String> = scratch
+                                    .iter()
+                                    .map(|v| {
+                                        let member =
+                                            v.pointer.strip_prefix(&here).unwrap_or(&v.pointer);
+                                        format!(
+                                            "{} is wrong ({})",
+                                            member.trim_start_matches('/'),
+                                            v.message
+                                        )
+                                    })
+                                    .collect();
+                                Some((form(o), wrong.join("; ")))
+                            }
+                            _ => None,
+                        });
+                        match inside {
+                            Some((shape, wrong)) => {
+                                format!("it has the members of {shape}, but {wrong}")
+                            }
+                            None => format!("it has {}", keys.join(", ")),
+                        }
+                    }
+                    Value::Array(_) => "it is an array".to_owned(),
+                    Value::String(_) => "it is a string".to_owned(),
+                    Value::Number(_) => "it is a number".to_owned(),
+                    Value::Bool(_) => "it is a boolean".to_owned(),
+                    Value::Null => "it is null".to_owned(),
+                };
                 out.push(Violation::new(
                     "SHAPE.INVALID_UNION",
                     at(),
-                    "no union option matched",
+                    format!(
+                        "matches none of the forms allowed here: {}; {got}",
+                        forms.join(" or ")
+                    ),
                     true,
                 ));
             }
         }
+    }
+}
+
+/// One union option as a repair message names it: an object by its members (`?` when
+/// optional, a literal member with its value), a string as one. A union holds no other kind
+/// (`documents::tests::form_has_no_arm_for_a_kind_no_union_holds`).
+fn form(s: &Shape) -> String {
+    match s {
+        Shape::Obj(fields) => {
+            let members: Vec<String> = fields
+                .iter()
+                .map(|f| match &f.shape {
+                    Shape::Lit(l) => format!("\"{}\": {}", f.name, l.json()),
+                    _ => format!("\"{}\"{}", f.name, if f.required { "" } else { "?" }),
+                })
+                .collect();
+            format!("{{{}}}", members.join(", "))
+        }
+        _ => "a string".into(),
     }
 }
 
@@ -504,6 +581,61 @@ mod tests {
                 ("SHAPE.TOO_BIG".to_owned(), "/l".to_owned()),
                 ("SHAPE.TOO_BIG".to_owned(), "/n".to_owned()),
             ]
+        );
+    }
+
+    fn messages(shape: &Shape, v: Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        check(shape, Some(&v), &Pointer::root(), &mut out);
+        out.into_iter().map(|v| (v.code, v.message)).collect()
+    }
+
+    /// A repair turn is told how long the value was, not only the bound (Tabby v0.1.48: a
+    /// 2107-character testIntent against 2000), for strings and lists, too big or too small.
+    #[test]
+    fn size_violations_say_the_actual_length() {
+        let string = Shape::Str {
+            min: 3,
+            max: 5,
+            pattern: None,
+            format: None,
+        };
+        assert_eq!(
+            messages(&string, json!("abcdefg")),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 5 characters (got 7)".to_owned()
+            )]
+        );
+        assert_eq!(
+            messages(&string, json!("ab")),
+            vec![(
+                "SHAPE.TOO_SMALL".to_owned(),
+                "expected at least 3 characters (got 2)".to_owned()
+            )]
+        );
+        // UTF-16 code units, as the bound counts them.
+        assert_eq!(
+            messages(&string, json!("\u{1f600}\u{1f600}\u{1f600}")),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 5 characters (got 6)".to_owned()
+            )]
+        );
+        let list = arr(Shape::Bool, 1, 2);
+        assert_eq!(
+            messages(&list, json!([true, false, true])),
+            vec![(
+                "SHAPE.TOO_BIG".to_owned(),
+                "expected at most 2 items (got 3)".to_owned()
+            )]
+        );
+        assert_eq!(
+            messages(&list, json!([])),
+            vec![(
+                "SHAPE.TOO_SMALL".to_owned(),
+                "expected at least 1 items (got 0)".to_owned()
+            )]
         );
     }
 

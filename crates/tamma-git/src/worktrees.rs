@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
+use crate::hygiene;
 use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
 use crate::repo_lock::{RepoGuard, RepoIdentity};
-use crate::runner::split_nul;
+use crate::runner::{split_nul, Git};
 use crate::{FailPoint, Workspace};
 
 /// Prefix of managed branches.
@@ -113,6 +114,9 @@ pub enum RootBlock {
     SubmoduleOrTypeChange,
     /// Git refused for another reason.
     GitRefused,
+    /// The repository's own settings define a filter driver: a program the checkout would
+    /// start to write files. The person merges it themselves.
+    FilterSettings,
 }
 
 impl RootBlock {
@@ -126,6 +130,7 @@ impl RootBlock {
             RootBlock::UntrackedInTheWay => "untracked_in_the_way",
             RootBlock::SubmoduleOrTypeChange => "submodule_or_type_change",
             RootBlock::GitRefused => "git_refused",
+            RootBlock::FilterSettings => "filter_settings",
         }
     }
 
@@ -146,6 +151,9 @@ impl RootBlock {
                 "the work changes a submodule or replaces a file with another kind of entry"
             }
             RootBlock::GitRefused => "Git refused to fast-forward the project folder",
+            RootBlock::FilterSettings => {
+                "the project's own git settings name a filter program to run"
+            }
         }
     }
 }
@@ -214,7 +222,20 @@ impl Workspace {
     /// to (resolved under the repository lock), then starts the project's setup command in
     /// the background (see [`crate::setup`]).
     pub fn create(&self, req: &CreateRequest) -> Result<WorktreeRecord> {
-        let (rec, project_root) = self.create_checkout(req)?;
+        let (rec, project_root) = self.create_checkout(req, &req.workflow_id, None)?;
+        self.start_setup(rec, &project_root)
+    }
+
+    /// Gives a new generation its own branch and path at a verified commit. The workflow
+    /// owner and integration branch stay the same. Remove the previous checkout first.
+    pub fn create_revision(
+        &self,
+        req: &CreateRequest,
+        generation: i64,
+        revision: &str,
+    ) -> Result<WorktreeRecord> {
+        let name = format!("{}-g{generation}", req.workflow_id);
+        let (rec, project_root) = self.create_checkout(req, &name, Some(revision))?;
         self.start_setup(rec, &project_root)
     }
 
@@ -225,7 +246,7 @@ impl Workspace {
         req: &CreateRequest,
         setup_root: &Path,
     ) -> Result<WorktreeRecord> {
-        let (rec, _) = self.create_checkout(req)?;
+        let (rec, _) = self.create_checkout(req, &req.workflow_id, None)?;
         self.start_setup(rec, setup_root)
     }
 
@@ -265,6 +286,10 @@ impl Workspace {
     ) -> Result<(Landing, Option<RootUpdate>)> {
         let short = base.strip_prefix("refs/heads/").unwrap_or(base);
         let full = format!("refs/heads/{short}");
+        let git = self
+            .git
+            .with_defaults(crate::repo_guard::SAFE_OPTIONS)
+            .with_defaults(self.no_hooks_option()?);
         let holders: Vec<GitWorktreeEntry> = self
             .git_worktrees(repo)?
             .into_iter()
@@ -274,6 +299,8 @@ impl Workspace {
             })
             .collect();
         if !holders.is_empty() {
+            let tip = git.resolve_commit(repo, &full)?.oid;
+            Self::guard_landing(&git, repo, &tip, new)?;
             if !into_root {
                 return Ok((Landing::ReadyToMerge, None));
             }
@@ -290,19 +317,30 @@ impl Workspace {
             };
             return Ok((landing, Some(update)));
         }
-        let old = self.git.resolve_commit(repo, &full)?.oid;
-        if !self.git.is_ancestor(repo, &old, new)? {
+        let old = git.resolve_commit(repo, &full)?.oid;
+        if !git.is_ancestor(repo, &old, new)? {
             return Err(GitError::Conflict(format!(
                 "{short} moved on and cannot fast-forward to this work"
             )));
         }
         if old != new {
-            self.git
-                .cmd(repo)
+            Self::guard_landing(&git, repo, &old, new)?;
+            git.cmd(repo)
                 .args(["update-ref", "--end-of-options", &full, new, &old])
                 .run()?;
         }
         Ok((Landing::Merged, None))
+    }
+
+    /// The staged-secret guard over every commit in `old..new`, commit by commit, before a
+    /// branch is moved to `new`: a secret file stops the landing with
+    /// [`GitError::SecretBlocked`].
+    fn guard_landing(git: &Git, repo: &Path, old: &str, new: &str) -> Result<()> {
+        hygiene::guard(
+            &hygiene::range_changes(git, repo, Some(old), new)?,
+            hygiene::Guarded::Commit,
+        )?;
+        Ok(())
     }
 
     /// Fast-forwards the project root at `root` to `new` when it is safe; see
@@ -377,11 +415,18 @@ impl Workspace {
         if let Some(why) = self.in_the_way(root, &old, new)? {
             return blocked(why);
         }
+        // A filter driver in the repository's own settings would run while the files are
+        // written; anything in the checkout could have put it there. The person's global
+        // settings (Git LFS, say) are theirs.
+        if crate::repo_guard::own_filters(&self.git, root)? {
+            return blocked(RootBlock::FilterSettings);
+        }
         // No hook runs in the person's checkout: `HEAD` is a file, so nothing can exist below
         // it on any platform.
         let no_hooks = dir.join("HEAD").join("no-hooks");
         let out = self
             .git
+            .with_defaults(crate::repo_guard::SAFE_OPTIONS)
             .cmd(root)
             .arg("-c")
             .arg({
@@ -503,7 +548,12 @@ impl Workspace {
             || [short, full].contains(&bisect.trim())
     }
 
-    fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
+    fn create_checkout(
+        &self,
+        req: &CreateRequest,
+        name: &str,
+        revision: Option<&str>,
+    ) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
         let stacked = self.read(|m| {
@@ -512,7 +562,7 @@ impl Workspace {
                 .any(|w| same_path(&w.worktree_path, &repo.toplevel))
         });
         // Network I/O happens before the repository lock is taken.
-        let origin = if req.start_from_origin && !stacked {
+        let origin = if req.start_from_origin && !stacked && revision.is_none() {
             self.fetch_origin_default(&repo.toplevel)
         } else {
             None
@@ -545,21 +595,35 @@ impl Workspace {
         let started_from_origin = fetched.is_some();
         // From origin, the base ref names the local default branch (the integration target)
         // while the OID is the fetched remote commit.
-        let (resolved_ref, resolved_oid) = match fetched {
-            Some((branch, oid)) => (Some(branch), oid),
-            None => {
+        let (resolved_ref, resolved_oid) = match (revision, fetched) {
+            (Some(revision), _) => {
+                if !crate::runner::is_full_oid(revision) || !req.base_ref.starts_with("refs/heads/")
+                {
+                    return Err(GitError::Conflict(
+                        "A revision needs a commit and a named base branch".into(),
+                    ));
+                }
+                self.git
+                    .cmd(&repo.toplevel)
+                    .args(["check-ref-format", &req.base_ref])
+                    .run()?;
+                let r = self.git.resolve_commit(&repo.toplevel, revision)?;
+                (Some(req.base_ref.clone()), r.oid)
+            }
+            (None, Some((branch, oid))) => (Some(branch), oid),
+            (None, None) => {
                 let r = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
                 (r.full_ref, r.oid)
             }
         };
-        let path = self.layout.worktree_path(&repo.repo_id, &req.workflow_id);
+        let path = self.layout.worktree_path(&repo.repo_id, name);
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(GitError::Conflict(format!(
                 "reserved path {} already exists; it is preserved until reconciled",
                 path.display()
             )));
         }
-        let branch_short = format!("{MANAGED_BRANCH_PREFIX}{}", req.workflow_id);
+        let branch_short = format!("{MANAGED_BRANCH_PREFIX}{name}");
         let branch_full = format!("refs/heads/{branch_short}");
         if req.mode == CheckoutMode::Branch {
             let exists = self
@@ -577,11 +641,31 @@ impl Workspace {
         }
         std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;
 
+        let common_dir_pin = crate::registry::DirPin::capture(&repo.common_dir);
+        let original_checkout_pin = common_dir_pin.as_ref().and_then(|cd_pin| {
+            let entries = self.git_worktrees(&cd_pin.path).ok()?;
+            let main = entries.first()?;
+            if main.bare || main.prunable.is_some() {
+                return None;
+            }
+            let main_pin = crate::registry::DirPin::capture(&main.path)?;
+            let id = RepoIdentity::discover(&self.git, &main_pin.path).ok()?;
+            if tamma_core::paths::simplified(&id.common_dir) != cd_pin.path.as_path()
+                || id.repo_id != repo.repo_id
+                || id.toplevel != main_pin.path
+            {
+                return None;
+            }
+            Some(main_pin)
+        });
+
         let now = tamma_core::now_rfc3339();
         let record = WorktreeRecord {
             worktree_id: uuid::Uuid::now_v7().to_string(),
             repo_id: repo.repo_id.clone(),
             repo_common_dir: repo.common_dir.clone(),
+            common_dir_pin,
+            original_checkout_pin,
             workflow_id: req.workflow_id.clone(),
             worktree_path: path.clone(),
             mode: req.mode,
@@ -598,6 +682,7 @@ impl Workspace {
             updated_at: now,
             note: None,
             setup: None,
+            deps: None,
         };
         // Durable intent before any Git I/O.
         self.mutate(|m| {
@@ -637,6 +722,10 @@ impl Workspace {
         }
 
         let head = self.git.head(&path)?;
+        // What its commits, merges and pushes are checked against later, taken before any
+        // agent works in it. Without it, the checkout must have the plain layout and no
+        // guarded settings of its own.
+        let repo_state = crate::repo_guard::snapshot(&self.git, &path).ok();
         let entries = self.git_worktrees(&repo.toplevel)?;
         let registered = entries.iter().find(|e| same_path(&e.path, &path));
         let verified = head.as_deref() == Some(resolved_oid.as_str())
@@ -653,6 +742,9 @@ impl Workspace {
             if verified {
                 rec.ownership_state = Ownership::Active;
                 rec.generation = 1;
+                if let Some(state) = repo_state.clone() {
+                    m.repo_states.insert(record.worktree_id.clone(), state);
+                }
             } else {
                 rec.ownership_state = Ownership::Orphaned;
                 rec.note = Some("post-create verification failed".into());
@@ -699,7 +791,10 @@ impl Workspace {
         };
         candidates
             .into_iter()
-            .find(|branch| self.fetch_remote_branch(repo, &remote, branch).is_ok())
+            .find(|branch| {
+                self.fetch_remote_branch(&self.git, repo, &remote, branch)
+                    .is_ok()
+            })
             .map(|branch| (remote, branch))
     }
 
@@ -727,7 +822,23 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
-        self.remove_inner(worktree_id, opts, None, None, false)
+        self.remove_inner(worktree_id, opts, None, None, false, false)
+    }
+
+    /// Removes only a clean checkout, to free its space: the run branch is always kept (with
+    /// every commit on it, whatever `head` was recorded), and every checkpoint of the worktree
+    /// (its pinned refs and its record) is kept, so undo and resume still work. Dirty checkouts
+    /// are refused, and so is one whose commit no ref holds (a commit made on a detached HEAD),
+    /// which removing the checkout would leave unreachable.
+    pub fn remove_checkout_only(&self, worktree_id: &str) -> Result<RemoveOutcome> {
+        self.remove_inner(
+            worktree_id,
+            &RemoveOptions::default(),
+            None,
+            None,
+            true,
+            true,
+        )
     }
 
     /// Older runs left their checkpoint commit checked out after local integration.
@@ -786,6 +897,7 @@ impl Workspace {
             Some((Some(base), head)),
             None,
             false,
+            false,
         )
     }
 
@@ -797,6 +909,7 @@ impl Workspace {
             &RemoveOptions::default(),
             Some((None, head)),
             None,
+            false,
             false,
         )
     }
@@ -829,7 +942,7 @@ impl Workspace {
             force: true,
             expected_generation: Some(cp.generation),
         };
-        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch)
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch, false)
     }
 
     /// Whether the run branch has a remote-tracking ref, i.e. it was pushed.
@@ -857,6 +970,11 @@ impl Workspace {
     pub fn resume_archived(&self, rec: &WorktreeRecord, checkpoint: &str) -> Result<()> {
         let _guard = self.lock_record(rec);
         let cp = self.checkpoint(checkpoint)?;
+        if cp.worktree_id != rec.worktree_id || cp.generation != rec.generation {
+            return Err(GitError::Conflict(
+                "The archive does not belong to this checkout".into(),
+            ));
+        }
         if self.get(&rec.worktree_id).is_ok() {
             return self.mutate(|m| {
                 if let Some(stored) = m.checkpoint_mut(checkpoint) {
@@ -877,26 +995,78 @@ impl Workspace {
             .index_tree
             .as_deref()
             .ok_or_else(|| GitError::Conflict("Missing failure index".into()))?;
-        let branch = rec
+        let (branch_ref, branch) = rec
             .branch
             .as_deref()
-            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .and_then(|reference| {
+                reference
+                    .strip_prefix("refs/heads/")
+                    .map(|branch| (reference, branch))
+            })
             .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
-        self.git
+        let tip = self
+            .git
             .cmd(&rec.repo_common_dir)
             .args([
-                "worktree",
-                "add",
-                "--lock",
-                "--reason",
-                &format!("tamma-op:{}", rec.operation_id),
-                "-b",
-                branch,
+                "rev-parse",
+                "--verify",
+                "--quiet",
                 "--end-of-options",
+                branch_ref,
             ])
-            .arg(&rec.worktree_path)
-            .arg(head)
-            .run()?;
+            .run_allow_fail()?;
+        if tip.success() && tip.text() != head {
+            return Err(GitError::Conflict(
+                "The retained run branch moved since the failure was archived".into(),
+            ));
+        }
+        let add = self.git.cmd(&rec.repo_common_dir).args([
+            "worktree",
+            "add",
+            "--no-checkout",
+            "--lock",
+            "--reason",
+            &format!("tamma-op:{}", rec.operation_id),
+        ]);
+        if tip.success() {
+            // Git refuses an existing branch checked out elsewhere. Never force or reset it.
+            add.arg("--end-of-options")
+                .arg(&rec.worktree_path)
+                .arg(branch)
+                .run()?;
+        } else {
+            add.args(["-b", branch, "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .arg(head)
+                .run()?;
+        }
+        let actual_branch = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["symbolic-ref", "HEAD"])
+            .run_allow_fail()?;
+        let actual_head = self.git.head(&rec.worktree_path)?;
+        if !actual_branch.success()
+            || actual_branch.text() != branch_ref
+            || actual_head.as_deref() != Some(head)
+        {
+            // An external ref edit can race the check above. Preserve the changed branch.
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "unlock", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "remove", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            return Err(GitError::Conflict(
+                "Run branch changed while restoring its checkout".into(),
+            ));
+        }
         self.git
             .cmd(&rec.worktree_path)
             .args(["read-tree", "--reset", "-u", &snap.tree])
@@ -916,6 +1086,38 @@ impl Workspace {
         })
     }
 
+    /// Refuses when no ref (a branch, tag, remote branch or checkpoint pin) contains the
+    /// checkout's HEAD: removing only the checkout would leave that commit unreachable.
+    fn ensure_head_is_held(&self, rec: &WorktreeRecord) -> Result<()> {
+        // Two read-only queries (`rev-parse`, `for-each-ref`): they change nothing, so they
+        // record no act event and are listed as such in docs/spec/act-sites.v1.json.
+        let head = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .run()?
+            .text();
+        let holders = self
+            .git
+            .cmd(&rec.repo_common_dir)
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+            ])
+            .arg(&head)
+            .run()?
+            .text();
+        if holders.is_empty() {
+            return Err(GitError::Conflict(format!(
+                "The checkout's commit {head} is on no branch or checkpoint. Checkout kept at {}.",
+                rec.worktree_path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn remove_inner(
         &self,
         worktree_id: &str,
@@ -923,6 +1125,7 @@ impl Workspace {
         merged: Option<(Option<&str>, &str)>,
         failure: Option<&crate::TurnCheckpoint>,
         keep_branch: bool,
+        keep_checkpoints: bool,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -1012,8 +1215,20 @@ impl Workspace {
                     path: rec.worktree_path.clone(),
                 });
             }
+            if keep_branch {
+                self.ensure_head_is_held(&rec)?;
+            }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
+            // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
+            // the original checkout's dependencies are never touched. Abort if cleanup fails.
+            if let Some(deps) = &rec.deps {
+                if deps.mode == crate::deps::DepsMode::Linked {
+                    for rel in &deps.dep_entries {
+                        crate::deps::remove_worktree_dep_entry(&rec.worktree_path, rel)?;
+                    }
+                }
+            }
             let _ = self
                 .git
                 .cmd(repo_dir)
@@ -1067,7 +1282,7 @@ impl Workspace {
         }
 
         let retain = |cp: &crate::TurnCheckpoint| {
-            (merged.is_some() || failure.is_some()) && cp.after.is_some()
+            keep_checkpoints || ((merged.is_some() || failure.is_some()) && cp.after.is_some())
         };
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
@@ -1086,8 +1301,10 @@ impl Workspace {
         }
         self.stop_setup(&rec.worktree_id);
         let _ = std::fs::remove_file(self.setup_log_path(&rec.worktree_id));
+        self.remove_scratch(&rec.worktree_id);
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
+            m.repo_states.remove(&rec.worktree_id);
             m.checkpoints
                 .retain(|c| c.worktree_id != rec.worktree_id || retain(c));
             if m.checkpoints
@@ -1106,6 +1323,26 @@ impl Workspace {
         })
     }
 
+    /// The git a managed worktree's commits, merges and pushes run with
+    /// ([`crate::repo_guard::guard`]): its git folders and own settings must be as recorded
+    /// when it was made, every filter is off, only the usual transports are allowed, and no
+    /// hook runs (`core.hooksPath` is an empty folder). Fails closed.
+    pub fn guarded_git(&self, rec: &WorktreeRecord) -> Result<Git> {
+        let recorded = self.read(|m| m.repo_states.get(&rec.worktree_id).cloned());
+        // `<repo>/.git` → the person's checkout the worktree was made from.
+        let original = rec.repo_common_dir.parent();
+        let git =
+            crate::repo_guard::guard(&self.git, &rec.worktree_path, original, recorded.as_ref())?;
+        Ok(git.with_defaults(self.no_hooks_option()?))
+    }
+
+    /// `-c core.hooksPath=<an empty folder Tamma owns>`: no hook runs.
+    pub(crate) fn no_hooks_option(&self) -> Result<[std::ffi::OsString; 2]> {
+        let mut v = std::ffi::OsString::from("core.hooksPath=");
+        v.push(self.empty_hooks_dir()?.as_os_str());
+        Ok(["-c".into(), v])
+    }
+
     /// Locks the repository a record belongs to.
     pub(crate) fn lock_record(&self, rec: &WorktreeRecord) -> RepoGuard {
         self.locks.lock(&RepoIdentity {
@@ -1118,6 +1355,13 @@ impl Workspace {
     /// Commit a managed child and merge its head into the parent checkout. A parent Tamma does
     /// not manage (the person's own checkout) is never written: its branch is fast-forwarded
     /// only when nothing has it checked out, else the work waits on the child's branch.
+    ///
+    /// Everything goes through the staged-secret guard: the commits the child already has over
+    /// the parent's branch are checked before anything is committed, and uncommitted work is
+    /// committed by [`Workspace::commit_child`]. A secret file stops it with
+    /// [`GitError::SecretBlocked`] and nothing is committed or lands. Every git command runs
+    /// with [`Workspace::guarded_git`]: no hook runs (there is no one to ask, and #356's rule
+    /// asks before any hook runs), no filter, and the checkout's settings as recorded.
     pub fn merge_back(
         &self,
         id: &str,
@@ -1154,40 +1398,83 @@ impl Workspace {
                 "Checkout branch changed since the fork".into(),
             ));
         }
-        let managed_parent = self.read(|m| {
-            m.worktrees.iter().any(|w| {
-                w.ownership_state == crate::Ownership::Active && same_path(&w.worktree_path, parent)
-            })
+        let child_branch = rec
+            .branch
+            .as_deref()
+            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .ok_or_else(|| GitError::Conflict("The child checkout has no branch".into()))?
+            .to_owned();
+        let parent_rec = self.read(|m| {
+            m.worktrees
+                .iter()
+                .find(|w| {
+                    w.ownership_state == crate::Ownership::Active
+                        && same_path(&w.worktree_path, parent)
+                })
+                .cloned()
         });
-        if managed_parent
-            && !self
-                .git
+        let git = self.guarded_git(&rec)?;
+        let parent_git = match &parent_rec {
+            Some(p) => Some(self.guarded_git(p)?),
+            None => None,
+        };
+        if let Some(pg) = &parent_git {
+            if !pg
                 .cmd(parent)
                 .args(["status", "--porcelain=v1", "--untracked-files=no"])
                 .run()?
                 .stdout
                 .is_empty()
-        {
-            return Err(GitError::Conflict(
-                "The parent checkout has uncommitted changes. Commit them, then merge again".into(),
-            ));
-        }
-        if self.is_dirty(child)? {
-            self.git.cmd(child).args(["add", "-A", "--", "."]).run()?;
-            self.git
-                .cmd(child)
-                .checkpoint_identity()
-                .args(["commit", "-m", "Commit delegated thread changes"])
-                .run()?;
-        }
-        let oid = self.git.resolve_commit(child, "HEAD")?.oid;
-        if !managed_parent {
-            let target = expected_branch.unwrap_or(&parent_branch);
-            if target.is_empty() {
+            {
                 return Err(GitError::Conflict(
-                    "The parent checkout is not on a branch to merge into".into(),
+                    "The parent checkout has uncommitted changes. Commit them, then merge again"
+                        .into(),
                 ));
             }
+        }
+        let target = if parent_git.is_some() {
+            parent_branch.as_str()
+        } else {
+            expected_branch.unwrap_or(&parent_branch)
+        };
+        if parent_git.is_none() && target.is_empty() {
+            return Err(GitError::Conflict(
+                "The parent checkout is not on a branch to merge into".into(),
+            ));
+        }
+        let tip = self
+            .git
+            .cmd(parent)
+            .args([
+                "rev-parse",
+                "-q",
+                "--verify",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ])
+            .run_allow_fail()?;
+        let tip = tip.success().then(|| tip.text()).filter(|t| !t.is_empty());
+        // What the child already committed over the parent's branch, commit by commit (a
+        // secret committed and deleted again too), before anything is committed on top.
+        if let Some(head) = hygiene::head_commit(&git, child)? {
+            hygiene::guard(
+                &hygiene::range_changes(&git, child, tip.as_deref(), &head)?,
+                hygiene::Guarded::Commit,
+            )?;
+        }
+        let dirty = !git
+            .cmd(child)
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .run()?
+            .stdout
+            .is_empty();
+        if dirty {
+            // Checks the commit it makes (before..after); with the range above, that is
+            // everything the parent's branch gains.
+            self.commit_child(&git, child, &child_branch)?;
+        }
+        let oid = git.resolve_commit(child, "HEAD")?.oid;
+        let Some(pg) = parent_git else {
             let landing = self.land_local(parent, target, &oid)?;
             let message = (landing == Landing::ReadyToMerge)
                 .then(|| ready_to_merge_message(rec.branch.as_deref().unwrap_or_default(), target));
@@ -1196,22 +1483,20 @@ impl Workspace {
                 landing,
                 message,
             });
-        }
-        let out = self
-            .git
+        };
+        let out = pg
             .cmd(parent)
             .checkpoint_identity()
-            .args(["merge", "--no-edit", "--no-autostash", &oid])
+            .args(["merge", "--no-edit", "--no-autostash", "--no-verify", &oid])
             .run_allow_fail()?;
         if !out.success() {
-            let conflicts = self
-                .git
+            let conflicts = pg
                 .cmd(parent)
                 .args(["diff", "--name-only", "--diff-filter=U", "--"])
                 .run()?
                 .text();
             if !conflicts.is_empty() {
-                self.git.cmd(parent).args(["merge", "--abort"]).run()?;
+                pg.cmd(parent).args(["merge", "--abort"]).run()?;
                 return Err(GitError::Conflict(format!(
                     "Merge conflicts in {conflicts}"
                 )));
@@ -1223,6 +1508,66 @@ impl Workspace {
             landing: Landing::Merged,
             message: None,
         })
+    }
+
+    /// `git add -A` and a commit of everything in a delegated child's checkout (on `branch`),
+    /// through the staged-secret guard, with no hook. What `add -A` would stage is checked by
+    /// name before anything is staged (a secret file is never read or hashed), and the staged
+    /// set again before the commit: a secret is unstaged again and nothing is committed. The
+    /// commit is checked after; a secret then, or a commit that failed after moving the
+    /// branch, is taken back and unstaged.
+    fn commit_child(&self, git: &Git, child: &Path, branch: &str) -> Result<()> {
+        let empty = self.empty_hooks_dir()?;
+        // Nothing stays committed either way; the unstage is best effort. Before the first
+        // commit there is no `HEAD` to reset to: the index is emptied instead.
+        let unstage = |head: Option<&str>| {
+            let args: &[&str] = if head.is_some() {
+                &["reset", "-q"]
+            } else {
+                &["read-tree", "--empty"]
+            };
+            let _ = git.cmd(child).args(args).run();
+        };
+        hygiene::guard(&hygiene::pending(git, child)?, hygiene::Guarded::Commit)?;
+        let before = hygiene::head_commit(git, child)?;
+        git.cmd(child).args(["add", "-A", "--", "."]).run()?;
+        // Then exactly what is staged (something may have appeared since).
+        let staged = hygiene::staged(git, child)
+            .and_then(|set| hygiene::guard(&set, hygiene::Guarded::Commit));
+        if let Err(e) = staged {
+            unstage(before.as_deref());
+            return Err(e);
+        }
+        let take_back = |now: Option<String>| -> Result<()> {
+            if let Some(now) = now.filter(|n| Some(n.as_str()) != before.as_deref()) {
+                hygiene::undo_commit(git, child, branch, &now, before.as_deref(), &empty)?;
+            }
+            unstage(before.as_deref());
+            Ok(())
+        };
+        let after = match hygiene::commit_index_as(
+            git,
+            child,
+            "Commit delegated thread changes",
+            hygiene::Hooks::Off { empty_dir: &empty },
+            true,
+        )? {
+            hygiene::Ran::Done(after) => after,
+            hygiene::Ran::Failed(_) => {
+                // Its output can name files: it stays here.
+                take_back(hygiene::head_commit(git, child)?)?;
+                return Err(GitError::Conflict(
+                    "The delegated thread's changes could not be committed".into(),
+                ));
+            }
+        };
+        let checked = hygiene::range_changes(git, child, before.as_deref(), &after)
+            .and_then(|set| hygiene::guard(&set, hygiene::Guarded::Commit));
+        if let Err(e) = checked {
+            take_back(Some(after))?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Moves a clean, detached managed worktree to the freshly fetched remote default branch.
@@ -1289,6 +1634,22 @@ impl Workspace {
         Ok(true)
     }
 
+    /// Relative paths of Tamma-managed read-only dependency symlinks in `worktree`, if any.
+    /// Git's trailing-slash `.gitignore` rules (e.g. `node_modules/`) do not ignore symlinks,
+    /// so Tamma filters its own dependency symlinks out of dirty and snapshot checks.
+    pub(crate) fn linked_dep_entries_for(&self, worktree: &Path) -> Vec<String> {
+        let Some(rec) = self.worktree_containing(worktree) else {
+            return Vec::new();
+        };
+        if !same_path(&rec.worktree_path, worktree) {
+            return Vec::new();
+        }
+        match &rec.deps {
+            Some(d) if d.mode == crate::deps::DepsMode::Linked => d.dep_entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the checkout contains tracked or non-ignored untracked changes.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
         let out = self
@@ -1296,7 +1657,26 @@ impl Workspace {
             .cmd(worktree)
             .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .run()?;
-        Ok(!out.stdout.is_empty())
+        if out.stdout.is_empty() {
+            return Ok(false);
+        }
+        let linked = self.linked_dep_entries_for(worktree);
+        if linked.is_empty() {
+            return Ok(true);
+        }
+        for entry in split_nul(&out.stdout) {
+            let Some(rest) = entry.strip_prefix(b"?? ") else {
+                return Ok(true);
+            };
+            let rel = String::from_utf8_lossy(rest);
+            let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
+                && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
+                    .is_ok_and(|m| m.file_type().is_symlink());
+            if !is_managed_link {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.
@@ -1365,6 +1745,94 @@ impl Workspace {
             .args(["worktree", "list", "--porcelain", "-z"])
             .run()?;
         Ok(parse_worktree_porcelain(&out.stdout))
+    }
+
+    /// The canonical path of the original (main) checkout that owns managed worktree
+    /// `worktree_id`, resolved strictly from Tamma's pinned registry identity and Git's own
+    /// worktree records.
+    ///
+    /// Returns `None` (fails closed) when the record is missing or not active, either pinned
+    /// directory (`common_dir_pin` or `original_checkout_pin`) is absent or has been replaced
+    /// with a symlink/alias or different directory (`dev`/`ino` mismatch on Unix), the checkout
+    /// is bare or prunable, does not match the pinned repository common directory and `repo_id`,
+    /// resolves inside or contains the worktree or managed worktrees root, or resolves inside or
+    /// contains `state_root`.
+    pub fn original_checkout(
+        &self,
+        worktree_id: &str,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.read(|m| m.worktree(worktree_id).cloned())?;
+        if rec.ownership_state != Ownership::Active {
+            return None;
+        }
+        // Verify pinned identities (non-symlink canonical path + Unix dev/ino) BEFORE querying Git
+        // so replacing `repo_common_dir` or the original checkout with a symlink/different repo
+        // can never redirect `git worktree list` or `RepoIdentity::discover`.
+        let common_dir = rec.common_dir_pin.as_ref()?.verify()?;
+        if tamma_core::paths::simplified(&rec.repo_common_dir) != common_dir.as_path()
+            || !crate::registry::has_no_symlink_components(tamma_core::paths::simplified(
+                &rec.repo_common_dir,
+            ))
+        {
+            return None;
+        }
+        let orig = rec.original_checkout_pin.as_ref()?.verify()?;
+        let wt = tamma_core::paths::canonicalize(&rec.worktree_path).ok()?;
+        if !crate::registry::has_no_symlink_components(&wt) || !wt.is_dir() {
+            return None;
+        }
+        let ws_root = tamma_core::paths::canonicalize(&self.layout.root).ok()?;
+        let entries = self.git_worktrees(&common_dir).ok()?;
+        let main = entries.first()?;
+        if main.bare || main.prunable.is_some() {
+            return None;
+        }
+        // Exact canonical match against the pinned original checkout (never follow symlink aliases
+        // via `same_path`).
+        let listed_main = tamma_core::paths::canonicalize(&main.path).ok()?;
+        if listed_main != orig {
+            return None;
+        }
+        let identity = RepoIdentity::discover(&self.git, &orig).ok()?;
+        if tamma_core::paths::simplified(&identity.common_dir) != common_dir.as_path()
+            || identity.repo_id != rec.repo_id
+            || identity.toplevel != orig
+        {
+            return None;
+        }
+        let wt_identity = RepoIdentity::discover(&self.git, &wt).ok()?;
+        if tamma_core::paths::simplified(&wt_identity.common_dir) != common_dir.as_path()
+            || wt_identity.repo_id != rec.repo_id
+            || wt_identity.toplevel != wt
+        {
+            return None;
+        }
+        if orig.starts_with(&wt)
+            || wt.starts_with(&orig)
+            || orig.starts_with(&ws_root)
+            || ws_root.starts_with(&orig)
+        {
+            return None;
+        }
+        if let Some(sr) = state_root {
+            let sr_canon = tamma_core::paths::canonicalize(sr)
+                .unwrap_or_else(|_| tamma_core::paths::simplified(sr).to_path_buf());
+            if orig.starts_with(&sr_canon) || sr_canon.starts_with(&orig) {
+                return None;
+            }
+        }
+        Some(orig)
+    }
+
+    /// [`Self::original_checkout`] for the active managed worktree containing `path`.
+    pub fn original_checkout_for_path(
+        &self,
+        path: &Path,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.worktree_containing(path)?;
+        self.original_checkout(&rec.worktree_id, state_root)
     }
 }
 
@@ -1533,6 +2001,71 @@ pub(crate) fn nul_paths(bytes: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_failed_checkout_reuses_the_kept_run_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let workspace =
+            Workspace::open(crate::WorkspaceConfig::new(dir.path().join("state"))).unwrap();
+        let run = |args: &[&str]| {
+            workspace
+                .git()
+                .cmd(&repo)
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        let rec = workspace
+            .create(&CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "failed-work".into(),
+                base_ref: "main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        std::fs::write(rec.worktree_path.join("saved.txt"), "saved work").unwrap();
+        let checkpoint = workspace.capture_failed(&rec.worktree_id).unwrap();
+        workspace.remove_failed(&checkpoint, true).unwrap();
+        assert!(!rec.worktree_path.exists());
+        let branch = rec.branch.as_deref().unwrap();
+        let head = run(&["rev-parse", branch]).text();
+
+        workspace
+            .resume_archived(&rec, &checkpoint.checkpoint_id)
+            .unwrap();
+
+        assert_eq!(run(&["rev-parse", branch]).text(), head);
+        assert_eq!(
+            workspace
+                .git()
+                .cmd(&rec.worktree_path)
+                .args(["symbolic-ref", "HEAD"])
+                .run()
+                .unwrap()
+                .text(),
+            branch
+        );
+        assert_eq!(
+            std::fs::read_to_string(rec.worktree_path.join("saved.txt")).unwrap(),
+            "saved work"
+        );
+    }
 
     #[test]
     fn parses_porcelain() {

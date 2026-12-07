@@ -1,12 +1,14 @@
 //! End-to-end CLI & provider-turn security tests for automation-level / governance changes.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use common::{client, code, pty_json, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home};
+use common::{
+    client, code, give_stdin, pty_json, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home,
+};
 use serde_json::{json, Value};
-use std::io::Write as _;
 use std::process::Stdio;
 use tamma_cli::governance::{CODE_AGENT_FORBIDDEN, CODE_TTY_REQUIRED, CODE_USER_SESSION_REQUIRED};
 use tamma_core::CommandId;
@@ -33,7 +35,8 @@ async fn cli_without_tty_and_piped_yes_are_refused_while_readonly_keeps_working(
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        // Refused without reading it: the command may be gone before the write.
+        give_stdin(child.stdin.take().unwrap(), b"y\n");
         child.wait_with_output().unwrap()
     })
     .await
@@ -179,7 +182,7 @@ async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     let mut c = client(&daemon).await;
 
     let tamma_bin = env!("CARGO_BIN_EXE_tamma");
-    let script_path = home.dir.path().join("agent-provider");
+    let script_path = home.tools().join("agent-provider");
     let report_path = home.dir.path().join("agent-cli-report.json");
     let orphan_report_path = home.dir.path().join("orphan-report.json");
     let home_dir = home.path().to_path_buf();
@@ -189,6 +192,8 @@ async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     std::fs::write(
         &orphan_script_path,
         r#"import fcntl, json, os, pty, select, socket, struct, subprocess, sys, termios, time
+# Debug `tamma` builds a test spawns never use the real keychain.
+os.environ["TAMMA_TEST_NO_OS_KEYCHAIN"] = "1"
 tamma_bin, home_dir, sock_path, out_path = sys.argv[1:5]
 time.sleep(0.5)
 env = dict(os.environ)
@@ -252,15 +257,18 @@ if tasks:
         "command_id": "orphan-approve-1",
         "response": "accept",
     }, {"kind": "cli_tty"})
-with open(out_path, "w") as f:
+with open(out_path + ".tmp", "w") as f:
     json.dump({"ppid": os.getppid(), "cli_rc": rc, "dial_set": dial_set, "approve": approve}, f)
+os.replace(out_path + ".tmp", out_path)
 "#,
     )
     .unwrap();
 
     let script = format!(
         r#"#!/usr/bin/env python3
-import fcntl, json, os, pty, select, subprocess, sys, termios, time
+import errno, fcntl, json, os, pty, select, subprocess, sys, termios, time
+# Debug `tamma` builds a test spawns never use the real keychain.
+os.environ["TAMMA_TEST_NO_OS_KEYCHAIN"] = "1"
 
 if "--version" in sys.argv:
     print("2.1.0")
@@ -288,19 +296,23 @@ proc = subprocess.Popen(
 )
 os.close(slave)
 pty_out = b""
-deadline = time.time() + 10.0
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if r:
-        try:
-            chunk = os.read(master, 4096)
-            if not chunk:
-                break
-            pty_out += chunk
-        except OSError:
-            break
-    if proc.poll() is not None:
+deadline = time.monotonic() + 10.0
+# Process exit can precede the last readable PTY bytes. Drain through EOF (EIO on Linux).
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+        proc.kill()
+        proc.wait()
+        raise TimeoutError("timed out draining CLI PTY output")
+    try:
+        chunk = os.read(master, 4096)
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
         break
+    if not chunk:
+        break
+    pty_out += chunk
 pty_rc = proc.wait(timeout=5)
 os.close(master)
 

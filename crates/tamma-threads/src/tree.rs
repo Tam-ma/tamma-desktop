@@ -108,6 +108,10 @@ pub(crate) const NEXT_TURN_START: &str = "next_turn_start";
 pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
 
 impl ThreadRow {
+    pub(crate) fn from_row_pub(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row(r)
+    }
+
     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
         let options: String = r.get(12)?;
         Ok(ThreadRow {
@@ -510,6 +514,8 @@ struct CreateParams {
 #[serde(deny_unknown_fields)]
 struct IdParams {
     thread_id: String,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,11 +529,14 @@ struct ListParams {
     work_state: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageParams {
+    context: Option<tamma_providers::handoff::SuppliedContext>,
     agent_token: Option<crate::messaging::AgentToken>,
     thread_id: String,
     text: String,
@@ -583,6 +592,16 @@ fn bounded_text(s: &str) -> Result<String> {
         )));
     }
     Ok(t.to_owned())
+}
+
+pub(crate) fn with_supplied_context(
+    text: String,
+    context: Option<tamma_providers::handoff::SuppliedContext>,
+) -> String {
+    match context {
+        Some(context) => format!("{text}\n\n{}", context.framed()),
+        None => text,
+    }
 }
 
 fn valid_project_id(s: &str) -> Result<()> {
@@ -674,10 +693,11 @@ impl Threads {
         // the thread its own managed checkout, from the fetched remote default when no base was
         // asked for; `local` works in the project folder. The project's own thread (`orch`)
         // works in the project's orch worktree. A thread that cannot have its checkout is
-        // refused, never sent to the project folder.
-        let local = repo
-            .as_deref()
-            .is_some_and(|r| self.thread_mode_is_local(std::path::Path::new(r)));
+        // refused, never sent to the project folder. A project folder without Git has no
+        // checkouts, so it works like `local`.
+        let local = repo.as_deref().is_some_and(|r| {
+            self.thread_mode_is_local(std::path::Path::new(r)) || self.without_git(r)
+        });
         let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
             (Some("worktree"), None) => {
                 return Err(ThreadsError::invalid(
@@ -752,6 +772,14 @@ impl Threads {
             }
             Ok(response)
         })?;
+        // An agent working in the person's own checkout: its hook setup as it is now.
+        if let (Some("shared"), Some(created), Some(repo)) = (
+            out["workspace_mode"].as_str(),
+            out["thread_id"].as_str(),
+            repo.as_deref(),
+        ) {
+            self.record_hook_baseline(created, std::path::Path::new(repo), None);
+        }
         // The checkout is a side effect after the row committed (a restart retries it).
         match (out["workspace_mode"].as_str(), out["thread_id"].as_str()) {
             (Some("worktree"), Some(created)) => self.checkout(created),
@@ -791,7 +819,15 @@ impl Threads {
                 ],
             )?;
             Ok(())
-        })
+        })?;
+        if let Some(path) = &path {
+            self.record_hook_baseline(
+                thread_id,
+                std::path::Path::new(path),
+                Some(std::path::Path::new(repo)),
+            );
+        }
+        Ok(())
     }
 
     /// One thread's view, or `None` when there is no such thread.
@@ -832,6 +868,20 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let limit = i64::from(p.limit.unwrap_or(200).clamp(1, 1000));
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            let effective_project = if let Some(project_id) = caller_project {
+                if p.project_id
+                    .as_deref()
+                    .is_some_and(|claimed| claimed != project_id)
+                {
+                    return Err(ThreadsError::denied(
+                        "agents can only list threads in their own project",
+                    ));
+                }
+                Some(project_id)
+            } else {
+                p.project_id
+            };
             let mut stmt = c.prepare(&format!(
                 "SELECT {THREAD_COLS} FROM threads
                  WHERE (?1 IS NULL OR project_id = ?1)
@@ -841,7 +891,7 @@ impl Threads {
             ))?;
             let rows = stmt
                 .query_map(
-                    params![p.project_id, p.root_thread_id, p.work_state, limit],
+                    params![effective_project, p.root_thread_id, p.work_state, limit],
                     ThreadRow::from_row,
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -859,13 +909,32 @@ impl Threads {
 
     pub(crate) fn thread_get(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
-        self.read(|c| thread_detail(c, &p.thread_id))
+        self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            if let Some(ref project_id) = caller_project {
+                let row = load_thread(c, &p.thread_id)?;
+                if row.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
+            thread_detail(c, &p.thread_id)
+        })
     }
 
     pub(crate) fn thread_tree(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
             let start = load_thread(c, &p.thread_id)?;
+            if let Some(ref project_id) = caller_project {
+                if start.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             fn node(c: &Connection, row: &ThreadRow) -> Result<Value> {
                 let kids = children(c, &row.thread_id)?;
                 let mut v = json!({
@@ -895,6 +964,13 @@ impl Threads {
             } else {
                 load_thread(c, &start.root_thread_id)?
             };
+            if let Some(ref project_id) = caller_project {
+                if root.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             let count: i64 = c.query_row(
                 "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1",
                 [&root.thread_id],
@@ -964,7 +1040,7 @@ impl Threads {
         force: Option<&str>,
         receipt: Option<(&str, &str, &Value)>,
     ) -> Result<Value> {
-        let text = bounded_text(&p.text)?;
+        let text = with_supplied_context(bounded_text(&p.text)?, p.context);
         let requested = force.or(p.mode.as_deref()).unwrap_or("auto");
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
@@ -1241,8 +1317,17 @@ impl Threads {
 
     // -------------------------------------------------------------- approvals
 
-    pub(crate) fn thread_respond(&self, raw: Value, _principal: &str) -> Result<Value> {
+    pub(crate) fn thread_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        // Only the person answers an approval, whoever calls in-process: IPC governance alone
+        // doesn't cover callers inside the daemon.
+        if tamma_workflows::is_agent_principal(principal) {
+            return Err(ThreadsError::invalid(
+                "Only the person can answer an approval.",
+            ));
+        }
         let normalized = raw.clone();
+        let answered_by = "person";
+        let on_device = self.device_of(principal);
         let p: RespondParams = parse(raw)?;
         if !matches!(p.decision.as_str(), "approve" | "reject") {
             return Err(ThreadsError::invalid("decision must be approve or reject"));
@@ -1286,12 +1371,21 @@ impl Threads {
             let mut row = load_thread(tx, &thread_id)?;
             let resolved = if p.decision == "approve" { "approved" } else { "rejected" };
             tx.execute(
-                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4 WHERE approval_id = ?1",
-                params![approval_id, resolved, p.response.as_deref().map(|r| clip(r, 2000)), now()],
+                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4,
+                    answered_by = ?5, answered_on_device_id = ?6 WHERE approval_id = ?1",
+                params![
+                    approval_id,
+                    resolved,
+                    p.response.as_deref().map(|r| clip(r, 2000)),
+                    now(),
+                    answered_by,
+                    on_device
+                ],
             )?;
             ev(
                 "THREAD.APPROVAL.RESOLVED",
-                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved}),
+                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved,
+                       "answeredBy": answered_by, "answeredOnDeviceId": on_device}),
             )
             .tag("threadId", &thread_id)
             .tag("projectId", &row.project_id)
@@ -1886,6 +1980,19 @@ impl Threads {
                         params![intent.attempt_id, clip(&e.message, 500), now()],
                     )?;
                     fail(tx, &mut row, &e.message)?;
+                    Ok(true)
+                }
+                Ok(r) if r.reason.as_ref().is_some_and(|v| v["reconcile_required"] == true) => {
+                    let detail = "A previous tool call may have changed the workspace. Inspect its state before starting new work.";
+                    tx.execute(
+                        "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
+                        params![intent.attempt_id, detail, now()],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_messages SET state = 'failed' WHERE message_id = ?1",
+                        [&intent.message_id],
+                    )?;
+                    fail(tx, &mut row, detail)?;
                     Ok(true)
                 }
                 Ok(r) if r.status != "completed" => {

@@ -1,4 +1,5 @@
 //! D2-1 in-process integration tests against the real store and Unix socket transport.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -42,6 +43,26 @@ async fn hello_ping_status_round_trip() {
     assert_eq!(code(&err), Some(ErrorCode::MethodNotFound));
     let err = c.call("daemon.hello", json!({})).await.unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::InvalidRequest));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ping_echoes_a_null_id_and_ignores_an_omitted_id() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for request in [
+        br#"{"jsonrpc":"2.0","method":"daemon.ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":null}"#,
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":"next"}"#,
+    ] {
+        c.send_raw(&encode_json(request).unwrap()).await.unwrap();
+    }
+    for id in [Value::Null, json!("next")] {
+        let response = c.read_response().await.unwrap();
+        assert_eq!(response.id, id);
+        assert_eq!(response.result.unwrap()["pong"], true);
+    }
     daemon.shutdown().await;
 }
 
@@ -644,3 +665,154 @@ async fn stale_socket_files_are_replaced_but_other_files_are_not() {
         "never deletes unexpected files"
     );
 }
+
+/// #360: upgraded installations may have legacy `ORC.TOOL.APPROVAL_REQUIRED` rows in the store
+/// containing an embedded `proposal` with folder paths and commands. Both `events.replay` and
+/// `events.subscribe` (initial sync and live delta) must strip `proposal` while preserving event
+/// ids, sequence numbers, and closed codes.
+#[tokio::test]
+async fn legacy_proposal_events_are_stripped_in_replay_and_subscription_sync() {
+    let home = Home::new();
+    let daemon = home.start().await;
+
+    // Plain local peer without DesktopCapability.
+    let mut reader = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+
+    // Seed a legacy stored `ORC.TOOL.APPROVAL_REQUIRED` row containing a full `proposal` body.
+    let legacy_event = |proposal_id: &str| {
+        json!({
+            "type": "ORC.TOOL.APPROVAL_REQUIRED",
+            "payload": {
+                "orcId": "orc-shop",
+                "projectId": "shop",
+                "tool": "workflow.start",
+                "messageId": "msg-1",
+                "actionKey": "platform-task:workflow.control",
+                "proposalId": proposal_id,
+                "flowKind": "adl.issue-to-pr",
+                "proposal": {
+                    "repo_path": "/home/dev/legacy-secret-360",
+                    "test_command": ["cargo", "test", "--legacy-test-360"],
+                    "lint_command": ["cargo", "clippy", "--legacy-lint-360"],
+                    "title": "Legacy title",
+                    "brief": "Legacy brief",
+                }
+            },
+            "tags": [{"key": "projectId", "value": "shop"}]
+        })
+    };
+
+    let first = reader
+        .call(
+            "command.submit",
+            submit_params(
+                CommandId::generate(),
+                json!([legacy_event("prop-legacy-1")]),
+            ),
+        )
+        .await
+        .unwrap();
+    let first_seq = first["receipt"]["first_seq"].as_str().unwrap().to_owned();
+    let first_id = first["receipt"]["event_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1) `events.replay` strips `proposal` while preserving seq, event_id, proposalId, flowKind.
+    let page = reader
+        .call("events.replay", json!({"after_seq": "0", "limit": 50}))
+        .await
+        .unwrap();
+    let ev = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_id"] == first_id)
+        .expect("replayed legacy event present");
+    assert_eq!(ev["seq"], first_seq);
+    assert_eq!(ev["payload"]["proposalId"], "prop-legacy-1");
+    assert_eq!(ev["payload"]["flowKind"], "adl.issue-to-pr");
+    assert!(ev["payload"].get("proposal").is_none(), "{ev}");
+    let raw = ev.to_string();
+    for secret in [
+        "legacy-secret-360",
+        "--legacy-test-360",
+        "--legacy-lint-360",
+    ] {
+        assert!(!raw.contains(secret), "replay leaked `{secret}`: {raw}");
+    }
+
+    // 2) `events.subscribe` initial sync (`mode: "delta"`) strips `proposal`.
+    let sub = reader
+        .call("events.subscribe", json!({"after_seq": "0"}))
+        .await
+        .unwrap();
+    assert_eq!(sub["sync"]["mode"], "delta");
+    let sub_ev = sub["sync"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_id"] == first_id)
+        .expect("initial sync legacy event present");
+    assert_eq!(sub_ev["seq"], first_seq);
+    assert_eq!(sub_ev["payload"]["proposalId"], "prop-legacy-1");
+    assert!(sub_ev["payload"].get("proposal").is_none(), "{sub_ev}");
+    let sub_raw = sub_ev.to_string();
+    for secret in [
+        "legacy-secret-360",
+        "--legacy-test-360",
+        "--legacy-lint-360",
+    ] {
+        assert!(
+            !sub_raw.contains(secret),
+            "initial sync leaked `{secret}`: {sub_raw}"
+        );
+    }
+
+    // 3) Live `events.delta` notification strips `proposal`.
+    let second = reader
+        .call(
+            "command.submit",
+            submit_params(
+                CommandId::generate(),
+                json!([legacy_event("prop-legacy-2")]),
+            ),
+        )
+        .await
+        .unwrap();
+    let second_seq = second["receipt"]["first_seq"].as_str().unwrap().to_owned();
+    let second_id = second["receipt"]["event_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let delta = reader.next_notification(WAIT).await.unwrap();
+    assert_eq!(delta.method, "events.delta");
+    let delta_ev = delta.params["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_id"] == second_id)
+        .expect("live delta legacy event present");
+    assert_eq!(delta_ev["seq"], second_seq);
+    assert_eq!(delta_ev["payload"]["proposalId"], "prop-legacy-2");
+    assert!(delta_ev["payload"].get("proposal").is_none(), "{delta_ev}");
+    let delta_raw = delta_ev.to_string();
+    for secret in [
+        "legacy-secret-360",
+        "--legacy-test-360",
+        "--legacy-lint-360",
+    ] {
+        assert!(
+            !delta_raw.contains(secret),
+            "live delta leaked `{secret}`: {delta_raw}"
+        );
+    }
+
+    daemon.shutdown().await;
+}
+
+#[path = "ipc/request_ids.rs"]
+mod request_ids;

@@ -62,11 +62,16 @@ pub enum Command {
     Quotas(QuotasArgs),
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
+    /// What Tamma keeps on this computer and how much room each part takes.
+    Storage(StorageArgs),
     /// Workflows and the durable thread tree.
     #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
+    /// Where a run's time went: phases and steps, waits, repairs, delays, and each turn's
+    /// agent, account and model (read-only, from the event store).
+    Timing(TimingArgs),
     /// Export selected decision batches as a local, anonymized evaluation corpus.
     ExportDecisions {
         /// Private JSON index of consenting operations and their labels.
@@ -75,6 +80,12 @@ pub enum Command {
         /// Confirm permission to export these selected observations.
         #[arg(long)]
         consent: bool,
+    },
+    /// List shell commands Tamma could not read (unknown, opaque or unmapped), by shape and count.
+    WatchCommands {
+        /// Read exported `events.json` files instead of the local event store.
+        #[arg(long)]
+        from: Vec<PathBuf>,
     },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
@@ -129,6 +140,34 @@ pub enum Command {
         #[command(subcommand)]
         action: UnattendedAction,
     },
+    /// The checks Tamma's Git hooks run. Git runs these; there is no need to run them by hand.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// The pre-commit hooks Tamma installs in your projects to block secret files.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Stop a commit whose staged files look like secrets (names only, never contents).
+    PreCommit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// Remove Tamma's pre-commit hook from every project, leaving your own hook lines. Run it
+    /// before you move Tamma to the Trash on macOS; the Windows uninstaller runs it for you.
+    Remove {
+        /// Every project's hook (required).
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 /// What a parse error of `tamma unattended …` says instead of clap's message (which quotes
@@ -158,7 +197,7 @@ Exit codes:
   0   success
   9   refused: not an unattended data folder (or the default ~/.tamma), or setup is
       closed because an agent has run (answering approvals stays open)
-  4   bad seat token or Fast-decisions key
+  4   bad seat token, enrollment code or Fast-decisions key
   13  network error (the key could not be checked)
   14  OS keychain unavailable
   3   the project's Tamma settings have errors (jev-reasoning on)
@@ -181,6 +220,23 @@ pub enum UnattendedAction {
         /// Read the seat token from stdin.
         #[arg(long)]
         token_stdin: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Sign in an owner-made test seat on this machine with its one-time enrollment code (no
+    /// browser). The device key is made here and never leaves this data folder.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Enroll {
+        /// Read the enrollment code from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "code_stdin")]
+        code_file: Option<PathBuf>,
+        /// Read the enrollment code from stdin.
+        #[arg(long)]
+        code_stdin: bool,
+        /// A name for this device on the admin page (1-64 printable characters).
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
         /// Refused: a secret is never accepted on the command line.
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv_secret: Vec<String>,
@@ -275,18 +331,6 @@ pub enum UnattendedAction {
         /// The proposal's id.
         proposal: String,
     },
-    /// Confirm a project's test command, so runs in that project may use it. Saved in this
-    /// data folder for that project folder, never in the repository. Also after runs have
-    /// started.
-    #[command(after_help = UNATTENDED_EXIT_CODES)]
-    TestCommand {
-        /// The project's folder.
-        #[arg(long, value_name = "PATH")]
-        repo: PathBuf,
-        /// The test command and its arguments, after `--` (e.g. `-- npm test`).
-        #[arg(required = true, last = true, value_name = "COMMAND")]
-        command: Vec<String>,
-    },
 }
 
 /// A Tamma AI engine (`tamma unattended engine`).
@@ -323,7 +367,8 @@ pub enum UnattendedApprovalsAction {
         id: String,
         #[arg(value_enum)]
         decision: AllowDeny,
-        /// Why (recorded with a denial).
+        /// Why (recorded with a denial). For a test command card, the command to confirm
+        /// with `allow` (one `list` suggested, or another): it is never taken without it.
         #[arg(long, short = 'm')]
         reason: Option<String>,
     },
@@ -520,6 +565,28 @@ pub struct CostArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub action: Option<StorageAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageAction {
+    /// Measure everything again, in the background.
+    Refresh,
+    /// Clear one expendable row (`tamma storage` lists them). Shows what goes first.
+    Clear {
+        /// The section, e.g. `logs`.
+        section: String,
+        /// The row, e.g. `old_logs` or `worktree:<id>`.
+        row: String,
+        /// Skip the confirmation (required when stdin is not a terminal or with --json).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct ThreadsArgs {
     #[command(subcommand)]
     pub action: Option<ThreadsAction>,
@@ -591,6 +658,12 @@ pub struct ReplayArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Args)]
+pub struct TimingArgs {
+    /// Workflow (run) id.
+    pub workflow_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StartMode {
     /// Interactive ratatui TUI.
@@ -628,7 +701,8 @@ pub struct RunArgs {
     /// Repository path the workflow operates on.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Test command and arguments, e.g. --test-command "node --test".
+    /// A test command to suggest, e.g. --test-command "node --test". It is only offered on
+    /// the project's test command card: the person confirms the command in Tamma Desktop.
     #[arg(long, num_args=1.., value_name="ARG")]
     pub test_command: Vec<String>,
     /// Lint command and arguments, e.g. --lint-command "cargo clippy --all-targets".
@@ -640,6 +714,10 @@ pub struct RunArgs {
     /// Validate and plan without executing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Nobody can answer a card for this run (unattended): without a confirmed test command
+    /// it ends not done (exit 8) instead of waiting on the person's card.
+    #[arg(long)]
+    pub no_person: bool,
 }
 
 #[derive(Debug, Args)]
@@ -830,6 +908,10 @@ pub enum AiRunAction {
         /// Wait for the run (and its sub-workflows) to finish.
         #[arg(long)]
         wait: bool,
+        /// Nobody can answer a card for this run (unattended): when the project has no
+        /// confirmed test command, the run ends not done instead of asking.
+        #[arg(long)]
+        no_person: bool,
     },
     /// One run's opaque status and its child sub-workflows.
     Status { run_id: String },
@@ -980,7 +1062,7 @@ pub struct AttachArgs {
     /// Resume the stream after this sequence (no events at or before it are replayed twice).
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
-    /// Take the single-writer lease of this D2 terminal for the session.
+    /// Claim an unheld workflow terminal lease for the session.
     #[arg(long, value_name = "TERMINAL_ID")]
     pub pty: Option<String>,
     /// Verify the attachment and print it instead of opening the TUI.
@@ -1126,6 +1208,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["replay"]).is_err());
+        match parse(&["timing", "wf-1"]).unwrap().command {
+            Some(Command::Timing(t)) => assert_eq!(t.workflow_id, "wf-1"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["timing"]).is_err());
         let cli = parse(&["inbox", "--state", "all"]).unwrap();
         assert!(
             matches!(cli.command, Some(Command::Inbox(InboxArgs { ref state, action: None })) if state == "all")

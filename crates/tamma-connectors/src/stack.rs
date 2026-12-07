@@ -152,8 +152,29 @@ pub fn restack_leg(
     new_base: &str,
 ) -> Result<Restacked> {
     validate_branch(branch)?;
+    let git = git.with_defaults(tamma_git::repo_guard::SAFE_OPTIONS);
+    if tamma_git::repo_guard::own_checkout_drivers(&git, repo)? {
+        return Err(ConnectorError::invalid(
+            "repository settings name a checkout filter or merge driver",
+        ));
+    }
+    use tamma_git::hygiene::{guard, range_changes, Guarded};
+    for (from, to) in [(old_base, expected_tip), (expected_tip, new_base)] {
+        guard(&range_changes(&git, repo, Some(from), to)?, Guarded::Commit)?;
+    }
     std::fs::create_dir_all(scratch)?;
     let tmp: PathBuf = scratch.join(format!("restack-{}", uuid::Uuid::new_v4().simple()));
+    // No hook runs (the checkout's `post-checkout`, `pre-rebase`, `post-rewrite`, … are the
+    // project's programs, and anything in a checkout could have changed them), and only the
+    // usual transports. `core.hooksPath` names a path below a file, so nothing can be there.
+    let no_hooks = scratch.join(".no-hooks");
+    if !std::fs::symlink_metadata(&no_hooks).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_dir_all(&no_hooks);
+        std::fs::write(&no_hooks, b"")?;
+    }
+    let mut hooks_off = std::ffi::OsString::from("core.hooksPath=");
+    hooks_off.push(no_hooks.join("none").as_os_str());
+    let git = &git.with_defaults([std::ffi::OsString::from("-c"), hooks_off]);
     git.cmd(repo)
         .args(["worktree", "add", "--detach", "--end-of-options"])
         .arg(&tmp)
@@ -188,7 +209,15 @@ pub fn restack_leg(
     }
     let rebase = git
         .cmd(&tmp)
-        .args(["rebase", "--no-autostash", "--onto", new_base, old_base])
+        .args([
+            "rebase",
+            "--no-autostash",
+            "--no-verify",
+            "--no-gpg-sign",
+            "--onto",
+            new_base,
+            old_base,
+        ])
         .run_allow_fail();
     let rebase = match rebase {
         Ok(out) => out,
@@ -228,6 +257,12 @@ pub fn restack_leg(
             return Err(e.into());
         }
     };
+    if let Err(err) = range_changes(git, &tmp, Some(new_base), &new_tip)
+        .and_then(|set| guard(&set, Guarded::Commit))
+    {
+        cleanup(git);
+        return Err(err.into());
+    }
     let moved = git
         .cmd(repo)
         .args(["update-ref", "-m", "tamma: restack", "--end-of-options"])
@@ -309,3 +344,7 @@ mod tests {
         assert!(order_legs("main", &[leg("a..b", None)]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/restack_errors.rs"]
+mod restack_error_tests;

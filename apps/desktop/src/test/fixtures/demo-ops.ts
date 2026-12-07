@@ -81,8 +81,18 @@ export class DemoOps {
   /** `project.jev_reasoning` per project (off by default). */
   readonly jevReasoning = new Map<string, boolean>();
   private decisionKeyPresent = false;
+  private juiceConnected = false;
   private decisionKeyLast4: string | null = null;
+  private localServerOn = true;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
+  private providerTurns = new Map<string, {
+    turn_id: string;
+    workflow_id: string;
+    project_id: string | null;
+    sub_thread_id: string | null;
+    started_at_ms: number;
+    finished_at_ms: number | null;
+  }>();
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
@@ -270,7 +280,47 @@ export class DemoOps {
       case "provider_login_status":
       case "provider_login_cancel":
       case "provider_models_refresh":
-      case "provider_turn_start":
+        return this.providers.handle(op);
+      case "provider_turn_start": {
+        const result = this.providers.handle(op);
+        const started = result as { turn_id?: unknown; workflow_id?: unknown; started_at_ms?: unknown };
+        if (typeof started.turn_id === "string") {
+          this.providerTurns.set(started.turn_id, {
+            turn_id: started.turn_id,
+            workflow_id: typeof started.workflow_id === "string" ? started.workflow_id : op.workflow_id,
+            project_id: op.project_id ?? null,
+            sub_thread_id: null,
+            started_at_ms: typeof started.started_at_ms === "number" ? started.started_at_ms : this.now(),
+            finished_at_ms: null,
+          });
+        }
+        return result;
+      }
+      case "provider_turn_list": {
+        const turns = [...this.providerTurns.values()]
+          .sort((a, b) => a.started_at_ms - b.started_at_ms)
+          .map((meta) => {
+            const page = this.providers.handle({ op: "provider_turn_events", turn_id: meta.turn_id, limit: 0 }) as {
+              status?: string;
+              pending_approvals?: unknown[];
+            };
+            const status = page.status ?? "running";
+            if (status !== "running" && meta.finished_at_ms === null) {
+              meta.finished_at_ms = this.now();
+            }
+            return {
+              turn_id: meta.turn_id,
+              workflow_id: meta.workflow_id,
+              status,
+              project_id: meta.project_id,
+              sub_thread_id: meta.sub_thread_id,
+              started_at_ms: meta.started_at_ms,
+              finished_at_ms: meta.finished_at_ms,
+              pending_approvals: Array.isArray(page.pending_approvals) ? page.pending_approvals.length : 0,
+            };
+          });
+        return { turns };
+      }
       case "provider_turn_steer":
       case "provider_turn_cancel":
       case "provider_approval_respond":
@@ -302,11 +352,18 @@ export class DemoOps {
         };
       case "routing_switching_set":
         return { revision: 1 };
+      case "sandbox_local_server_set":
+        this.localServerOn = op.enabled;
+        return { enabled: this.localServerOn, reach: "host_loopback" };
+      case "sandbox_local_server_get":
+        return { enabled: this.localServerOn, reach: "host_loopback" };
       case "roles_set":
         for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };
-      case "routing_order_get":
-        return {revision: this.rankings.length ? 1 : 0, automatic: !this.rankings.length, chain: this.rankings[0]};
+      case "routing_order_get": {
+        const chain = this.rankings.find((x) => x.role === op.role);
+        return { revision: this.rankings.length ? 1 : 0, automatic: !chain, chain };
+      }
       case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
       // Demo mode has finished the automation tutorial, so the screens open for review.
       case "governance_tutorial_status":
@@ -352,6 +409,8 @@ export class DemoOps {
           remote: {
             lan: {
               enabled: this.localConfig.get("remote.lan.enabled") ?? false,
+              ...(this.localConfig.has("remote.lan.bind") ? { bind: this.localConfig.get("remote.lan.bind") } : {}),
+              ...(this.localConfig.has("remote.lan.port") ? { port: this.localConfig.get("remote.lan.port") } : {}),
             },
             relay: {
               enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -466,6 +525,7 @@ export class DemoOps {
       case "devruns_resume":
       case "devruns_respond":
       case "devruns_cancel":
+      case "devruns_retry":
         return this.devruns.handle(op);
       case "lawh_decisions":
         return this.lawhDecisions(op);
@@ -515,8 +575,8 @@ export class DemoOps {
         return {
           lan: {
             enabled: this.localConfig.get("remote.lan.enabled") ?? false,
-            bind: "0.0.0.0",
-            port: 47321,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
           },
           relay: {
             enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -525,11 +585,20 @@ export class DemoOps {
         };
       case "remote_config_set":
         this.localConfig.set("remote.lan.enabled", op.lan_enabled);
+        if (op.lan_bind !== undefined) this.localConfig.set("remote.lan.bind", op.lan_bind);
+        if (op.lan_port !== undefined) this.localConfig.set("remote.lan.port", op.lan_port);
         this.localConfig.set("remote.relay.enabled", op.relay_enabled);
         if (op.relay_url !== undefined) this.localConfig.set("remote.relay.url", op.relay_url);
         return {
-          lan: { enabled: op.lan_enabled, bind: op.lan_bind ?? "0.0.0.0", port: op.lan_port ?? 47321 },
-          relay: { enabled: op.relay_enabled, url: op.relay_url ?? "https://tamma-relay.tamma.workers.dev" },
+          lan: {
+            enabled: op.lan_enabled,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
+          },
+          relay: {
+            enabled: op.relay_enabled,
+            url: this.localConfig.get("remote.relay.url") ?? "https://tamma-relay.tamma.workers.dev",
+          },
         };
       case "saqr_host_bundle":
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
@@ -563,11 +632,47 @@ export class DemoOps {
       case "project_jev_reasoning_set":
         this.jevReasoning.set(op.project_id, op.enabled);
         return { project_id: op.project_id, enabled: op.enabled, generation: 1 };
+      case "connector_juice_status":
+      case "connector_juice_sign_in_cancel":
+        return this.juiceStatus();
+      case "connector_juice_sign_in_start":
+        throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "Signing in to Juice needs a live tammad.");
+      case "connector_juice_key_set":
+        if (!op.key.trim().startsWith("ms_live_")) {
+          throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "That is not a Juice API key. Keys start with ms_live_.");
+        }
+        this.juiceConnected = true;
+        return this.juiceStatus();
+      case "connector_juice_sign_out":
+        this.juiceConnected = false;
+        return this.juiceStatus();
+      case "storage_report":
+        return { report: demoStorageReport(), measuring: false };
+      case "storage_refresh":
+        return { measuring: true };
+      case "storage_clear_preview":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        return { token: "demo-preview", section: op.section, row: op.row, kind: op.row, action: "storage.clear.logs", paths: ["~/.tamma/logs/tammad.jsonl.1"], bytes: 16 * MIB, files: 1 };
+      case "storage_clear":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
+        return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }
           : { valid: false, status: "missing" };
     }
+  }
+
+  private juiceStatus(): Record<string, unknown> {
+    return {
+      connected: this.juiceConnected,
+      method: this.juiceConnected ? "api_key" : null,
+      sign_in: "idle",
+      sign_in_error: null,
+      sign_in_message: null,
+      store_available: true,
+    };
   }
 
   private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {
@@ -910,6 +1015,49 @@ const PROVENANCE: Record<string, { layer: string; value: unknown }[]> = {
     { layer: "global", value: "frontier" },
   ],
 };
+
+const MIB = 1024 * 1024;
+
+/** Settings → Storage in demo mode: one of each kind of section. */
+function demoStorageReport(): unknown {
+  const row = (id: string, kind: string, bytes: number, extra: Record<string, unknown> = {}) => ({ id, kind, bytes, files: 1, durable: false, ...extra });
+  const kept = { durable: true };
+  return {
+    measured_at: "2026-11-28T09:00:00.000Z",
+    took_ms: 840,
+    total_bytes: 1262 * MIB,
+    sections: [
+      {
+        id: "event_store", status: "measured", kept_forever: true, bytes: 412 * MIB,
+        rows: [row("database", "event_database", 412 * MIB, { ...kept, path: "~/.tamma/tamma.db" })],
+        detail: {
+          events: 184_220,
+          growth: { days_7: { cutoff: "2026-11-21T09:00:00Z", events: 9_310, payload_bytes: 21 * MIB }, days_30: { cutoff: "2026-10-29T09:00:00Z", events: 41_877, payload_bytes: 96 * MIB } },
+          families: [
+            { family: "PROVIDER_RUN", events: 92_004, payload_bytes: 201 * MIB },
+            { family: "WORKFLOW", events: 40_118, payload_bytes: 88 * MIB },
+            { family: "GIT", events: 22_870, payload_bytes: 31 * MIB },
+          ],
+        },
+      },
+      {
+        id: "worktrees", status: "measured", kept_forever: false, bytes: 610 * MIB,
+        rows: [
+          row("worktree:wt-1", "worktree", 402 * MIB, { ...kept, label: "tamma/run-41", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-41", note: "run_active" }),
+          row("worktree:wt-2", "worktree", 208 * MIB, { label: "tamma/run-38", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-38", note: "run_finished", clear_action: "storage.clear.worktree" }),
+        ],
+      },
+      {
+        id: "logs", status: "measured", kept_forever: false, bytes: 240 * MIB,
+        rows: [
+          row("daemon_log", "daemon_log", 9 * MIB, { path: "~/.tamma/logs/tammad.jsonl", clear_action: "storage.clear.logs" }),
+          row("old_logs", "old_logs", 231 * MIB, { path: "~/.tamma/logs", clear_action: "storage.clear.logs" }),
+        ],
+      },
+      { id: "context_store", status: "planned", kept_forever: false, bytes: 0, rows: [], detail: { fields: ["live", "archived", "total", "size_cap"] } },
+    ],
+  };
+}
 
 export function demoProvenance(path: string): unknown {
   const chain = PROVENANCE[path] ?? [];

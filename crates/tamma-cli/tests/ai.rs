@@ -3,7 +3,7 @@
 //! against a mock identity portal without any secret reaching the terminal, `login
 //! --token-stdin` never needs the value on the command line, and a paid run with
 //! sub-workflows completes end to end.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -296,6 +296,53 @@ async fn tamma_ai_free_and_paid_flows() {
         assert!(out.status.success(), "{:?}", out);
     }
     c.call("project.add", json!({"path": repo})).await.unwrap();
+    // Unattended, with no confirmed test command: nobody can answer the card, so the run
+    // ends not done (exit 8) before anything is sent.
+    let before_unattended = mock.request_count();
+    let unattended = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--wait",
+            "--no-person",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        code(&unattended),
+        8,
+        "{}",
+        String::from_utf8_lossy(&unattended.stdout)
+    );
+    let v = stdout_json(&unattended);
+    assert_eq!(v["status"], "not_done", "{v}");
+    assert_eq!(v["failed_checks"], json!(["test_command"]), "{v}");
+    assert_eq!(mock.request_count(), before_unattended);
+    let human = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--no-person",
+        ],
+    )
+    .await;
+    assert_eq!(code(&human), 8);
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("no confirmed test command"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
     // The run is done only when Tamma's own check passes on its work: the project's confirmed
     // test command, run in the folder the run worked in.
     c.call(
@@ -450,6 +497,36 @@ async fn tamma_ai_free_and_paid_flows() {
         .collect();
     assert!(kinds.contains(&"run.resumed"), "{kinds:?}");
     assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
+
+    let calls = ok(&tamma_async(p, &["ai", "run", "jev-calls", &paused_id, "--json"]).await);
+    let expected = c
+        .call("decision.jev_calls", json!({"run_id":paused_id}))
+        .await
+        .unwrap();
+    assert!(expected["calls"].is_array());
+    assert!(expected["totals"].is_object());
+    assert_eq!(calls["calls"], expected["calls"]);
+    assert_eq!(calls["totals"], expected["totals"]);
+    let revoke = tamma_async(
+        p,
+        &[
+            "ai",
+            "device",
+            "revoke",
+            "--device-id",
+            "unused-device",
+            "--json",
+        ],
+    )
+    .await;
+    let revoked = ok(&revoke);
+    assert_eq!(revoked["device_id"], "unused-device");
+    assert_eq!(revoked["revoked"], false);
+    assert_eq!(revoked["this_device"], false);
+    assert!(mock
+        .requests()
+        .iter()
+        .any(|(path, body)| path == "/v1/devices/revoke" && body["device_id"] == "unused-device"));
 
     let cli_disable = tamma_async(p, &["ai", "disable", "--json"]).await;
     assert_eq!(code(&cli_disable), 9);

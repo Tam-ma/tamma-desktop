@@ -146,15 +146,49 @@ describe("Locked 4-zone shell", () => {
     request.mockRestore();
   });
 
-  it.each([[1, "1 agent is still working."], [2, "2 agents are still working."]] as const)("offers three choices with %i working", async (count, label) => {
+  it.each([
+    [1, "1 agent is still working."],
+    [2, "2 agents are still working."],
+    // The host couldn't ask the service: it says so instead of showing a count.
+    [-1, "Tamma could not check whether agents are still working."],
+  ] as const)("offers three choices with %i working", async (count, label) => {
     await renderShell();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue(null);
     ui.quitCount = count;
     const dialog = within(await screen.findByRole("alertdialog"));
     expect(dialog.getByText(label)).toBeInTheDocument();
+    expect(dialog.queryByText(/-1/)).toBeNull();
     expect(dialog.getByRole("button", {name: "Quit"})).toBeInTheDocument();
     expect(dialog.getByRole("button", {name: "Keep running in background"})).toBeInTheDocument();
     await userEvent.click(dialog.getByRole("button", {name: "Cancel"}));
     expect(ui.quitCount).toBeNull();
+    // Cancel tells the host, so it can restart the service on its own again.
+    expect(request).toHaveBeenCalledWith("quit_ui", { choice: "cancel" });
+    request.mockRestore();
+  });
+
+  it.each([["Quit", "quit"], ["Keep running in background", "background"]] as const)("%s closes the prompt without also cancelling", async (name, choice) => {
+    await renderShell();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue(null);
+    ui.quitCount = 2;
+    const dialog = within(await screen.findByRole("alertdialog"));
+    await userEvent.click(dialog.getByRole("button", {name}));
+    expect(request).toHaveBeenCalledWith("quit_ui", { choice });
+    expect(ui.quitCount).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(request).not.toHaveBeenCalledWith("quit_ui", { choice: "cancel" });
+    request.mockRestore();
+  });
+
+  it("tells the host when Escape closes the prompt", async () => {
+    await renderShell();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue(null);
+    ui.quitCount = 1;
+    await screen.findByRole("alertdialog");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(ui.quitCount).toBeNull());
+    expect(request).toHaveBeenCalledWith("quit_ui", { choice: "cancel" });
+    request.mockRestore();
   });
 
   it("offers Later and Update in the shared working-agents dialog", async () => {

@@ -1,4 +1,5 @@
 //! Daemon-less CLI contracts: argument parsing, help/version, exit codes and `--json` errors.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -121,6 +122,7 @@ fn interactive_mode_refuses_redirected_io() {
 #[test]
 fn relative_home_is_a_config_error() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["--home", "relative/dir", "status", "--json"])
         .env("TAMMA_NO_BOOTSTRAP", "1")
         .output()
@@ -200,8 +202,16 @@ fn mcp_agent_profile_honors_the_token_and_environment_allowlist() {
     use std::io::Write;
     use std::process::Stdio;
     let home = Home::new();
-    for token in [None, Some("stdio-credential-fixture")] {
-        let mut cmd = tamma_cmd(home.path(), &["mcp", "--tools", "agent"]);
+    for (args, token) in [
+        (&["mcp", "--tools", "agent"][..], None),
+        (
+            &["mcp", "--tools", "agent"][..],
+            Some("stdio-credential-fixture"),
+        ),
+        (&["mcp"][..], None),
+        (&["mcp"][..], Some("stdio-credential-fixture")),
+    ] {
+        let mut cmd = tamma_cmd(home.path(), args);
         cmd.env("TAMMA_MCP_TOOLS", "tamma_thread_send,tamma_thread_messages")
             .env_remove("TAMMA_AGENT_TOKEN")
             .env_remove("TAMMA_AGENT_CONFIG");
@@ -234,6 +244,40 @@ fn mcp_agent_profile_honors_the_token_and_environment_allowlist() {
         assert_eq!(
             tools.iter().any(|d| d["name"] == "tamma_thread_send"),
             token.is_some()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_opener_receives_one_url_and_reports_its_exit_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let tools = home.tools();
+    let exe = tools.join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    let captured = tools.join("received");
+    std::fs::write(&exe,"#!/bin/sh\n[ \"$#\" = 1 ] || exit 2\nprintf '%s' \"$1\" > \"$CAPTURE\"\nexit \"$RESULT\"\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (result, expected) in [("0", 0), ("1", 1)] {
+        let output = tamma_cmd(home.path(), &["--json", "desktop", "--workflow", "wf-1"])
+            .env("PATH", &tools)
+            .env("CAPTURE", &captured)
+            .env("RESULT", result)
+            .output()
+            .unwrap();
+        assert_eq!(
+            code(&output),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&captured).unwrap(),
+            "tamma://workflow/wf-1"
         );
     }
 }

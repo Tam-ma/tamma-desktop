@@ -3,6 +3,7 @@
 //! crafts raw Noise records, DPoP proofs and relay envelopes the reference client never produces,
 //! to break framing, pairing, the allowlist, replay, revocation and settings paths.
 //! Attack surface: `docs/investigations/mobile-gateway-tests.md`.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -1509,46 +1510,212 @@ async fn session_before_approval_is_pending_then_rejected() {
     h.daemon.shutdown().await;
 }
 
+/// Review of #580 (round 6, the shepherd's call): unreadable handshakes from one address are
+/// budgeted on their own. Past thirty a minute, that address's handshakes are refused before any
+/// Noise work, a well-formed pairing request included, and nothing reaches the pairing flow.
+#[tokio::test]
+async fn a_flood_of_unreadable_handshakes_from_one_address_is_refused_unread() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    for i in 0..30 {
+        assert_eq!(
+            ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
+            codes::NOISE_HANDSHAKE,
+            "garbage {i}"
+        );
+    }
+    // A new connection from the same address is the same source.
+    let mut again = Lan::connect(&url).await.unwrap();
+    for op in [2, 3] {
+        assert_eq!(
+            again.exchange(op, &[0u8; 8]).await.unwrap_err(),
+            codes::RATE_LIMITED
+        );
+    }
+    let phone = DeviceKeys::generate();
+    let (qr, _, _) = h.qr(json!({})).await;
+    assert_eq!(
+        wire_pair(&mut again, &bundle, &qr, &phone, "Cut off", h.now())
+            .await
+            .unwrap_err(),
+        codes::RATE_LIMITED
+    );
+    assert_eq!(
+        h.call("device.pair.pending", json!({})).await["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "a request refused unread reached the pairing flow"
+    );
+    drop((ws, again));
+    h.daemon.shutdown().await;
+}
+
+/// Review of #580 (round 7): the per-address budget counts only handshakes the Noise layer could
+/// not read. A handshake it can read, from a device that is not paired, costs the host the same
+/// Noise work plus a database lookup, and is answered `DEVICE.UNKNOWN` without spending anything:
+/// anyone on the LAN who builds one (the host's public key is in its QR and its mDNS record)
+/// bypasses the budget. Sixty of them from one address: at most thirty are answered.
+#[tokio::test]
+async fn rev580r7_readable_session_opens_from_unknown_devices_are_budgeted_per_address() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let mut answered = 0;
+    for _ in 0..60 {
+        let stranger = DeviceKeys::generate();
+        match wire_session(&mut ws, &bundle, &stranger, now).await {
+            Err(code) if code == codes::RATE_LIMITED => {}
+            Err(code) => {
+                assert_eq!(code, codes::DEVICE_UNKNOWN);
+                answered += 1;
+            }
+            Ok(_) => panic!("an unpaired device opened a session"),
+        }
+    }
+    assert!(
+        answered <= 30,
+        "{answered} of 60 session opens from unpaired devices were worked on, one address"
+    );
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// Review of #580 (round 7): the same for a well-formed pairing request that names no invitation
+/// (`INVITATION.UNKNOWN`, which by design spends none of the pairing budget).
+#[tokio::test]
+async fn rev580r7_readable_pair_requests_naming_no_invitation_are_budgeted_per_address() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let (qr, bundle, _) = h.qr(json!({})).await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let mut answered = 0;
+    for _ in 0..60 {
+        let a = DeviceKeys::generate();
+        let (m1, init) = crafted_request(
+            &bundle,
+            &qr,
+            &a,
+            &random_id::<18>(),
+            &a.noise_fingerprint(),
+            a.signing_public(),
+            now,
+        );
+        drop(init);
+        match ws.exchange(2, &m1).await.unwrap_err().as_str() {
+            c if c == codes::RATE_LIMITED => {}
+            c => {
+                assert_eq!(c, codes::INVITATION_UNKNOWN);
+                answered += 1;
+            }
+        }
+    }
+    assert!(
+        answered <= 30,
+        "{answered} of 60 pairing requests naming no invitation were worked on, one address"
+    );
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// A phone waiting for approval polls with session opens and is answered `PAIRING.PENDING` each
+/// time. However long it waits, it is never refused for asking too often, and its session opens
+/// once it is approved.
+#[tokio::test]
+async fn a_phone_polling_for_approval_is_never_refused_for_asking_too_often() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let phone = DeviceKeys::generate();
+    let (request, sas) = wire_pair(&mut ws, &bundle, &h.qr(json!({})).await.0, &phone, "P", now)
+        .await
+        .unwrap();
+    for i in 0..3 * UNREADABLE_PER_MINUTE {
+        assert_eq!(
+            wire_session(&mut ws, &bundle, &phone, now)
+                .await
+                .unwrap_err(),
+            codes::PAIRING_PENDING,
+            "poll {i}"
+        );
+    }
+    h.call(
+        "device.pair.approve",
+        json!({"requestId": request, "sas": sas}),
+    )
+    .await;
+    assert!(wire_session(&mut ws, &bundle, &phone, now).await.is_ok());
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// Fruitless handshakes a LAN address may send a minute (the daemon's own figure).
+const UNREADABLE_PER_MINUTE: usize = 30;
+
 #[tokio::test]
 async fn pairing_rate_limit_is_global_and_recovers() {
     let mut h = Harness::start(Some(0)).await;
     let url = h.wait_for_lan(true).await;
     let bundle = h.bundle().await;
     let mut ws = Lan::connect(&url).await.unwrap();
-    // Thirty provisional handshakes per minute are budgeted before parsing: garbage counts,
-    // and the budget is host-wide rather than per source.
-    for i in 0..30 {
+    // Garbage names no invitation, so it spends nothing of the pairing budget: anyone who can
+    // reach the gateway without a pairing code can't use it up. (29: one short of the address's
+    // own budget for unreadable handshakes.)
+    for i in 0..29 {
         assert_eq!(
             ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
             codes::NOISE_HANDSHAKE,
-            "attempt {i}"
+            "garbage {i}"
         );
     }
-    assert_eq!(
-        ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
-        codes::PAIRING_RATE_LIMITED
-    );
+    // Thirty attempts per minute that name a real invitation are budgeted, whatever becomes of
+    // them: six codes, five tries each (each code's own limit).
+    for code in 0..6 {
+        let (qr, _, _) = h.qr(json!({})).await;
+        for attempt in 0..5 {
+            let phone = DeviceKeys::generate();
+            let tried = wire_pair(&mut ws, &bundle, &qr, &phone, "Try", h.now()).await;
+            assert_ne!(
+                tried.err().as_deref(),
+                Some(codes::PAIRING_RATE_LIMITED),
+                "code {code}, attempt {attempt}"
+            );
+        }
+    }
+    // The budget is host-wide rather than per source: a fresh connection and a fresh code are
+    // refused too.
+    let mut other = Lan::connect(&url).await.unwrap();
     let phone = DeviceKeys::generate();
     let (qr, _, _) = h.qr(json!({})).await;
     assert_eq!(
-        wire_pair(&mut ws, &bundle, &qr, &phone, "Late", h.now())
+        wire_pair(&mut other, &bundle, &qr, &phone, "Late", h.now())
             .await
             .unwrap_err(),
         codes::PAIRING_RATE_LIMITED
     );
     // The window slides with the host clock.
     h.advance(61_000);
-    assert!(wire_pair(&mut ws, &bundle, &qr, &phone, "Late", h.now())
+    let (request_id, _) = wire_pair(&mut other, &bundle, &qr, &phone, "Late", h.now())
         .await
-        .is_ok());
-    assert_eq!(
-        h.call("device.pair.pending", json!({})).await["pending"]
+        .unwrap();
+    let pending = h.call("device.pair.pending", json!({})).await;
+    assert!(
+        pending["pending"]
             .as_array()
             .unwrap()
-            .len(),
-        1
+            .iter()
+            .any(|p| p.to_string().contains(&request_id)),
+        "{pending}"
     );
-    drop(ws);
+    drop((ws, other));
     h.daemon.shutdown().await;
 }
 
@@ -2062,6 +2229,15 @@ async fn lan_port_in_use_retries_until_free() {
 // Event subscription
 // ------------------------------------------------------------------------------------
 
+/// Appends one event to the host's store, as the host itself would.
+async fn submit_one(h: &mut Harness, event: Value) {
+    h.call(
+        "command.submit",
+        submit_params(CommandId::generate(), json!([event])),
+    )
+    .await;
+}
+
 fn seqs(page: &Value) -> Vec<u64> {
     page["events"]
         .as_array()
@@ -2115,6 +2291,8 @@ async fn event_subscription_resumes_from_after_seq() {
         now,
     )
     .await;
+    // A host-only event (here a pairing invitation) is not for remotes: the push carries no
+    // events, but its cursor moves past it.
     h.call("device.pair.start", json!({})).await;
     let push = ws.next().await.unwrap();
     let Message::Binary(b) = push else {
@@ -2123,17 +2301,42 @@ async fn event_subscription_resumes_from_after_seq() {
     assert_eq!(b[0], 5);
     let update = s.read_reply(&b[1..], now).unwrap()["result"].clone();
     assert_eq!(
-        (update["snapshot"].clone(), update["seq"].clone()),
-        (json!(false), json!(head + 1))
+        (
+            update["snapshot"].clone(),
+            update["events"].clone(),
+            update["seq"].clone(),
+            update["hasMore"].clone()
+        ),
+        (json!(false), json!([]), json!(head + 1), json!(false))
     );
-    assert_eq!(seqs(&update), vec![head + 1]);
-    assert_eq!(update["events"][0]["type"], "REMOTE.INVITATION.CREATED");
+    // A remote-visible event is pushed as a page of only newer sequences.
+    submit_one(&mut h, task_event("t-1", "wf-1")).await;
+    let push = ws.next().await.unwrap();
+    let Message::Binary(b) = push else {
+        panic!("{push:?}")
+    };
+    assert_eq!(b[0], 5);
+    let update = s.read_reply(&b[1..], now).unwrap()["result"].clone();
+    assert_eq!(
+        (update["snapshot"].clone(), update["seq"].clone()),
+        (json!(false), json!(head + 2))
+    );
+    assert_eq!(seqs(&update), vec![head + 2]);
+    assert_eq!(update["events"][0]["type"], "TASK.CREATE.COMPLETED");
+    assert_eq!(
+        update["events"][0]["subject"],
+        json!({"kind": "workflow", "id": "wf-1"})
+    );
+    // An invalidation signal, never content: sequence, type and subject only.
+    let mut keys: Vec<&String> = update["events"][0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["seq", "subject", "type"]);
     // Two more events: pushes arrive in order, contiguous, without duplicates, however they are batched.
-    h.call("device.pair.start", json!({})).await;
-    h.call("device.pair.start", json!({})).await;
-    let mut seen = vec![head + 1];
+    submit_one(&mut h, task_event("t-2", "wf-1")).await;
+    submit_one(&mut h, task_event("t-3", "wf-1")).await;
+    let mut seen = vec![head + 2];
     tokio::time::timeout(WAIT, async {
-        while seen.last() != Some(&(head + 3)) {
+        while seen.last() != Some(&(head + 4)) {
             let Message::Binary(b) = ws.next().await.unwrap() else {
                 panic!("not a push")
             };
@@ -2145,7 +2348,7 @@ async fn event_subscription_resumes_from_after_seq() {
     })
     .await
     .unwrap();
-    assert_eq!(seen, vec![head + 1, head + 2, head + 3]);
+    assert_eq!(seen, vec![head + 2, head + 3, head + 4]);
     // A manual resume from the old cursor returns exactly that page (and, being without
     // `subscribe`, cancels the subscription).
     let page = cmd(
@@ -2158,13 +2361,84 @@ async fn event_subscription_resumes_from_after_seq() {
     .await["result"]
         .clone();
     assert_eq!(
-        (seqs(&page), page["snapshot"].clone(), page["seq"].clone()),
         (
-            vec![head + 1, head + 2, head + 3],
+            seqs(&page),
+            page["snapshot"].clone(),
+            page["seq"].clone(),
+            page["hasMore"].clone()
+        ),
+        (
+            vec![head + 2, head + 3, head + 4],
             json!(false),
-            json!(head + 3)
+            json!(head + 4),
+            json!(false)
         )
     );
+    // Local-only and unknown event types never reach a remote; the visible ones around them
+    // keep their subjects.
+    let mixed = [
+        ("COMPUTER_USE.SESSION.STARTED", "threadId", "t-cu"),
+        ("BROWSER.PAGE.OPENED", "threadId", "t-br"),
+        ("TERMINAL.LEASE.GRANTED", "threadId", "t-te"),
+        ("REPO_HYGIENE.SCAN.COMPLETED", "projectId", "p-rh"),
+        ("SOMETHING.NEW.HAPPENED", "projectId", "p-new"),
+        ("THREAD.MESSAGE.APPENDED", "threadId", "t-ok"),
+        ("WORKTREE.CREATE.SUCCEEDED", "worktreeId", "wt-ok"),
+    ];
+    for (event_type, tag, id) in mixed {
+        submit_one(
+            &mut h,
+            json!({"type": event_type, "payload": {}, "tags": [{"key": tag, "value": id}]}),
+        )
+        .await;
+    }
+    let page = cmd(
+        &mut ws,
+        &mut s,
+        "events.resume",
+        json!({"storeId": cursor["storeId"], "after_seq": head + 4}),
+        now,
+    )
+    .await["result"]
+        .clone();
+    let listed: Vec<(Value, Value)> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["type"].clone(), e["subject"].clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                json!("THREAD.MESSAGE.APPENDED"),
+                json!({"kind": "thread", "id": "t-ok"})
+            ),
+            (
+                json!("WORKTREE.CREATE.SUCCEEDED"),
+                json!({"kind": "worktree", "id": "wt-ok"})
+            ),
+        ]
+    );
+    assert_eq!(seqs(&page), vec![head + 10, head + 11]);
+    assert_eq!(page["seq"], json!(head + 11));
+    let last = head + 11;
+    // A malformed cursor is refused, never read as "from the start".
+    for bad in [json!("soon"), json!(-1), json!(1.5), json!("")] {
+        assert_eq!(
+            wire_cmd(
+                &mut ws,
+                &mut s,
+                "events.resume",
+                json!({"storeId": cursor["storeId"], "after_seq": bad}),
+                now,
+            )
+            .await
+            .unwrap_err(),
+            "SAQR.INVALID_PARAMS",
+            "{bad}"
+        );
+    }
     // Cursor ahead or an unknown store → a snapshot at the current head.
     for params in [
         json!({"storeId": cursor["storeId"], "after_seq": head + 100}),
@@ -2181,7 +2455,7 @@ async fn event_subscription_resumes_from_after_seq() {
             (
                 json!(true),
                 json!([]),
-                json!(head + 3),
+                json!(last),
                 cursor["storeId"].clone()
             ),
             "{params}"
@@ -2193,14 +2467,14 @@ async fn event_subscription_resumes_from_after_seq() {
         &mut ws,
         &mut s,
         "events.resume",
-        json!({"storeId": cursor["storeId"], "after_seq": head + 3, "subscribe": true}),
+        json!({"storeId": cursor["storeId"], "after_seq": last, "subscribe": true}),
         now,
     )
     .await["result"]
         .clone();
     assert_eq!(
         (resub["snapshot"].clone(), resub["seq"].clone()),
-        (json!(false), json!(head + 3))
+        (json!(false), json!(last))
     );
     let batch: Vec<Value> = (0..130)
         .map(|i| task_event(&format!("gap-{i}"), "wf-gap"))
@@ -2221,7 +2495,7 @@ async fn event_subscription_resumes_from_after_seq() {
             pushed["events"].clone(),
             pushed["seq"].clone()
         ),
-        (json!(true), json!([]), json!(head + 133))
+        (json!(true), json!([]), json!(last + 130))
     );
     let polled = cmd(
         &mut ws,
@@ -2238,7 +2512,7 @@ async fn event_subscription_resumes_from_after_seq() {
             polled["events"].clone(),
             polled["seq"].clone()
         ),
-        (json!(true), json!([]), json!(head + 133))
+        (json!(true), json!([]), json!(last + 130))
     );
     // Unsubscribing stops the pushes; the session keeps answering.
     cmd(
@@ -2563,6 +2837,63 @@ async fn relay_cmd(
     )
     .await?;
     s.read_reply(&body[1..], now).map_err(|e| e.code.to_owned())
+}
+
+#[tokio::test]
+async fn a_subscribed_phone_reads_the_hosts_next_task_event_through_the_relay() {
+    let mut h = Harness::start(None).await;
+    let phone = DeviceKeys::generate();
+    h.pair(&phone).await;
+    let relay = FakeRelay::new().await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    relay.enable(&mut h).await;
+    let mut socket = relay
+        .accept(
+            &host,
+            json!({"v":1,"role":"host","t":"hello","generation":1}),
+        )
+        .await
+        .unwrap();
+    let now = h.now();
+    let mut session = relay_session(&mut socket, &host, &bundle, &phone, now)
+        .await
+        .unwrap();
+    let head = relay_cmd(
+        &mut socket,
+        &host,
+        &mut session,
+        "events.resume",
+        json!({}),
+        now,
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    let cursor = head["seq"].as_u64().unwrap();
+    let reply = relay_cmd(
+        &mut socket,
+        &host,
+        &mut session,
+        "events.resume",
+        json!({"storeId":head["storeId"], "after_seq":cursor, "subscribe":true}),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["result"]["seq"], cursor);
+    submit_one(&mut h, task_event("relay-task", "relay-workflow")).await;
+    let (header, bytes, _) = relay_recv(&mut socket).await.unwrap();
+    assert_eq!(header.frame_type, FrameType::Event);
+    assert_eq!(header.device_id, phone.device_id);
+    assert_eq!(bytes[0], 5);
+    let page = session.read_reply(&bytes[1..], now).unwrap()["result"].clone();
+    assert_eq!(seqs(&page), vec![cursor + 1]);
+    assert_eq!(
+        page["events"][0]["subject"],
+        json!({"kind":"workflow","id":"relay-workflow"})
+    );
+    h.daemon.shutdown().await;
 }
 
 #[tokio::test]

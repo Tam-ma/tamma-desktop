@@ -10,6 +10,7 @@
   and travels with the next message through `daemon.sendOrc`.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { DropdownMenu, Popover } from "bits-ui";
   import { tick } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -152,7 +153,7 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content side="top" align="start" sideOffset={8} class="z-50 w-80 pop-surface p-1 text-xs" data-testid="model-picker">
-      <input data-testid="model-picker-search"
+      <input {...plainText} data-testid="model-picker-search"
         bind:this={search}
         type="text"
         role="combobox"
@@ -239,9 +240,6 @@
             </div>
           {/if}
         {/each}
-        {#if !rows.length}
-          <p class="px-2.5 py-3 text-muted" data-testid="model-picker-none">{i18n.t("chat.noProvider")}</p>
-        {/if}
       </div>
     </Popover.Content>
   </Popover.Portal>
@@ -260,7 +258,7 @@
       <Icon name="gauge" size={13} /><span class="truncate">{summary || i18n.t("chat.model.options")}</span>
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
+      <DropdownMenu.Content preventScroll={false} class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
         {#each options as option, index (option.id)}
           {#if index > 0}<DropdownMenu.Separator class="my-1 h-px bg-line" />{/if}
           <DropdownMenu.Group>

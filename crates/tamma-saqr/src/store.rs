@@ -183,7 +183,7 @@ impl RootKey {
             format!("tamma-saqr/v1/local-storage\0{context}").as_bytes(),
             okm.as_mut_slice(),
         )
-        .unwrap_or_else(|_| unreachable!());
+        .expect("invariant: 32 bytes is below HKDF-SHA256 output limit");
         okm
     }
 
@@ -199,7 +199,7 @@ impl RootKey {
                     aad: context.as_bytes(),
                 },
             )
-            .map_err(|_| SaqrError::internal("local wrap failed"))?;
+            .expect("invariant: XChaCha20Poly1305 encryption of fixed-size keys is infallible");
         let mut out = nonce.to_vec();
         out.extend_from_slice(&ct);
         Ok(out)

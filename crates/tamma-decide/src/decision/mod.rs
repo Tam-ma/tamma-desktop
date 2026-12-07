@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::matrix::{
-    shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo, Classification,
-    LevelSource, MatchedBy, MatrixAction,
+    shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo, ActionVerb, ActionWhere,
+    Classification, LevelSource, MatchedBy, MatrixAction, PartDecision,
 };
 use crate::state::{DecisionState, StageKind};
 
@@ -126,6 +126,12 @@ pub enum DeciderKind {
     LocalModel,
     FastDecisions,
     User,
+    /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
+    Orchestrator,
+    /// The rules allowed an ask they could not read once the Orchestrator's model named its
+    /// actions ([`RouteRule::Unclear`]); the audit's `routing.judge` names the model, the
+    /// engine's reason and the actions as the engine classed them.
+    LlmJudged,
 }
 
 impl DeciderKind {
@@ -135,6 +141,8 @@ impl DeciderKind {
             Self::LocalModel => "local_model",
             Self::FastDecisions => "fast_decisions",
             Self::User => "user",
+            Self::Orchestrator => "orchestrator",
+            Self::LlmJudged => "llm_judged",
         }
     }
 }
@@ -163,7 +171,6 @@ pub enum ReasonCode {
     NoLegalChoice,
     BaselineIllegal,
     DeciderTightened,
-    DeciderEscalated,
     DeciderRefused,
     DeciderOverrodeLooser,
     DeciderOverrodeInvalid,
@@ -183,6 +190,20 @@ pub enum ReasonCode {
     ReadOnlySummary,
     /// A project's Tamma aimed a change outside its own project's repositories.
     OutsideProject,
+    /// A shell part whose program, or program and subcommand, the built-in command map does not
+    /// know. It asks at every dial value and counts as a failure; the fix is a map entry.
+    #[serde(rename = "ACTION.MISSING")]
+    ActionMissing,
+    /// Answered from a decision remembered for the project ([`crate::approval_memory`]).
+    RememberedDecision,
+    /// A rule the person set answered an always-ask: the project's monthly Juice budget.
+    BudgetRule,
+    /// The Orchestrator allowed an agent's ask below the dial: the act fits the step.
+    OrchestratorAllowed,
+    /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
+    OrchestratorRefused,
+    /// The Orchestrator's model allowed an ask the rules could not prove safe.
+    LlmJudgedAllowed,
 }
 
 impl ReasonCode {
@@ -198,7 +219,6 @@ impl ReasonCode {
             Self::NoLegalChoice => "no legal automated choice at current dial",
             Self::BaselineIllegal => "baseline choice is not legal at current dial",
             Self::DeciderTightened => "decider selected a more restrictive option",
-            Self::DeciderEscalated => "decider escalated to human approval",
             Self::DeciderRefused => "decider refused action",
             Self::DeciderOverrodeLooser => "overrode looser decider choice; kept baseline",
             Self::DeciderOverrodeInvalid => "overrode invalid decider choice; kept baseline",
@@ -220,6 +240,16 @@ impl ReasonCode {
             Self::ReadOnlySummary => "auto-allowed read-only tool calls during turn",
             Self::OutsideProject => {
                 "outside-project: changes go through the other project's own thread"
+            }
+            Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
+            Self::RememberedDecision => "answered from a decision remembered for this project",
+            Self::BudgetRule => "answered by rule 'budget': the project's monthly Juice budget",
+            Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
+            Self::OrchestratorRefused => {
+                "the Orchestrator refused it: the act does not fit the step"
+            }
+            Self::LlmJudgedAllowed => {
+                "the rules allowed it once the Orchestrator's model named its actions"
             }
         }
     }
@@ -288,6 +318,63 @@ impl DecisionReason {
             code: ReasonCode::HumanResolved,
             message: format!("resolved by user with choice '{token}'"),
         }
+    }
+
+    /// The rule `budget` answered the ask; `event_id` is the budget's own record of it.
+    pub fn budget_rule(event_id: Uuid) -> Self {
+        Self {
+            code: ReasonCode::BudgetRule,
+            message: format!("answered by rule 'budget' (budget event {event_id})"),
+        }
+    }
+
+    /// The Orchestrator's answer to an agent's ask, from a closed set of plain-English reasons
+    /// the agent can act on.
+    pub fn orchestrator(answer: OrchestratorAnswer) -> Self {
+        let (code, message) = match answer {
+            OrchestratorAnswer::ScratchWrite => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a scratch file in the run's temp folder fits a \
+                 read-only step",
+            ),
+            OrchestratorAnswer::LocalRun => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a local run to check the work fits a read-only step",
+            ),
+            OrchestratorAnswer::ProjectWrite => (
+                ReasonCode::OrchestratorRefused,
+                "the Orchestrator refused it: this step is read-only and may not change project \
+                 files. Write scratch files under $TMPDIR instead, or leave the change to the \
+                 implement step",
+            ),
+            OrchestratorAnswer::Judged => (
+                ReasonCode::LlmJudgedAllowed,
+                "the rules allowed it once the Orchestrator's model named its actions",
+            ),
+            OrchestratorAnswer::HostProcessList => {
+                (ReasonCode::OrchestratorRefused, HOST_PROCESS_LIST_REFUSAL)
+            }
+            OrchestratorAnswer::GuardTriaged => (
+                ReasonCode::OrchestratorRefused,
+                "the Orchestrator refused it: the act is outside what this step may touch",
+            ),
+        };
+        Self {
+            code,
+            message: message.to_owned(),
+        }
+    }
+
+    /// The reason with the judge's model and the engine's reason added, for an ask the
+    /// Orchestrator's model mapped.
+    pub fn with_judge(mut self, judge: &JudgeRecord) -> Self {
+        if let Some(model) = &judge.model {
+            self.message = format!("{} ({model})", self.message);
+        }
+        if let Some(reason) = &judge.reason {
+            self.message = format!("{}: {reason}", self.message);
+        }
+        self
     }
 
     /// Aggregated summary of auto-allowed read-only tool calls during a turn.
@@ -631,6 +718,51 @@ pub struct ActionEntry {
     /// Optional structured reason explaining why `force_human`, `out_of_scope`, or `refused` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_reason: Option<DecisionReason>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
+    /// `out_of_scope` is set only because a read-only step runs a shell part that changes or
+    /// runs something in the folder (no other scope guard failed). Such a request may be
+    /// remembered, with the read-only step in its key ([`crate::approval_memory::shape_key`]).
+    /// Never serialized: audits are unchanged.
+    #[serde(skip)]
+    pub read_only_turn: bool,
+}
+
+/// Which of the floor's state-root triggers refused a request, for the decision record. Closed
+/// codes and Tamma's own names only: never a path or a word of the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootTrigger {
+    pub kind: StateRootTriggerKind,
+    /// The state-root entry it matched.
+    pub entry: StateRootEntry,
+    /// The index of the shell part that matched, when one part did (a name in a heredoc body,
+    /// or a path only the parts read together reach, has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateRootTriggerKind {
+    /// The text names Tamma's home variable (`TAMMA_HOME`, `TAMMA_STATE_ROOT`) or labels file.
+    EnvVar,
+    /// A word of the command is a path under the state root, outside the run's own folders.
+    PathWord,
+    /// A program the command runs, or the tool itself, opens such a path.
+    OpenedPath,
+}
+
+/// A state-root entry, redacted to its kind and its name. The name is a variable or file Tamma
+/// itself names, or an entry that exists in the state root (Tamma's own); for anything else it
+/// is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateRootEntry {
+    /// `variable`, `labels_file`, `root` (the state root itself), `default_root` (`~/.tamma`
+    /// beside another active root), `dir`, `file`, or `other`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 impl ActionEntry {
@@ -643,6 +775,8 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
+            read_only_turn: false,
         }
     }
 
@@ -655,11 +789,19 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            state_root_trigger: None,
+            read_only_turn: false,
         }
     }
 
     pub fn always_human(action_id: impl Into<String>, label: impl Into<String>) -> Self {
         Self::known(action_id, label, ALWAYS_HUMAN)
+    }
+
+    /// Marks an out-of-scope entry whose only failed guard is the read-only step's.
+    pub fn with_read_only_turn(mut self, read_only_turn: bool) -> Self {
+        self.read_only_turn = read_only_turn;
+        self
     }
 
     pub fn with_out_of_scope(mut self, out_of_scope: bool) -> Self {
@@ -679,6 +821,11 @@ impl ActionEntry {
         self
     }
 
+    pub fn with_state_root_trigger(mut self, trigger: Option<StateRootTrigger>) -> Self {
+        self.state_root_trigger = trigger;
+        self
+    }
+
     pub fn is_unknown(&self) -> bool {
         self.level.is_none() || self.action_id.trim().is_empty()
     }
@@ -694,6 +841,17 @@ pub struct ActionRef {
     pub primary: ActionEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional: Vec<ActionEntry>,
+    /// For a shell request, each part's program, subcommand, action, level and reason (no
+    /// arguments, paths, hosts or URLs). Empty for other tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartDecision>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// The secret name the token rule found in a search's text pattern, as the shared list's
+    /// entry it matched (`.env`, `id_rsa`, `.kube/config`): never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
 }
 
 impl ActionRef {
@@ -701,6 +859,9 @@ impl ActionRef {
         Self {
             primary: ActionEntry::known(action_id, label, level),
             additional: Vec::new(),
+            parts: Vec::new(),
+            net_target: None,
+            secret_token: None,
         }
     }
 
@@ -708,6 +869,9 @@ impl ActionRef {
         Self {
             primary: entry,
             additional: Vec::new(),
+            parts: Vec::new(),
+            net_target: None,
+            secret_token: None,
         }
     }
 
@@ -715,6 +879,9 @@ impl ActionRef {
         Self {
             primary: ActionEntry::unknown(action_id, label),
             additional: Vec::new(),
+            parts: Vec::new(),
+            net_target: None,
+            secret_token: None,
         }
     }
 
@@ -722,6 +889,9 @@ impl ActionRef {
         Self {
             primary: ActionEntry::always_human(action_id, label),
             additional: Vec::new(),
+            parts: Vec::new(),
+            net_target: None,
+            secret_token: None,
         }
     }
 
@@ -732,9 +902,18 @@ impl ActionRef {
             Some(primary) => Self {
                 primary,
                 additional: iter.collect(),
+                parts: Vec::new(),
+                net_target: None,
+                secret_token: None,
             },
             None => Self::unknown("unknown", "Unknown action"),
         }
+    }
+
+    /// Records a shell request's parts (see [`PartDecision`]).
+    pub fn with_parts(mut self, parts: Vec<PartDecision>) -> Self {
+        self.parts = parts;
+        self
     }
 
     pub fn with_additional(mut self, entry: ActionEntry) -> Self {
@@ -1153,6 +1332,254 @@ impl PlanForecast {
     }
 }
 
+/// The Orchestrator's refusal of a list of every process on the machine (`ps`), as the agent
+/// reads it: how to check its own server instead. The sandbox blocks `/bin/ps`, so an allow
+/// would only fail (supervisor's ruling).
+pub const HOST_PROCESS_LIST_REFUSAL: &str = "the Orchestrator refused it: a list of every \
+     process on the machine is outside this step's sandbox, and the sandbox blocks ps. To see \
+     whether your server is up, check your server by requesting its port, e.g. curl \
+     localhost:<port>, or use the pid your own command started";
+
+/// What the Orchestrator answered when it answered an agent's ask itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorAnswer {
+    /// Allowed: a write into the run's own temp folder.
+    ScratchWrite,
+    /// Allowed: a local run (tests, a script, a check) that changes no project file.
+    LocalRun,
+    /// Refused: a read-only step tried to change project files.
+    ProjectWrite,
+    /// Allowed: the rules could not read it all; the Orchestrator's model named its actions
+    /// and the engine classed each within the dial.
+    Judged,
+    /// Refused by rule: a list of every process on the machine (`ps`), above the dial only for
+    /// that. The agent is told how to check its own server instead
+    /// ([`HOST_PROCESS_LIST_REFUSAL`]).
+    HostProcessList,
+    /// Refused: a soft scope guard below the dial held the call, and the Orchestrator's model
+    /// refused it with guidance for the agent ([`RouteRule::GuardTriage`]).
+    GuardTriaged,
+}
+
+impl OrchestratorAnswer {
+    /// Whether the Orchestrator lets the call run with this answer; otherwise it refuses it.
+    pub const fn allows(self) -> bool {
+        match self {
+            Self::ScratchWrite | Self::LocalRun | Self::Judged => true,
+            Self::ProjectWrite | Self::HostProcessList | Self::GuardTriaged => false,
+        }
+    }
+}
+
+/// The rule that bound the Orchestrator's routing of an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRule {
+    /// At or below the dial, a read-only step's guard fired: the Orchestrator answers.
+    ReadOnlyStep,
+    /// Above the dial: the person answers.
+    AboveDial,
+    /// An always-ask action (level 101), an unknown action or a program the command map does
+    /// not know: the person answers.
+    AlwaysAsk,
+    /// At or below the dial, a guard other than the read-only step fired (a changed project
+    /// check, a policy that names the person, a revision or folder the run does not own): the
+    /// person answers. The model is not asked: these are policy and scope guards.
+    GuardNeedsPerson,
+    /// The rules escalated it only because they could not read it (a file written then read or
+    /// run, a structural disqualifier, an unknown action or command): the Orchestrator's model
+    /// names its actions, and the engine decides by their levels. Anything it cannot clear
+    /// goes to the person.
+    Unclear,
+    /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
+    /// the rules weigh, nor one a model judged, and the model is not asked. The owner's rule:
+    /// the agent asks the Orchestrator, which decides whether a person is needed and asks in
+    /// the main chat (a follow-up); until then, the person answers (supervisor's ruling).
+    AgentQuestion,
+    /// Above the dial only for a list of every process on the machine (`ps`, `fs.read.outside`):
+    /// the Orchestrator refuses it by rule, with how to check the agent's own server instead,
+    /// and the person is never asked (supervisor's ruling: the sandbox blocks `/bin/ps`).
+    HostProcessList,
+    /// At or below the dial, only a soft scope guard held the call (a folder outside the
+    /// checkout, a revision the run does not own, no checkout, a shell Tamma cannot split, a
+    /// read-only step's guard the rules could not answer). The
+    /// Orchestrator's model either refuses it with guidance for the agent or passes it to the
+    /// person ([`RouteRule::GuardNeedsPerson`]); it can never allow it. Policy and hard guards
+    /// (a managed rule, the access floor, the spend limit, extra grants, a changed check, a
+    /// protected dependency, a change of user) never come here.
+    GuardTriage,
+}
+
+/// Who answers an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTo {
+    Orchestrator,
+    Person,
+    /// The Orchestrator's model maps it ([`RouteRule::Unclear`]), or triages a soft guard
+    /// ([`RouteRule::GuardTriage`]). [`Routing::judge`] records how that went, and the routing
+    /// then names who answered.
+    Judge,
+}
+
+/// How an unclear ask went through the Orchestrator's model. The model never grants anything
+/// itself: it names the actions the call performs, from the action map, and the engine decides
+/// by their levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeOutcome {
+    /// The model mapped every unread part, and the engine classed every action it named, and
+    /// every path and host it touches, within the dial: the act runs.
+    Allowed,
+    /// The engine classed a named action, path or host above the dial, always-ask, or out of
+    /// the step's scope: the person answers. (A command in the call the engine reads above the
+    /// dial itself never reaches the model: the router sends it to the person as always-ask.)
+    Escalated,
+    /// The model could not map the call to named actions, or its list did not cover the call
+    /// (a part or a path or host left out, an action the map does not have): the person answers.
+    Unmapped,
+    /// A reply that was not the structured action list: the person answers.
+    Unreadable,
+    /// No reply before the deadline: the person answers.
+    TimedOut,
+    /// The model turn failed (no account, out of usage, an error): the person answers.
+    Failed,
+    /// No judge is attached (no provider account): the person answers.
+    Unavailable,
+    /// As many judge turns as Tamma allows at once are already running: the person answers.
+    Busy,
+    /// The call holds a value nobody can see before it runs (`bash -c $X`, a substitution the
+    /// engine cannot bound): the model is not asked, and the person answers.
+    UnseeableValue,
+    /// The tool input is too large to show the model whole: the person answers.
+    TooLarge,
+    /// The tool input holds a secret or hidden (control or direction) characters, so the
+    /// model would not see what runs: the person answers.
+    Withheld,
+    /// A soft guard's ask ([`RouteRule::GuardTriage`]) the model refused, with guidance for the
+    /// agent: the call does not run, and no person is asked. The model is never offered an
+    /// allow.
+    Denied,
+}
+
+/// One path or host a named action touches, and the action and level the engine classed it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedTarget {
+    /// `path` or `host`.
+    pub kind: String,
+    /// The path or host as the model wrote it, with any secret redacted.
+    pub target: String,
+    pub action: String,
+    pub level: u8,
+    /// Whether the engine runs this target at the turn's dial and step.
+    pub allowed: bool,
+}
+
+/// One action the model named for a part of the call, as the engine classed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedAction {
+    /// The unread part it maps, counted from 1 as the prompt listed them.
+    pub part: u16,
+    /// The action map's id for the named action.
+    pub action: String,
+    /// The engine's level for that action.
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<JudgedTarget>,
+}
+
+/// The Orchestrator's model's mapping of one unclear ask, and the engine's decision on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgeRecord {
+    pub outcome: JudgeOutcome,
+    /// The model that answered, when the reply named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The engine's reason for the outcome, in its own words (never the model's text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The actions the model named, as the engine classed them. Never remembered: the same
+    /// ask is mapped again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<JudgedAction>,
+    /// How long the asking turn waited on the judge: the LLM path's delay, kept apart from the
+    /// rules' own (which decide within milliseconds and record none).
+    pub delay_ms: u64,
+    /// For a soft guard's ask the model refused ([`JudgeOutcome::Denied`]): its guidance to the
+    /// agent, checked (one line, bounded, no secret or hidden characters). Sent to the agent
+    /// with the refusal; never written to the audit, which holds only the engine's words.
+    #[serde(skip)]
+    pub guidance: Option<String>,
+}
+
+/// Which agent and step asked: role names and ids only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskedBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
+/// guard (the rules' own reason code) that made the request an ask.
+///
+/// Every ask records why it asked: a `kind` ([`RouteKind`]) for the kinds the router tells
+/// apart by what an ask is, or else its `rule` (`above_dial`, `guard_needs_person`,
+/// `read_only_step`, `host_process_list`, `guard_triage`), never both and never neither.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routing {
+    pub to: RouteTo,
+    pub rule: RouteRule,
+    pub guard: ReasonCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<OrchestratorAnswer>,
+    #[serde(default)]
+    pub asked_by: AskedBy,
+    /// For an unclear ask: how the Orchestrator's model judged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeRecord>,
+    /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
+    /// rather than by level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RouteKind>,
+}
+
+/// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
+/// ruling on opaque values). `unknown` and `shell.opaque` stay at 101, which only means the
+/// dial can never allow them on their own; which way they go is set by their kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers,
+    /// and the model is not asked.
+    AlwaysAsk,
+    /// Something the rules could not read (`shell.opaque`, `unknown`, an unknown tool, a file
+    /// written then run): the Orchestrator's model names its actions, and the engine decides on
+    /// them by levels.
+    Unclear,
+    /// A value nobody can see before it runs (`bash -c $X`): the person answers, with no model
+    /// call.
+    UnseeableValue,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]): neither unclear
+    /// nor always-ask.
+    AgentQuestion,
+}
+
+/// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
+/// an automatic answer carries `delayMs`, from the request reaching the turn to the answer.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
+
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).
 ///
@@ -1177,10 +1604,103 @@ pub struct AuditEvent {
     /// Number of aggregated occurrences (defaults to `1`; >1 for per-turn read-only summaries).
     #[serde(default = "default_count")]
     pub count: u32,
+    /// What the deciding action is: app, verb and where, scope and cost, and the shell parts.
+    /// `None` for an action the matrix does not list (`tool:…`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ActionShape>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// For the floor's refusal of Tamma's own state: which trigger fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root_trigger: Option<StateRootTrigger>,
+    /// The remembered decision that answered this request, by its stable id
+    /// ([`crate::approval_memory`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<crate::approval_memory::Remembered>,
+    /// The entry a person's "Always …" answer stored for the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered_as: Option<String>,
+    /// Why a request a remembered decision answered would have asked (the gate's closed ask
+    /// code, such as `dial` or `read_only_step`), kept beside `remembered_decision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_reason: Option<String>,
+    /// The secret name that made a search's text pattern a place (see
+    /// [`ActionRef::secret_token`]): the shared list's entry, never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
+    /// For an agent's ask the Orchestrator routed: who answers, the rule and the guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
 }
+
+/// The reason an automatic answer over [`AUTO_APPROVAL_BUDGET_MS`] carries (`delayReason`).
+pub const SLOW_AUTO_APPROVAL: &str = "slow_auto_approval";
 
 fn default_count() -> u32 {
     1
+}
+
+/// What an action is, as an approval event and the Activity view show it: the app, each verb
+/// with where it lands, scope, cost, and for a shell request its parts. Ids, levels and
+/// program words only: never a path, host or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionShape {
+    pub app: String,
+    pub verb: Vec<ActionVerb>,
+    #[serde(rename = "where")]
+    pub where_: Vec<ActionWhere>,
+    pub scope: ActionScope,
+    pub cost: ActionCost,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartDecision>,
+}
+
+impl ActionShape {
+    /// The shape of a shipped action, with the request's shell parts. `unknown` is no
+    /// shipped action, but a shell request decided as `unknown` still carries the part that
+    /// made it so (`<size>`, `<syntax>`, `<unread>`): the event keeps it, so the command that
+    /// needs a map entry or a parser fix can be named.
+    pub fn for_action(action_id: &str, parts: &[PartDecision]) -> Option<Self> {
+        if action_id == "unknown" && !parts.is_empty() {
+            return Some(Self {
+                app: "unknown".to_owned(),
+                verb: Vec::new(),
+                where_: Vec::new(),
+                scope: ActionScope::Unknown,
+                cost: ActionCost::None,
+                parts: parts.to_vec(),
+            });
+        }
+        let action = shipped_matrix().action_by_id(action_id)?;
+        Some(Self {
+            app: action.app.clone(),
+            verb: action.verb.clone(),
+            where_: action.where_.clone(),
+            scope: action.traits.scope,
+            cost: action.traits.cost,
+            parts: parts.to_vec(),
+        })
+    }
+
+    /// `git · read · remote (git.fetch, 25)`; several verbs are joined with ` + `.
+    pub fn display(&self, action_id: &str, level: u8) -> String {
+        let pairs: Vec<String> = self
+            .verb
+            .iter()
+            .zip(&self.where_)
+            .map(|(v, w)| format!("{} · {}", v.as_str(), w.as_str()))
+            .collect();
+        if pairs.is_empty() {
+            format!("{} ({action_id}, {level})", self.app)
+        } else {
+            format!(
+                "{} · {} ({action_id}, {level})",
+                self.app,
+                pairs.join(" + ")
+            )
+        }
+    }
 }
 
 impl AuditEvent {
@@ -1211,9 +1731,47 @@ impl AuditEvent {
             outcome,
             escalate: outcome == DecisionOutcome::Escalate,
             choice: Some(choice),
+            shape: None,
+            net_target: None,
+            state_root_trigger: None,
+            secret_token: None,
+            routing: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
+        }
+    }
+
+    /// The rules answered `ask` with the rule `budget`: the same action, now allowed once, with
+    /// decider `rules` and the budget event that records the answer.
+    pub fn budget_resolution(ask: &AuditEvent, event_id: Uuid) -> Self {
+        Self {
+            audit_id: Uuid::now_v7().to_string(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
+            project_id: ask.project_id.clone(),
+            run_id: ask.run_id.clone(),
+            kind: ask.kind,
+            action_id: ask.action_id.clone(),
+            action_label: ask.action_label.clone(),
+            level: ask.level,
+            dial: ask.dial,
+            outcome: DecisionOutcome::Proceed,
+            escalate: false,
+            choice: Some(ChoiceId::allow_once()),
+            shape: ask.shape.clone(),
+            net_target: None,
+            state_root_trigger: None,
+            secret_token: None,
+            routing: None,
+            reason: DecisionReason::budget_rule(event_id),
+            decider: DeciderKind::Rules,
+            count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
         }
     }
 
@@ -1244,7 +1802,21 @@ impl AuditEvent {
             reason: DecisionReason::read_only_summary(count),
             decider: DeciderKind::Rules,
             count,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
+            shape: None,
+            net_target: None,
+            state_root_trigger: None,
+            secret_token: None,
+            routing: None,
         }
+    }
+
+    /// Records what the action is (see [`ActionShape`]).
+    pub fn with_shape(mut self, shape: Option<ActionShape>) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
@@ -1275,6 +1847,44 @@ impl AuditEvent {
         }
         if let Some(choice) = &self.choice {
             obj["choice"] = serde_json::Value::String(choice.as_str().to_owned());
+        }
+        if let Some(shape) = &self.shape {
+            if let Ok(v) = serde_json::to_value(shape) {
+                obj["shape"] = v;
+            }
+            obj["display"] = serde_json::Value::String(shape.display(&self.action_id, self.level));
+        }
+        if let Some(net_target) = &self.net_target {
+            if let Ok(v) = serde_json::to_value(net_target) {
+                obj["net_target"] = v;
+            }
+        }
+        if let Some(trigger) = &self.state_root_trigger {
+            if let Ok(v) = serde_json::to_value(trigger) {
+                obj["state_root_trigger"] = v;
+            }
+        }
+        if let Some(r) = &self.remembered {
+            obj["remembered"] = serde_json::json!({
+                "entryId": r.entry_id,
+                "decision": r.decision.as_str(),
+                "source": r.source.as_str(),
+            });
+        }
+        if let Some(id) = &self.remembered_as {
+            obj["rememberedAs"] = serde_json::Value::String(id.clone());
+        }
+        if let Some(code) = &self.ask_reason {
+            obj["askReason"] = serde_json::Value::String(code.clone());
+        }
+        if let Some(token) = &self.secret_token {
+            obj["secretToken"] = serde_json::Value::String(token.clone());
+        }
+        if let Some(routing) = &self.routing {
+            if let Ok(v) = serde_json::to_value(routing) {
+                obj["routing"] = v;
+            }
+            obj["guard"] = serde_json::to_value(routing.guard).unwrap_or_default();
         }
         obj
     }
@@ -1336,5 +1946,51 @@ where
 {
     fn emit(&self, event: &AuditEvent) {
         (self.0)(event);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/audit_sink.rs"]
+mod audit_sink;
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// `routing.kind` is written as recorded (the router sets it; an ask reason carries none),
+    /// with the judge's record, and a written routing reads back the same.
+    #[test]
+    fn a_routing_is_written_with_its_kind_and_reads_back() {
+        for (rule, kind) in [
+            (RouteRule::ReadOnlyStep, None),
+            (RouteRule::AboveDial, None),
+            (RouteRule::GuardNeedsPerson, None),
+            (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk)),
+            (RouteRule::Unclear, Some(RouteKind::Unclear)),
+            (RouteRule::Unclear, Some(RouteKind::UnseeableValue)),
+            (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
+            (RouteRule::HostProcessList, None),
+            (RouteRule::GuardTriage, None),
+        ] {
+            let routing = Routing {
+                to: RouteTo::Person,
+                rule,
+                guard: ReasonCode::AlwaysHuman,
+                answer: None,
+                asked_by: AskedBy::default(),
+                judge: None,
+                kind,
+            };
+            let written = serde_json::to_value(&routing).unwrap();
+            assert_eq!(
+                written.get("kind").cloned(),
+                kind.map(|k| serde_json::to_value(k).unwrap()),
+                "{written}"
+            );
+            assert_eq!(written["rule"], serde_json::to_value(rule).unwrap());
+            assert!(written.get("answer").is_none(), "{written}");
+            let read: Routing = serde_json::from_value(written).unwrap();
+            assert_eq!(read, routing);
+        }
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 fn main() {
     if let Ok(target) = std::env::var("TARGET") {
         println!("cargo:rustc-env=TAMMA_TARGET_TRIPLE={target}");
@@ -27,12 +28,21 @@ fn main() {
             "pick_account_folder",
             "pick_tool_binary",
             "inherited_account_folders",
+            "projects_root_get",
+            "projects_root_set",
+            "projects_root_pick",
+            "project_new_preview",
+            "project_clone_preview",
+            "project_create",
+            "project_clone",
+            "project_clone_cancel",
             "gh_cli_status",
             "connector_connect_gh_cli",
             "cli_install_status",
             "cli_install",
             "detect_provider",
             "detect_providers",
+            "detect_system_tools",
             "label_window_buttons",
         ]),
     ))

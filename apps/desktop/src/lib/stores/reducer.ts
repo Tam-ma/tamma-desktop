@@ -19,6 +19,7 @@ import {
   type LifecycleState,
   type LiveConnectionState,
   type MenuAction,
+  type ClonePhase,
   type Milestone,
   type ModelTier,
   type OrcItem,
@@ -28,6 +29,7 @@ import {
   type ProviderAccount,
   type QuotaState,
   type RepoHygieneState,
+  type CommitPushState,
   type RunCompletionItem,
   type SenderKind,
   type SimulatorState,
@@ -74,9 +76,10 @@ export type Effect =
   | { type: "limits.read" }
   | { type: "limits.check"; id: string }
   | { type: "attention"; tab: RightTab }
-  | { type: "quit_prompt"; count: number }
+  | { type: "quit_prompt"; count: number | null }
   | { type: "thread"; id: string }
   | { type: "project-drop"; tokens: string[] }
+  | { type: "clone-progress"; requestId: string; phase: ClonePhase; percent: number | null }
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
@@ -88,6 +91,9 @@ export type Effect =
   | { type: "device_pairing_requested"; requestId: string; deviceId: string }
   /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
   | { type: "lawh.refresh" }
+  /** Test command cards arrived whose commands stay out of events: load their workflows' pending tasks (`task.inbox`). */
+  | { type: "tasks.refresh"; workflowIds: string[] }
+  | { type: "tasks.refreshEscalations"; workflowIds: string[] }
   /** A requirements run changed: reload the open runs (and the thread's card). */
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
@@ -107,6 +113,8 @@ export interface DaemonState {
   workflowRuns: Record<string, WorkflowRunState>;
   /** Latest repository check per project (`REPO.HYGIENE.RECORDED`, `repo_hygiene_status`). */
   repoHygiene: Record<string, RepoHygieneState>;
+  /** Latest agent commit per project (`REPO.COMMIT_PUSH.RECORDED`). */
+  commitPush: Record<string, CommitPushState>;
   /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
@@ -135,6 +143,8 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
+  /** Seen `PROVIDER.LIMIT.NOTICE` `"out"` window keys per account (lowercased id), cleared on `"back"`. */
+  seenLimitNotices: Record<string, string[]>;
   /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
   completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
@@ -180,6 +190,7 @@ export function initialDaemonState(): DaemonState {
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},
+    commitPush: {},
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -201,6 +212,7 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
+    seenLimitNotices: {},
     completions: {},
     unreadAgentMessages: {},
     threadTitles: {},
@@ -247,7 +259,9 @@ export function recordPolicyChange(state: DaemonState, change: PolicyChange, eff
   state.policyHistory.push(change);
   capTail(state.policyHistory, MAX_POLICY_HISTORY);
   state.autonomy = change.new;
-  effects.push({ type: "policy", change });
+  if (change.old === null || change.old !== change.new) {
+    effects.push({ type: "policy", change });
+  }
 }
 
 /**
@@ -271,6 +285,26 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
     rulesAdded: num(raw["rulesAdded"] ?? raw["rules_added"]),
     filesUntracked: num(raw["filesUntracked"] ?? raw["files_untracked"]),
     workflowId: st === "waiting" && typeof wf === "string" ? wf : null,
+  };
+}
+
+/**
+ * Records an agent's commit from a `REPO.COMMIT_PUSH.RECORDED` payload: an outcome and counts,
+ * never file names or the commit message. A later record of an older run never replaces a newer one.
+ */
+export function recordCommitPush(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const outcome = raw["outcome"];
+  const wf = raw["workflowId"] ?? raw["workflow_id"];
+  if (typeof outcome !== "string" || !outcome || typeof wf !== "string") return;
+  const current = state.commitPush[projectId];
+  if (current && current.workflowId > wf) return;
+  state.commitPush[projectId] = {
+    outcome,
+    workflowId: wf,
+    secret: num(raw["secret"]),
+    files: num(raw["files"]),
+    push: raw["push"] === true,
   };
 }
 
@@ -424,10 +458,11 @@ export function recordAgentWaitFinished(state: DaemonState, input: AgentWaitFini
   const thread = threadFor(state, senderKey);
   for (let i = thread.length - 1; i >= 0; i--) {
     const row = thread[i];
-    if (
-      row?.kind === "agent_wait" &&
-      ((input.id && row.id === input.id) || (row.targetThreadId === input.targetThreadId && row.status === "waiting"))
-    ) {
+    if (row?.kind !== "agent_wait") continue;
+    const matches = input.id
+      ? row.id === input.id
+      : row.targetThreadId === input.targetThreadId && row.status === "waiting";
+    if (matches) {
       row.status = input.timedOut ? "timed_out" : "finished";
       row.timedOut = input.timedOut;
       row.finishedAt = input.at;
@@ -778,7 +813,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       effects.push({ type: "announce", family: "transport", params: { state: event.state } });
       return;
     case "tammad.events":
-      applyStoredEvents(state, event.events, event.reset, effects);
+      applyStoredEvents(state, event.events, event.reset, effects, event.replay ?? event.reset);
       return;
     case "shell.lifecycle":
       state.lifecycle = event.state;
@@ -792,6 +827,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "shell.quit_prompt":
       effects.push({type: "quit_prompt", count: event.count});
       break;
+    case "shell.quit_prompt_closed":
+      effects.push({type: "quit_prompt", count: null});
+      break;
     case "shell.thread":
       effects.push({type: "thread", id: event.id});
       break;
@@ -800,6 +838,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "shell.menu":
       effects.push({ type: "menu", action: event.action });
+      return;
+    case "shell.clone_progress":
+      effects.push({ type: "clone-progress", requestId: event.requestId, phase: event.phase, percent: event.percent });
       return;
     default: {
       // Unknown future event kinds are ignored, never misinterpreted.

@@ -106,20 +106,17 @@ fn dir_on_path(dir: &Path, path_env: Option<&OsStr>) -> bool {
     })
 }
 
-fn find_tamma_on_path_with_name(path_env: Option<&OsStr>, exe_name: &str) -> Option<PathBuf> {
-    let path_env = path_env?;
-    for dir in std::env::split_paths(path_env) {
-        let candidate = dir.join(exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 #[cfg(unix)]
 fn find_tamma_on_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
-    find_tamma_on_path_with_name(path_env, "tamma")
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(path_env?)
+        .map(|dir| dir.join("tamma"))
+        .find(|candidate| {
+            candidate.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
 }
 
 #[cfg(unix)]
@@ -443,7 +440,8 @@ fn install_macos_with_admin_prompt(
     let shell_cmd = build_macos_admin_shell_script(source, dest)?;
     let escaped_apple = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("do shell script \"{escaped_apple}\" with administrator privileges");
-    let out = std::process::Command::new("osascript")
+    let out = tamma_core::process::Cmd::new("osascript")
+        .act_as("shell.run.elevated")
         .args(["-e", &script])
         .stdin(std::process::Stdio::null())
         .output()
@@ -581,7 +579,12 @@ pub fn resolve_windows_install_status(
     local_app_data: Option<&Path>,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<PathBuf>, bool, Option<String>) {
-    if let Some(p) = find_tamma_on_path_with_name(process_path, "tamma.exe") {
+    if let Some(p) = process_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("tamma.exe"))
+        .find(|candidate| candidate.is_file())
+    {
         return (Some(p), true, None);
     }
     if let Some((user_path, reg_type @ (WINDOWS_REG_EXPAND_SZ | WINDOWS_REG_SZ))) =
@@ -860,6 +863,16 @@ pub fn cli_install(
     target: Option<String>,
     confirmed: bool,
 ) -> Result<CliInstallResult, CommandError> {
+    cli_install_to(target, confirmed, Path::new("/usr/local/bin"))
+}
+
+fn cli_install_to(
+    target: Option<String>,
+    confirmed: bool,
+    system_bin: &Path,
+) -> Result<CliInstallResult, CommandError> {
+    #[cfg(windows)]
+    let _ = system_bin;
     if !confirmed {
         return Err(err(
             "CLI.CONSENT_REQUIRED",
@@ -949,7 +962,7 @@ pub fn cli_install(
                 })
             }
             "usr_local_bin" if cfg!(target_os = "macos") => {
-                let dest = PathBuf::from("/usr/local/bin/tamma");
+                let dest = system_bin.join("tamma");
                 match install_unix_link(&bundled, &dest, false) {
                     Ok(()) => {}
                     Err(UnixInstallError::ExistingForeign(p)) => {
@@ -970,7 +983,7 @@ pub fn cli_install(
                         ));
                     }
                 }
-                let on_path = dir_on_path(Path::new("/usr/local/bin"), path_env.as_deref());
+                let on_path = dir_on_path(system_bin, path_env.as_deref());
                 Ok(CliInstallResult {
                     installed: true,
                     installed_path: "/usr/local/bin/tamma".to_owned(),
@@ -987,6 +1000,25 @@ pub fn cli_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn path_lookup_skips_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let non_executable = first.path().join("tamma");
+        std::fs::write(&non_executable, b"readme").unwrap();
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_tamma_on_path(Some(&path)), None);
+
+        let executable = second.path().join("tamma");
+        std::fs::write(&executable, b"cli").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_tamma_on_path(Some(&path)), Some(executable));
+    }
 
     #[test]
     fn find_tamma_binary_ignores_tammad() {
@@ -1256,3 +1288,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"custom");
     }
 }
+
+#[cfg(test)]
+#[path = "cli_install_command_tests.rs"]
+mod command_tests;

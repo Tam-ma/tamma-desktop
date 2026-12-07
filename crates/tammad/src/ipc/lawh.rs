@@ -21,7 +21,7 @@ use super::rpc::RpcError;
 use super::transport::Peer;
 
 /// Store principal for Lawh-runtime appends.
-pub(crate) const STORE_PRINCIPAL: &str = "tammad.lawh";
+pub(crate) const STORE_PRINCIPAL: &str = tamma_workflows::tasks::LAWH_PRINCIPAL;
 
 pub(crate) fn handles(method: &str) -> bool {
     Lawh::handles(method)
@@ -59,7 +59,8 @@ pub(crate) fn store_request(e: &LawhEvent) -> Result<tamma_store::AppendRequest,
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL)
+            .expect("STORE_PRINCIPAL is a valid principal ID"),
         command_id: CommandId::parse(&e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -79,13 +80,38 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_lawh::EventSink {
         };
         match store.append(req) {
             Ok(_) => Ok(()),
-            Err(err) if err.is_client_facing() => {
+            Err(err)
+                if matches!(
+                    err.code(),
+                    ErrorCode::InvalidParams
+                        | ErrorCode::CommandIdReuse
+                        | ErrorCode::UnsupportedSchema
+                ) =>
+            {
                 tracing::warn!(error = %err, event_type = %e.event_type, "store rejected a lawh event");
                 Ok(())
             }
             Err(err) => Err(err.to_string()),
         }
     })
+}
+
+/// The `task.respond` call for a gate answered in Lawh.
+fn respond_params(r: &GateResume) -> Value {
+    let mut params = json!({
+        "task_id": r.task_id,
+        "expected_revision": r.task_revision,
+        "command_id": r.command_id(),
+        "response": r.response,
+    });
+    // Lawh answers carry no text, so the note is Tamma's wording. The daemon marks it as
+    // Tamma's because it is sent as `STORE_PRINCIPAL`, never from a field in these params.
+    match r.response.as_str() {
+        "request_revision" => params["feedback"] = json!("Revision requested in Lawh"),
+        "reject" => params["reason"] = json!("Rejected in Lawh"),
+        _ => {}
+    }
+    params
 }
 
 /// Resumes bound workflow gates through the D4 task inbox.
@@ -98,18 +124,7 @@ impl GateResumer for WorkflowGateResumer {
             .0
             .upgrade()
             .ok_or_else(|| "LAWH.GATE.RUNTIME_UNAVAILABLE".to_owned())?;
-        let mut params = json!({
-            "task_id": r.task_id,
-            "expected_revision": r.task_revision,
-            "command_id": r.command_id(),
-            "response": r.response,
-        });
-        match r.response.as_str() {
-            "request_revision" => params["feedback"] = json!("Revision requested in Lawh"),
-            "reject" => params["reason"] = json!("Rejected in Lawh"),
-            _ => {}
-        }
-        match wf.task_respond(params, STORE_PRINCIPAL) {
+        match wf.task_respond(respond_params(r), STORE_PRINCIPAL) {
             Ok(v) => Ok(json!({
                 "outcome": "resumed",
                 "taskId": r.task_id,
@@ -174,5 +189,68 @@ pub(crate) async fn dispatch(
     match tokio::task::spawn_blocking(task).await {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "lawh task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_store_does_not_acknowledge_a_lawh_answer() {
+        let dir = tempfile::tempdir().expect("create Lawh fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let sink = store_sink(store.clone());
+        store.shutdown();
+
+        let answer = LawhEvent {
+            key: tamma_core::CommandId::generate().to_string(),
+            event_type: "READING_ROOM.ANSWER.RECORDED".into(),
+            payload: json!({"decisionId": "review", "optionId": "accept"}),
+            tags: vec![],
+            tenant_id: "example".into(),
+            project_id: None,
+            project_seq: None,
+        };
+        assert!(sink(&answer).is_err());
+    }
+
+    fn gate_answer(response: &str) -> GateResume {
+        GateResume {
+            tenant_id: "example".into(),
+            resume_id: "r1".into(),
+            binding_id: "b1".into(),
+            project_id: "p1".into(),
+            page_id: "page".into(),
+            decision_id: "d1".into(),
+            revision: 1,
+            document_digest: "digest".into(),
+            workflow_id: "wf".into(),
+            workflow_generation: 1,
+            bookmark_id: "bm".into(),
+            task_id: "task".into(),
+            task_revision: 2,
+            option_id: response.into(),
+            response: response.into(),
+            receipt: json!({}),
+        }
+    }
+
+    #[test]
+    fn a_lawh_answer_sends_tammas_note_without_a_wire_marker() {
+        let revise = respond_params(&gate_answer("request_revision"));
+        assert_eq!(revise["feedback"], "Revision requested in Lawh");
+        assert_eq!(revise.get("system_note"), None);
+
+        let reject = respond_params(&gate_answer("reject"));
+        assert_eq!(reject["reason"], "Rejected in Lawh");
+        assert_eq!(reject.get("system_note"), None);
+
+        let accept = respond_params(&gate_answer("accept"));
+        assert_eq!(
+            accept,
+            json!({"task_id": "task", "expected_revision": 2, "command_id": "lawh-gate-r1", "response": "accept"})
+        );
     }
 }

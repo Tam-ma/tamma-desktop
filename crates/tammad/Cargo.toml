@@ -11,7 +11,9 @@ publish.workspace = true
 [dependencies]
 tamma-decide.workspace = true
 tamma-core.workspace = true
+tamma-sandbox.workspace = true
 tamma-store.workspace = true
+tamma-context.workspace = true
 tamma-git.workspace = true
 tamma-pty.workspace = true
 tamma-providers.workspace = true
@@ -39,6 +41,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 sha2.workspace = true
+time.workspace = true
 hex.workspace = true
 # Watches the tool install folders (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
 # on Windows).
@@ -48,8 +51,18 @@ notify = { version = "8", default-features = false, features = ["macos_fsevent"]
 [build-dependencies]
 embed-resource.workspace = true
 
+# The parent-death pipe Tamma Desktop passes its service (`parent_pipe`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Storage clears delete through held folder handles, never re-walking a path (`storage::walk`).
+rustix = { version = "1", features = ["fs"] }
+# This computer's host name for the secret scan's HMACs (`net_digests`).
+nix = { workspace = true, features = ["hostname"] }
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6", features = ["apple-native"] }
+# Tamma's keychain items through the Security framework (`keychain_acl`, `os_store`).
+security-framework = "3"
+security-framework-sys = "2"
+core-foundation = "0.10"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = [
@@ -67,6 +80,7 @@ windows-sys = { version = "0.61", features = [
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
 
 [dev-dependencies]
+tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
@@ -75,8 +89,16 @@ ed25519-dalek.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 
+# Live failover against real accounts: runs only with TAMMA_E2E_FAILOVER=1 (see the file).
+[[test]]
+name = "live_failover_handoff"
+path = "tests/live_failover_handoff.rs"
+harness = false
+
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
-# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`). Both `src/lib.rs` and `src/main.rs`
+# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), as does the storage walk's file
+# identity (`storage::walk::win`, `GetFileInformationByHandle`), and the `cfg(unix)` parent-death
+# pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
 # enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]
 unsafe_code = "allow"

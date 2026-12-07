@@ -488,3 +488,6 @@ pub use tamma_decide::BENCHMARK_POINTS;
 pub fn order() -> BTreeMap<&'static str, usize> {
     POINTS.iter().enumerate().map(|(i, p)| (p.id, i)).collect()
 }
+
+#[cfg(test)]
+mod option_tests;

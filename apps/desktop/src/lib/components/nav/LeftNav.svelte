@@ -6,7 +6,7 @@
   Completed section and the app-level destinations pinned at the bottom.
 -->
 <script lang="ts">
-  import { addProjectFromWindow } from "../../shell/add-project";
+  import { openAddProject } from "../../shell/new-project.svelte";
   import { Collapsible } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -52,7 +52,7 @@
       label: "Reading",
       title: "Decisions waiting for you",
       icon: "book",
-      badge: daemon.pendingDecisions.length,
+      badge: daemon.pendingDecisions.length + daemon.approvals.length,
       active: ui.view === "inbox",
       onClick: () => ui.openView("inbox"),
     },
@@ -122,14 +122,20 @@
       <h2 class="eyebrow flex h-7 items-center gap-1.5 px-2">
         Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
       </h2>
-      <button class="icon-btn" aria-label={i18n.t("project.add")} title={i18n.t("project.add")} disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()} data-testid="nav-add-project"><Icon name="plus" size={14}/></button>
+      <div class="flex items-center">
+        <button class="icon-btn" aria-label={i18n.t("palette.newProject")} title={i18n.t("palette.newProject")} disabled={!daemon.isLive} onclick={() => openAddProject("new")} data-testid="nav-new-project"><Icon name="sparkles" size={14}/></button>
+        <button class="icon-btn" aria-label={i18n.t("project.add")} title={i18n.t("project.add")} disabled={!daemon.isLive} onclick={() => openAddProject()} data-testid="nav-add-project"><Icon name="plus" size={14}/></button>
+      </div>
     </div>
     <ul class="space-y-px">
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
         <li class="px-2 py-1.5 text-xs text-dim">
-          <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()} data-testid="nav-add-first-project">{i18n.t("project.cta")}</button>
+          <div class="flex flex-wrap gap-1.5">
+            <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => openAddProject()} data-testid="nav-add-first-project">{i18n.t("project.cta")}</button>
+            <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => openAddProject("new")} data-testid="nav-new-first-project">{i18n.t("project.option.new")}</button>
+          </div>
         </li>
       {/each}
     </ul>

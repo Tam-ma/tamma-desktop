@@ -2,9 +2,9 @@
 //!
 //! Startup order (readiness is only advertised once every step succeeded):
 //! 1. take the single-instance lock on the canonical state root;
-//! 2. open the store (WAL recovery, migrations, blob reconciliation);
+//! 2. open the store (WAL recovery, migrations, blob reconciliation) and runtime subsystems;
 //! 3. remove any stale endpoint (safe: we hold the lock) and bind the local listener;
-//! 4. publish `daemon.pid` attach metadata.
+//! 4. publish `daemon.pid` attach metadata and immediately enter the accept loop.
 //!
 //! Shutdown (signal or `daemon.shutdown`): stop accepting, let connections finish admitted
 //! requests within the drain timeout, drain and join the store writer, unlink the endpoint,
@@ -60,6 +60,13 @@ pub struct DaemonConfig {
     /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Record Tamma's own acts (every program it starts) in the store. The recorder is one per
+    /// process, so a test binary that starts many daemons leaves it off ([`DaemonConfig::new`])
+    /// and a test about own acts turns it on.
+    pub record_own_acts: bool,
+    /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
+    /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
+    pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
@@ -88,6 +95,10 @@ pub struct DaemonConfig {
     pub watch_parent: bool,
     /// The launching app's pid ([`crate::parent_watch::DESKTOP_PID_ENV`]), when it passed one.
     pub expected_parent: Option<u32>,
+    /// Keep the state root lock (and `daemon.pid`) after the drain, for
+    /// [`RunningDaemon::wait_holding_lock`] to hand over. The `tammad` binary sets it so no
+    /// successor starts beside blocking work still winding down; embedders release at once.
+    pub hold_lock_after_drain: bool,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
     /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
@@ -96,6 +107,15 @@ pub struct DaemonConfig {
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
+    /// The bundled `tamma` CLI that the default-on pre-commit secret check runs in local
+    /// projects (default: the `tamma` next to this executable, never `PATH` or
+    /// `TAMMA_CLI_BIN`). `None` installs no hook.
+    pub secret_hook_cli: Option<PathBuf>,
+    /// Executable hosting `tamma-sandbox-probe` / `tamma-sandbox-exec` (`tammad` or `tamma` in
+    /// production; `None` by default inside Rust test binaries unless a test sets it explicitly).
+    pub sandbox_probe: Option<PathBuf>,
+    /// Person's home folder for building OS sandbox deny rules (`~/.ssh`, `~/.claude*`, etc.).
+    pub sandbox_home: Option<PathBuf>,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -174,9 +194,28 @@ impl DaemonConfig {
 
     /// Stops this daemon once the process that launched it exits; `expected` is that process's
     /// pid when the launcher passed it.
+    /// See [`DaemonConfig::hold_lock_after_drain`].
+    pub fn with_lock_held_after_drain(mut self) -> Self {
+        self.hold_lock_after_drain = true;
+        self
+    }
+
     pub fn with_parent_watch(mut self, expected: Option<u32>) -> Self {
         self.watch_parent = true;
         self.expected_parent = expected;
+        self
+    }
+
+    /// Sets the executable hosting the internal OS sandbox probe and launcher (`#316`).
+    pub fn with_sandbox_probe(mut self, probe: Option<PathBuf>) -> Self {
+        self.sandbox_probe = probe;
+        self
+    }
+
+    /// Sets the home directory used when building OS sandbox policies (useful in tests so they
+    /// never touch the developer's real home directory).
+    pub fn with_sandbox_home(mut self, home: Option<PathBuf>) -> Self {
+        self.sandbox_home = home;
         self
     }
 
@@ -185,6 +224,35 @@ impl DaemonConfig {
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        let test_harness = tamma_core::os_keychain::is_test_harness();
+        let env_secrets: Arc<dyn tamma_providers::env_secrets::EnvSecretStore> = if test_harness {
+            Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default())
+        } else {
+            // Accounts' secret variables live in the OS keychain, never in a file.
+            Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
+                state_root.path(),
+            ))
+        };
+        let sign_in_keychain: Arc<dyn tamma_providers::sign_ins::KeychainItems> = if test_harness {
+            Arc::new(tamma_providers::sign_ins::NoKeychainItems)
+        } else {
+            // Detecting existing sign-ins only checks that a keychain item exists.
+            Arc::new(tamma_providers::sign_ins::SystemKeychainItems)
+        };
+        // The Juice sign-in lives in the OS credential store, never in a file.
+        connectors.juice_vault = Some(if test_harness {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        } else {
+            Arc::new(crate::juice_keychain::JuiceKeychain::for_state_root(
+                state_root.path(),
+            ))
+        });
+        let decision_vault = test_harness.then(|| {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        });
         DaemonConfig {
             decision_engine: None,
             store: StoreConfig::default(),
@@ -195,12 +263,8 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig {
-                // Accounts' secret variables live in the OS keychain, never in a file.
-                env_secrets: Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
-                    state_root.path(),
-                )),
-                // Detecting existing sign-ins only checks that a keychain item exists.
-                sign_in_keychain: Arc::new(tamma_providers::sign_ins::SystemKeychainItems),
+                env_secrets,
+                sign_in_keychain,
                 ..tamma_providers::HubConfig::for_state_root(&state_root)
             },
             // Placeholder registry on the config template; `tammad::start` always binds
@@ -212,6 +276,8 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
+            record_own_acts: !test_harness,
+            decision_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
@@ -221,12 +287,91 @@ impl DaemonConfig {
             desktop_child: false,
             watch_parent: false,
             expected_parent: None,
+            hold_lock_after_drain: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
+            secret_hook_cli: tamma_git::secret_hook::BundledCli::current()
+                .map(tamma_git::secret_hook::BundledCli::into_path),
+            sandbox_probe: default_sandbox_probe(),
+            sandbox_home: default_sandbox_home(),
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
             state_root,
         }
     }
+}
+
+fn default_sandbox_probe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    (!tamma_core::os_keychain::is_test_binary_path(&exe)).then_some(exe)
+}
+
+fn default_sandbox_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                tamma_providers::launch_env::current_account().map(|(_, home)| PathBuf::from(home))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Starts the macOS check of this daemon's own keychain items ([`crate::keychain_acl`]) on its
+/// own thread, when they are in the keychain; then loads the Fast-decisions key when `load`.
+/// Tamma's keychain reads wait for the check (bounded, and not past shutdown). Returns whether
+/// the thread started (and so took over the key load).
+#[cfg(target_os = "macos")]
+fn start_keychain_check(
+    config: &DaemonConfig,
+    decisions: Option<Arc<crate::decisions::DecisionService>>,
+    consent: bool,
+    load: bool,
+    unattended: bool,
+) -> bool {
+    let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
+    let env = config.providers.env_secrets.backend() == "os-keychain";
+    if !(jev || env) {
+        return false;
+    }
+    let scope = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(
+            config.state_root.path().as_os_str().as_encoded_bytes(),
+        ))
+    };
+    let check = move || {
+        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), env, unattended);
+    };
+    let then = move || {
+        if let (true, Some(service)) = (load, decisions) {
+            service.initialize();
+        }
+    };
+    match crate::keychain_acl::spawn_check(check, then) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "keychain check not started");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_keychain_check(
+    _config: &DaemonConfig,
+    _decisions: Option<Arc<crate::decisions::DecisionService>>,
+    _consent: bool,
+    _load: bool,
+    _unattended: bool,
+) -> bool {
+    false
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -255,11 +400,18 @@ pub struct RunningDaemon {
     pub info: PidInfo,
     user_session_secret: crate::ipc::UserSessionSecret,
     shutdown: CancellationToken,
-    task: JoinHandle<()>,
+    /// Ends once drained, handing back the state root lock when the config holds it.
+    task: JoinHandle<Option<InstanceLock>>,
     agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    sandbox_verified: bool,
 }
 
 impl RunningDaemon {
+    /// Whether the daemon's OS command sandbox startup self-test passed on this host.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox_verified
+    }
+
     /// The daemon's registry of live agent processes (for embedders and tests).
     pub fn agent_pids(&self) -> &tamma_core::agent_pids::AgentPidRegistry {
         &self.agent_pids
@@ -285,16 +437,32 @@ impl RunningDaemon {
         self.wait().await;
     }
 
-    /// Waits until the daemon has fully stopped (after a signal or `daemon.shutdown`).
+    /// Waits until the daemon has fully stopped (after a signal or `daemon.shutdown`), then
+    /// unpublishes `daemon.pid` and releases the state root.
     pub async fn wait(self) {
-        if let Err(e) = self.task.await {
-            tracing::error!(error = %e, "daemon task panicked");
+        if let Some(lock) = self.wait_holding_lock().await {
+            lock.release();
+        }
+    }
+
+    /// Waits until the daemon has drained. With [`DaemonConfig::hold_lock_after_drain`] it still
+    /// holds the state root lock (and `daemon.pid`), returned here for the caller to release once
+    /// nothing of this daemon runs any more. `None` when the drain already released it, or the
+    /// daemon task panicked (its lock was then dropped, which frees the state root).
+    pub async fn wait_holding_lock(self) -> Option<InstanceLock> {
+        match self.task.await {
+            Ok(lock) => lock,
+            Err(e) => {
+                tracing::error!(error = %e, "daemon task panicked");
+                None
+            }
         }
     }
 }
 
 /// Boots the daemon and starts serving in the background.
 pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
+    let mut config = config;
     let root = config.state_root.clone();
     let mut lock = match InstanceLock::acquire(&root) {
         Ok(lock) => lock,
@@ -311,6 +479,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .await
             .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))??
     };
+    // From here on, every program Tamma starts is an act event in the store. A start that fails
+    // early drops the guard, which writes out what was recorded; a late one closes it before the
+    // store shuts down (`cleanup_failed_start`).
+    let mut act_sink = config
+        .record_own_acts
+        .then(|| crate::act_sink::install(store.clone()));
     let reconcile = store.reconcile_report();
     if reconcile.orphans_removed + reconcile.temp_files_removed > 0
         || !reconcile.required_missing.is_empty()
@@ -318,36 +492,47 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         tracing::warn!(?reconcile, "blob store reconciled at startup");
     }
 
-    let listener = match Listener::bind(&root) {
-        Ok(l) => l,
-        Err(e) => {
-            store.shutdown();
-            return Err(StartError::Bind(e));
-        }
+    // Store B right after A: its own folder, connections and lock, never ATTACHed to A. When it
+    // cannot open the daemon still runs; B writes answer Unavailable and health warns.
+    let context = {
+        let dir = root.context_dir();
+        open_context(move || {
+            tamma_context::ContextHandle::open(&dir, tamma_context::ContextConfig::default())
+        })
+        .await
     };
-    let info = PidInfo {
-        pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        protocol: PROTOCOL_VERSION,
-        endpoint: PathBuf::from(listener.endpoint()),
-        store_id: store.store_id().to_owned(),
-        started_at: tamma_core::now_rfc3339(),
-    };
-    if let Err(e) = lock.publish(&info) {
-        listener.cleanup();
-        store.shutdown();
-        return Err(StartError::Publish(e));
-    }
 
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
-    let mut server_state =
-        ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
+    #[cfg(target_os = "macos")]
+    {
+        // On shutdown, keychain reads waiting for the start-up check give up at once.
+        let stopping = shutdown.clone();
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            crate::keychain_acl::release_waiters();
+        });
+    }
+    let mut server_state = ServerState::new(
+        store.clone(),
+        root.clone(),
+        shutdown.clone(),
+        config.hello_timeout,
+    );
     let user_session_secret = config
         .user_session_secret
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    server_state.context = Some(Arc::new(context));
+    // H6 secret scan: keyed HMACs of this computer's secrets and identity. The keychain entry
+    // is read on a background thread (the macOS keychain waits for its start-up check).
+    let net_digests = open_net_digests(&config, &user_session_secret);
+    config.providers.env_secrets = Arc::new(crate::net_digests::DigestingEnvSecrets {
+        inner: config.providers.env_secrets.clone(),
+        digests: net_digests.clone(),
+    });
+    config.workflows.net_digests = Some(net_digests.digests());
     server_state.unattended = unattended;
     server_state.desktop_child = config.desktop_child;
     // After a Desktop launch removed marker and seal, so a Desktop folder is never of
@@ -394,6 +579,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
+    let sandbox = open_sandbox(&config).await;
+    server_state.sandbox = sandbox.clone();
     server_state.providers = open_providers(
         &store,
         provider_config,
@@ -404,6 +591,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(hub) = &server_state.providers {
         // Nobody is there to accept an offered account switch: the chat falls back on its own.
         hub.set_unattended(server_state.unattended_origin);
+        hub.set_sandbox(sandbox.clone());
     }
     server_state.native = open_native(&store, &config).await;
     server_state.workflows_use_accounts = !config.workflow_ports_injected;
@@ -446,18 +634,32 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
-        install_worktree_setup(ws, threads, &store);
+        install_worktree_setup(ws, threads, server_state.workflows.as_ref(), &store);
     }
-    if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
-        service.attach_catalog(catalog);
-        if config.decision_engine.is_none() && service.has_consent() {
-            let svc = service.clone();
-            if tokio::task::spawn_blocking(move || svc.initialize())
-                .await
-                .is_err()
-            {
-                tracing::warn!("decision key unavailable");
-            }
+    let consent = match (&server_state.decisions, &server_state.threads) {
+        (Some(service), Some(catalog)) => {
+            service.attach_catalog(catalog);
+            service.has_consent()
+        }
+        _ => false,
+    };
+    let load = config.decision_engine.is_none() && consent;
+    // macOS: the keychain check runs on its own thread (a prompt never holds up start-up),
+    // then loads the key; elsewhere the key loads here.
+    let checking = start_keychain_check(
+        &config,
+        server_state.decisions.clone(),
+        consent,
+        load,
+        server_state.unattended_origin,
+    );
+    if let (false, true, Some(service)) = (checking, load, &server_state.decisions) {
+        let svc = service.clone();
+        if tokio::task::spawn_blocking(move || svc.initialize())
+            .await
+            .is_err()
+        {
+            tracing::warn!("decision key unavailable");
         }
     }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
@@ -488,27 +690,26 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map(|list| list.into_iter().map(std::path::PathBuf::from).collect())
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
+        wf.set_thread_switch_source(threads.clone());
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
         }));
-        let prompts = threads.clone();
-        wf.set_role_prompts(Arc::new(move |repo, role, action| {
-            prompts.role_prompt(repo, role, action).map_err(|e| {
-                let code = e
-                    .stable_code()
-                    .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
-                    .to_owned();
-                tamma_workflows::WorkflowError::coded(
-                    tamma_core::ErrorCode::Internal,
-                    &code,
-                    e.message,
-                )
-            })
+        wf.set_thread_history_source(Arc::new(crate::handoff_host::ThreadsHost {
+            threads: threads.clone(),
         }));
-        let threads = threads.clone();
+        wf.set_role_prompts(role_prompts(threads.clone()));
+        let config_threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
-            threads
+            config_threads
                 .workflow_project_config(repo)
+                .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
+        }));
+        // The person's answer to "which command checks work here?", in the same runtime
+        // settings a confirmed test command is read from.
+        let threads = threads.clone();
+        wf.set_test_command_store(Arc::new(move |repo, test, lint| {
+            threads
+                .set_project_test_command(repo, test, lint)
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
     }
@@ -527,6 +728,25 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    if let Some(brain) = &server_state.brain {
+        net_digests.register(
+            tamma_decide::netscan::DigestKind::DeviceId,
+            brain.device().device_id(),
+        );
+    }
+    // Answers and approvals given on this computer record its device id (read live, so a
+    // re-registered device is picked up).
+    if let Some(brain) = &server_state.brain {
+        let brain = Arc::downgrade(brain);
+        let local: tamma_core::origin::LocalDeviceId =
+            Arc::new(move || brain.upgrade().map(|b| b.device().device_id().to_owned()));
+        if let Some(workflows) = &server_state.workflows {
+            workflows.set_local_device(local.clone());
+        }
+        if let Some(threads) = &server_state.threads {
+            threads.set_local_device(local);
+        }
+    }
     if let Some(brain) = &server_state.brain {
         let host = crate::github_host::DaemonGithubHost::new(
             server_state
@@ -584,22 +804,60 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         )));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
+    // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
+    // path, not `\\?\C:\…` (dunce; `std::fs::canonicalize` everywhere else).
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| tamma_core::paths::canonicalize(p).ok())
         .collect();
+    server_state.secret_hooks = Some(Arc::new(crate::ipc::SecretHooks::new(
+        server_state.state_root.path(),
+        config.secret_hook_cli.clone(),
+    )));
+    // Storage sizes need the workspace and workflows to tell an active run from a finished one.
+    server_state.storage = crate::storage::Storage::for_state(&server_state);
     let state = Arc::new(server_state);
+    // Bind and publish only once every subsystem is initialized, right before the accept loop
+    // starts, so probing clients never connect into a listen backlog before `serve()` runs.
+    let listener = match Listener::bind(&root) {
+        Ok(l) => l,
+        Err(e) => {
+            cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
+            return Err(StartError::Bind(e));
+        }
+    };
+    let info = PidInfo {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: PROTOCOL_VERSION,
+        endpoint: PathBuf::from(listener.endpoint()),
+        store_id: store.store_id().to_owned(),
+        started_at: tamma_core::now_rfc3339(),
+    };
+    if let Err(e) = lock.publish(&info) {
+        listener.cleanup();
+        cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
+        return Err(StartError::Publish(e));
+    }
+    // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
+    crate::ipc::secret_hooks_open_projects(&state);
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
-    if let Some(wf) = state.workflows.clone() {
-        start_workflow_background(wf, config.schedule_tick, shutdown.clone());
-    }
+    let workflow_background = state
+        .workflows
+        .clone()
+        .map(|wf| start_workflow_background(wf, config.schedule_tick, shutdown.clone()));
     // GitHub App updates run with the other background work (bindings and the event poll; no
     // network at all until the person connects GitHub).
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
         github.start();
+    }
+    // The stored Tamma AI seat is renewed before it expires, so an idle app keeps its sign-in
+    // (identity portal only, with Tamma AI on; never with `TAMMA_BORROWED_SEAT=1`).
+    if let (Some(brain), Some(_)) = (&state.brain, config.schedule_tick) {
+        brain.start_seat_refresher();
     }
     start_watchdog(
         state.clone(),
@@ -618,11 +876,19 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     #[cfg(test)]
     let test_state = state.clone();
     let agent_pids = state.agent_pids.clone();
+    let sandbox_verified = state.sandbox.is_some();
     if config.watch_parent {
         // Before the first connection is served, so `daemon.status` always knows.
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
-    let task = tokio::spawn(serve(state, listener, lock, config));
+    let task = tokio::spawn(serve(
+        state,
+        listener,
+        lock,
+        act_sink,
+        config,
+        workflow_background,
+    ));
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,
@@ -633,16 +899,189 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         shutdown,
         task,
         agent_pids,
+        sandbox_verified,
     })
 }
 
-/// Runs each project's `project.setup` once in every new managed worktree. The event carries
-/// the result only: no command text, paths or output (those stay in the local setup log).
+/// Opens store B off the async threads. B never blocks A: even a panic while opening it leaves
+/// the daemon starting, with B unavailable and the reason in health.
+async fn open_context(
+    open: impl FnOnce() -> tamma_context::ContextHandle + Send + 'static,
+) -> tamma_context::ContextHandle {
+    tokio::task::spawn_blocking(open).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "opening the context store panicked; the daemon runs without it");
+        tamma_context::ContextHandle::unavailable(format!("opening the context store failed: {e}"))
+    })
+}
+
+/// Flushes and closes subsystems opened before a late `Listener::bind` or `lock.publish` error,
+/// mirroring `serve()`'s shutdown sequence so turns started during recovery are cancelled too.
+async fn cleanup_failed_start(
+    state: Arc<ServerState>,
+    shutdown: &CancellationToken,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
+    drain_timeout: Duration,
+) {
+    shutdown.cancel();
+    state.turns.cancel_all();
+    if let Some(g) = state.github.clone() {
+        g.shutdown(drain_timeout).await;
+    }
+    if let Some(b) = state.brain.clone() {
+        b.shutdown(drain_timeout).await;
+    }
+    let pty = state.pty.clone();
+    let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    if let Some(wf) = state.workflows.clone() {
+        let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
+    }
+    if let Some(c) = state.connectors.clone() {
+        let _ = tokio::task::spawn_blocking(move || c.flush()).await;
+    }
+    if let Some(t) = state.threads.clone() {
+        let _ = tokio::task::spawn_blocking(move || t.flush()).await;
+    }
+    if let Some(l) = state.lawh.clone() {
+        let _ = tokio::task::spawn_blocking(move || l.flush()).await;
+    }
+    if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
+        let _ = tokio::task::spawn_blocking(move || s.flush()).await;
+    }
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
+    }
+    close_act_sink(act_sink).await;
+    close_store(&state).await;
+}
+
+/// Closes the store, after the answered approvals' records still queued are written to it
+/// (what it refuses stays in the journal for the next start).
+async fn close_store(state: &Arc<ServerState>) {
+    let turns = state.turns.clone();
+    let _ = tokio::task::spawn_blocking(move || turns.close_store()).await;
+    let store = state.store.clone();
+    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+}
+
+/// Writes out every act recorded so far, coalesced counts included, and closes the sink: called
+/// before the store shuts down, so nothing still queued is lost to a closed store.
+async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
+    let closed = tokio::task::spawn_blocking(move || act_sink.map(|g| g.close())).await;
+    if let Ok(Some(Err(lost))) = closed {
+        tracing::warn!(
+            lost,
+            "act events still queued when the store closed were lost"
+        );
+    }
+}
+
+/// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
+/// cleanly on unsupported OSes (e.g. Windows) or whenever the probe/self-test fails, leaving
+/// `sandbox_verified` false.
+async fn open_sandbox(
+    config: &DaemonConfig,
+) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
+    let (Some(probe), Some(home)) = (config.sandbox_probe.clone(), config.sandbox_home.clone())
+    else {
+        return None;
+    };
+    let state_root = config.state_root.path().to_path_buf();
+    let started = tokio::task::spawn_blocking(move || {
+        tamma_providers::sandbox::CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe,
+            state_root,
+            home,
+        })
+    })
+    .await;
+    match started {
+        Ok(Ok(sb)) => {
+            tracing::info!(
+                backend = sb.kind().code(),
+                "command sandbox self-test passed"
+            );
+            Some(Arc::new(sb))
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                code = err.code(),
+                "command sandbox unavailable; running fail-closed"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!("command sandbox startup task failed; running fail-closed");
+            None
+        }
+    }
+}
+
+fn role_prompts(
+    prompts: Arc<tamma_threads::Threads>,
+) -> tamma_workflows::role_prompts::RolePromptSource {
+    Arc::new(move |repo, role, action| {
+        prompts.role_prompt(repo, role, action).map_err(|e| {
+            let code = e
+                .stable_code()
+                .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
+                .to_owned();
+            tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::Internal, &code, e.message)
+        })
+    })
+}
+
+fn setup_payload(
+    worktree_id: &str,
+    status: tamma_git::SetupStatus,
+    deps: Option<&tamma_git::DepsRecord>,
+) -> serde_json::Value {
+    let deps = deps
+        .map(tamma_git::DepsRecord::event_summary)
+        .unwrap_or_else(|| {
+            tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
+        });
+    let mut payload = serde_json::json!({
+        "worktree_id": worktree_id,
+        "status": status,
+        "deps": deps.deps,
+        "ecosystem": deps.ecosystem,
+        "outcome": deps.outcome,
+    });
+    if let Some(action_id) = deps.action_id {
+        payload["action_id"] = serde_json::json!(action_id);
+    }
+    if let Some(action_level) = deps.action_level {
+        payload["action_level"] = serde_json::json!(action_level);
+    }
+    if deps.script_packages > 0 {
+        payload["script_packages"] = serde_json::json!(deps.script_packages);
+    }
+    payload
+}
+
+/// Runs dependency provisioning and each project's `project.setup` once in every new managed
+/// worktree. The event carries closed codes and counts only: no command text, paths, package
+/// names or output (those stay in the local setup log).
 fn install_worktree_setup(
     ws: &Arc<tamma_git::Workspace>,
     threads: &Arc<tamma_threads::Threads>,
+    workflows: Option<&Arc<tamma_workflows::Workflows>>,
     store: &Store,
 ) {
+    let policy_allows = workflows.map(|wf| {
+        let wf = Arc::downgrade(wf);
+        Arc::new(move |action_id: &str| {
+            wf.upgrade()
+                .is_some_and(|w| w.action_auto_allowed(action_id))
+        }) as Arc<dyn Fn(&str) -> bool + Send + Sync>
+    });
+    ws.set_deps_hooks(tamma_git::DepsHooks {
+        policy_allows,
+        // Keep `sandbox_write_confined = false` until every workflow/test runner executes inside
+        // a verified OS write sandbox preventing writes through symlinks into the original checkout.
+        sandbox_write_confined: false,
+        ..tamma_git::DepsHooks::default()
+    });
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(
@@ -651,10 +1090,11 @@ fn install_worktree_setup(
             None => tamma_git::SetupPlan::Skip,
         }),
         Arc::new(move |rec, status| {
+            let payload = setup_payload(&rec.worktree_id, status, rec.deps.as_ref());
             crate::ipc::record_event(
                 &store,
                 "WORKTREE.SETUP.RESULT",
-                serde_json::json!({"worktree_id": rec.worktree_id, "status": status}),
+                payload,
                 &[
                     ("repoId", rec.repo_id.as_str()),
                     ("workflowId", rec.workflow_id.as_str()),
@@ -773,6 +1213,43 @@ async fn open_providers(
     }
 }
 
+/// The secret scan's HMACs: the session secret now, the stored key and identity values on a
+/// background thread. A test binary keeps them in memory and reads none of this computer's
+/// identity.
+fn open_net_digests(
+    config: &DaemonConfig,
+    session: &crate::ipc::UserSessionSecret,
+) -> Arc<crate::net_digests::NetDigests> {
+    use crate::net_digests::{DigestVault, KeychainVault, MemoryVault, NetDigests};
+    let test_harness = tamma_core::os_keychain::is_test_harness();
+    let vault: Arc<dyn DigestVault> = if test_harness {
+        Arc::new(MemoryVault::default())
+    } else {
+        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
+    };
+    let digests = NetDigests::new(vault);
+    digests.register(
+        tamma_decide::netscan::DigestKind::TammaToken,
+        session.as_str(),
+    );
+    let loading = digests.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tamma-net-digests".into())
+        .spawn(move || {
+            if !test_harness {
+                let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .filter(|h| !h.is_empty())
+                    .map(PathBuf::from);
+                loading.register_identity(home.as_deref());
+            }
+            loading.load();
+        });
+    if spawned.is_err() {
+        tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
+    }
+    digests
+}
+
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
 /// corrupt workflow database disables the D4 methods instead of failing daemon startup.
 #[allow(clippy::too_many_arguments)]
@@ -813,7 +1290,18 @@ async fn open_workflows(
                 hub.clone(),
                 turns.clone(),
             ));
-            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
+            let chat: Arc<dyn tamma_workflows::ports::ChatModel> = Arc::new(
+                tamma_workflows::ports::HubChat::new(hub.clone(), turns.clone()),
+            );
+            // Unclear agent asks go to the Orchestrator's model, each on its own turn key.
+            turns.set_approval_judge(
+                Arc::new(tamma_workflows::ports::ChatJudge::new(
+                    chat.clone(),
+                    turns.clone(),
+                )),
+                tamma_providers::orchestrator_judge::JUDGE_DEADLINE,
+            );
+            cfg.ports.chat = chat;
         }
     }
     cfg.ports.agent_pids = agent_pids;
@@ -846,6 +1334,24 @@ async fn open_workflows(
                     }
                 });
             }));
+            wf.set_delayed_kicker(delayed_kicker(&wf));
+            // A coding or debug turn's tool approval raised or resolved: the implement
+            // sub-thread says again whether the person is needed, off the turn's thread.
+            if let Some(agent) = wf.config().ports.dev_agent.clone() {
+                let handle = tokio::runtime::Handle::current();
+                let weak = Arc::downgrade(&wf);
+                agent.watch_approvals(Arc::new(move |workflow_id: &str| {
+                    let weak = weak.clone();
+                    let workflow_id = workflow_id.to_owned();
+                    handle.spawn_blocking(move || {
+                        if let Some(wf) = weak.upgrade() {
+                            if let Err(e) = wf.coding_approvals_changed(&workflow_id) {
+                                tracing::warn!(workflow_id, error = %e, "sub-thread approval sync failed");
+                            }
+                        }
+                    });
+                }));
+            }
             // Built-in issue tools reach GitHub and Linear through the connector runtime. The
             // local tracker has no store yet, so it serves no project.
             wf.set_issue_sources(crate::workflow_issues::issue_sources(
@@ -863,6 +1369,20 @@ async fn open_workflows(
                     if let Some(wf) = weak.upgrade() {
                         if let Err(e) = wf.orc_wake(&project_id, &message_id) {
                             tracing::warn!(error = %e, "wake-up failed");
+                        }
+                    }
+                });
+            }));
+            // The Orchestrator's side tasks run on background threads of their own, so its
+            // turn never waits for one and a switch or the next message is never held.
+            let quest_handle = tokio::runtime::Handle::current();
+            let quest_weak = Arc::downgrade(&wf);
+            wf.set_side_quest_runner(Arc::new(move |project_id: String, quest_id: String| {
+                let weak = quest_weak.clone();
+                quest_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.run_side_quest(&project_id, &quest_id) {
+                            tracing::warn!(project_id, quest_id, error = %e, "background thread failed");
                         }
                     }
                 });
@@ -892,6 +1412,29 @@ async fn open_workflows(
     }
 }
 
+fn delayed_kicker(wf: &Arc<tamma_workflows::Workflows>) -> tamma_workflows::service::DelayedKicker {
+    let delay_handle = tokio::runtime::Handle::current();
+    let delay_weak = Arc::downgrade(wf);
+    Arc::new(move |id: String, delay_ms: u64| {
+        let weak = delay_weak.clone();
+        let blocking_handle = delay_handle.clone();
+        delay_handle.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let _ = blocking_handle
+                .spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.resume_backoff(&id) {
+                            tracing::warn!(id, error = %e, "delayed backoff wake failed");
+                        }
+                    }
+                })
+                .await;
+        });
+    })
+}
+
 /// Opens the connector runtime (accounts, sync cache, stacks, forges, trackers) and runs its
 /// restart recovery. A corrupt connector database disables the D8 methods instead of failing
 /// daemon startup.
@@ -913,6 +1456,8 @@ async fn open_connectors(
         let svc = tamma_connectors::Connectors::open(cfg, sink)?;
         if let Some(wf) = &workflows {
             svc.set_document_source(crate::ipc::connector_document_source(wf));
+            // The designer's Juice tools run through the connector's sign-in.
+            wf.set_design_service(svc.juice().clone());
         }
         let report = svc.recover()?;
         svc.flush();
@@ -1043,26 +1588,36 @@ async fn open_threads(
 
 /// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
 /// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
-/// path.
+/// path. The returned task ends once recovery is done and, after shutdown, the ticker has
+/// stopped: the drain waits for it, so nothing of this daemon still works on the state root
+/// (or sends a run's cancel again) after the lock is released.
 fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
     tick: Option<Duration>,
     shutdown: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
         Err(e) => tracing::warn!(error = %e, "workflow recovery failed"),
     });
     let Some(period) = tick else {
-        return;
+        return tokio::spawn(async move {
+            let _ = recovery.await;
+        });
     };
     tokio::spawn(async move {
         let _ = recovery.await;
+        // A shutdown that came while recovery ran stops here: no tick after it.
+        if shutdown.is_cancelled() {
+            return;
+        }
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                // Shutdown wins over a tick that is due at the same moment.
+                biased;
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let wf = wf.clone();
@@ -1079,12 +1634,15 @@ fn start_workflow_background(
                         if let Err(e) = wf.intake_tick() {
                             tracing::warn!(error = %e, "issue progress tick failed");
                         }
+                        if let Err(e) = wf.backoff_tick() {
+                            tracing::warn!(error = %e, "backoff wake tick failed");
+                        }
                     })
                     .await;
                 }
             }
         }
-    });
+    })
 }
 
 /// Opens the Tamma AI Brain client (local state only — no network I/O) and binds the
@@ -1099,7 +1657,7 @@ async fn open_brain(
         config
             .workspace_roots
             .iter()
-            .find_map(|p| std::fs::canonicalize(p).ok()),
+            .find_map(|p| tamma_core::paths::canonicalize(p).ok()),
         state
             .workflows
             .as_ref()
@@ -1115,6 +1673,17 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
+            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
+            // it in memory.
+            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
+                if tamma_core::os_keychain::is_test_harness() {
+                    Arc::new(tamma_brain_client::MemoryVault::default())
+                } else {
+                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+                        config.state_root.path(),
+                    ))
+                };
+            svc.set_issuer_vault(vault);
             let workflows = state
                 .workflows
                 .as_ref()
@@ -1124,7 +1693,7 @@ async fn open_brain(
             let workspace_root = config
                 .workspace_roots
                 .iter()
-                .find_map(|p| std::fs::canonicalize(p).ok());
+                .find_map(|p| tamma_core::paths::canonicalize(p).ok());
             let projects = state.threads.as_ref().map(Arc::downgrade);
             let engines = workflows.clone();
             let svc = svc.with_engine_observer(Arc::new(move |used| {
@@ -1152,7 +1721,7 @@ async fn open_brain(
                                 let projects = projects.as_ref()?.upgrade()?;
                                 projects.sole_project_path().ok()?.map(PathBuf::from)
                             })
-                            .and_then(|p| std::fs::canonicalize(p).ok());
+                            .and_then(|p| tamma_core::paths::canonicalize(p).ok());
                         if let Err(e) =
                             workflows.standalone_completion(id, status, folder.as_deref())
                         {
@@ -1286,6 +1855,7 @@ fn start_watchdog(state: Arc<ServerState>, period: Option<Duration>, shutdown: C
                         let inputs = crate::telemetry::HealthInputs {
                             store: &state.store,
                             native: state.native.as_deref(),
+                            context: state.context.as_deref(),
                         };
                         state.health.watchdog_tick(&inputs);
                     })
@@ -1315,8 +1885,10 @@ async fn serve(
     state: Arc<ServerState>,
     mut listener: Listener,
     lock: InstanceLock,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
     config: DaemonConfig,
-) {
+    workflow_background: Option<tokio::task::JoinHandle<()>>,
+) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
     tracker.spawn(crate::ipc::gateway::supervise(state.clone()));
     let slots = Arc::new(Semaphore::new(config.max_connections));
@@ -1349,6 +1921,8 @@ async fn serve(
     tracker.close();
     // Live provider turns end now: pending approvals deny (fail closed), workers wind down.
     state.turns.cancel_all();
+    // A storage measurement still walking folders stops at its next check.
+    state.storage.cancel();
     if tokio::time::timeout(config.drain_timeout, tracker.wait())
         .await
         .is_err()
@@ -1365,6 +1939,19 @@ async fn serve(
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
+    // they neither write the stores nor call out once this daemon has stopped.
+    if let Some(mut background) = workflow_background {
+        if tokio::time::timeout(config.drain_timeout, &mut background)
+            .await
+            .is_err()
+        {
+            // Abort rather than detach: the task must not go on into the ticker once the
+            // stores are closed (a blocking step already running can't be stopped).
+            background.abort();
+            tracing::warn!("workflow recovery or a schedule tick still running at shutdown");
+        }
+    }
     // Deliver any committed workflow events before the store closes (the rest redeliver at
     // the next start).
     if let Some(wf) = state.workflows.clone() {
@@ -1382,16 +1969,24 @@ async fn serve(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
-    let store = state.store.clone();
-    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
+    }
+    close_act_sink(act_sink).await;
+    close_store(&state).await;
     listener.cleanup();
-    lock.release();
     tracing::info!("tammad stopped");
+    if config.hold_lock_after_drain {
+        return Some(lock);
+    }
+    lock.release();
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod watchdog;
 
     /// Until the automation tutorial is finished, the background limits tick only reads
     /// accounts: it neither starts a model to re-check a limit nor resumes waiting work.

@@ -10,7 +10,11 @@
   const account = $derived(usage.accounts.find((a) => a.id === id));
   // The bar already shows the binding window; list the others under it. Windows shared by a
   // model group get a bar each, by group.
-  const windows = $derived(account?.windows.filter((w) => w.group == null && w.usedPct !== null && w.id !== account.limit?.windowId) ?? []);
+  const windows = $derived(
+    account?.windows.filter(
+      (w): w is typeof w & { usedPct: number } => w.group == null && w.usedPct !== null && w.id !== account.limit?.windowId,
+    ) ?? [],
+  );
   const grouped = $derived(account?.windows.filter((w) => w.group != null) ?? []);
   const lapsed = $derived(account?.stale === true && account.staleReason === "sign_in_lapsed");
   const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : lapsed ? null : account?.failure);
@@ -18,17 +22,18 @@
   // An out account that only Try again can check (no quiet read): "Check now" would only say
   // "unsupported", so Try again takes its place.
   const tryInstead = $derived(account?.limit?.state === "out" && (account.probeSupported === false || account.limit.canAutoCheck === false));
-  const renewalDate = $derived(renewal ? new Date(renewal.at).toLocaleDateString() : "");
+
 </script>
 
 <div class="space-y-1 text-xs text-muted">
   {#if account}<LimitBar limit={account.limit} />{/if}
   {#if grouped.length}<GroupLimits windows={grouped} />{/if}
   {#each windows as w (w.id)}
-    <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - (w.usedPct ?? 0))})}
+    <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - w.usedPct)})}
       · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
   {/each}
   {#if renewal}
+    {@const renewalDate = new Date(renewal.at).toLocaleDateString()}
     <p data-testid="plan-renewal">{renewal.kind === "active_until"
       ? i18n.t("limits.activeUntil", {date: renewalDate})
       : renewal.estimated ? i18n.t("limits.renewsEstimated", {date: renewalDate}) : i18n.t("limits.renews", {date: renewalDate})}</p>

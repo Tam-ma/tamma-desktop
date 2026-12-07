@@ -1,5 +1,6 @@
 //! The bridge reproduces `packages/saqr-protocol/fixtures/saqr-vectors.v1.json` exactly —
 //! the same bytes the Rust core, the TypeScript protocol and the Swift reference adapter pin.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -130,6 +131,10 @@ fn sealed_vector_opens_and_rejects_tampering() {
     )
     .unwrap();
     assert_eq!(opened.plaintext, s(&v, &["sealed", "plaintext"]).as_bytes());
+    let diagnostic = format!("{opened:?}");
+    assert!(diagnostic.contains("epoch: 7"));
+    assert!(!diagnostic.contains("plaintext"));
+    assert!(!diagnostic.contains(&format!("{:?}", opened.plaintext)));
     assert_eq!(opened.epoch, 7);
     assert_eq!(
         opened.expires_at_ms,

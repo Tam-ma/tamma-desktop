@@ -8,6 +8,7 @@
 //!
 //! Covers: live delivery, held delivery for an offline computer (and the later retry), and a
 //! relay rejection reaching the sender at once with plain-English copy.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -654,10 +655,11 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
     let completed = client_a
         .call(
             "device.peer.complete",
-            json!({"pairingId": challenge["pairingId"], "sas": sas, "label": "Studio"}),
+            json!({"pairingId": challenge["pairingId"], "sas": sas}),
         )
         .await
         .unwrap();
+    assert_eq!(completed["label"], "Paired computer");
     let device = completed["deviceId"].as_str().unwrap().to_owned();
 
     // B's mailbox is the thumbprint of B's signing key, which A pinned at pairing.

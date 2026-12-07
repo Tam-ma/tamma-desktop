@@ -1,0 +1,7 @@
+# Text files are stored and checked out with LF on every platform, whatever a machine's
+# core.autocrlf says. Generated files are compared byte for byte with what the code produces,
+# and the built-in prompt store is compiled into the programs, so a Windows checkout must not
+# turn their line endings into CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

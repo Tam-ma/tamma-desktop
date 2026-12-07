@@ -19,6 +19,7 @@ struct Exchange {
     body: Value,
     expected: Option<(&'static str, Value)>,
     status: u16,
+    missing_bytes: usize,
     headers: String,
 }
 
@@ -31,6 +32,7 @@ impl Exchange {
             body,
             expected: None,
             status: 200,
+            missing_bytes: 0,
             headers: String::new(),
         }
     }
@@ -55,12 +57,22 @@ fn replay(exchanges: Vec<Exchange>) -> (HttpsTransport, JoinHandle<()>) {
             )
             .unwrap(),
     );
-    let mut client = builder()
-        .no_proxy()
-        .add_root_certificate(reqwest::Certificate::from_der(root.der()).unwrap());
-    for host in hosts {
-        client = client.resolve(&host, listener.local_addr().unwrap());
-    }
+    let single_host = hosts
+        .first()
+        .filter(|first| hosts.iter().all(|host| host == *first));
+    let transport = if let Some(host) = single_host {
+        HttpsTransport::loopback_fixture(host, listener.local_addr().unwrap(), root.der()).unwrap()
+    } else {
+        let mut client = builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_der(root.der()).unwrap());
+        for host in hosts {
+            client = client.resolve(&host, listener.local_addr().unwrap());
+        }
+        HttpsTransport {
+            client: OnceLock::from(Ok(client.build().unwrap())),
+        }
+    };
     let server = thread::spawn(move || {
         for ex in exchanges {
             let (socket, _) = listener.accept().unwrap();
@@ -97,7 +109,7 @@ fn replay(exchanges: Vec<Exchange>) -> (HttpsTransport, JoinHandle<()>) {
                 tls,
                 "HTTP/1.1 {} Replay\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n{}",
                 ex.status,
-                body.len(),
+                body.len() + ex.missing_bytes,
                 ex.headers,
                 body
             )
@@ -105,12 +117,7 @@ fn replay(exchanges: Vec<Exchange>) -> (HttpsTransport, JoinHandle<()>) {
             tls.flush().unwrap();
         }
     });
-    (
-        HttpsTransport {
-            client: OnceLock::from(Ok(client.build().unwrap())),
-        },
-        server,
-    )
+    (transport, server)
 }
 
 #[test]
@@ -313,7 +320,9 @@ fn redirect_and_cooldown_stop_at_the_origin() {
         body: None,
     };
     assert_eq!(transport.send(&req).unwrap().status, 307);
-    let resp = transport.send(&req).unwrap();
+    let resp = transport
+        .send_with_timeout(&req, Duration::from_secs(5))
+        .unwrap();
     let budgets = Budgets::new();
     budgets.observe("account", &resp);
     assert!(budgets.admit("account").is_err());
@@ -378,3 +387,31 @@ fn mutations_are_sent_once_and_oversize_reads_fail() {
     ));
     server.join().unwrap();
 }
+
+#[test]
+fn malformed_url_method_and_header_return_an_offline_error_before_sending() {
+    let transport = HttpsTransport::default();
+    for (method, url, headers) in [
+        ("GET", "relative", vec![]),
+        ("two words", "https://127.0.0.1:0", vec![]),
+        (
+            "GET",
+            "https://127.0.0.1:0",
+            vec![("not a header".into(), "fixture".into())],
+        ),
+    ] {
+        let req = HttpRequest {
+            method: method.into(),
+            url: url.into(),
+            headers,
+            body: None,
+        };
+        assert!(matches!(
+            transport.send(&req),
+            Err(TransportError::Offline(_))
+        ));
+    }
+}
+
+#[path = "../../../tests/unit/https_responses.rs"]
+mod response_tests;

@@ -11,6 +11,7 @@
   import { reversible } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import ApprovalCard from "../canvas/ApprovalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -48,12 +49,14 @@
     const u = reversible.flagsOf(d.id).snoozedUntil;
     return u !== null && (m === null || u < m) ? u : m;
   }, null));
+  const pendingApprovals = $derived(daemon.approvals);
+  const showApprovals = $derived(filter !== "decided" && pendingApprovals.length > 0);
   const counts = $derived({
-    pending: daemon.state.decisions.filter((d) => d.status === "pending").length,
+    pending: daemon.state.decisions.filter((d) => d.status === "pending").length + pendingApprovals.length,
     decided: daemon.state.decisions.filter((d) => d.status === "decided").length,
-    all: daemon.state.decisions.length,
+    all: daemon.state.decisions.length + pendingApprovals.length,
   });
-  const running = $derived(daemon.state.projects.filter((p) => p.status === "running").length);
+  const hiddenCount = $derived(snoozed.length + archived.length);
   const FILTERS = [
     { id: "pending", key: "reading.filter.pending" },
     { id: "decided", key: "reading.filter.decided" },
@@ -92,16 +95,40 @@
     {/if}
   {/if}
 
-  {#each decisions as d (d.id)}
-    <DecisionCard decision={d} highlighted={ui.focusDecision === d.id} />
-  {:else}
+  {#if showApprovals}
+    <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="reading-approvals">
+      {#each pendingApprovals as approval (approval.turnId + "/" + approval.requestId)}
+        {@const proj = daemon.state.projects.find((p) => p.id === approval.projectId) ?? null}
+        <ApprovalCard
+          {approval}
+          now={daemon.approvalTime}
+          projectName={proj?.name ?? null}
+          projectRoot={proj?.repoPath ?? null}
+          projectId={approval.projectId || null}
+          onResolved={() => {
+            daemon.approvals = daemon.approvals.filter(
+              (a) => a.turnId !== approval.turnId || a.requestId !== approval.requestId,
+            );
+          }}
+        />
+      {/each}
+    </section>
+  {/if}
+
+  {#if decisions.length}
+    {#each decisions as d (d.id)}
+      <DecisionCard decision={d} highlighted={ui.focusDecision === d.id} />
+    {/each}
+  {:else if !showApprovals}
     <section class="card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted" aria-labelledby="reading-empty-title" data-testid="reading-empty">
       <Icon name="inbox" size={28} class="text-faint" />
       <h2 id="reading-empty-title" class="text-sm font-semibold text-fg">{filter === "pending" ? i18n.t("reading.emptyPendingTitle") : i18n.t("reading.emptyTitle")}</h2>
-      <p>{filter === "pending" ? i18n.t("reading.emptyPending", { count: running }) : i18n.t("reading.emptyBody")}</p>
-      <button type="button" class="btn btn-sm" onclick={() => ui.closeView()}>{i18n.t("reading.emptyCta")}</button>
+      <p>{filter === "pending" ? i18n.t("reading.emptyPending", { count: hiddenCount }) : i18n.t("reading.emptyBody")}</p>
+      {#if filter !== "all"}
+        <button type="button" class="btn btn-sm" onclick={() => (filter = "all")}>{i18n.t("reading.emptyCta")}</button>
+      {/if}
     </section>
-  {/each}
+  {/if}
 
   {#if archived.length}
     <button type="button" class="btn btn-sm btn-ghost self-center" aria-expanded={showArchived} onclick={() => (showArchived = !showArchived)}>{i18n.t("reading.archived", { count: archived.length })}</button>

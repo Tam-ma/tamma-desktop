@@ -220,3 +220,7 @@ pub fn digest(conn: &Connection) -> Result<String> {
     }
     Ok(hex::encode(hasher.finalize()))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/projection_schema.rs"]
+mod projection_schema;

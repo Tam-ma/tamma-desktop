@@ -147,15 +147,201 @@ struct Page {
     thread_id: String,
     before_ordinal: Option<i64>,
     limit: Option<u32>,
+    #[serde(default)]
+    agent_token: Option<AgentToken>,
+}
+
+/// Resolves an optional `agent_token` to the caller's project id, failing closed if invalid
+/// or unbound to a project. Returns `Ok(None)` for non-agent callers (no token supplied).
+pub(crate) fn caller_project(
+    conn: &Connection,
+    token: Option<&AgentToken>,
+) -> Result<Option<String>> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let sender = token.resolve(conn)?;
+    let project = sender
+        .project
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ThreadsError::denied("agent token is not bound to a project"))?;
+    Ok(Some(project))
+}
+
+/// Metadata resolved from a live `agent_token` for daemon-side agent session binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSessionInfo {
+    pub thread_id: String,
+    pub attempt_id: String,
+    pub project_id: String,
+    pub role_id: String,
+    pub root_workflow_id: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub model_id: Option<String>,
 }
 
 impl Threads {
     /// The thread and project an agent token speaks for, so daemon-side gates (Tamma's
     /// built-in tools) bind a call to the agent's own project. Never returns the token.
-    pub fn agent_identity(&self, token: &str) -> Result<(String, Option<String>)> {
+    pub fn agent_identity(&self, token: &str) -> Result<(String, String)> {
         let token = AgentToken(token.to_owned());
         let sender = self.read(|c| token.resolve(c))?;
-        Ok((sender.thread_id.unwrap_or_default(), sender.project))
+        // `agent_tokens.thread_id` and `project_id` are NOT NULL but may hold `''`: a blank
+        // thread is an invalid token and a blank project is unbound, as `agent_session_info`
+        // and `caller_project` treat them.
+        let thread_id = sender
+            .thread_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
+            })?;
+        let project_id = sender
+            .project
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| ThreadsError::denied("agent token is not bound to a project"))?;
+        Ok((thread_id, project_id))
+    }
+
+    /// Full running-attempt session identity for an `agent_token` (thread, attempt, project,
+    /// role, optional root workflow). Never returns the token.
+    pub fn agent_session_info(&self, token: &str) -> Result<AgentSessionInfo> {
+        let token = AgentToken(token.to_owned());
+        self.read(|c| {
+            let sender = token.resolve(c)?;
+            let thread_id = sender
+                .thread_id
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    ThreadsError::conflict(
+                        codes::AGENT_TOKEN_INVALID,
+                        "invalid or expired agent token",
+                    )
+                })?;
+            let attempt_id = sender.attempt.filter(|id| !id.is_empty()).ok_or_else(|| {
+                ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
+            })?;
+            let row = load_thread(c, &thread_id)?;
+            let project_id = sender
+                .project
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| row.project_id.clone());
+            Ok(AgentSessionInfo {
+                thread_id: row.thread_id,
+                attempt_id,
+                project_id,
+                role_id: row.role_id,
+                root_workflow_id: row.root_workflow_id.filter(|w| !w.is_empty()),
+                provider_instance_id: row.provider_instance_id,
+                model_id: row.model_id,
+            })
+        })
+    }
+
+    /// The checkout an agent token works in (its worktree, else its repository), the person's
+    /// checkout it was made from, and the hook setup recorded when it was made (its own, else
+    /// the nearest ancestor's for a child sharing its parent's checkout). `None` for a token
+    /// with no thread or a scratch thread.
+    pub fn agent_checkout(&self, token: &str) -> Result<Option<AgentCheckout>> {
+        let token = AgentToken(token.to_owned());
+        self.read(|c| {
+            let Some(id) = token.resolve(c)?.thread_id else {
+                return Ok(None);
+            };
+            let row = load_thread(c, &id)?;
+            let path = match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.worktree_path.clone(),
+                "scratch" => None,
+                _ => row.worktree_path.clone().or(row.repo_path.clone()),
+            };
+            let Some(path) = path.filter(|p| !p.is_empty()) else {
+                return Ok(None);
+            };
+            let mut at = Some(row.thread_id.clone());
+            let mut recorded = None;
+            let mut hops = 0;
+            while let (Some(t), None) = (at.clone(), &recorded) {
+                recorded = c
+                    .query_row(
+                        "SELECT original_path, baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                        [&t],
+                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                hops += 1;
+                if recorded.is_none() && hops < 32 {
+                    let parent = load_thread(c, &t)?;
+                    // Only a child working in its parent's checkout shares its baseline.
+                    at = (parent.workspace_mode == "shared")
+                        .then_some(parent.parent_thread_id)
+                        .flatten();
+                } else {
+                    at = None;
+                }
+            }
+            let (original, baseline) = match recorded {
+                Some((original, baseline)) => (original, serde_json::from_str(&baseline).ok()),
+                None => (None, None),
+            };
+            let original = original.or_else(|| match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.repo_path.clone(),
+                _ => None,
+            });
+            Ok(Some(AgentCheckout {
+                path: path.into(),
+                original: original.filter(|o| !o.is_empty()).map(Into::into),
+                hook_baseline: baseline,
+            }))
+        })
+    }
+
+    /// Records the hook setup of `checkout` as it is now, once per thread: what an agent's
+    /// later commit is compared against. Best effort: without it, the hooks count as changed.
+    pub(crate) fn record_hook_baseline(
+        &self,
+        thread_id: &str,
+        checkout: &std::path::Path,
+        original: Option<&std::path::Path>,
+    ) {
+        let git = match &self.cfg.workspace {
+            Some(ws) => ws.git().clone(),
+            None => match tamma_git::Git::system() {
+                Ok(g) => g,
+                Err(_) => return,
+            },
+        };
+        let Ok(mut baseline) = tamma_git::hook_setup::baseline(&git, checkout) else {
+            return;
+        };
+        let original = original.map(|o| o.to_string_lossy().into_owned());
+        let _ = self.tx(|tx| {
+            let row = load_thread(tx, thread_id)?;
+            if let Some(repo) = baseline.repo.as_mut().filter(|_| row.parent_thread_id.is_some()) {
+                // Linked worktrees share repository config. A new child records
+                // its own Git directories and inherits the root's allowed values.
+                let root: Option<String> = tx
+                    .query_row(
+                        "SELECT baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                        [&row.root_thread_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                repo.settings = root
+                    .and_then(|text| serde_json::from_str::<tamma_git::hook_setup::HookBaseline>(&text).ok())
+                    .and_then(|base| base.repo)
+                    .filter(|root| root.common_dir == repo.common_dir)
+                    .map(|root| root.settings)
+                    .unwrap_or_default();
+            }
+            let Ok(text) = serde_json::to_string(&baseline) else {
+                return Ok(());
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO thread_hook_baselines (thread_id, original_path, baseline, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, original, text, crate::tree::now()],
+            )?;
+            Ok(())
+        });
     }
 
     pub(crate) fn steer_execution(
@@ -173,11 +359,9 @@ impl Threads {
         let attempt = attempt.to_owned();
         let exec = tamma_providers::driver::TurnExecutionContext::default().with_durable_steers(
             move || {
-                let (id, ack) = recv
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .try_recv()
-                    .ok()?;
+                // The guard is held only for this non-blocking `try_recv`, so it is never
+                // poisoned; if it were, there is simply no steer to deliver.
+                let (id, ack) = recv.lock().ok()?.try_recv().ok()?;
                 let mut db = conn.lock().unwrap_or_else(|p| p.into_inner());
                 match consume_steer(&mut db, &id, &attempt) {
                     Ok(text) => {
@@ -386,7 +570,15 @@ impl Threads {
             return Err(ThreadsError::invalid("limit must be 1–100"));
         }
         self.read(|c| {
-            load_thread(c, &p.thread_id)?;
+            let caller_project = caller_project(c, p.agent_token.as_ref())?;
+            let row = load_thread(c, &p.thread_id)?;
+            if let Some(ref project_id) = caller_project {
+                if row.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             let mut stmt = c.prepare(
                 "SELECT t.ordinal,COALESCE(m.created_at,a.finished_at),t.kind,t.entry_id,
                         COALESCE(m.body,a.output),COALESCE(m.state,a.state),m.sender_kind,
@@ -412,18 +604,26 @@ impl Threads {
                     });
                     if kind == "message" {
                         item["message_id"] = json!(id);
-                        item["body"] = json!(clip(body.as_deref().unwrap_or_default(), 32768));
+                        item["body"] = json!(tamma_core::redact::sanitize_history_text(
+                            body.as_deref().unwrap_or_default(),
+                            32768
+                        ));
                         item["sender_kind"] = json!(r.get::<_, String>(6)?);
                         item["sender_thread_id"] = json!(r.get::<_, Option<String>>(7)?);
                         item["sender_attempt_id"] = json!(r.get::<_, Option<String>>(8)?);
                         item["hop"] = json!(r.get::<_, i64>(9)?);
-                        item["sender_thread_title"] = json!(r.get::<_, Option<String>>(11)?);
+                        item["sender_thread_title"] = json!(r
+                            .get::<_, Option<String>>(11)?
+                            .map(|t| tamma_core::redact::sanitize_history_text(&t, 512)));
                         item["mode"] = json!(r.get::<_, String>(10)?);
                     } else {
                         item["attempt_id"] = json!(id);
-                        item["output"] = json!(clip(body.as_deref().unwrap_or_default(), 4096));
+                        item["output"] = json!(tamma_core::redact::sanitize_history_text(
+                            body.as_deref().unwrap_or_default(),
+                            4096
+                        ));
                     }
-                    Ok(item)
+                    Ok(tamma_core::redact::scrub_history_json(item, 32768))
                 },
             )?;
             let mut items = Vec::new();
@@ -439,4 +639,206 @@ impl Threads {
             Ok(json!({"messages":items}))
         })
     }
+
+    /// Project-scoped full thread transcript (messages, attempt outputs, metadata) for the
+    /// Orchestrator's and agents' `thread.history` tool. Enforces strict project scoping:
+    /// refuses any thread belonging to a different project.
+    pub fn thread_history(
+        &self,
+        project_id: &str,
+        caller_thread_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        predecessor: bool,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    ) -> Result<Value> {
+        if project_id.is_empty() {
+            return Err(ThreadsError::denied("project_id is required"));
+        }
+        if !(1..=100).contains(&limit) {
+            return Err(ThreadsError::invalid("limit must be 1–100"));
+        }
+        if let Some(before) = before_ordinal {
+            if before <= 0 {
+                return Err(ThreadsError::invalid("before_ordinal must be positive"));
+            }
+        }
+        self.read(|c| {
+            let resolve_predecessor = predecessor || target_thread_id.is_none();
+            let target_row = if resolve_predecessor {
+                let anchor_id = match target_thread_id.or(caller_thread_id) {
+                    Some(id) if !id.is_empty() => id,
+                    _ => {
+                        return Err(ThreadsError::invalid(
+                            "thread_id is required when not calling from an agent thread",
+                        ));
+                    }
+                };
+                let anchor = match c
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM threads WHERE thread_id = ?1",
+                            crate::tree::THREAD_COLS
+                        ),
+                        [anchor_id],
+                        crate::tree::ThreadRow::from_row_pub,
+                    )
+                    .optional()?
+                {
+                    Some(row) => row,
+                    None => {
+                        return Ok(json!({
+                            "project_id": project_id,
+                            "found": false,
+                            "reason": "no predecessor thread found",
+                            "thread": Value::Null,
+                            "messages": [],
+                            "next_before_ordinal": Value::Null,
+                        }));
+                    }
+                };
+                if anchor.project_id != project_id {
+                    return Err(ThreadsError::denied(
+                        "cannot read threads from another project",
+                    ));
+                }
+                let pred_id = anchor
+                    .fork_of
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| anchor.parent_thread_id.as_deref().filter(|s| !s.is_empty()));
+                let Some(pred_id) = pred_id else {
+                    return Ok(json!({
+                        "project_id": project_id,
+                        "found": false,
+                        "reason": "no predecessor thread found",
+                        "thread": Value::Null,
+                        "messages": [],
+                        "next_before_ordinal": Value::Null,
+                    }));
+                };
+                let pred = load_thread(c, pred_id)?;
+                if pred.project_id != project_id {
+                    return Err(ThreadsError::denied(
+                        "predecessor thread belongs to another project",
+                    ));
+                }
+                pred
+            } else {
+                let tid = target_thread_id.unwrap_or_default();
+                let row = load_thread(c, tid)?;
+                if row.project_id != project_id {
+                    return Err(ThreadsError::denied(
+                        "cannot read threads from another project",
+                    ));
+                }
+                row
+            };
+
+            let fetch_limit = i64::from(limit) + 1;
+            let mut stmt = c.prepare(
+                "SELECT t.ordinal, COALESCE(m.created_at, a.finished_at), t.kind, t.entry_id,
+                        COALESCE(m.body, a.output), COALESCE(m.state, a.state), m.sender_kind,
+                        m.sender_thread_id, m.sender_attempt_id, m.hop, m.mode, s.title,
+                        a.provider_instance_id, a.model_id, a.switched_from
+                 FROM thread_transcript t
+                 LEFT JOIN thread_messages m ON t.kind='message' AND m.message_id=t.entry_id
+                 LEFT JOIN thread_attempts a ON t.kind='attempt' AND a.attempt_id=t.entry_id
+                 LEFT JOIN threads s ON s.thread_id=m.sender_thread_id
+                 WHERE t.thread_id=?1 AND t.ordinal<?2 ORDER BY t.ordinal DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    target_row.thread_id,
+                    before_ordinal.unwrap_or(i64::MAX),
+                    fetch_limit
+                ],
+                |r| {
+                    let kind: String = r.get(2)?;
+                    let id: String = r.get(3)?;
+                    let body: Option<String> = r.get(4)?;
+                    let mut item = json!({
+                        "thread_id": target_row.thread_id,
+                        "ordinal": r.get::<_, i64>(0)?,
+                        "created_at": r.get::<_, String>(1)?,
+                        "kind": kind,
+                        "state": r.get::<_, String>(5)?,
+                    });
+                    if kind == "message" {
+                        item["message_id"] = json!(id);
+                        item["body"] = json!(tamma_core::redact::sanitize_history_text(
+                            body.as_deref().unwrap_or_default(),
+                            32768
+                        ));
+                        item["sender_kind"] = json!(r.get::<_, String>(6)?);
+                        item["sender_thread_id"] = json!(r.get::<_, Option<String>>(7)?);
+                        item["sender_attempt_id"] = json!(r.get::<_, Option<String>>(8)?);
+                        item["hop"] = json!(r.get::<_, i64>(9)?);
+                        item["sender_thread_title"] = json!(r
+                            .get::<_, Option<String>>(11)?
+                            .map(|t| tamma_core::redact::sanitize_history_text(&t, 512)));
+                        item["mode"] = json!(r.get::<_, String>(10)?);
+                    } else {
+                        item["attempt_id"] = json!(id);
+                        item["output"] = json!(tamma_core::redact::sanitize_history_text(
+                            body.as_deref().unwrap_or_default(),
+                            16384
+                        ));
+                        item["provider_instance_id"] = json!(r.get::<_, Option<String>>(12)?);
+                        item["model_id"] = json!(r.get::<_, Option<String>>(13)?);
+                        item["switched_from"] = json!(r.get::<_, Option<String>>(14)?);
+                    }
+                    Ok(tamma_core::redact::scrub_history_json(item, 32768))
+                },
+            )?;
+            let mut items = Vec::new();
+            let mut size = 0;
+            let mut has_more = false;
+            for row in rows {
+                let row = row?;
+                if items.len() >= limit as usize {
+                    has_more = true;
+                    break;
+                }
+                size += serde_json::to_vec(&row)?.len();
+                if size > 192 * 1024 && !items.is_empty() {
+                    has_more = true;
+                    break;
+                }
+                items.push(row);
+            }
+            let next_before_ordinal = if has_more {
+                items.last().and_then(|item| item["ordinal"].as_i64())
+            } else {
+                None
+            };
+            Ok(json!({
+                "project_id": target_row.project_id,
+                "found": true,
+                "thread": {
+                    "thread_id": target_row.thread_id,
+                    "parent_thread_id": target_row.parent_thread_id,
+                    "root_thread_id": target_row.root_thread_id,
+                    "root_workflow_id": target_row.root_workflow_id,
+                    "fork_of": target_row.fork_of,
+                    "role_id": target_row.role_id,
+                    "title": tamma_core::redact::sanitize_history_text(&target_row.title, 512),
+                    "work_state": target_row.work_state,
+                    "provider_instance_id": target_row.provider_instance_id,
+                    "model_id": target_row.model_id,
+                },
+                "messages": items,
+                "next_before_ordinal": next_before_ordinal,
+            }))
+        })
+    }
+}
+
+/// Where an agent's commits happen (see [`Threads::agent_checkout`]). Local only.
+#[derive(Debug, Clone)]
+pub struct AgentCheckout {
+    pub path: std::path::PathBuf,
+    /// The person's checkout this one was made from (a worktree's source).
+    pub original: Option<std::path::PathBuf>,
+    pub hook_baseline: Option<Value>,
 }

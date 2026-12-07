@@ -1,9 +1,11 @@
 //! #207 / #216 / #247: in a benchmark data folder (unattended origin: a kit's marker or seal,
 //! decided once at daemon start) a plain local client may answer a Tamma AI question
 //! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`), a workflow gate
-//! (`task.respond`), Tamma's proposal to start a run (`orc.approve_start`) or confirm a
-//! project's test command (`config.set_local project.test_command`) without Tamma Desktop. Agent processes never may, Desktop folders still
-//! need Desktop's session, and a seal file written after start opens nothing.
+//! (`task.respond`, the project's test command question included) or Tamma's proposal to
+//! start a run (`orc.approve_start`) without Tamma Desktop. It never sets a project's test
+//! command itself. Agent processes never may, Desktop folders still need Desktop's session,
+//! and a seal file written after start opens nothing.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -16,18 +18,13 @@ fn answer() -> Value {
     json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"})
 }
 
-/// A tool approval, a workflow gate and a start proposal that do not exist, and a test command
-/// for a folder that does not: the gate decides before the method finds that out.
-fn other_answers() -> [(&'static str, Value); 4] {
+/// A tool approval, a workflow gate and a start proposal that do not exist: the gate decides
+/// before the method finds that out.
+fn other_answers() -> [(&'static str, Value); 3] {
     [
         (
             "orc.approve_start",
             json!({"project_id": "p-missing", "proposal_id": "m-missing"}),
-        ),
-        (
-            "config.set_local",
-            json!({"repo_path": "/nonexistent-project", "scope": "runtime",
-                "path": "project.test_command", "value": ["node", "--test"]}),
         ),
         (
             "provider.turn.approval.respond",
@@ -95,6 +92,18 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
     for (method, params) in other_answers() {
         assert_eq!(gate_on(&mut kit, method, params).await, None, "{method}");
     }
+    // A kit never sets a project's test command: the person answers Tamma's question.
+    assert_eq!(
+        gate_on(
+            &mut kit,
+            "config.set_local",
+            json!({"repo_path": "/nonexistent-project", "scope": "runtime",
+                "path": "project.test_command", "value": ["node", "--test"]}),
+        )
+        .await
+        .as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
     // Setup itself is closed once sealed, adding an account included.
     assert_eq!(
         gate_on(&mut kit, "governance.dial.set", json!({"value": 90}))
@@ -134,6 +143,23 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
     });
     assert_eq!(
         gate_on(&mut kit, "task.respond", respond).await.as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
+    // A kit answers Tamma's debugging questions, but never runs a held step again: the hold
+    // stands until a person has checked what the last turn did to the workspace.
+    assert_eq!(
+        gate_on(
+            &mut kit,
+            "devruns.respond",
+            json!({"run_id": "run-missing", "wait_id": "wait-1", "choice": "escalate"}),
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        gate_on(&mut kit, "devruns.retry", json!({"run_id": "run-missing"}))
+            .await
+            .as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
     );
 

@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Tam-ma/tamma-desktop/crates/tamma-shell-reader/contract/tamma-shell-reader-1.schema.json",
+  "title": "tamma-shell-reader/1",
+  "description": "The stdio contract of `tamma-shell-reader serve`: one JSON object per line on stdin (a request), one per line on stdout (the ready line first, then one answer per request, in order). `$defs/request` and `$defs/answer` are the two directions. Answers carry names and codes only: never a path, host, file content or environment value.",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/answer" }
+  ],
+  "$defs": {
+    "id": {
+      "description": "The request's id, echoed by its answer: a non-empty string of at most 64 characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "dial": {
+      "description": "The autonomy dial the call is read at.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "level": {
+      "description": "An action level; 101 is always-ask.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 101
+    },
+    "name": {
+      "description": "An action id, a program or subcommand name, or a closed reason code. `(unnamed)` stands for a program word that is not a plain name; `>` (a redirection) and `<script>` are the engine's own placeholders.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^([A-Za-z0-9_][A-Za-z0-9._+:-]*|\\(unnamed\\)|<[a-z_]+>|[0-9]*[<>&|][<>&|0-9]*)$"
+    },
+    "path": {
+      "description": "An absolute POSIX path on the runner, with no NUL. The reader never looks it up on its own computer.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^/[^\\u0000]*$"
+    },
+    "context": {
+      "description": "The run's folders on the runner. All optional; `cwd` defaults to `run_root`. Without `run_root` every call is out of scope and goes to the person.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cwd": { "$ref": "#/$defs/path" },
+        "run_root": { "$ref": "#/$defs/path" },
+        "scratch_root": { "$ref": "#/$defs/path" },
+        "home_dir": { "$ref": "#/$defs/path" }
+      }
+    },
+    "tool": {
+      "description": "The agent's tool. Only `Bash` is read; absent means `Bash`.",
+      "const": "Bash"
+    },
+    "request": {
+      "oneOf": [
+        { "$ref": "#/$defs/read_request" },
+        { "$ref": "#/$defs/judge_prompt_request" },
+        { "$ref": "#/$defs/judge_reply_request" }
+      ]
+    },
+    "read_request": {
+      "description": "Classify the command part by part and say what kind of ask it is.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "id", "command"],
+      "properties": {
+        "op": { "const": "read" },
+        "id": { "$ref": "#/$defs/id" },
+        "tool": { "$ref": "#/$defs/tool" },
+        "command": { "type": "string" },
+        "context": { "$ref": "#/$defs/context" },
+        "dial": {
+          "$ref": "#/$defs/dial",
+          "description": "Optional: the dial `routing_kind` is read at. 100 when absent, so the kind is one no dial changes."
+        }
+      }
+    },
+    "judge_prompt_request": {
+      "description": "The #587 judge prompt for the command at `dial`, or why the person answers instead.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "id", "command", "dial"],
+      "properties": {
+        "op": { "const": "judge_prompt" },
+        "id": { "$ref": "#/$defs/id" },
+        "tool": { "$ref": "#/$defs/tool" },
+        "command": { "type": "string" },
+        "context": { "$ref": "#/$defs/context" },
+        "dial": { "$ref": "#/$defs/dial" }
+      }
+    },
+    "judge_reply_request": {
+      "description": "The engine's reading of the model's raw reply to the judge prompt for the same command, context and dial.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "id", "command", "dial", "reply"],
+      "properties": {
+        "op": { "const": "judge_reply" },
+        "id": { "$ref": "#/$defs/id" },
+        "tool": { "$ref": "#/$defs/tool" },
+        "command": { "type": "string" },
+        "context": { "$ref": "#/$defs/context" },
+        "dial": { "$ref": "#/$defs/dial" },
+        "reply": {
+          "type": "string",
+          "description": "At most 65536 bytes (UTF-8); longer is answered `too_large`."
+        }
+      }
+    },
+    "answer": {
+      "oneOf": [
+        { "$ref": "#/$defs/ready" },
+        { "$ref": "#/$defs/error" },
+        { "$ref": "#/$defs/read_answer" },
+        { "$ref": "#/$defs/read_failed" },
+        { "$ref": "#/$defs/prompt_answer" },
+        { "$ref": "#/$defs/to_person_answer" },
+        { "$ref": "#/$defs/reply_answer" }
+      ]
+    },
+    "ready": {
+      "description": "Written once at start, before any request is read.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ready", "protocol", "reader"],
+      "properties": {
+        "ready": { "const": true },
+        "protocol": { "const": 1 },
+        "reader": {
+          "description": "The reader's version (semver).",
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+].*)?$"
+        }
+      }
+    },
+    "error": {
+      "description": "A request that could not be answered. `bad_request`: not a JSON object, a missing, invalid or unknown field, a relative or NUL path, a dial out of range, a tool other than Bash. `too_large`: a line over 262144 bytes (its id is never read, so `id` is empty) or a reply over 65536 bytes. `unsupported_op`: an `op` this protocol does not have. `internal`: the reader failed answering a judge request. `id` is empty when the request's id could not be read.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "error"],
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "error": { "enum": ["bad_request", "too_large", "internal", "unsupported_op"] }
+      }
+    },
+    "part": {
+      "description": "One part of the command: its program and subcommand names, its action and level, and closed codes for how it got them.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "action_id", "level", "opaque_cause"],
+      "properties": {
+        "command": { "$ref": "#/$defs/name" },
+        "subcommand": { "$ref": "#/$defs/name" },
+        "action_id": { "$ref": "#/$defs/name" },
+        "level": { "$ref": "#/$defs/level" },
+        "reason": {
+          "$ref": "#/$defs/name",
+          "description": "`map`, `rule`, `ACTION.MISSING`, `shell.opaque` or `map.<rejection>`."
+        },
+        "raised_by": {
+          "$ref": "#/$defs/name",
+          "description": "What raised the part: `outside`, `remote`, `network`, `elevated`, `protected_path`, `write_then_read`, `secret`, `caller_info`, …"
+        },
+        "opaque_cause": {
+          "enum": ["unmodeled_shape", "dynamic_evaluation", "unknown_value_picks", null]
+        }
+      }
+    },
+    "read_answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action_id", "level", "parts", "routing_kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "action_id": { "$ref": "#/$defs/name" },
+        "level": { "$ref": "#/$defs/level" },
+        "parts": { "type": "array", "items": { "$ref": "#/$defs/part" } },
+        "routing_kind": {
+          "description": "What kind of ask the Orchestrator makes of the call, as the desktop routes it: `always_ask` (the person answers, no model call), `unclear` (the judge maps it), `unseeable_value` (a value nobody can see before it runs: the person answers), or null (the rules run it, or another rule decides who answers).",
+          "enum": ["always_ask", "unclear", "unseeable_value", null]
+        }
+      }
+    },
+    "read_failed": {
+      "description": "The reader failed answering a `read`: fail-closed, as the desktop's classifier.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action_id", "level"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "action_id": { "const": "unknown" },
+        "level": { "const": 101 }
+      }
+    },
+    "prompt_answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "prompt"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The #587 judge prompt, at most 131072 bytes."
+        }
+      }
+    },
+    "to_person_answer": {
+      "description": "The model is not shown the call; the person answers. `not_unclear`: the router does not send it to the model at this dial (the rules run it, or it is always-ask, above the dial or held by a guard). `too_large`: the input or the prompt is too large to show whole. `withheld`: it holds a secret or hidden characters. `unseeable_value`: it holds a value nobody can see before it runs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "to_person"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "to_person": { "enum": ["not_unclear", "too_large", "withheld", "unseeable_value"] }
+      }
+    },
+    "reply_answer": {
+      "description": "`allowed`: every action the model named, and every path and host they touch, runs at the dial. `escalated`: one does not, or the call is not one the model is shown (`not_unclear`, `too_large`, `withheld`). `unmapped`: the list leaves out a part, path or host, or names an action the map does not have. `cannot_map`: the model said it could not map the call. `unreadable`: the reply is not the list. `unseeable_value`: the call holds a value nobody can see. For allowed and escalated, `action_id`/`level` are the highest the list reaches; otherwise the rules' own. `actions` lists the model's named actions by part (an id the map does not have is `unknown` at 101).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "outcome", "level", "actions"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "outcome": {
+          "enum": ["allowed", "escalated", "unmapped", "unseeable_value", "unreadable", "cannot_map"]
+        },
+        "action_id": { "$ref": "#/$defs/name" },
+        "level": { "$ref": "#/$defs/level" },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["part", "action_id", "level"],
+            "properties": {
+              "part": { "type": "integer", "minimum": 1 },
+              "action_id": { "$ref": "#/$defs/name" },
+              "level": { "$ref": "#/$defs/level" }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "outcome": { "const": "allowed" } } },
+      "then": {
+        "required": ["action_id"],
+        "properties": { "actions": { "minItems": 1 }, "level": { "maximum": 100 } }
+      }
+    }
+  }
+}

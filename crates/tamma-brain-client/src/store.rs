@@ -505,6 +505,10 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/store_recovery.rs"]
+mod store_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

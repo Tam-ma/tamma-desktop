@@ -1,5 +1,6 @@
 //! Typed, batched orchestration decisions. Call synchronous engines on a blocking worker.
 //! Governance and the interpretation of answers belong to the decision point's caller.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Debug, time::Duration};
@@ -287,7 +288,9 @@ impl DecisionEngine for RulesEngine {
 mod policy;
 pub use policy::{DecisionSettings, PointPolicy, RoleModelPair, SETTINGS_KEYS};
 mod jev;
-pub use jev::{check_answers, choice_confidence, Candidate, JevEngine, KeyCheckOutcome};
+pub use jev::{check_answers, choice_confidence, Candidate};
+#[cfg(feature = "jev")]
+pub use jev::{JevEngine, KeyCheckOutcome};
 mod reasoning;
 pub use reasoning::{
     check_abstract, ReasoningAnswer, ReasoningError, ReasoningRequest, ReasoningState, UsageScope,
@@ -295,9 +298,13 @@ pub use reasoning::{
 };
 mod run;
 pub use run::{RunJev, RunJevError, BENCHMARK_POINTS, JEV_DECIDE_POINT};
+pub mod approval_memory;
 pub mod decision;
 pub mod env_floor;
+pub mod governance;
 pub mod matrix;
+pub mod netscan;
+pub mod orchestrator;
 pub mod point_context;
 pub mod point_text;
 pub mod review_triage;
