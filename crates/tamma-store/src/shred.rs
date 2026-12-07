@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -397,6 +398,14 @@ fn load_key(conn: &Connection, scope_hash: &str) -> Result<Option<Arc<ScopeKey>>
     Ok(Some(Arc::new(ScopeKey { key_id, bytes })))
 }
 
+/// A fresh random nonce, read straight into uninitialized memory (no placeholder value).
+fn random_nonce() -> Result<XNonce> {
+    let mut buf = [MaybeUninit::<u8>::uninit(); NONCE_LEN];
+    let filled = getrandom::getrandom_uninit(&mut buf)
+        .map_err(|e| StoreError::Corrupt(format!("no system randomness: {e}")))?;
+    Ok(XNonce::clone_from_slice(filled))
+}
+
 fn fill_random(out: &mut [u8]) -> Result<()> {
     getrandom::getrandom(out).map_err(|e| StoreError::Corrupt(format!("no system randomness: {e}")))
 }
@@ -462,8 +471,7 @@ impl<'k> Sealer<'k> {
         let plain = Zeroizing::new(serde_json::to_vec(payload)?);
         let hash = scope.hash();
         let key = self.key_for(conn, &scope, &hash)?;
-        let mut nonce = [0u8; NONCE_LEN];
-        fill_random(&mut nonce)?;
+        let nonce = random_nonce()?;
         let ad = aad(
             event_id,
             &event.event_type,
@@ -474,7 +482,7 @@ impl<'k> Sealer<'k> {
         let ct = key
             .cipher()
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &nonce,
                 Payload {
                     msg: &plain,
                     aad: &ad,
