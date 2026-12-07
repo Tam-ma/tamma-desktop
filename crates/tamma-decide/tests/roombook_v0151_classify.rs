@@ -82,7 +82,9 @@ fn ctx(l: &Layout, sandbox_verified: bool) -> MatchContext {
 }
 
 fn classification(l: &Layout, line: &str, sandbox_verified: bool) -> Classification {
-    let cmd = line.replace("$TMPDIR", &l.scratch.to_string_lossy());
+    // `$TMPDIR` is left for the reader to expand to the scratch folder: a literal Windows path
+    // (`\\?\C:\…`) does not lex as a POSIX shell word.
+    let cmd = line.to_owned();
     classify_call_with_map(
         shipped_matrix(),
         &ctx(l, sandbox_verified),
@@ -121,7 +123,7 @@ const RUN_DIRS: usize = 3_000;
 // ---------------------------------------------------------------------------------------------
 
 /// `perl -pi -e CODE FILE` is the inline code `perl -e` already runs at `shell.run.local` (40),
-/// editing files of the checkout: `perl.inplace`.
+/// editing files of the checkout: `perl.inplace.eval`.
 #[test]
 fn asks_1_to_3_perl_in_place_on_checkout_files_runs_as_inline_code() {
     let l = layout(0);
@@ -133,7 +135,7 @@ fn asks_1_to_3_perl_in_place_on_checkout_files_runs_as_inline_code() {
         let c = classification(&l, line, true);
         assert_eq!(
             (c.action_id.as_str(), c.level, c.matched_form_id.as_deref()),
-            ("shell.run.local", 40, Some("perl.inplace")),
+            ("shell.run.local", 40, Some("perl.inplace.eval")),
             "{line}"
         );
     }
@@ -167,6 +169,30 @@ fn perl_in_place_outside_the_checkout_on_a_secret_or_with_a_suffix_still_asks() 
     ] {
         let (action, level) = classify(&l, line);
         assert_eq!((action.as_str(), level), want, "{line}");
+    }
+    // `-F` never takes the next word: a suffix or an unlisted option after it is read as one.
+    for line in [
+        "perl -pi -F -i.bak -e 's/a/b/' test/move.test.js",
+        "perl -pi -F -i/tmp/* -e 's/a/b/' test/move.test.js",
+        "perl -pi -F -MPOSIX -e 's/a/b/' test/move.test.js",
+        "perl -pi -F -I/tmp -e 's/a/b/' test/move.test.js",
+    ] {
+        let (action, level) = classify(&l, line);
+        assert!(level >= 85, "{line}\n  got {action} {level}");
+    }
+    // Code attached to `-e`, or after `-E` in a cluster, is not a file: the file after it is.
+    for line in [
+        "perl -pi -eprint ~/.zshrc",
+        "perl -pi -pE's/a/b/' ~/.zshrc",
+        "perl -pi -E 's/a/b/' ~/.zshrc",
+        "perl -i -pes/a/b/ test/move.test.js ~/.zshrc",
+    ] {
+        let (action, level) = classify(&l, line);
+        assert_eq!(
+            (action.as_str(), level),
+            ("fs.write.outside", 101),
+            "{line}"
+        );
     }
     // `.git` is never a file of the checkout to edit.
     let (action, level) = classify(&l, "perl -pi -e 's/a/b/' .git/config");
@@ -203,6 +229,9 @@ fn ask_4_awk_dedupe_on_a_user_array_is_a_read() {
 #[test]
 fn awk_arrays_never_reach_built_ins_files_or_commands() {
     let l = layout(0);
+    // A heredoc's output with `IFS` changed is not known either: `aax/etc/passwd` splits on `x`.
+    let (action, level) = classify(&l, "IFS=x; cat $(cat <<'EOF'\naax/etc/passwd\nEOF\n)");
+    assert!(level >= 90, "{action} {level}");
     for line in [
         "awk 'BEGIN{print ENVIRON[\"HOME\"]}'",
         "awk '{ARGV[1]=\"..\"}' SPEC.md",
@@ -294,7 +323,13 @@ fn ask_7_a_glob_that_matches_three_files_beside_3000_folders_is_a_read() {
 fn asks_8_and_10_the_confirmed_check_into_scratch_then_its_output_runs() {
     let l = layout(RUN_DIRS);
     for line in [ASK8, ASK10] {
-        assert_eq!(classify(&l, line), ("test.run".to_owned(), 30), "{line}");
+        // Only on macOS and Linux is the verified sandbox proven to confine the check's
+        // redirect (`run_private_temp.rs`); elsewhere the write-then-read floor stays.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let want = ("test.run".to_owned(), 30);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let want = ("shell.run".to_owned(), 85);
+        assert_eq!(classify(&l, line), want, "{line}");
     }
 }
 
@@ -400,6 +435,8 @@ fn a_seq_loop_counts_its_words() {
 fn a_seq_that_is_long_redefined_or_split_otherwise_is_not_known() {
     let l = layout(0);
     for line in [
+        // With `IFS` changed even an output with no space splits where the reader cannot see.
+        "IFS=2; for i in $(seq 123 123); do echo hi > $TMPDIR/q-$i.txt; done",
         "for i in $(seq 1 1000); do echo hi > $TMPDIR/q-$i.txt; done",
         "for i in $(seq -w 1 3); do echo hi > $TMPDIR/q-$i.txt; done",
         "for i in $(seq 1 0 3); do echo hi > $TMPDIR/q-$i.txt; done",

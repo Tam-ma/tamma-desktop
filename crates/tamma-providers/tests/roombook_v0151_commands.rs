@@ -157,7 +157,7 @@ impl Run {
         ApprovalRequest {
             request_id: "roombook".into(),
             tool_name: "Bash".into(),
-            input: json!({ "command": line.replace("{TMP}", self.scratch.to_str().unwrap()) }),
+            input: json!({ "command": line }),
             tool_use_id: None,
             suggestions: None,
             tool_set: None,
@@ -193,7 +193,7 @@ const ASK9: &str = "cd \"$PWD\"; for r in 1 2 3; do for i in $(seq 1 3); do node
 const ASK10: &str = "for r in 1 2; do for i in $(seq 1 3); do npm run test > $TMPDIR/q$r-$i.txt 2>&1 & done; wait; done 2>/dev/null; grep -h '^ℹ fail' $TMPDIR/q*.txt; grep -h -A30 'failing tests:' $TMPDIR/q*.txt | head -120";
 const ASK11: &str = "ps -ax -o pid,etime,command | grep -E 'node' | grep -v grep | head -20";
 
-/// Asks 1-5, 7, 8 and 10 run at dial 75 in the write step, each at the level the table says.
+/// Asks 1-5 and 7 run at dial 75 in the write step, each at the level the table says.
 #[test]
 fn the_routine_asks_run_at_75() {
     let run = &*RUN;
@@ -204,14 +204,35 @@ fn the_routine_asks_run_at_75() {
         (4, ASK4, ("fs.read", 1)),
         (5, ASK5, ("fs.write", 25)),
         (7, ASK7, ("fs.read", 1)),
-        (8, ASK8, ("test.run", 30)),
-        (10, ASK10, ("test.run", 30)),
     ] {
         let got = run.decide(WRITES, line);
         assert_eq!(
             (got.action.as_str(), got.level, got.asks),
             (want.0, want.1, false),
             "ask {n}: {line}"
+        );
+    }
+}
+
+/// Asks 8 and 10: the confirmed check into scratch, then a read of its output. Only on macOS
+/// and Linux is the verified sandbox proven to confine the check's redirect
+/// (`run_private_temp.rs`); elsewhere the write-then-read floor stays and they ask.
+#[test]
+fn the_confirmed_check_into_scratch_runs_where_the_sandbox_is_proven() {
+    let run = &*RUN;
+    for line in [ASK8, ASK10] {
+        let got = run.decide(WRITES, line);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(
+            (got.action.as_str(), got.level, got.asks),
+            ("test.run", 30, false),
+            "{line}"
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(
+            (got.action.as_str(), got.level, got.asks),
+            ("shell.run", 85, true),
+            "{line}"
         );
     }
 }
@@ -233,7 +254,10 @@ fn code_then_a_read_of_its_output_still_asks_and_the_confirmed_check_does_not() 
     }
     let checked = "for i in $(seq 1 3); do npm test > $TMPDIR/sa$i.txt 2>&1 & done; wait; grep -l '^not ok' $TMPDIR/sa*.txt; grep -h -A30 '^not ok' $TMPDIR/sa*.txt | head -80";
     let got = run.decide(WRITES, checked);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(!got.asks, "{got:?}");
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(got.asks && got.level == 85, "{got:?}");
 }
 
 /// Ask 11: a process list shows other programs' command lines on the host. A read outside

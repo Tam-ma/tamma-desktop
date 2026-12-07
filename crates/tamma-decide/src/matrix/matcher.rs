@@ -12606,23 +12606,31 @@ fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
         if arg.starts_with("--") {
             continue;
         }
-        let body = &arg[1..];
-        // The flags run up to the first option that takes a value (`-e`, `-E`, `-F`): the
-        // rest of the word, or else the next word, is that value.
-        let (flags, valued) = match body.find(['e', 'E', 'F']) {
-            Some(at) => (&body[..at], Some(&body[at + 1..])),
-            None => (body, None),
+        let Some((_, opt, value)) = perl_option_split(&arg[1..]) else {
+            continue;
         };
-        // `-i` must end the flags and not be followed by a valued option in the same word:
-        // `-ie`/`-pie` is `-i` with the suffix `e`.
-        if flags.contains('i') && (!flags.ends_with('i') || valued.is_some()) {
+        // `-i` must end its word: anything after it is the backup suffix (`-pie`, `-i.bak`).
+        if opt == 'i' && !value.is_empty() {
             return false;
         }
-        if valued == Some("") {
+        // Only `-e`/`-E` (and `-I`/`-M`/`-m`) take the next word as their value; `-F` and `-i`
+        // never do.
+        if value.is_empty() && matches!(opt, 'e' | 'E' | 'I' | 'M' | 'm') {
             args.next();
         }
     }
     true
+}
+
+/// One word of `perl`'s short options, `-` dropped: the plain flags before the first option
+/// that reads a value, that option, and the rest of the word (its value, maybe empty). `None`
+/// when the whole word is plain flags. `-i`, `-F` and `-x` read the rest of the word (`-pie` is
+/// `-p` and `-i` with the suffix `e`); `-e`, `-E`, `-I`, `-M` and `-m` the rest, or else the
+/// next word.
+fn perl_option_split(body: &str) -> Option<(&str, char, &str)> {
+    let at = body.find(['e', 'E', 'i', 'F', 'x', 'I', 'M', 'm'])?;
+    let opt = body[at..].chars().next()?;
+    Some((&body[..at], opt, &body[at + opt.len_utf8()..]))
 }
 
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
@@ -14722,12 +14730,13 @@ fn classify_bash_segment_inner(
     } else {
         (Vec::new(), false)
     };
-    // `perl -pi -e CODE FILE…` the map read as `perl.inplace` (every file a path in the project,
+    // `perl -pi -e CODE FILE…` the map read as `perl.inplace.eval` (every file a path in the project,
     // `-i` with no backup suffix) is the inline code it is, in the run; any other in-place edit
     // asks as a script.
     let perl_in_place = cmd0 == "perl"
         && perl_is_in_place(argv)
-        && !(phase_a_form.as_deref() == Some("perl.inplace") && perl_in_place_has_no_suffix(argv));
+        && !(phase_a_form.as_deref() == Some("perl.inplace.eval")
+            && perl_in_place_has_no_suffix(argv));
     let is_archive_extract = is_archive_extraction_command(cmd0, argv);
 
     // `rg --pre <cmd>` / `--pre=<cmd>`: execute preprocessor command (floor >= 85, never `fs.read` 1).
@@ -19216,21 +19225,18 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     continue;
                 }
                 if !after_dd && arg.starts_with('-') {
-                    if matches!(arg, "-e" | "-E") {
-                        has_inline_code = true;
-                        i += 2;
-                        continue;
+                    // Walk the word as perl does: an option that reads a value ends it, and
+                    // only `-e`/`-E`/`-I`/`-M`/`-m` with nothing after them in the word take the
+                    // next word (`-pi -eprint FILE` has its code attached; `-pE'…'` is code).
+                    let mut skip_next = false;
+                    if !arg.starts_with("--") {
+                        if let Some((_, opt, value)) = perl_option_split(&arg[1..]) {
+                            has_inline_code |= matches!(opt, 'e' | 'E');
+                            skip_next =
+                                value.is_empty() && matches!(opt, 'e' | 'E' | 'I' | 'M' | 'm');
+                        }
                     }
-                    if short_flag_contains(arg, 'e') && !arg.starts_with("--") {
-                        has_inline_code = true;
-                        i += 2;
-                        continue;
-                    }
-                    if matches!(arg, "-I" | "-M" | "-m") {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
+                    i += if skip_next { 2 } else { 1 };
                     continue;
                 }
                 positional.push(arg.to_owned());

@@ -3082,13 +3082,18 @@ impl State {
                         && !word.contains(WORD_BREAK);
                     // Outside quotes a value with a space, tab or newline is several words (or,
                     // with `IFS` changed, words not known here), never one quoted word.
-                    let text = known.and_then(|v| {
-                        if !in_double && v.contains(IFS_DEFAULT) {
-                            split.then(|| plain_words(&v)).flatten()
-                        } else {
-                            substitute(&Value::Literal(v), in_double)
-                        }
-                    });
+                    // With `IFS` changed, an unquoted output splits where this pass cannot see,
+                    // even one with no space in it (`IFS=2; … $(seq 123 123)`): not known, as
+                    // for a variable.
+                    let text = known
+                        .filter(|_| in_double || !self.ifs_changed)
+                        .and_then(|v| {
+                            if !in_double && v.contains(IFS_DEFAULT) {
+                                split.then(|| plain_words(&v)).flatten()
+                            } else {
+                                substitute(&Value::Literal(v), in_double)
+                            }
+                        });
                     match text {
                         Some(text) => out.push_str(&text),
                         // Its commands are parts of their own; its output is not known.
@@ -6121,6 +6126,18 @@ mod tests {
             let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
             assert!(!joined.contains(" src"), "{c}: {joined}");
         }
+        // A known substitution's output, unquoted, with no space in it: `IFS` still splits it.
+        for (c, known) in [
+            ("IFS=2; for i in $(seq 123 123); do cat $i; done", "cat 123"),
+            (
+                "IFS=x; cat $(cat <<'EOF'\naax/etc/passwd\nEOF\n)",
+                "aax/etc/passwd",
+            ),
+        ] {
+            let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
+            assert!(!joined.contains(known), "{c}: {joined}");
+        }
+        assert!(f("IFS=x; cat \"$(seq 3 3)\"").unwrap().contains("cat 3"));
     }
 
     /// A loop that may run its body more than once reads a name the body assigns as unknown from
