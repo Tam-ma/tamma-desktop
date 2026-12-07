@@ -161,6 +161,7 @@ fn plan_step() -> AgentRequest {
         brief: "Plan the greeting.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,
