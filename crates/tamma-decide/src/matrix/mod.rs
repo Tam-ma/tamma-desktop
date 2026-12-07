@@ -8,6 +8,7 @@ pub mod command_map;
 pub mod command_map_fixtures;
 pub mod env_facts;
 pub mod git_write;
+pub mod host_disk;
 pub mod local_hosts;
 mod matcher;
 mod normalize;

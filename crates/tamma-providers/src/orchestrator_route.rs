@@ -65,18 +65,16 @@
 //! model call.
 //! Remembered decisions are not consulted yet. When they are, they come after the guard
 //! rules, so a remembered decision never answers an always-ask action or an unclear ask.
-mod shell;
-
-pub(crate) use shell::{elevates, segments, Segment};
+//!
+//! The rules above live in [`tamma_decide::orchestrator::route`], shared with
+//! `tamma-shell-reader`; this module brings the desktop's approval policy to them ([`Port`]).
+pub use tamma_decide::orchestrator::ASK_PERSON_ACTION;
 
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
-use tamma_decide::decision::{
-    AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, RouteKind, RouteRule, RouteTo, Routing,
-    ALWAYS_HUMAN,
-};
-use tamma_decide::matrix::{MapRejectionReason, PartDecision, ACTION_MISSING};
+use tamma_decide::decision::{AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, Routing};
+use tamma_decide::orchestrator::AskPolicy;
 
 /// One agent ask, as the rules left it: an escalation.
 #[derive(Debug)]
@@ -115,153 +113,100 @@ impl<'a> Ask<'a> {
             asked_by,
         }
     }
+
+    /// Runs `f` on this ask as the shared router and judge see it: the desktop's policy behind
+    /// a [`Port`].
+    pub(crate) fn with_shared<R>(
+        &self,
+        f: impl FnOnce(&tamma_decide::orchestrator::Ask<'_>) -> R,
+    ) -> R {
+        let port = Port {
+            policy: self.policy,
+            root: self.root,
+            req: self.req,
+            editing: std::cell::OnceCell::new(),
+        };
+        f(&tamma_decide::orchestrator::Ask {
+            policy: &port,
+            root: self.root,
+            tool_name: &self.req.tool_name,
+            input: &self.req.input,
+            shell: is_shell(self.req),
+            rules: self.rules,
+            level: self.level,
+            guard: self.guard,
+            asked_by: self.asked_by.clone(),
+        })
+    }
 }
 
-/// The agent asking the person a question ([`RouteRule::AgentQuestion`]).
-pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
+/// The desktop's approval policy for one ask, as [`tamma_decide::orchestrator`] asks it.
+#[derive(Debug)]
+pub(crate) struct Port<'a> {
+    policy: &'a ReadPolicy,
+    root: Option<&'a Path>,
+    req: &'a ApprovalRequest,
+    /// The same policy in a step that may edit, made once when first needed.
+    editing: std::cell::OnceCell<ReadPolicy>,
+}
+
+impl AskPolicy for Port<'_> {
+    fn worktree_edits(&self) -> bool {
+        self.policy.worktree_edits
+    }
+
+    fn spend_over_limit(&self) -> bool {
+        self.policy.spend_over_limit
+    }
+
+    fn decide(&self, tool: &str, input: &serde_json::Value, editing: bool) -> AuditEvent {
+        let call = ApprovalRequest {
+            request_id: "judge-target".into(),
+            tool_name: tool.into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        let policy = if editing {
+            self.editing.get_or_init(|| ReadPolicy {
+                worktree_edits: true,
+                ..self.policy.clone()
+            })
+        } else {
+            self.policy
+        };
+        policy.decide_with_audit("", "", self.root, &call).1
+    }
+
+    fn held_beyond_reading(&self) -> bool {
+        self.policy.held_beyond_reading(self.root, self.req)
+    }
+
+    fn held_by_hard_guard(&self) -> bool {
+        self.policy.held_by_hard_guard(self.root, self.req)
+    }
+
+    fn read_only_step_answer(&self) -> Option<OrchestratorAnswer> {
+        self.policy.read_only_step_answer(self.root, self.req)
+    }
+
+    fn soft_scope_guard(&self) -> bool {
+        self.policy.soft_scope_guard(self.root, self.req).is_some()
+    }
+}
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
-/// Synchronous: a clear ask is decided here by the rules, with no model call.
+/// Synchronous: a clear ask is decided here by the rules, with no model call
+/// ([`tamma_decide::orchestrator::route`]).
 pub fn route(ask: &Ask<'_>) -> Routing {
-    let guard = ask.guard;
-    let routing = |to, rule, answer| Routing {
-        to,
-        rule,
-        guard,
-        answer,
-        asked_by: ask.asked_by.clone(),
-        judge: None,
-        // The kinds the router tells apart by what an ask is; the other rules are the reason.
-        kind: match rule {
-            RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
-            RouteRule::Unclear => Some(RouteKind::Unclear),
-            RouteRule::AgentQuestion => Some(RouteKind::AgentQuestion),
-            RouteRule::AboveDial
-            | RouteRule::GuardNeedsPerson
-            | RouteRule::ReadOnlyStep
-            | RouteRule::HostProcessList
-            | RouteRule::GuardTriage => None,
-        },
-    };
-    // The agent's question to the person: the person answers it, and the model is not asked.
-    if ask.rules.action_id == ASK_PERSON_ACTION {
-        return routing(RouteTo::Person, RouteRule::AgentQuestion, None);
-    }
-    // Changing the user or the privileges asks at every dial, and the model is not asked: the
-    // rules hold it as `shell.run.elevated` (101), and the person answers.
-    if is_shell(ask.req) && shell::elevates(ask.req) {
-        return routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None);
-    }
-    // Unclear to the rules: the model maps it, unless the engine reads a command in it above
-    // the dial itself.
-    let unclear = || {
-        if known_escalation(ask) {
-            routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
-        } else if ask.policy.held_beyond_reading(ask.root, ask.req) {
-            // A policy or scope guard holds it too: the model's list could only say what the
-            // call does, so the person answers.
-            routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
-        } else {
-            routing(RouteTo::Judge, RouteRule::Unclear, None)
-        }
-    };
-    // A tool the harness does not have, a command the engine could not take apart, or a
-    // program the command map does not know, whose other parts are all within the dial: the
-    // rules cannot read it either way.
-    if guard == ReasonCode::UnknownAction
-        || (unreadable_shell(&ask.rules.action_id)
-            && is_shell(ask.req)
-            && read_parts_within_dial(ask))
-        || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
-    {
-        return unclear();
-    }
-    let always_ask = ask.level >= ALWAYS_HUMAN
-        || matches!(guard, ReasonCode::AlwaysHuman | ReasonCode::ActionMissing);
-    if always_ask {
-        return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
-    }
-    if ask.level > ask.rules.dial {
-        // Above the dial only because of parts the rules could not read. Out of scope too, a
-        // guard of its own holds it, and the person answers.
-        if guard == ReasonCode::ExceedsDial && only_unread_parts_reach(ask) {
-            return unclear();
-        }
-        // Above the dial only for `ps`: refused by rule, with how to check the agent's own
-        // server instead. Never the person's, and no model call.
-        if guard == ReasonCode::ExceedsDial && only_host_process_list(ask) {
-            return routing(
-                RouteTo::Orchestrator,
-                RouteRule::HostProcessList,
-                Some(OrchestratorAnswer::HostProcessList),
-            );
-        }
-        return routing(RouteTo::Person, RouteRule::AboveDial, None);
-    }
-    if guard == ReasonCode::OutOfScope {
-        if let Some(answer) = ask.policy.read_only_step_answer(ask.root, ask.req) {
-            return routing(RouteTo::Orchestrator, RouteRule::ReadOnlyStep, Some(answer));
-        }
-        // Only a soft scope guard holds it: the Orchestrator's model refuses it with guidance
-        // or passes it to the person. It can never allow it.
-        if ask.policy.soft_scope_guard(ask.root, ask.req).is_some() {
-            return routing(RouteTo::Judge, RouteRule::GuardTriage, None);
-        }
-    }
-    routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+    ask.with_shared(tamma_decide::orchestrator::route)
 }
 
-/// The program that lists every process on the machine.
-const HOST_PROCESS_LIST: &str = "ps";
-
-/// Whether a shell ask is above the dial only for `ps`: every part above the dial is `ps`
-/// reading outside the run (`fs.read.outside`), at least one is, they carry the ask's level,
-/// and no extra grant or changed check holds the call too.
-fn only_host_process_list(ask: &Ask<'_>) -> bool {
-    if !is_shell(ask.req) || ask.policy.held_by_hard_guard(ask.root, ask.req) {
-        return false;
-    }
-    let above = ask
-        .rules
-        .shape
-        .iter()
-        .flat_map(|s| s.parts.iter())
-        .filter(|p| p.level > ask.rules.dial)
-        .collect::<Vec<_>>();
-    !above.is_empty()
-        && above.iter().all(|p| {
-            p.command == HOST_PROCESS_LIST
-                && p.subcommand.is_none()
-                && p.action_id == "fs.read.outside"
-                && !unread(p)
-        })
-        && above.iter().any(|p| p.level >= ask.level)
-}
-
-/// A part the rules raised only because they could not prove it safe: a file the same line
-/// writes and then runs or reads (`write_then_read`), or a structural disqualifier (a shape the
-/// command map refuses to read, such as `nohup`) that nothing else raised. A disqualifier the
-/// engine raised for a known escalation (`sudo`, a remote host, a protected path, a secret)
-/// is policy, which the person answers, never the model.
-fn unproven(part: &PartDecision) -> bool {
-    let disqualified = part.reason.strip_prefix("map.")
-        == Some(MapRejectionReason::StructuralDisqualifier.as_str());
-    part.raised_by.as_deref() == Some("write_then_read")
-        || (disqualified && part.raised_by.is_none())
-}
-
-/// The action ids the engine gives shell it could not read: a command it could not take apart
-/// at all (`unknown`), or an opaque structure it will not reduce to known parts (`eval`,
-/// `xargs`, `sh` of a file the line wrote, `bash -c "$X"`: `shell.opaque`). The model maps
-/// them from their text; one that hangs on a value it cannot see stays unmapped.
-fn unreadable_shell(action_id: &str) -> bool {
-    matches!(action_id, "unknown" | "shell.opaque")
-}
-
-/// A part the rules could not read: unproven, a program the command map does not know, or
-/// shell the engine could not read.
-pub(crate) fn unread(part: &PartDecision) -> bool {
-    unproven(part) || part.reason == ACTION_MISSING || unreadable_shell(&part.action_id)
+/// Whether the call changes the user or the privileges anywhere
+/// ([`tamma_decide::orchestrator::shell::elevates`]).
+pub(crate) fn elevates(req: &ApprovalRequest) -> bool {
+    tamma_decide::orchestrator::shell::elevates(&req.input)
 }
 
 /// Whether `req` is a shell command, whatever the driver calls its tool. Only a shell command
@@ -274,74 +219,4 @@ pub(crate) fn is_shell(req: &ApprovalRequest) -> bool {
         }
         crate::tool_actions::ToolAction::Own(_) => false,
     }
-}
-
-/// Whether every part the rules did read is at or below the dial.
-fn read_parts_within_dial(ask: &Ask<'_>) -> bool {
-    ask.rules
-        .shape
-        .iter()
-        .flat_map(|s| s.parts.iter())
-        .filter(|p| !unread(p))
-        .all(|p| p.level <= ask.rules.dial)
-}
-
-/// Whether only parts the rules could not read carry the ask's level: an unread part is at
-/// that level, and every part they read is at or below the dial. Any part whose own action is
-/// above the dial is policy, and the person answers.
-fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
-    let mut parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
-    parts.any(|p| unread(p) && p.level >= ask.level) && read_parts_within_dial(ask)
-}
-
-/// Whether a shell call the engine could not read whole has a command in it, between its
-/// separators and with its wrappers off, that the engine reads above the dial itself (`ssh
-/// host ls` inside a `case` or behind `env`). The person answers, and the model is not asked.
-fn known_escalation(ask: &Ask<'_>) -> bool {
-    if !is_shell(ask.req) {
-        return false;
-    }
-    let commands = segments(ask.req).into_iter().flat_map(|seg| match seg {
-        Segment::Runs(commands) => commands,
-        Segment::Hidden => Vec::new(),
-    });
-    let backquoted = shell::backquoted(ask.req);
-    commands
-        .collect::<std::collections::BTreeSet<_>>()
-        .iter()
-        .any(|command| {
-            let call = ApprovalRequest {
-                request_id: "route-segment".into(),
-                tool_name: "Bash".into(),
-                input: serde_json::json!({ "command": command }),
-                tool_use_id: None,
-                suggestions: None,
-                tool_set: Some(crate::tool_actions::ToolSet::Claude),
-            };
-            let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
-            // The split drops quotes, so a command the shell accepts whole may not parse on its
-            // own (`ssh host 'echo >'`). Only a piece of the grammar (`fi`, `esac`, a `for`
-            // header) is passed over: the engine's reading of the whole call holds its
-            // commands. Any other command the rules cannot read alone holds the call.
-            if audit.action_id == "shell.invalid" {
-                return !shell::grammar_piece(command, backquoted);
-            }
-            let parts = audit
-                .shape
-                .iter()
-                .flat_map(|s| s.parts.iter())
-                .collect::<Vec<_>>();
-            // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`),
-            // or one an entry besides its unread parts raised above the dial (an environment
-            // floor: `grep kubectl README`). (The engine gives `unknown` and `shell.opaque` a
-            // part, so neither is ever here alone.)
-            let unread_level = parts
-                .iter()
-                .filter(|p| unread(p))
-                .map(|p| p.level)
-                .max()
-                .unwrap_or(0);
-            parts.iter().any(|p| !unread(p) && p.level > ask.rules.dial)
-                || (audit.level > ask.rules.dial && audit.level > unread_level)
-        })
 }

@@ -21,6 +21,23 @@ fi
 export TAMMA_TEST_NO_OS_KEYCHAIN=1 TAMMA_CONNECTORS_OFFLINE=1
 unset TAMMA_HOME
 
+pid=
+# However the script ends: stop a tammad still running, show its log on failure, clean up.
+finish() {
+  local code=$?
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [ "$code" != 0 ] && [ -f "$log" ]; then
+    echo "tammad's log:"
+    cat "$log"
+  fi
+  rm -rf "$dir" "$log" || true
+  exit "$code"
+}
+trap finish EXIT
+
 "$tammad" run --home "$home" --log-stderr >"$log" 2>&1 &
 pid=$!
 ready=
@@ -33,18 +50,18 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 if [ -z "$ready" ]; then
-  echo "tammad did not start in 60 s; its log:"
-  cat "$log"
-  kill "$pid" 2>/dev/null || true
+  echo "tammad did not start in 60 s"
   exit 1
 fi
 
-status=0
-(
+if ! (
   cd "$repo/apps/desktop/src-tauri"
   TAMMA_DESKTOP_LIVE_HOME="$home" TAMMA_DESKTOP_LIVE_SHUTDOWN=1 \
     cargo test --locked --lib -- --ignored --exact daemon_link::tests::real_tammad_smoke
-) || status=$?
+); then
+  echo "the smoke test failed"
+  exit 1
+fi
 
 # The test's confirmed shutdown drains and stops the daemon.
 for _ in $(seq 1 60); do
@@ -53,18 +70,12 @@ for _ in $(seq 1 60); do
 done
 if kill -0 "$pid" 2>/dev/null; then
   echo "tammad was still running 30 s after the test"
-  kill "$pid" 2>/dev/null || true
-  status=1
+  exit 1
 fi
 code=0
 wait "$pid" || code=$?
+pid=
 if [ "$code" != 0 ]; then
   echo "tammad exited with $code"
-  status=1
+  exit 1
 fi
-if [ "$status" != 0 ]; then
-  echo "tammad's log:"
-  cat "$log"
-  exit "$status"
-fi
-rm -rf "$dir" "$log"

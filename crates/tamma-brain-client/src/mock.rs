@@ -334,6 +334,14 @@ impl MockBrain {
         ids
     }
 
+    /// Whether a `desktop-requirements` run has ended on the server (approved, escalated or
+    /// cancelled).
+    pub fn requirements_run_ended(&self, run_id: &str) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|s| s.req_runs.get(run_id).is_some_and(|r| r.finished))
+    }
+
     /// Appends an event to a run's log (a test cell can misbehave this way).
     pub fn push_event(&self, run_id: &str, event: Value) {
         if let Ok(mut s) = self.state.lock() {

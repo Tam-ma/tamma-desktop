@@ -302,6 +302,52 @@ impl InFlight {
     }
 }
 
+/// Whether two request digests are equal, compared in constant time.
+fn same_digest(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
+/// level, no whitespace. Stored with each receipt so a reused command id can be told apart
+/// from a retry of the same command.
+fn request_digest(method: &str, params: &Value) -> String {
+    fn canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(&map[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::with_capacity(64);
+    text.push_str(method);
+    text.push('\n');
+    canonical(params, &mut text);
+    b64url(&sha256(text.as_bytes()))
+}
+
 /// A claim on a `(device_id, command_id)`. Dropping it, on success, error or panic, removes the
 /// entry and wakes any duplicate waiting on it.
 struct InFlightClaim<'a> {
@@ -2304,6 +2350,7 @@ impl Saqr {
     /// sessions or a re-entrant Saqr call. An in-flight claim keeps a concurrent duplicate from
     /// running twice: it waits, then sees the first command's receipt.
     fn commit(&self, command: &RemoteCommand, now: u64) -> Result<Value> {
+        let digest = request_digest(&command.method, &command.params);
         loop {
             let (device_label, claim) = {
                 let conn = self.db()?;
@@ -2342,6 +2389,28 @@ impl Saqr {
                         ));
                     }
                 }
+                // Every method, reads included, goes through the receipt check: a command id
+                // names one request for good.
+                let existing: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT receipt, request_digest FROM receipts WHERE device_id = ?1 AND command_id = ?2",
+                        params![command.device_id, command.command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((stored, stored_digest)) = existing {
+                    // A row written before digests were stored can't show it is the same
+                    // request, so it fails closed like a different one.
+                    if !stored_digest.is_some_and(|d| same_digest(&d, &digest)) {
+                        return Err(SaqrError::conflict(
+                            codes::COMMAND_ID_REUSED,
+                            "this command id was already used for a different command",
+                        ));
+                    }
+                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    receipt["duplicate"] = json!(true);
+                    return Ok(receipt);
+                }
                 let read_result = match command.method.as_str() {
                     "device.list" => Some(self.device_list_locked(&conn)?),
                     "command.status" => {
@@ -2365,18 +2434,6 @@ impl Saqr {
                     return Ok(
                         json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
                     );
-                }
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT receipt FROM receipts WHERE device_id = ?1 AND command_id = ?2",
-                        params![command.device_id, command.command_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(stored) = existing {
-                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-                    receipt["duplicate"] = json!(true);
-                    return Ok(receipt);
                 }
                 let key = (command.device_id.clone(), command.command_id.clone());
                 let mut table = self.in_flight.lock().map_err(|_| poisoned())?;
@@ -2433,8 +2490,8 @@ impl Saqr {
             {
                 let conn = self.db()?;
                 conn.execute(
-                    "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],
+                    "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now), digest],
                 )?;
                 conn.execute(
                     "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
@@ -3012,6 +3069,43 @@ fn test_config(dir: impl Into<PathBuf>) -> SaqrConfig {
     let mut cfg = SaqrConfig::new(dir);
     cfg.root_key = Some(Arc::new(crate::root_key::MemoryRootKeyStore::default()));
     cfg
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::request_digest;
+    use serde_json::json;
+
+    #[test]
+    fn request_digest_ignores_key_order_but_not_values() {
+        let a = request_digest(
+            "orc.prompt",
+            &json!({"text": "hi", "opts": {"a": 1, "b": [1, 2]}}),
+        );
+        let b = request_digest(
+            "orc.prompt",
+            &json!({"opts": {"b": [1, 2], "a": 1}, "text": "hi"}),
+        );
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            request_digest(
+                "orc.prompt",
+                &json!({"text": "hi", "opts": {"a": 1, "b": [2, 1]}})
+            )
+        );
+        assert_ne!(
+            a,
+            request_digest(
+                "orc.steer",
+                &json!({"text": "hi", "opts": {"a": 1, "b": [1, 2]}})
+            )
+        );
+        assert_ne!(
+            request_digest("m", &json!(null)),
+            request_digest("m", &json!({}))
+        );
+    }
 }
 
 #[cfg(test)]

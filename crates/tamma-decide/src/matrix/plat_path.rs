@@ -420,7 +420,7 @@ pub(super) enum Canon {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn disk_canon(p: &WinPath) -> Canon {
-    match tamma_core::paths::canonicalize(PathBuf::from(p.to_string())) {
+    match super::host_disk::canonicalize(PathBuf::from(p.to_string())) {
         Ok(c) => c
             .to_str()
             .map_or(Canon::Failed, |s| Canon::Found(s.to_owned())),

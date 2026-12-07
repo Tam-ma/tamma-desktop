@@ -391,9 +391,10 @@ impl RcPaths {
     }
 }
 
-/// Whether a file is there (or cannot be told: fail closed).
+/// Whether a file is there (or cannot be told: fail closed). Offline (the SaaS's reader) it
+/// is never looked up: nothing is there, and only the command's own flags count.
 fn present(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
+    match crate::matrix::host_disk::symlink_metadata(path) {
         Ok(_) => true,
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }

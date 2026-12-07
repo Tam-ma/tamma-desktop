@@ -1,0 +1,25 @@
+[package]
+name = "tamma-shell-reader"
+description = "Reads an agent's shell call for the Tamma SaaS with the desktop's own engine: the action map's classification, the Orchestrator's routing and the #587 judge's prompt and reply. A long-lived stdio process (contract `tamma-shell-reader/1`) with no network, no disk writes and no look at this computer's disk."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tamma-shell-reader"
+path = "src/main.rs"
+
+[dependencies]
+# Without its `jev` feature: no HTTP, vault or database crate.
+tamma-decide = { path = "../tamma-decide", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jsonschema = { version = "0.30", default-features = false }
+
+[lints]
+workspace = true

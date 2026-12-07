@@ -171,7 +171,7 @@ const UNKNOWN_OUTSIDE_CWD: &str = "/__tamma_outside_unknown__";
 /// `dunce` canonicalization: the same as `std::fs::canonicalize` on Unix; on Windows a
 /// plain drive or UNC spelling instead of `\\?\`, so it compares with typed paths.
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
-    tamma_core::paths::canonicalize(&path)
+    super::host_disk::canonicalize(&path)
         .unwrap_or_else(|_| tamma_core::paths::simplified(&path).to_path_buf())
 }
 
@@ -454,7 +454,7 @@ impl MatchContext {
                 return hit.clone();
             }
         }
-        let res = tamma_core::paths::canonicalize(path).ok();
+        let res = super::host_disk::canonicalize(path).ok();
         if let Ok(mut s) = self.eval_state.lock() {
             s.canon_cache.insert(path.to_path_buf(), res.clone());
         }
@@ -467,7 +467,8 @@ impl MatchContext {
                 return hit;
             }
         }
-        let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let is_link =
+            super::host_disk::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         if let Ok(mut s) = self.eval_state.lock() {
             s.is_symlink_cache.insert(path.to_path_buf(), is_link);
         }
@@ -582,13 +583,13 @@ impl MatchContext {
 }
 
 fn default_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    super::host_disk::var_os("HOME")
+        .or_else(|| super::host_disk::var_os("USERPROFILE"))
         .map(PathBuf::from)
 }
 
 fn default_xdg_config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
+    super::host_disk::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -2138,7 +2139,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
     if literal_prefix.as_os_str().is_empty() {
         literal_prefix.push(".");
     }
-    if std::fs::metadata(&literal_prefix).is_err() {
+    if super::host_disk::metadata(&literal_prefix).is_err() {
         return vec![resolved];
     }
 
@@ -2176,7 +2177,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                         return Vec::new();
                     }
                     let ep = entry.path();
-                    let is_dir = std::fs::metadata(&ep).is_ok_and(|m| m.is_dir());
+                    let is_dir = super::host_disk::metadata(&ep).is_ok_and(|m| m.is_dir());
                     if is_last || is_dir {
                         if ctx.charge_path_budget(1, true) {
                             return Vec::new();
@@ -2219,7 +2220,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                         return Vec::new();
                     }
                     let ep = dir.join(name_os);
-                    if !is_last && !std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
+                    if !is_last && !super::host_disk::metadata(&ep).is_ok_and(|m| m.is_dir()) {
                         continue;
                     }
                     if ctx.charge_path_budget(1, true) {
@@ -2254,7 +2255,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                     return Vec::new();
                 }
                 let ep = dir.join(seg_os);
-                if is_last || std::fs::symlink_metadata(&ep).is_ok() {
+                if is_last || super::host_disk::symlink_metadata(&ep).is_ok() {
                     if ctx.charge_path_budget(1, true) {
                         return Vec::new();
                     }
@@ -2449,7 +2450,7 @@ fn escapes_root_via_symlink(
                     Some(canon) if !plat_path::within(&canon, &canon_root) => return true,
                     None => {
                         // Broken symlink: check its raw target conservatively.
-                        if let Ok(target) = std::fs::read_link(&prefix) {
+                        if let Ok(target) = super::host_disk::read_link(&prefix) {
                             let resolved_target = if target.is_absolute() {
                                 normalize_path(&target)
                             } else if let Some(parent) = prefix.parent() {
@@ -2656,7 +2657,7 @@ fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option
 /// True when `path` exists as a non-directory, non-symlink entry that is either not a regular
 /// file (FIFO, device, socket) or has more than one hard link (`nlink > 1` on Unix).
 fn is_hardlinked_or_special_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(meta) = super::host_disk::symlink_metadata(path) else {
         return false;
     };
     let ft = meta.file_type();
@@ -6355,6 +6356,10 @@ fn runs_git_hooks(form_id: &str) -> bool {
 /// (repository, global or system config, or `GIT_CONFIG_*` in the environment). Anything Tamma
 /// cannot read counts as a hook. No repository: git runs nothing.
 fn git_hooks_present(ctx: &MatchContext) -> bool {
+    // Offline the run's repository is unknown: anything Tamma cannot read counts as a hook.
+    if super::host_disk::offline() {
+        return true;
+    }
     let Some(start) = ctx.cwd.as_deref().or(ctx.run_root.as_deref()) else {
         return true;
     };
@@ -6364,11 +6369,11 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     if ctx
         .run_root
         .as_deref()
-        .is_some_and(|r| r.join(".husky").exists())
+        .is_some_and(|r| super::host_disk::exists(r.join(".husky")))
     {
         return true;
     }
-    match std::fs::read_dir(repo.common_dir.join("hooks")) {
+    match super::host_disk::read_dir(repo.common_dir.join("hooks")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return true,
         Ok(entries) => {
@@ -6378,7 +6383,7 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
                 if name.to_string_lossy().ends_with(".sample") {
                     continue;
                 }
-                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                let Ok(meta) = super::host_disk::metadata(entry.path()) else {
                     return true;
                 };
                 #[cfg(unix)]
@@ -6413,12 +6418,12 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     }
     if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
         .iter()
-        .any(|k| std::env::var_os(k).is_some())
+        .any(|k| super::host_disk::var_os(k).is_some())
     {
         return true;
     }
     let env_path = |k: &str| {
-        std::env::var_os(k)
+        super::host_disk::var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
@@ -6441,7 +6446,7 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             }
         }
     }
-    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+    if super::host_disk::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
         match env_path("GIT_CONFIG_SYSTEM") {
             Some(s) => files.push(s),
             None => files.extend(
@@ -6454,9 +6459,9 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
             ),
         }
     }
-    files.iter().any(|f| match std::fs::read(f) {
+    files.iter().any(|f| match super::host_disk::read(f) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => !f.is_dir(),
+        Err(_) => !super::host_disk::is_dir(f),
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
             text.contains("hookspath") || text.contains("include")
@@ -7886,7 +7891,7 @@ fn classify_bash_depth(
                         expanded_raw: dir.to_string_lossy().into_owned(),
                     };
                     infer_path_scope(&rp, &current_ctx) == Some("run")
-                        && std::fs::read_dir(dir).is_ok()
+                        && super::host_disk::read_dir(dir).is_ok()
                 });
             if can_advance_and_chain {
                 active_cwds = new_cwds;
@@ -8409,7 +8414,7 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn has_other_names(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
+    super::host_disk::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
 }
 
 /// Whether every file a segment's redirections name is a plain write in the run's scratch
@@ -9094,7 +9099,8 @@ fn try_apply_dir_change(
     }
     let resolved = &resolved_list[0];
     if has_glob_meta(target) || target.contains('{') {
-        let is_real_dir = std::fs::metadata(&resolved.raw_joined).is_ok_and(|m| m.is_dir());
+        let is_real_dir =
+            super::host_disk::metadata(&resolved.raw_joined).is_ok_and(|m| m.is_dir());
         let in_run = infer_path_scope(resolved, current_ctx) == Some("run");
         if resolved.unplaceable || !is_real_dir || !in_run {
             pin_outside(current_ctx);
@@ -11078,7 +11084,7 @@ fn walk_for_escaping_symlinks(
             if infer_path_scope(&r, ctx) != Some("run") && !is_in_read_root(&r, ctx) {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
+            let Ok(meta) = super::host_disk::metadata(&r.raw_joined) else {
                 continue;
             };
             if !meta.is_dir() {
@@ -11148,7 +11154,9 @@ fn walk_for_escaping_symlinks(
                         // Follow in-run directory symlinks too so chained symlinks (`a -> b`, `b/hl -> ~`) are caught.
                         if is_inside {
                             if let Some(canon) = ctx.cached_canonicalize(&ep) {
-                                if canon.is_dir() && visited_dirs.insert(canon.clone()) {
+                                if super::host_disk::is_dir(&canon)
+                                    && visited_dirs.insert(canon.clone())
+                                {
                                     queue.push_back(canon);
                                 }
                             }
@@ -11317,7 +11325,7 @@ fn is_sensitive_file_path(path: &Path) -> bool {
 /// exceeds `MAX_GIT_CONFIG_BYTES` (fail closed). Benign template negations like `!.env.example`
 /// and `!.gitkeep` are allowed.
 fn gitignore_may_unignore_dotfile(path: &Path) -> bool {
-    let meta = match std::fs::metadata(path) {
+    let meta = match super::host_disk::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return true,
         Ok(m) => m,
@@ -11325,7 +11333,7 @@ fn gitignore_may_unignore_dotfile(path: &Path) -> bool {
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(content) = super::host_disk::read_to_string(path) else {
         return true;
     };
     for line in content.lines() {
@@ -11377,8 +11385,8 @@ fn walk_single_root_for_sensitive_files(
         let mut cur = Some(root_raw);
         let run_root_norm = ctx.run_root.as_deref().map(normalize_path);
         while let Some(dir) = cur {
-            if dir.join(".rgignore").exists()
-                || dir.join(".ignore").exists()
+            if super::host_disk::exists(dir.join(".rgignore"))
+                || super::host_disk::exists(dir.join(".ignore"))
                 || gitignore_may_unignore_dotfile(&dir.join(".gitignore"))
                 || gitignore_may_unignore_dotfile(&dir.join(".git/info/exclude"))
             {
@@ -11506,7 +11514,7 @@ fn walk_single_root_for_sensitive_files(
                 }
                 if follow_links {
                     if let Some(canon) = ctx.cached_canonicalize(&ep) {
-                        if canon.is_dir() && visited_dirs.insert(canon.clone()) {
+                        if super::host_disk::is_dir(&canon) && visited_dirs.insert(canon.clone()) {
                             queue.push_back(canon);
                         }
                     }
@@ -11698,7 +11706,8 @@ fn walk_recursive_search_targets(
                 .into_iter()
                 .filter(|op| {
                     resolve_logical_paths_ctx(op, cwd, ctx).iter().any(|r| {
-                        !r.unplaceable && std::fs::metadata(&r.raw_joined).is_ok_and(|m| m.is_dir())
+                        !r.unplaceable
+                            && super::host_disk::metadata(&r.raw_joined).is_ok_and(|m| m.is_dir())
                     })
                 })
                 .collect();
@@ -11860,7 +11869,7 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
-        || std::env::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+        || super::host_disk::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
         || argv
             .iter()
             .skip(1)
@@ -11942,7 +11951,7 @@ fn walk_recursive_search_targets(
                 continue;
             }
             let walk_root = canon_opt.as_deref().unwrap_or(&r.raw_joined);
-            let Ok(meta) = std::fs::metadata(walk_root) else {
+            let Ok(meta) = super::host_disk::metadata(walk_root) else {
                 continue;
             };
             if !meta.is_dir() {
@@ -13073,10 +13082,14 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 if !is_plain_git_remote_name(value) {
                     return false;
                 }
+                // Offline the run's remotes and folders are unknown: a name may be a local path.
+                if super::host_disk::offline() {
+                    return false;
+                }
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return true;
                 };
-                if !run_root.exists() {
+                if !super::host_disk::exists(run_root) {
                     return true;
                 }
                 let cwd = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
@@ -13184,11 +13197,17 @@ impl FormValidationHost for MatcherFormHost<'_> {
         read_only: bool,
     ) -> bool {
         match guard {
+            // Offline the run's repository is unknown: neither guard can be shown to hold.
+            FormGuard::RequiresSameRepo | FormGuard::RequiresCleanIndex
+                if super::host_disk::offline() =>
+            {
+                false
+            }
             FormGuard::RequiresSameRepo => {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return true;
                 };
-                if !run_root.exists() {
+                if !super::host_disk::exists(run_root) {
                     return true;
                 }
                 let run_repo = resolve_git_repo_for_dir(run_root, self.eff_ctx);
@@ -13209,7 +13228,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return true;
                 };
-                if !run_root.exists() {
+                if !super::host_disk::exists(run_root) {
                     return true;
                 }
                 let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
@@ -13245,7 +13264,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .cmd_env
                     .iter()
                     .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
-                    || std::env::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+                    || super::host_disk::var_os("RIPGREP_CONFIG_PATH")
+                        .is_some_and(|v| !v.is_empty())
                 {
                     return false;
                 }
@@ -13719,12 +13739,14 @@ fn classify_bash_segment_inner(
             .or(eff_ctx.run_root.as_deref())
             .map(normalize_path);
         let root = eff_ctx.run_root.as_deref().map(normalize_path);
+        // Offline, the reader cannot tell whether the checkout already has a `.git`: fail closed.
         let exact = plain
+            && !super::host_disk::offline()
             && here.is_some()
             && here == root
             && root
                 .as_deref()
-                .is_some_and(|r| std::fs::symlink_metadata(r.join(".git")).is_err());
+                .is_some_and(|r| super::host_disk::symlink_metadata(r.join(".git")).is_err());
         facts.set("path.scope", if exact { "run" } else { "outside" });
     }
     if !facts.contains_key("path.scope") {
@@ -13759,8 +13781,13 @@ fn classify_bash_segment_inner(
                 .skip(2)
                 .take_while(|a| a.as_str() != "--")
                 .any(|a| a == "--all");
+        // Offline the run's configured remotes are unknown: any may lead outside the project.
+        if super::host_disk::offline() {
+            git_remote_disqualified = true;
+            git_remote_outside_project = true;
+        }
         if let Some(run_root) = eff_ctx.run_root.as_deref() {
-            if run_root.exists() {
+            if super::host_disk::exists(run_root) {
                 if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
                     let mut worst_risk = RemoteUrlRisk::SafeNetwork;
                     if remotes.is_empty() || has_all_flag {
@@ -14134,8 +14161,23 @@ fn classify_bash_segment_inner(
     // Raise-only remote URL / local-path checks for `git push` (outside project -> 101).
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
         let push = parse_git_push_args(argv);
+        // Offline the run's configured remotes are unknown: the push may write outside.
+        if super::host_disk::offline() {
+            if let Some(act) = matrix.action_by_id("fs.write.outside") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        }
         if let Some(run_root) = eff_ctx.run_root.as_deref() {
-            if run_root.exists() {
+            if super::host_disk::exists(run_root) {
                 if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
                     if evaluate_configured_remote_url_risk(
                         &repo,
@@ -15791,6 +15833,9 @@ fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoI
         .cached_canonicalize(start)
         .unwrap_or_else(|| normalize_path(start));
     // If `start` does not exist yet on disk, walk up to its nearest existing ancestor.
+    if super::host_disk::offline() {
+        return None;
+    }
     while !cur.exists() {
         let parent = cur.parent()?;
         cur = parent.to_path_buf();
@@ -15800,7 +15845,7 @@ fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoI
     }
     for _ in 0..64 {
         let dot_git = cur.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+        if let Ok(meta) = super::host_disk::symlink_metadata(&dot_git) {
             if meta.is_dir() {
                 let gd = ctx
                     .cached_canonicalize(&dot_git)
@@ -15811,7 +15856,7 @@ fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoI
                 });
             }
             if meta.is_file() {
-                if let Ok(content) = std::fs::read_to_string(&dot_git) {
+                if let Ok(content) = super::host_disk::read_to_string(&dot_git) {
                     if let Some(raw_gd) = content
                         .lines()
                         .find_map(|l| l.trim().strip_prefix("gitdir:"))
@@ -15825,7 +15870,7 @@ fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoI
                         let gd = ctx
                             .cached_canonicalize(&gd_joined)
                             .unwrap_or_else(|| normalize_path(&gd_joined));
-                        let common_dir = std::fs::read_to_string(gd.join("commondir"))
+                        let common_dir = super::host_disk::read_to_string(gd.join("commondir"))
                             .ok()
                             .and_then(|c| {
                                 let t = c.trim();
@@ -16033,7 +16078,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
     }
 
     let packed_path = repo.common_dir.join("packed-refs");
-    let parsed: Option<Arc<HashSet<String>>> = match std::fs::metadata(&packed_path) {
+    let parsed: Option<Arc<HashSet<String>>> = match super::host_disk::metadata(&packed_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Arc::new(HashSet::new())),
         Err(_) => None,
         Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
@@ -16102,7 +16147,7 @@ fn parse_git_config_into(
     if std::time::Instant::now() >= walk_deadline {
         return true;
     }
-    let meta = match std::fs::metadata(path) {
+    let meta = match super::host_disk::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
         Err(_) => return true,
         Ok(m) => m,
@@ -16292,7 +16337,7 @@ fn env_override_value(cmd_env: &[(String, String)], key: &str) -> Option<String>
     if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
         return Some(v.clone());
     }
-    std::env::var(key).ok()
+    super::host_disk::var(key).ok()
 }
 
 fn git_env_bool_is_true(val: &str) -> bool {
@@ -16413,7 +16458,7 @@ fn load_global_git_url_rules(
                 rp.path.join("git/config")
             }
         } else if using_real_home {
-            std::env::var_os("XDG_CONFIG_HOME")
+            super::host_disk::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
                 .map(|v| PathBuf::from(v).join("git/config"))
                 .unwrap_or_else(|| home.join(".config/git/config"))
@@ -16681,9 +16726,9 @@ fn cwd_has_local_repo_path(cwd: &Path, name: &str, ctx: &MatchContext) -> bool {
     let p1 = cwd.join(name);
     let p2 = cwd.join(format!("{name}.git"));
     let p3 = p1.join(".git");
-    if std::fs::symlink_metadata(&p1).is_ok()
-        || std::fs::symlink_metadata(&p2).is_ok()
-        || std::fs::symlink_metadata(&p3).is_ok()
+    if super::host_disk::symlink_metadata(&p1).is_ok()
+        || super::host_disk::symlink_metadata(&p2).is_ok()
+        || super::host_disk::symlink_metadata(&p3).is_ok()
     {
         return true;
     }
@@ -16706,10 +16751,14 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
     if !is_plain_git_remote_name(remote) {
         return false;
     }
+    // Offline the run's remotes and folders are unknown: a name may be a local path.
+    if super::host_disk::offline() {
+        return false;
+    }
     let Some(run_root) = ctx.run_root.as_deref() else {
         return true;
     };
-    if !run_root.exists() {
+    if !super::host_disk::exists(run_root) {
         // Pure synthetic unit-test paths (e.g. `/workspace/worktrees/run-1`) fall back to the
         // syntactic plain-remote check.
         return true;
@@ -16736,6 +16785,10 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
 /// behind the `requires_clean_index` guard). `true` when Tamma can't tell; `false` outside a
 /// repository.
 pub fn git_index_may_hold_secrets(dir: &Path, ctx: &MatchContext) -> bool {
+    // Offline the run's index is unknown: Tamma can't tell.
+    if super::host_disk::offline() {
+        return true;
+    }
     resolve_git_repo_for_dir(dir, ctx)
         .is_some_and(|repo| repo_index_check_sensitive(&repo, ctx) != IndexCheckOutcome::Clean)
 }
@@ -16778,7 +16831,7 @@ fn scan_git_index_for_sensitive_paths(
     }
 
     // Fresh `git init` has no `.git/index` yet -> Clean. Any other I/O error fails closed.
-    let meta = match std::fs::metadata(index_path) {
+    let meta = match super::host_disk::metadata(index_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return IndexCheckOutcome::Clean,
         Err(_) => return IndexCheckOutcome::MayContainSensitive,
@@ -16786,7 +16839,7 @@ fn scan_git_index_for_sensitive_paths(
     if !meta.is_file() || meta.len() < 12 || meta.len() > MAX_INDEX_BYTES {
         return IndexCheckOutcome::MayContainSensitive;
     }
-    let Ok(data) = std::fs::read(index_path) else {
+    let Ok(data) = super::host_disk::read(index_path) else {
         return IndexCheckOutcome::MayContainSensitive;
     };
     if data.len() < 12 || &data[0..4] != b"DIRC" {
@@ -17172,7 +17225,11 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
         }
     }
     if let Some(run_root) = ctx.run_root.as_deref() {
-        if run_root.exists() {
+        // Offline the run's repository is unknown: it cannot be shown to be there.
+        if super::host_disk::offline() {
+            return true;
+        }
+        if super::host_disk::exists(run_root) {
             let eff_dir = ctx.cwd.as_deref().unwrap_or(run_root);
             if resolve_git_repo_for_dir(eff_dir, ctx).is_none() {
                 return true;
@@ -17228,7 +17285,7 @@ fn is_revision_like_or_ref(arg: &str, repo: Option<&GitRepoInfo>, ctx: &MatchCon
     }
     if let Some(r) = repo {
         for ns in ["heads", "tags", "remotes"] {
-            if r.common_dir.join("refs").join(ns).join(arg).exists() {
+            if super::host_disk::exists(r.common_dir.join("refs").join(ns).join(arg)) {
                 return true;
             }
         }
@@ -17252,7 +17309,7 @@ fn is_unambiguous_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool 
     let Some(run_root) = ctx.run_root.as_deref() else {
         return false;
     };
-    if !run_root.exists() {
+    if !super::host_disk::exists(run_root) {
         return false;
     }
     let base = ctx.cwd.as_deref().unwrap_or(run_root);
@@ -17265,7 +17322,7 @@ fn is_unambiguous_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool 
     } else {
         base.join(arg)
     };
-    std::fs::symlink_metadata(&candidate).is_ok()
+    super::host_disk::symlink_metadata(&candidate).is_ok()
 }
 
 /// Returns true iff `remote` is a plain configured git remote name (`[A-Za-z0-9_-]+`, with no

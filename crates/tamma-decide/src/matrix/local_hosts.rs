@@ -1056,18 +1056,20 @@ pub(crate) fn rc_paths_have_dangerous_directives(
     paths: &[PathBuf],
     is_dangerous: fn(&str) -> bool,
 ) -> bool {
+    // Offline (the SaaS's reader) no file is looked up: none is there, and only the command's
+    // own flags (`curl -K`, `--netrc`, `wget --config`) count.
     for path in paths {
-        match std::fs::symlink_metadata(path) {
+        match super::host_disk::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return true,
             Ok(_) => {
-                let Ok(meta) = std::fs::metadata(path) else {
+                let Ok(meta) = super::host_disk::metadata(path) else {
                     return true;
                 };
                 if !meta.is_file() || meta.len() > MAX_RC_BYTES {
                     return true;
                 }
-                let Ok(text) = std::fs::read_to_string(path) else {
+                let Ok(text) = super::host_disk::read_to_string(path) else {
                     return true;
                 };
                 if is_dangerous(&text) {
@@ -1117,13 +1119,15 @@ pub(crate) fn curlrc_paths(
 
 fn rc_env_path(home_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
     let home_dir = home_dir?;
-    let process_home =
-        PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let process_home = PathBuf::from(
+        super::host_disk::var_os("HOME").or_else(|| super::host_disk::var_os("USERPROFILE"))?,
+    );
+    let canonical =
+        |p: &Path| super::host_disk::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if canonical(home_dir) != canonical(&process_home) {
         return None;
     }
-    std::env::var_os(name)
+    super::host_disk::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }

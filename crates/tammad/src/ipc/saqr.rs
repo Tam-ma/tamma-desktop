@@ -892,6 +892,8 @@ impl SaqrPeerTransport {
                         | tamma_saqr::codes::DEVICE_UNKNOWN
                         | tamma_saqr::codes::DEVICE_REPAIR_REQUIRED
                         | tamma_saqr::codes::METHOD_FORBIDDEN
+                        // The same message id with another body never succeeds on a retry.
+                        | tamma_saqr::codes::COMMAND_ID_REUSED
                 ) {
                     RemoteDelivery::Refused {
                         code,
