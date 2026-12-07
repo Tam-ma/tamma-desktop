@@ -236,14 +236,22 @@ fn filters_off(git: &Git, checkout: &Path) -> Result<Vec<String>> {
     if !matches!(out.code, Some(0 | 1)) {
         return Err(GitError::Conflict("the settings could not be read".into()));
     }
-    let mut drivers: Vec<String> = split_nul(&out.stdout)
-        .filter_map(|key| {
-            let key = String::from_utf8_lossy(key).trim().to_owned();
-            let rest = key.strip_prefix("filter.")?;
-            let (driver, _) = rest.rsplit_once('.')?;
-            (!driver.is_empty()).then(|| driver.to_owned())
-        })
-        .collect();
+    // A driver name that is not UTF-8 could not be named back to git as it is (a lossy name
+    // would switch off some other driver), so such a checkout is refused.
+    let mut drivers = Vec::new();
+    for key in split_nul(&out.stdout) {
+        let key = std::str::from_utf8(key)
+            .map_err(|_| GitError::Conflict("a filter driver's name is not UTF-8".into()))?
+            .trim();
+        if let Some((driver, _)) = key
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        {
+            if !driver.is_empty() {
+                drivers.push(driver.to_owned());
+            }
+        }
+    }
     drivers.sort();
     drivers.dedup();
     // `--config-env` cuts at the last `=` (`-c` at the first), so a driver named `a=b` is
@@ -367,14 +375,39 @@ mod tests {
         run(&["init", "-q"]);
         run(&["config", "filter.hide.clean", "cat"]);
         run(&["config", "filter.a=b.smudge", "cat"]);
-        let want: Vec<String> = ["a=b", "hide"]
-            .iter()
-            .flat_map(|d| {
-                ["clean", "smudge", "process", "required"]
-                    .map(|s| format!("--config-env=filter.{d}.{s}={EMPTY_ENV}"))
-            })
-            .collect();
-        assert_eq!(filters_off(&git, dir.path()).unwrap(), want);
+        // The person's global and system settings may name drivers too (`filter.lfs`): each
+        // driver returned has all four settings emptied, in order, and ours are among them.
+        let args = filters_off(&git, dir.path()).unwrap();
+        let mut drivers = Vec::new();
+        for group in args.chunks(4) {
+            let first = group[0]
+                .strip_prefix("--config-env=filter.")
+                .and_then(|r| r.strip_suffix(&format!(".clean={EMPTY_ENV}")))
+                .unwrap();
+            let want: Vec<String> = ["clean", "smudge", "process", "required"]
+                .map(|s| format!("--config-env=filter.{first}.{s}={EMPTY_ENV}"))
+                .into();
+            assert_eq!(group, want);
+            drivers.push(first);
+        }
+        assert!(drivers.contains(&"a=b"), "{args:?}");
+        assert!(drivers.contains(&"hide"), "{args:?}");
+    }
+
+    /// A filter driver whose name is not UTF-8 can't be switched off by name: refused.
+    #[test]
+    fn a_filter_driver_named_in_latin1_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system().unwrap();
+        git.cmd(dir.path()).args(["init", "-q"]).run().unwrap();
+        let config = dir.path().join(".git/config");
+        let mut text = std::fs::read(&config).unwrap();
+        text.extend_from_slice(b"[filter \"h\xffde\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(matches!(
+            filters_off(&git, dir.path()),
+            Err(crate::error::GitError::Conflict(_))
+        ));
     }
 
     #[test]

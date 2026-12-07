@@ -1463,7 +1463,36 @@ impl<'a> NaRepo<'a> {
         }
         // Files the base commit does not hold and the checkout does not ignore, read as they
         // are on disk: nothing is added to an index, and nothing in git runs for them.
-        let new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        let mut new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        // A new file the ignore rules cover is still the run's when the checkout's own index
+        // or its `HEAD` holds it (`git add -f`, or a commit), so those additions are read too.
+        // Reading these compares no worktree file: nothing in git runs for them.
+        for args in [
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--diff-filter=A",
+                self.base,
+                "--",
+            ][..],
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--diff-filter=A",
+                self.base,
+                "HEAD",
+                "--",
+            ][..],
+        ] {
+            new.push(0);
+            new.extend(self.git_out(args)?);
+        }
+        // A path listed twice is read twice: no harm.
         for path in new.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = String::from_utf8(path.to_vec()).ok()?;
             let lines = self.new_file_lines(&path)?;
@@ -1502,22 +1531,37 @@ impl<'a> NaRepo<'a> {
         )
     }
 
-    /// Every line of a new file: a regular file's text, or a link's target as git would record
-    /// it (the link is never followed). The only other thing `ls-files -o` lists is a nested
-    /// repository (`vendor/sub/`), a folder: reading it fails, so the change is unreadable.
+    /// Every line of a new code file: a regular file's text, or a link's target as git would
+    /// record it (the link is never followed). Only code files' lines are checked, so another
+    /// file's text is not read. Anything else (a nested repository such as `vendor/sub/` is a
+    /// folder; a pipe is never opened), a file gone from disk, or a code file over
+    /// [`MAX_NA_FILE_BYTES`] cannot be read in full: the change is then unreadable.
     fn new_file_lines(&self, path: &str) -> Option<Vec<String>> {
+        use std::io::Read;
         let full = self.root.join(path);
-        let text = if std::fs::symlink_metadata(&full)
-            .ok()?
-            .file_type()
-            .is_symlink()
-        {
+        let kind = std::fs::symlink_metadata(&full).ok()?.file_type();
+        if !kind.is_symlink() && !kind.is_file() {
+            return None;
+        }
+        if !is_code_path(path) {
+            return Some(Vec::new());
+        }
+        let text = if kind.is_symlink() {
             std::fs::read_link(&full)
                 .ok()?
                 .to_string_lossy()
                 .into_owned()
         } else {
-            String::from_utf8_lossy(&std::fs::read(&full).ok()?).into_owned()
+            let mut bytes = Vec::new();
+            std::fs::File::open(&full)
+                .ok()?
+                .take(MAX_NA_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_NA_FILE_BYTES {
+                return None;
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
         };
         Some(text.lines().map(str::to_owned).collect())
     }
@@ -3669,6 +3713,91 @@ mod tests {
         );
     }
 
+    /// A new file the ignore rules cover is still read when the checkout's index or `HEAD`
+    /// holds it: force-added, committed, or committed and then dropped from the index.
+    #[test]
+    fn an_ignored_new_file_the_run_added_is_read() {
+        let base = [
+            (".gitignore", "local/\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ];
+        let write = "`local/save.js` changes a line with a write call.";
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.git(&["add", "-f", "local/save.js"]);
+        refused(repo.verdict(&untouched("data")), write);
+        repo.git(&["commit", "-q", "-m", "forced"]);
+        let base_oid = |r: &Repo| {
+            let out = r
+                .git
+                .cmd(r.dir.path())
+                .args(["rev-parse", "HEAD~1"])
+                .run()
+                .unwrap()
+                .stdout;
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        let oid = base_oid(&repo);
+        let verdict = |r: &Repo| {
+            let at = NaRepo::new(&r.git, r.dir.path(), &oid).unwrap();
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at))
+        };
+        refused(verdict(&repo), write);
+        repo.git(&["rm", "-q", "--cached", "local/save.js"]);
+        refused(verdict(&repo), write);
+    }
+
+    /// A pipe where the index holds a new file is never opened: the change is unreadable.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_new_file_is_not_opened() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/new.js", "module.exports = 2;\n");
+        repo.git(&["add", "src/new.js"]);
+        let path = repo.dir.path().join("src/new.js");
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new code file over the read cap cannot be read in full; a new file that is not code
+    /// is never read, whatever its size.
+    #[test]
+    fn a_new_code_file_over_the_cap_is_unreadable() {
+        let big = "x".repeat(MAX_NA_FILE_BYTES as usize + 1);
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("docs/big.md", &big);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.write("src/big.js", &big);
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/edge.js", &"x".repeat(MAX_NA_FILE_BYTES as usize));
+        assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A filter driver whose name is not UTF-8 can't be switched off by name: there is no
+    /// repository to check against.
+    #[test]
+    fn a_filter_driver_named_in_latin1_leaves_no_repository() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let config = repo.dir.path().join(".git/config");
+        let mut text = std::fs::read(&config).unwrap();
+        text.extend_from_slice(b"[filter \"h\xffde\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+    }
+
     /// A new link is read as its target text, as git would record it (never followed).
     #[cfg(unix)]
     #[test]
@@ -4075,7 +4204,11 @@ mod tests {
         // After design, the touched files are read: a quiet one holds the rule.
         repo.write("quiet.js", "module.exports = 2;\n");
         assert_eq!(repo.verdict(&cite("logging")), None);
-        // Only the first megabyte of a touched file is read.
+        // Only the first megabyte of a touched file is read. (The file is in the base: a new
+        // code file over a megabyte makes the change unreadable.)
+        repo.write("late.js", "module.exports = 3;\n");
+        repo.git(&["add", "late.js"]);
+        repo.git(&["commit", "-q", "-m", "late"]);
         repo.write(
             "late.js",
             &format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001)),
