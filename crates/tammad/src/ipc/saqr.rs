@@ -565,7 +565,12 @@ pub struct SaqrHost {
     cfg: tamma_saqr::SaqrConfig,
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
+    /// Serializes the open (held across the root-key read, which may wait on a keychain
+    /// prompt) and holds the runtime once open.
     slot: Mutex<Option<Arc<Saqr>>>,
+    /// The runtime once open, readable without waiting on an open in progress
+    /// ([`Self::opened`], used by the drain).
+    published: std::sync::OnceLock<Arc<Saqr>>,
     /// The relay origin while the relay is turned on; peer messages fall back to it.
     relay_base: Mutex<Option<String>>,
     pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
@@ -590,6 +595,7 @@ impl SaqrHost {
             store,
             state: Arc::default(),
             slot: Mutex::new(None),
+            published: std::sync::OnceLock::new(),
             relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
             warming: Mutex::new(None),
@@ -681,12 +687,14 @@ impl SaqrHost {
         svc.flush()?;
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
+        let _ = self.published.set(svc.clone());
         Ok(svc)
     }
 
-    /// The runtime if it is already open (never creates state).
+    /// The runtime if it is already open (never creates state). Never waits: an open still in
+    /// progress (a keychain prompt left open at shutdown) reads as not open.
     pub(crate) fn opened(&self) -> Option<Arc<Saqr>> {
-        self.slot.lock().ok().and_then(|s| s.clone())
+        self.published.get().cloned()
     }
 }
 
@@ -1683,6 +1691,38 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&opened, &host.runtime().unwrap()));
         // Nothing left to wait for.
         host.wait_warm(std::time::Duration::from_millis(1)).await;
+        store.shutdown();
+    }
+
+    /// A start-up open stuck on the keychain (a prompt left open) never holds up the drain:
+    /// the wait gives up after its limit and `opened` answers at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_up_open_stuck_on_the_keychain_never_hangs_the_drain() {
+        /// Answers only once the prompt closes (the sender drops).
+        struct Stuck(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl tamma_saqr::RootKeyStore for Stuck {
+            fn load(&self) -> tamma_saqr::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+                let _ = self.0.lock().map(|prompt| prompt.recv());
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+            fn save(&self, _: &[u8]) -> tamma_saqr::Result<()> {
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+        }
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let (open_prompt, answer) = std::sync::mpsc::channel::<()>();
+        let prompt = std::sync::Arc::new(Stuck(std::sync::Mutex::new(answer)));
+        let mut cfg = crate::DaemonConfig::new(root).saqr_config();
+        cfg.root_key = Some(prompt.clone());
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        host.warm_in_background();
+        let started = std::time::Instant::now();
+        host.wait_warm(std::time::Duration::from_millis(200)).await;
+        assert!(host.opened().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(open_prompt);
         store.shutdown();
     }
 
