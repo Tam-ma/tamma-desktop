@@ -20,8 +20,14 @@ use crate::tool_actions::ToolSet;
 /// Whether a tool call (`name` as the harness `set` names it, with `input`) may have changed
 /// something outside the worktree.
 pub fn reaches_outside(name: &str, set: Option<ToolSet>, input: &Value) -> bool {
-    // A command, whatever the tool is called (Bash, shell, Codex's command items, ACP's
-    // `execute`, Monitor).
+    if !is_local_shell(name, set) {
+        // An MCP, remote or other tool is judged by what it is, never by a `command` it
+        // carries (a remote exec tool's command runs elsewhere).
+        return tool_reaches_outside(name, set, input);
+    }
+    // A local shell's command (Bash, Codex's shell and command items, ACP's `execute`,
+    // Gemini's `run_shell_command`, Monitor). A shell call with no command Tamma can read
+    // counts as outside.
     for key in ["command", "cmd"] {
         match &input[key] {
             Value::String(s) => return command_reaches_outside(s, 0),
@@ -36,22 +42,48 @@ pub fn reaches_outside(name: &str, set: Option<ToolSet>, input: &Value) -> bool 
             _ => return true,
         }
     }
-    tool_reaches_outside(name, set, input)
+    true
+}
+
+/// The harnesses' own tools that run a command in a local shell, in this worktree.
+fn is_local_shell(name: &str, set: Option<ToolSet>) -> bool {
+    if set == Some(ToolSet::Acp) {
+        return name.split_once(": ").map_or(name, |(kind, _)| kind) == "execute";
+    }
+    if name.starts_with("mcp") {
+        return false;
+    }
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "bash"
+            | "shell"
+            | "localshell"
+            | "commandexecution"
+            | "runshellcommand"
+            | "monitor"
+            | "execcommand"
+    )
 }
 
 /// A tool that is not a command, by its name.
 fn tool_reaches_outside(name: &str, set: Option<ToolSet>, input: &Value) -> bool {
     // An MCP tool, whatever harness reports it: Claude's `mcp__server__tool`, Codex's
     // `mcp:server/tool` or an `mcp_tool_call` item naming its `tool`.
-    if let Some(tool) = name
-        .strip_prefix("mcp__")
-        .map(|rest| rest.rsplit("__").next().unwrap_or(rest))
-        .or_else(|| {
-            name.strip_prefix("mcp:")
-                .map(|r| r.rsplit('/').next().unwrap_or(r))
-        })
-    {
-        return !reads_only(tool);
+    // Only the server's name is taken off: everything after it is the tool's own name.
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        return rest
+            .split_once("__")
+            .is_none_or(|(_server, tool)| !reads_only(tool));
+    }
+    if let Some(rest) = name.strip_prefix("mcp:") {
+        return rest
+            .split_once('/')
+            .is_none_or(|(_server, tool)| !reads_only(tool));
     }
     if matches!(name, "mcp_tool_call" | "mcpToolCall") {
         return input["tool"].as_str().is_none_or(|tool| !reads_only(tool));
@@ -136,36 +168,34 @@ const LOCAL_TOOLS: &[&str] = &[
     "doomloop",
 ];
 
-/// Words of a tool's name that read.
+/// Verbs of a tool's name that only read.
 const READ_VERBS: &[&str] = &[
-    "get",
-    "list",
-    "read",
-    "search",
-    "view",
+    "get", "list", "read", "search", "find", "query", "fetch", "show", "describe", "lookup",
+    "count", "inspect", "browse", "extract", "ls", "view", "cat", "grep", "peek",
+];
+
+/// Nouns a read-only tool may be named by alone or last (`thread_status`, `whoami`): never
+/// with a verb Tamma does not know (`put_status`, `clear_history`).
+const READ_NOUNS: &[&str] = &[
     "status",
     "history",
-    "find",
-    "query",
-    "fetch",
-    "show",
-    "describe",
-    "lookup",
-    "count",
-    "whoami",
     "info",
-    "ls",
-    "diff",
-    "preview",
-    "check",
-    "inspect",
-    "browse",
-    "capabilities",
     "usage",
     "limits",
     "models",
-    "extract",
+    "capabilities",
     "guide",
+    "whoami",
+    "preview",
+    "diff",
+    "check",
+    "checks",
+    "details",
+    "metadata",
+    "schema",
+    "logs",
+    "version",
+    "health",
 ];
 
 /// Words of a tool's name that change something.
@@ -207,9 +237,11 @@ const WRITE_VERBS: &[&str] = &[
     "pin",
     "unpin",
     "archive",
+    "unarchive",
     "restore",
     "retire",
     "execute",
+    "exec",
     "dispatch",
     "schedule",
     "register",
@@ -252,28 +284,141 @@ const WRITE_VERBS: &[&str] = &[
     "notify",
     "email",
     "tweet",
+    "put",
+    "patch",
+    "modify",
+    "change",
+    "clear",
+    "reset",
+    "drop",
+    "open",
+    "replace",
+    "destroy",
+    "kill",
+    "terminate",
+    "purge",
+    "discard",
+    "resize",
+    "record",
+    "render",
+    "pause",
+    "resume",
+    "snooze",
+    "settle",
+    "pay",
+    "charge",
+    "refund",
+    "dialog",
+    "click",
+    "type",
+    "press",
+    "fill",
+    "select",
+    "drag",
+    "scroll",
+    "hover",
+    "watch",
+    "unwatch",
+    "bind",
+    "unbind",
+    "insert",
+    "upsert",
+    "append",
+    "prepend",
+    "commit",
+    "tag",
+    "label",
+    "release",
+    "rollback",
+    "revert",
+    "scale",
+    "restart",
+    "reboot",
+    "attach",
+    "detach",
+    "connect",
+    "disconnect",
+    "subscribe",
+    "unsubscribe",
+    "follow",
+    "unfollow",
+    "like",
+    "react",
+    "vote",
+    "emit",
+    "log",
+    "store",
+    "persist",
+    "generate",
+    "build",
+    "compile",
+    "train",
+    "eval",
+    "evaluate",
+    "do",
+    "make",
+    "perform",
+    "handle",
+    "process",
+    "queue",
+    "enqueue",
+    "claim",
+    "complete",
+    "finish",
+    "done",
+    "toggle",
+    "flag",
+    "dismiss",
+    "ack",
+    "acknowledge",
+    "escalate",
 ];
 
 /// Whether an MCP tool's own name says it only reads (`issue_read`, `list_comments`,
 /// `getStatus`): a read verb and no verb that changes anything.
 fn reads_only(tool: &str) -> bool {
+    let words = name_words(tool);
+    let Some(last) = words.last() else {
+        return false;
+    };
+    if words.iter().any(|w| WRITE_VERBS.contains(&w.as_str())) {
+        return false;
+    }
+    words.iter().any(|w| READ_VERBS.contains(&w.as_str())) || READ_NOUNS.contains(&last.as_str())
+}
+
+/// A tool's name split into lower-case words: at `_`, `-`, `.`, and at case changes, an
+/// upper-case run kept whole (`POSTStatus` → `post`, `status`; `getHTTPInfo` → `get`,
+/// `http`, `info`).
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
-    for c in tool.chars() {
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
         if c.is_ascii_uppercase() && !word.is_empty() {
-            words.push(std::mem::take(&mut word));
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            // `aB` starts a word; so does the last capital of a run before lower case
+            // (`POSTStatus`: the `S`).
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                words.push(std::mem::take(&mut word));
+            }
         }
-        if c.is_ascii_alphanumeric() {
-            word.push(c.to_ascii_lowercase());
-        } else if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-        }
+        word.push(c.to_ascii_lowercase());
     }
     if !word.is_empty() {
         words.push(word);
     }
-    words.iter().any(|w| READ_VERBS.contains(&w.as_str()))
-        && !words.iter().any(|w| WRITE_VERBS.contains(&w.as_str()))
+    words
 }
 
 /// How deep nested commands (`sh -c`, `$(…)`) are read before the command counts as outside.
@@ -321,7 +466,8 @@ fn lex(command: &str) -> Option<Lexed> {
     let mut word = String::new();
     let mut in_word = false;
     // Here-documents opened on the current line: (delimiter, strip leading tabs, segment).
-    let mut pending: Vec<(String, bool, usize)> = Vec::new();
+    // (delimiter, strip leading tabs, quoted, segment).
+    let mut pending: Vec<(String, bool, bool, usize)> = Vec::new();
     let mut i = 0;
     macro_rules! end_word {
         () => {
@@ -429,23 +575,28 @@ fn lex(command: &str) -> Option<Lexed> {
                     i += 1;
                 }
                 let mut delimiter = String::new();
+                // A quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) keeps its body as
+                // text; an unquoted one expands `$(…)` and backticks in it.
+                let mut quoted = false;
                 while let Some(&ch) = chars.get(i) {
                     if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
                         break;
                     }
-                    if !matches!(ch, '\'' | '"' | '\\') {
+                    if matches!(ch, '\'' | '"' | '\\') {
+                        quoted = true;
+                    } else {
                         delimiter.push(ch);
                     }
                     i += 1;
                 }
-                pending.push((delimiter, strip, out.segments.len()));
+                pending.push((delimiter, strip, quoted, out.segments.len()));
                 continue;
             }
             '\n' => {
                 end_segment!();
                 i += 1;
                 // Each here-document opened on this line takes the lines up to its delimiter.
-                for (delimiter, strip, segment) in std::mem::take(&mut pending) {
+                for (delimiter, strip, quoted, segment) in std::mem::take(&mut pending) {
                     let mut body = String::new();
                     loop {
                         let start = i;
@@ -454,16 +605,21 @@ fn lex(command: &str) -> Option<Lexed> {
                         }
                         let line: String = chars[start..i].iter().collect();
                         i = (i + 1).min(chars.len());
+                        // A CRLF line ends at its `\r` too.
+                        let line_text = line.strip_suffix('\r').unwrap_or(&line);
                         let line_text = if strip {
-                            line.trim_start_matches('\t')
+                            line_text.trim_start_matches('\t')
                         } else {
-                            line.as_str()
+                            line_text
                         };
                         if line_text == delimiter || start >= chars.len() {
                             break;
                         }
                         body.push_str(&line);
                         body.push('\n');
+                    }
+                    if !quoted {
+                        expansions(&body, &mut out.subs)?;
                     }
                     out.heredocs.push((segment, body));
                 }
@@ -489,6 +645,31 @@ fn lex(command: &str) -> Option<Lexed> {
         out.segments.push(words);
     }
     Some(out)
+}
+
+/// The commands an unquoted here-document's body substitutes (`$(…)`, backticks), added to
+/// `subs`. `None` when one is left open.
+fn expansions(body: &str, subs: &mut Vec<String>) -> Option<()> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let (sub, end) = substitution(&chars, i + 2)?;
+                subs.push(sub);
+                i = end;
+            }
+            '`' => {
+                let (sub, end) = backticks(&chars, i + 1)?;
+                subs.push(sub);
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(())
 }
 
 /// The command inside `$(` … `)` starting at `start`, and the index of its `)`.
@@ -562,40 +743,67 @@ const WRAPPERS: &[&str] = &[
     "flock",
     "setsid",
 ];
-/// Wrapper options that take the next word as their value (`sudo -u deploy`, `nice -n 5`,
-/// `timeout -k 5 30`, `env -u NAME`, `xargs -I {}`).
-const WRAPPER_VALUE_OPTIONS: &[&str] = &[
-    "-u",
-    "-g",
-    "-n",
-    "-k",
-    "-s",
-    "-p",
-    "-C",
-    "-U",
-    "-r",
-    "-t",
-    "-h",
-    "-S",
-    "-D",
-    "-P",
-    "-L",
-    "-I",
-    "-i",
-    "-d",
-    "-E",
-    "-a",
-    "--signal",
-    "--kill-after",
-    "--user",
-    "--group",
-    "--chdir",
-    "--unset",
-    "--interval",
-    "--max-args",
-    "--replace",
-    "--delimiter",
-];
+/// Whether `wrapper`'s option `flag` takes the next word as its value (`sudo -u deploy`,
+/// `nice -n 5`, `timeout -k 5 30`, `env -u NAME`, `xargs -I {}`). Per wrapper: `sudo -n`,
+/// `env -i` and `xargs -r` take none.
+fn wrapper_takes_value(wrapper: &str, flag: &str) -> bool {
+    let options: &[&str] = match wrapper {
+        "sudo" => &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-U",
+            "-r",
+            "-t",
+            "-D",
+            "-R",
+            "-T",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+            "--other-user",
+            "--role",
+            "--type",
+            "--chdir",
+            "--chroot",
+            "--command-timeout",
+        ],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "-C", "--unset", "--chdir"],
+        "nice" => &["-n", "--adjustment"],
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "xargs" => &[
+            "-I",
+            "-n",
+            "-L",
+            "-P",
+            "-d",
+            "-E",
+            "-s",
+            "-a",
+            "--max-args",
+            "--replace",
+            "--delimiter",
+            "--max-procs",
+            "--max-lines",
+            "--arg-file",
+            "--eof",
+            "--max-chars",
+        ],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "watch" => &["-n", "--interval"],
+        "caffeinate" => &["-t", "-w"],
+        "exec" => &["-a"],
+        "time" => &["-f", "-o", "--format", "--output"],
+        "flock" => &["-w", "-E", "--timeout", "--conflict-exit-code"],
+        _ => &[],
+    };
+    options.contains(&flag)
+}
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "busybox"];
 
 fn program_name(word: &str) -> String {
@@ -624,16 +832,26 @@ fn words_reach_outside(words: &[String], heredocs: &[&str], depth: usize) -> boo
         if WRAPPERS.contains(&name.as_str()) {
             i += 1;
             while i < words.len() && words[i].starts_with('-') {
-                if WRAPPER_VALUE_OPTIONS.contains(&words[i].as_str()) {
+                let flag = words[i].as_str();
+                // `env -S 'git push'`: the value is itself a command line.
+                if name == "env" && (flag == "-S" || flag == "--split-string") {
+                    return words
+                        .get(i + 1)
+                        .is_none_or(|line| command_reaches_outside(line, depth + 1))
+                        || words_reach_outside(words.get(i + 2..).unwrap_or(&[]), heredocs, depth);
+                }
+                if wrapper_takes_value(&name, flag) {
                     i += 1;
                 }
                 i += 1;
             }
-            // `timeout 30s cmd`, `nice 5 cmd`: the duration or priority before the program.
-            if matches!(name.as_str(), "timeout" | "nice" | "retry" | "flock")
+            // `timeout 30s cmd`, `nice 5 cmd`: the duration or priority before the program;
+            // `flock /tmp/lock cmd`: the lock file.
+            if (matches!(name.as_str(), "timeout" | "nice" | "retry")
                 && words
                     .get(i)
-                    .is_some_and(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    .is_some_and(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit())))
+                || name == "flock"
             {
                 i += 1;
             }
@@ -1562,5 +1780,109 @@ mod tests {
             Some(ToolSet::Codex),
             &json!({"server": "github", "tool": "get_pull_request"})
         ));
+    }
+
+    #[test]
+    fn r2_review_cases_count_as_outside() {
+        let claude = Some(ToolSet::Claude);
+        let mut wrong = Vec::new();
+        // B1: a tool that carries a command but is not a local shell is judged by its name.
+        for (name, set, input) in [
+            (
+                "mcp__ssh__exec_remote",
+                claude,
+                json!({"host": "prod", "command": "ls"}),
+            ),
+            (
+                "mcp:k8s/pod_exec",
+                Some(ToolSet::Codex),
+                json!({"command": ["sh", "-c", "ls"]}),
+            ),
+            (
+                "other: remote_exec",
+                Some(ToolSet::Acp),
+                json!({"command": "ls"}),
+            ),
+            ("RemoteTrigger", claude, json!({"cmd": "ls"})),
+            ("Bash", claude, json!({})),
+        ] {
+            if !reaches_outside(name, set, &input) {
+                wrong.push(name.to_owned());
+            }
+        }
+        // B2-B4: tool names.
+        for name in [
+            "mcp__x__POSTStatus",
+            "mcp__x__DELETEView",
+            "mcp__x__CREATEList",
+            "mcp__x__UPDATEHistory",
+            "mcp__t3-code__preview_open",
+            "mcp__t3-code__preview_resize",
+            "mcp__foo__put_status",
+            "mcp__foo__clear_history",
+            "mcp__foo__reset_limits",
+            "mcp__foo__patch_info",
+            "mcp__foo__find_and_replace",
+            "mcp__foo__get_and_kill",
+            "mcp__foo__status_frobnicate",
+            "mcp__srv__delete__get",
+            "mcp__malformed",
+            "mcp:malformed",
+        ] {
+            if !reaches_outside(name, claude, &json!({})) {
+                wrong.push(name.to_owned());
+            }
+        }
+        // B5-B7: commands.
+        for c in [
+            "cat <<EOF\n$(git push)\nEOF",
+            "cat <<EOF\n`gh pr create --fill`\nEOF",
+            "cat <<-EOF\n\t$(git push)\n\tEOF",
+            "cat <<EOF\r\nhello\r\nEOF\r\ngit push",
+            "sudo -n git push",
+            "sudo -E git push",
+            "sudo -S git push",
+            "env -i git push",
+            "env -S 'git push'",
+            "xargs -r git push",
+            "flock /tmp/l git push",
+        ] {
+            if !outside(c) {
+                wrong.push(c.to_owned());
+            }
+        }
+        assert!(wrong.is_empty(), "not counted as outside: {wrong:#?}");
+    }
+
+    #[test]
+    fn r2_review_cases_that_stay_inside() {
+        let claude = Some(ToolSet::Claude);
+        let mut wrong = Vec::new();
+        for name in [
+            "mcp__x__getHTTPInfo",
+            "mcp__x__GETStatus",
+            "mcp__tamma__thread_status",
+            "mcp__srv__issue__get",
+        ] {
+            if reaches_outside(name, claude, &json!({})) {
+                wrong.push(name.to_owned());
+            }
+        }
+        for c in [
+            "cat <<'EOF'\n$(git push)\nEOF",
+            "cat <<\"EOF\"\n`git push`\nEOF",
+            "cat <<\\EOF\n$(git push)\nEOF",
+            "cat <<EOF\r\nhello\r\nEOF\r\ncargo test",
+            "sudo -u deploy cargo test",
+            "xargs -I {} cargo test",
+        ] {
+            if outside(c) {
+                wrong.push(c.to_owned());
+            }
+        }
+        assert!(wrong.is_empty(), "counted as outside: {wrong:#?}");
+        assert_eq!(name_words("POSTStatus"), ["post", "status"]);
+        assert_eq!(name_words("getHTTPInfo"), ["get", "http", "info"]);
+        assert_eq!(name_words("issue_read"), ["issue", "read"]);
     }
 }

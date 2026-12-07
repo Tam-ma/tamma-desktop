@@ -1597,7 +1597,6 @@ fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
         .any(|(id, model)| entry.instance_id.eq_ignore_ascii_case(id) && *model == entry.model)
 }
 
-/// What a handoff tells the account that continues an interrupted attempt (for the event).
 /// The handoff as it may be kept on disk or shown in an event. A Tamma AI step (`ephemeral`)
 /// keeps nothing of what it was handed: no summary, no supplied context, and only runs the
 /// lineage itself keeps (`head`), never the attempts carried to it from memory.
@@ -1634,6 +1633,7 @@ fn interruption_run(
     }
 }
 
+/// What a handoff tells the account that continues an interrupted attempt (for the event).
 fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
     lineage
         .runs
