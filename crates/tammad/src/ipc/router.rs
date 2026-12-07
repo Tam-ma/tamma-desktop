@@ -102,6 +102,11 @@ pub struct ServerState {
     /// Native Tamma Lawh: tenants, publications, decisions, comments, agents and gates
     /// (Epic D10); `None` if its state failed to open.
     pub lawh: Option<Arc<tamma_lawh::Lawh>>,
+    /// Hosted Lawh transport (seat-authenticated mirror on Tamma's Cloudflare); `None` when no
+    /// hosted origin is configured, Lawh failed to open or the Tamma AI client is unavailable.
+    pub lawh_hosted: Option<Arc<super::lawh_hosted::HostedSync>>,
+    /// Lawh only for people signed in with a Tamma account (`DaemonConfig::lawh_sign_in_required`).
+    pub lawh_sign_in_required: bool,
     /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
     /// routes and recovery backups (Epic D7), opened on first use.
     pub saqr: Option<Arc<super::SaqrHost>>,
@@ -201,6 +206,8 @@ impl ServerState {
             connectors: None,
             threads: None,
             lawh: None,
+            lawh_hosted: None,
+            lawh_sign_in_required: false,
             saqr: None,
             native: None,
             context: None,

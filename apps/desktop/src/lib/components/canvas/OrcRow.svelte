@@ -2,6 +2,8 @@
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
   import { decidedRowLabel } from "../../lawh/decided";
+  import { lawhAccess } from "../../lawh/access.svelte";
+  import DecisionCard from "../lawh/DecisionCard.svelte";
   import { escalationSummary } from "../../lawh/escalation";
   import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -141,6 +143,23 @@
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   {@const decided = decision ? decidedRowLabel(decision) : null}
+  {#if !lawhAccess.on}
+    <!-- Signed out there is no Lawh: the decision is answered right here (task.respond resumes the gate). -->
+    {#if decision}
+      <div class="thread-col py-1.5" data-testid="orc-row-inline-decision"><DecisionCard {decision} compact /></div>
+    {:else}
+      <!-- Not loaded yet: no button (there is no Decisions pane to open while signed out). -->
+      <div class="thread-col py-1.5" data-testid="orc-row-inline-loading">
+        <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
+          <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
+          <div class="min-w-0 flex-1">
+            {plainDecisionTitle(item.title, undefined)}
+            <p class="mt-1 text-xs text-muted" role="status">{i18n.t("decision.planLoading")}</p>
+          </div>
+        </div>
+      </div>
+    {/if}
+  {:else}
   <div class="thread-col py-1.5">
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
       <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
@@ -158,4 +177,5 @@
       <button type="button" class="btn btn-sm shrink-0" onclick={() => ui.openDecision(item.decisionId)} data-testid="orc-row-review"><Icon name={decided ? "arrowRight" : "vote"} size={13} />{decided ? i18n.t("decision.openDecided") : i18n.t("decision.reviewAndDecide")}</button>
     </div>
   </div>
+  {/if}
 {/if}

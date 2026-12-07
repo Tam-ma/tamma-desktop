@@ -161,9 +161,14 @@ fn partitions_are_read_from_the_hex_encoded_property_list() {
     );
 }
 
-/// One test for the process-wide gate, so its steps never overlap.
+/// One test for the process-wide gate, so its steps never overlap. It runs in its own process:
+/// any other test that stops a daemon releases the gate's waiters (`daemon.rs`), which would
+/// end this test's waits early.
 #[test]
 fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
+    if !crate::test_support::isolated(|_| {}) {
+        return;
+    }
     let short = Duration::from_millis(200);
     assert_eq!(wait_ready(short), Ok(()));
 

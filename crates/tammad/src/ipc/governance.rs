@@ -273,6 +273,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "lawh.decision_answer" | "reading_room.decision_answer" => {
             Some("answer approval decisions")
         }
+        // A one-time browser sign-in link to the person's hosted Lawh.
+        "lawh.hosted_open" => Some("open Lawh in the browser"),
         "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
         // `account.credentials.change`: signing in is something only the person does.
         "provider.account.login.submit_code" => Some("sign in to an account"),

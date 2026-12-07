@@ -267,6 +267,15 @@ export type DaemonOp =
   | { op: "lawh_decisions"; workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" }
   | { op: "lawh_inbox"; workspace?: string }
   | { op: "lawh_decision_answer"; decision_id: string; revision: number; option_id?: string; notes?: string; expected_seq: number; idempotency_key?: string; workspace?: string }
+  | { op: "lawh_hosted_status" }
+  | { op: "lawh_hosted_view"; page: string; project?: string; workspace?: string }
+  | { op: "lawh_hosted_open"; page?: string; project?: string }
+  | { op: "lawh_hosted_sync" }
+  | { op: "lawh_hosted_consent"; enabled: boolean }
+  | { op: "lawh_hosted_export" }
+  | { op: "lawh_hosted_delete_workspace"; confirmed: boolean }
+  | { op: "lawh_hosted_delete_account"; confirmed: boolean }
+  | { op: "lawh_comment_post"; page: string; body: string; project?: string; workspace?: string; client_id?: string }
   // D11 native consent. `human_confirmed` is set only by an explicit confirmation flow; the
   // host then attaches tammad's consent attestation itself. The attestation never reaches
   // the WebView, so there is deliberately no field for it here.

@@ -25,6 +25,8 @@ tamma-saqr.workspace = true
 tamma-computer-use.workspace = true
 tamma-brain-client.workspace = true
 bytes.workspace = true
+# Hosted Lawh sync (`ipc::lawh_hosted`): HTTPS to Tamma's hosted Lawh app origin.
+reqwest.workspace = true
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 if-addrs = "0.14"

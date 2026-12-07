@@ -78,6 +78,13 @@ pub struct DaemonConfig {
     /// Native Lawh settings (default `TAMMA_HOME/lawh`). Gate resumes are delivered to the
     /// workflow runtime when it is open.
     pub lawh: tamma_lawh::LawhConfig,
+    /// Lawh is only for people signed in with a Tamma account: while signed out every `lawh.*`
+    /// call is refused (`LAWH.SIGNED_OUT`). On by default; [`DaemonConfig::new`] turns it off in
+    /// test binaries so suites that drive Lawh directly need no seat.
+    pub lawh_sign_in_required: bool,
+    /// Hosted Lawh app origin (`TAMMA_LAWH_URL`, https; loopback http for tests). `None`: no
+    /// hosted mirror, signed-in people use this computer's Lawh only.
+    pub lawh_hosted_origin: Option<String>,
     /// Tamma Saqr settings (default `TAMMA_HOME/saqr`). Authorized remote commands commit
     /// to the event store under the device's remote principal.
     pub saqr: tamma_saqr::SaqrConfig,
@@ -315,7 +322,15 @@ impl DaemonConfig {
             decision_vault,
             saqr_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
-            lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
+            lawh: {
+                let mut lawh = tamma_lawh::LawhConfig::new(state_root.path().join("lawh"));
+                // Hosted uploads never carry context-store content (Store B).
+                lawh.hosted_minimizer =
+                    tamma_lawh::Minimizer::local(Some(state_root.context_dir()));
+                lawh
+            },
+            lawh_sign_in_required: !test_harness,
+            lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
@@ -807,6 +822,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    server_state.lawh_sign_in_required = config.lawh_sign_in_required;
+    server_state.lawh_hosted = match (
+        &config.lawh_hosted_origin,
+        &server_state.lawh,
+        &server_state.brain,
+    ) {
+        (Some(origin), Some(lawh), Some(brain)) => crate::ipc::lawh_hosted::HostedSync::new(
+            origin.clone(),
+            lawh.clone(),
+            Arc::new(crate::ipc::lawh_hosted::BrainAuth(brain.clone())),
+            server_state.workflows.clone(),
+        ),
+        _ => None,
+    };
     if let Some(brain) = &server_state.brain {
         net_digests.register(
             tamma_decide::netscan::DigestKind::DeviceId,
@@ -937,6 +966,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // (identity portal only, with Tamma AI on; never with `TAMMA_BORROWED_SEAT=1`).
     if let (Some(brain), Some(_)) = (&state.brain, config.schedule_tick) {
         brain.start_seat_refresher();
+    }
+    // Hosted Lawh: drain the offline queue and follow the hosted feed (no network while signed
+    // out or without a configured hosted origin).
+    if let (Some(hosted), Some(_)) = (&state.lawh_hosted, config.schedule_tick) {
+        hosted.start(shutdown.clone());
     }
     start_watchdog(
         state.clone(),
