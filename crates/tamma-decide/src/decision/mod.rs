@@ -166,7 +166,6 @@ pub enum ReasonCode {
     NoLegalChoice,
     BaselineIllegal,
     DeciderTightened,
-    DeciderEscalated,
     DeciderRefused,
     DeciderOverrodeLooser,
     DeciderOverrodeInvalid,
@@ -190,6 +189,10 @@ pub enum ReasonCode {
     /// know. It asks at every dial value and counts as a failure; the fix is a map entry.
     #[serde(rename = "ACTION.MISSING")]
     ActionMissing,
+    /// Answered from a decision remembered for the project ([`crate::approval_memory`]).
+    RememberedDecision,
+    /// A rule the person set answered an always-ask: the project's monthly Juice budget.
+    BudgetRule,
     /// The Orchestrator allowed an agent's ask below the dial: the act fits the step.
     OrchestratorAllowed,
     /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
@@ -209,7 +212,6 @@ impl ReasonCode {
             Self::NoLegalChoice => "no legal automated choice at current dial",
             Self::BaselineIllegal => "baseline choice is not legal at current dial",
             Self::DeciderTightened => "decider selected a more restrictive option",
-            Self::DeciderEscalated => "decider escalated to human approval",
             Self::DeciderRefused => "decider refused action",
             Self::DeciderOverrodeLooser => "overrode looser decider choice; kept baseline",
             Self::DeciderOverrodeInvalid => "overrode invalid decider choice; kept baseline",
@@ -233,6 +235,8 @@ impl ReasonCode {
                 "outside-project: changes go through the other project's own thread"
             }
             Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
+            Self::RememberedDecision => "answered from a decision remembered for this project",
+            Self::BudgetRule => "answered by rule 'budget': the project's monthly Juice budget",
             Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
             Self::OrchestratorRefused => {
                 "the Orchestrator refused it: the act does not fit the step"
@@ -303,6 +307,14 @@ impl DecisionReason {
         Self {
             code: ReasonCode::HumanResolved,
             message: format!("resolved by user with choice '{token}'"),
+        }
+    }
+
+    /// The rule `budget` answered the ask; `event_id` is the budget's own record of it.
+    pub fn budget_rule(event_id: Uuid) -> Self {
+        Self {
+            code: ReasonCode::BudgetRule,
+            message: format!("answered by rule 'budget' (budget event {event_id})"),
         }
     }
 
@@ -673,6 +685,12 @@ pub struct ActionEntry {
     /// Optional structured reason explaining why `force_human`, `out_of_scope`, or `refused` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_reason: Option<DecisionReason>,
+    /// `out_of_scope` is set only because a read-only step runs a shell part that changes or
+    /// runs something in the folder (no other scope guard failed). Such a request may be
+    /// remembered, with the read-only step in its key ([`crate::approval_memory::shape_key`]).
+    /// Never serialized: audits are unchanged.
+    #[serde(skip)]
+    pub read_only_turn: bool,
 }
 
 impl ActionEntry {
@@ -685,6 +703,7 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            read_only_turn: false,
         }
     }
 
@@ -697,11 +716,18 @@ impl ActionEntry {
             force_human: false,
             refused: false,
             force_reason: None,
+            read_only_turn: false,
         }
     }
 
     pub fn always_human(action_id: impl Into<String>, label: impl Into<String>) -> Self {
         Self::known(action_id, label, ALWAYS_HUMAN)
+    }
+
+    /// Marks an out-of-scope entry whose only failed guard is the read-only step's.
+    pub fn with_read_only_turn(mut self, read_only_turn: bool) -> Self {
+        self.read_only_turn = read_only_turn;
+        self
     }
 
     pub fn with_out_of_scope(mut self, out_of_scope: bool) -> Self {
@@ -743,6 +769,10 @@ pub struct ActionRef {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// The secret name the token rule found in a search's text pattern, as the shared list's
+    /// entry it matched (`.env`, `id_rsa`, `.kube/config`): never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
 }
 
 impl ActionRef {
@@ -752,6 +782,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -761,6 +792,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -770,6 +802,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -779,6 +812,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -791,6 +825,7 @@ impl ActionRef {
                 additional: iter.collect(),
                 parts: Vec::new(),
                 net_target: None,
+                secret_token: None,
             },
             None => Self::unknown("unknown", "Unknown action"),
         }
@@ -1342,10 +1377,28 @@ pub struct AuditEvent {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// The remembered decision that answered this request, by its stable id
+    /// ([`crate::approval_memory`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<crate::approval_memory::Remembered>,
+    /// The entry a person's "Always …" answer stored for the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered_as: Option<String>,
+    /// Why a request a remembered decision answered would have asked (the gate's closed ask
+    /// code, such as `dial` or `read_only_step`), kept beside `remembered_decision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_reason: Option<String>,
+    /// The secret name that made a search's text pattern a place (see
+    /// [`ActionRef::secret_token`]): the shared list's entry, never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
     /// For an agent's ask the Orchestrator routed: who answers, the rule and the guard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<Routing>,
 }
+
+/// The reason an automatic answer over [`AUTO_APPROVAL_BUDGET_MS`] carries (`delayReason`).
+pub const SLOW_AUTO_APPROVAL: &str = "slow_auto_approval";
 
 fn default_count() -> u32 {
     1
@@ -1443,10 +1496,43 @@ impl AuditEvent {
             choice: Some(choice),
             shape: None,
             net_target: None,
+            secret_token: None,
             routing: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
+        }
+    }
+
+    /// The rules answered `ask` with the rule `budget`: the same action, now allowed once, with
+    /// decider `rules` and the budget event that records the answer.
+    pub fn budget_resolution(ask: &AuditEvent, event_id: Uuid) -> Self {
+        Self {
+            audit_id: Uuid::now_v7().to_string(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
+            project_id: ask.project_id.clone(),
+            run_id: ask.run_id.clone(),
+            kind: ask.kind,
+            action_id: ask.action_id.clone(),
+            action_label: ask.action_label.clone(),
+            level: ask.level,
+            dial: ask.dial,
+            outcome: DecisionOutcome::Proceed,
+            escalate: false,
+            choice: Some(ChoiceId::allow_once()),
+            shape: ask.shape.clone(),
+            net_target: None,
+            secret_token: None,
+            routing: None,
+            reason: DecisionReason::budget_rule(event_id),
+            decider: DeciderKind::Rules,
+            count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
         }
     }
 
@@ -1477,8 +1563,12 @@ impl AuditEvent {
             reason: DecisionReason::read_only_summary(count),
             decider: DeciderKind::Rules,
             count,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
             shape: None,
             net_target: None,
+            secret_token: None,
             routing: None,
         }
     }
@@ -1528,6 +1618,22 @@ impl AuditEvent {
             if let Ok(v) = serde_json::to_value(net_target) {
                 obj["net_target"] = v;
             }
+        }
+        if let Some(r) = &self.remembered {
+            obj["remembered"] = serde_json::json!({
+                "entryId": r.entry_id,
+                "decision": r.decision.as_str(),
+                "source": r.source.as_str(),
+            });
+        }
+        if let Some(id) = &self.remembered_as {
+            obj["rememberedAs"] = serde_json::Value::String(id.clone());
+        }
+        if let Some(code) = &self.ask_reason {
+            obj["askReason"] = serde_json::Value::String(code.clone());
+        }
+        if let Some(token) = &self.secret_token {
+            obj["secretToken"] = serde_json::Value::String(token.clone());
         }
         if let Some(routing) = &self.routing {
             if let Ok(v) = serde_json::to_value(routing) {

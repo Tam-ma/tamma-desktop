@@ -190,6 +190,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.grant" => Some("approve a site for secrets"),
         "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
+        // A project's remembered approval decisions: only the person sees or removes them.
+        "governance.memory.list" => Some("see remembered approval decisions"),
+        "governance.memory.remove" => Some("remove a remembered approval decision"),
+        // The Juice budget lets the designer spend money without asking: only the person
+        // sets it, never an agent. Reading it (used and remaining) is open.
+        "governance.design_budget.set" => Some("set the Juice budget"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "orc.dismiss_start" => Some("dismiss workflow starts"),
@@ -403,6 +409,12 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
+            // Only the daemon records a remembered approval decision or its removal.
+            || ty.starts_with("APPROVAL.MEMORY.")
+            // Only the daemon records a Juice budget, its answers, the money spent and a
+            // held design the person allowed.
+            || ty.starts_with("DESIGN.BUDGET.")
+            || ty.starts_with("DESIGN.APPROVAL.")
             // Only the daemon records what a storage clear removed.
             || ty.starts_with("STORAGE.")
     })
@@ -613,8 +625,13 @@ fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
 fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
     state.unattended_origin
         && match method {
+            // Once only: "Always allow / refuse this in this project" is the person's alone,
+            // from Tamma Desktop, since it answers every later request of that shape.
+            "provider.turn.approval.respond" => matches!(
+                raw.and_then(|v| v.get("decision")).and_then(Value::as_str),
+                Some("allow_once" | "deny")
+            ),
             "brain.run.respond"
-            | "provider.turn.approval.respond"
             | "task.respond"
             | "requirements.respond"
             | "requirements.route"
@@ -1751,6 +1768,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             assert!(required_action(method, None).is_some(), "{method}");
             enforce_if_required(&state, &cli, method, Some(&grant))
@@ -1768,6 +1787,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             let err = enforce_if_required(&state, &agent, method, Some(&grant))
                 .await
@@ -1779,7 +1800,12 @@ mod tests {
             );
         }
         // Nor forge the events through a raw submit.
-        for ty in ["NET.HOST.GRANTED", "NET.CALLER_INFO.CLEARED"] {
+        for ty in [
+            "NET.HOST.GRANTED",
+            "NET.CALLER_INFO.CLEARED",
+            "APPROVAL.MEMORY.REMEMBERED",
+            "APPROVAL.MEMORY.REMOVED",
+        ] {
             assert!(submit_contains_governance_event(Some(
                 &json!({"events": [{"type": ty}]})
             )));
@@ -1790,6 +1816,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             assert!(
                 !tamma_saqr::allowlist::REMOTE_METHODS
@@ -1798,6 +1826,61 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_person_sets_the_juice_budget() {
+        let dir = tempfile::Builder::new().prefix("jb").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let set = json!({"project_id": "p", "usd": 20});
+        let cli = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        // Reading used and remaining needs no session.
+        assert!(required_action("governance.design_budget.get", None).is_none());
+        assert_eq!(
+            required_action("governance.design_budget.set", Some(&set)),
+            Some("set the Juice budget")
+        );
+        enforce_if_required(&state, &cli, "governance.design_budget.set", Some(&set))
+            .await
+            .expect_err("only Tamma Desktop");
+        let _guard = state.agent_pids.register(me);
+        let agent = Peer {
+            user_session: UserSessionKind::DesktopCapability,
+            ..cli
+        };
+        let err = enforce_if_required(&state, &agent, "governance.design_budget.set", Some(&set))
+            .await
+            .expect_err("an agent must not set its own budget");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(CODE_AGENT_FORBIDDEN)
+        );
+        for ty in [
+            "DESIGN.BUDGET.SET",
+            "DESIGN.BUDGET.APPROVED",
+            "DESIGN.BUDGET.SPENT",
+            "DESIGN.APPROVAL.ALLOWED",
+        ] {
+            assert!(submit_contains_governance_event(Some(
+                &json!({"events": [{"type": ty}]})
+            )));
+        }
+        assert!(!tamma_saqr::allowlist::REMOTE_METHODS
+            .iter()
+            .any(|(m, _)| *m == "governance.design_budget.set"));
     }
 
     #[tokio::test]
@@ -1971,6 +2054,66 @@ mod tests {
             assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN));
         }
         assert!(!unattended_open(&state));
+    }
+
+    /// In a folder of unattended origin a plain client may answer a tool approval once, never
+    /// "always": a remembered decision answers every later request of its shape, so only the
+    /// person, from Tamma Desktop, may make one.
+    #[tokio::test]
+    async fn an_unattended_client_answers_a_tool_approval_once_and_never_always() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        state.unattended_origin = true;
+        let peer = |user_session| Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(std::process::id()),
+            consent_surface: false,
+            user_session,
+        };
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+        let answer =
+            |decision: &str| json!({"turn_id": "t", "request_id": "r", "decision": decision});
+        let method = "provider.turn.approval.respond";
+        for decision in ["allow_once", "deny"] {
+            enforce_if_required(
+                &state,
+                &peer(UserSessionKind::None),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{decision}: {e:?}"));
+        }
+        for decision in ["allow_always", "deny_always"] {
+            let err = enforce_if_required(
+                &state,
+                &peer(UserSessionKind::None),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .expect_err("only Tamma Desktop remembers");
+            assert_eq!(
+                code(err).as_deref(),
+                Some(CODE_USER_SESSION_REQUIRED),
+                "{decision}"
+            );
+            enforce_if_required(
+                &state,
+                &peer(UserSessionKind::DesktopCapability),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("Desktop, {decision}: {e:?}"));
+        }
     }
 
     /// #247: in a folder of unattended origin a plain client (never an agent) may approve

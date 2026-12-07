@@ -215,6 +215,10 @@ cases! {
         => r#"{"project_id":"p1","host":"api.vendor.example","port":8443,"source_request_id":"r1","kind":"secret"}"#;
     GovernanceHostsRevoke "governance_hosts_revoke" => "governance.hosts.revoke", r#"{"project_id":"p1","entry_id":"ah-1"}"#;
     GovernanceHostsClear "governance_hosts_clear" => "governance.hosts.clear", r#"{"project_id":"p1","entry_id":"ci-1"}"#;
+    GovernanceMemoryList "governance_memory_list" => "governance.memory.list", r#"{"project_id":"p1"}"#;
+    GovernanceMemoryRemove "governance_memory_remove" => "governance.memory.remove", r#"{"entry_id":"am-1"}"#;
+    GovernanceDesignBudgetGet "governance_design_budget_get" => "governance.design_budget.get", r#"{"project_id":"p1"}"#;
+    GovernanceDesignBudgetSet "governance_design_budget_set" => "governance.design_budget.set", r#"{"project_id":"p1","usd":20.0}"#;
     StorageReport "storage_report" => "storage.report", "{}";
     StorageRefresh "storage_refresh" => "storage.refresh", "{}";
     StorageClearPreview "storage_clear_preview" => "storage.clear.preview", r#"{"section":"logs","row":"old_logs"}"#;

@@ -68,13 +68,14 @@ async fn an_account_retry_wakes_the_oldest_waiter_and_skips_other_accounts() {
         Some(i64::MAX / 2),
     ));
     let turn = json!({"workflow_id":"original","input":"Review invoices","model":{"instance_id":account,"model":"opus"}});
-    let suspended = dispatch(&state, "provider.turn.run", Some(turn))
+    let suspended = dispatch(&state, "test", "provider.turn.run", Some(turn))
         .await
         .unwrap();
     assert_eq!(suspended["status"], "suspended", "{suspended}");
     account_driver.set_probe(Err(ProviderError::unsupported("quiet probe")));
     let reply = dispatch(
         &state,
+        "test",
         "provider.limits.try_again",
         Some(json!({"instance_id":account})),
     )

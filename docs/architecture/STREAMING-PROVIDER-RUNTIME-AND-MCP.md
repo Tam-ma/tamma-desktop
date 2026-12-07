@@ -13,7 +13,7 @@ The `ProviderDriver` trait stays blocking (the daemon runs turns on blocking thr
 |---|---|
 | `TurnEvent` | `SessionStarted`, `TextDelta`, `ThinkingDelta`, `ToolCallStarted`, `ToolCallCompleted`, `ApprovalRequested`, `UserQuestionRequested`, `RateLimitObserved`, `UsageUpdated`, `TurnCompleted`, `TurnFailed` |
 | `TurnEventSink` | Receives events live (`CollectingSink`, `NullSink` and `FnSink` are provided) |
-| `ApprovalHandler` → `ApprovalDecision` | `AllowOnce`, `AllowSession` (auto-allows the same tool for the rest of the session), `Deny { reason }`. **Fail-closed:** no handler, or no answer within `approval_timeout`, means `Deny` |
+| `ApprovalHandler` → `ApprovalDecision` | `AllowOnce` or `Deny { reason }`: every answer is for this one request (a person's "always" answer is kept by Tamma's approval memory, never sent to the agent as a grant). **Fail-closed:** no handler, or no answer within `approval_timeout`, means `Deny` |
 | `TurnControl` | A cloneable `Arc<AtomicBool>` abort handle |
 | `TurnExecutionContext` | Sink, optional approval handler, `TurnControl`, an optional mid-turn steering channel (`steer_channel()`) and the approval timeout |
 | `McpServerSpec` | Stdio MCP servers on `DriverContext::mcp_servers` (instance-level) and `TurnRequest::mcp_servers` (turn-level; a later name wins) |
@@ -37,7 +37,7 @@ Shared session loop (one implementation behind a `Wire` codec per transport):
 
 * **Prompt on stdin, never argv.** The user turn (with any handoff context quoted inside it) is the first `user` frame, or the bridge's `start` frame. Model and native-session identifiers must be plain tokens.
 * **Streaming.** `stream_event` text/thinking deltas, `assistant` `tool_use` blocks, `user` `tool_result` blocks (sanitized, 64 KiB budget), `rate_limit_event`, and the final `result` usage (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `total_cost_usd`, `session_id`, `uuid`) map onto `TurnEvent`s. The bridge wraps raw SDK messages in `sdk_message` envelopes and reuses the same decoder.
-* **Approvals.** `control_request`/`can_use_tool` (or the bridge's `approval_request`) calls the `ApprovalHandler`; the matching `control_response` (`allow` + `updatedInput`, plus `updatedPermissions` for `AllowSession`, or `deny` + `message`) goes back on stdin. `AskUserQuestion` additionally emits `UserQuestionRequested`. Other control subtypes get an error response.
+* **Approvals.** `control_request`/`can_use_tool` (or the bridge's `approval_request`) calls the `ApprovalHandler`; the matching `control_response` (`allow` + `updatedInput`, or `deny` + `message`) goes back on stdin. `AskUserQuestion` additionally emits `UserQuestionRequested`. Other control subtypes get an error response.
 * **Steering.** Queued steering text is written as follow-up `user` frames until the first `result`. Stdin then closes so the harness finishes any queued input and exits. Follow-up results are merged into one outcome.
 * **Cancellation.** `TurnControl::cancel()` sends an `interrupt` control request, waits a bounded grace (5 s by default), then kills the process. The turn reports `ErrorKind::Cancelled`.
 * **Errors.** Error results, bridge `error` frames and stderr go through `classify_text`, which normalizes quota (window-qualified), rate limit, auth, context overflow and unknown errors.
@@ -148,7 +148,7 @@ A transport without a quiet endpoint (Codex `exec`, missing app-server methods) 
 
 * **Events.** Every driver event is buffered with a sequence number. The starting connection also receives `provider.turn.event` notifications on a best-effort basis (dropped when the connection is slow). Any client can page through events with `provider.turn.events` (`after_seq`, `limit`, optional `wait_ms` long-poll), which also returns pending approvals and the final result.
 * **Steering and cancellation.** `provider.turn.steer` queues steering text and `provider.turn.cancel` cancels the turn.
-* **Approvals.** `provider.turn.approval.respond` answers `allow_once`, `allow_session` or `deny`. An approval is answerable as soon as it is announced. It fails closed: when its bound passes (default 5 min), when the turn is cancelled or ends, or when the channel closes.
+* **Approvals.** `provider.turn.approval.respond` answers `allow_once` or `deny`, or, from Tamma Desktop, `allow_always` or `deny_always`, which also remember the answer for the request's shape in the project. An approval is answerable as soon as it is announced. It fails closed: when its bound passes (default 5 min), when the turn is cancelled or ends, or when the channel closes.
 * **Persistence.** Lifecycle events are recorded as the non-projected `PROVIDER_RUN.TURN.STREAMED` type. Chunks that another event already records are buffered live but not stored (`LIVE_ONLY` in `turns.rs`): text and thinking deltas, `session_started` (`ACT.SESSION.STARTED`), `tool_call_started` and `tool_call_completed` (`ACT.TOOL.STARTED` and `ACT.TOOL.COMPLETED`), and `usage_updated` (`COST.TURN.RECORDED`, which a failed or cancelled turn also gets from the driver's last running total). `rate_limit_observed` is still stored, because the account's quota keeps only the latest reading of a window and drops a bare status. Older threads that stored those chunks still read the same.
 * **Compatibility.** `provider.turn.run` is unchanged.
 

@@ -282,7 +282,25 @@ pub(crate) fn run_not_done(
         "Run {} is not done: Tamma's own checks failed ({message}). It now waits for the person, who has a question about it. Do not report it as done or completed, and do not start another run for the same work. Tell the person in one or two sentences which checks failed and that the run waits for their answer.",
         wf.workflow_id
     );
-    run_wake(tx, wf, "run.not_done", text, now).map(Some)
+    run_wake(tx, wf, "run.not_done", text, RUN_OPEN, now).map(Some)
+}
+
+/// Records the Orchestrator's wake-up for a run held for its decision
+/// ([`crate::done_gates::hold_not_done`]): the run is not done, no card has gone to the
+/// person, and the Orchestrator decides whether the person is needed. Returns the wake-up's
+/// message id.
+pub(crate) fn run_held_for_orchestrator(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    message: &str,
+    reason: &str,
+    now: &str,
+) -> Result<String> {
+    let text = format!(
+        "Run {} is not done ({message}): its repair round did not add the tests asked for. {reason} No card has gone to the person. Decide whether the person is needed. If they are, call workflow.ask_person with workflow_id {}: it gives them the not-done question. Otherwise the run stays held; you may cancel it with workflow.cancel. Do not report it as done or completed, and do not start another run for the same work.",
+        wf.workflow_id, wf.workflow_id
+    );
+    run_wake(tx, wf, "run.not_done", text, RUN_HELD, now)
 }
 
 /// Records, in the transaction that starts a run's one automatic fix round, a wake-up for
@@ -328,15 +346,23 @@ pub(crate) fn run_fixing(
         "Run {} is not done yet: Tamma's own checks failed before merge ({checks}), so nothing was merged. Tamma is now fixing those checks once by itself and will check again; if they still fail, the run waits for the person and you will be told. Do not report the run as done, and do not start another run for the same work. Tell the person in one sentence that the checks failed and Tamma is fixing them.",
         wf.workflow_id
     );
-    run_wake(tx, wf, "run.fixing", text, now).map(Some)
+    run_wake(tx, wf, "run.fixing", text, RUN_OPEN, now).map(Some)
 }
 
+/// Why a turn woken about an open run cannot start another run for the same work.
+const RUN_OPEN: &str = "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.";
+/// The same for a run held for the Orchestrator's own decision: no card has gone to the
+/// person, so the turn does not hand the decision to them.
+const RUN_HELD: &str = "This run is still open and held for your decision. You decide whether the person is needed: ask them with workflow.ask_person, or leave the run held or cancel it.";
+
 /// A wake-up about one of the Orchestrator's runs: a trigger message and its event.
+/// `reason` says why the turn cannot start another run for the same work.
 fn run_wake(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
     kind: &str,
     text: String,
+    reason: &str,
     now: &str,
 ) -> Result<String> {
     let project = wf.project_id.as_str();
@@ -352,10 +378,10 @@ fn run_wake(
                 "text": text,
                 "workflow_id": wf.workflow_id,
                 "original_request": wf.params["input"]["original_request"],
-                // The run is still open (fixing, or waiting for the person): the turn tells
-                // the person and cannot start another run for the same work.
+                // The run is still open (fixing, waiting for the person, or held for the
+                // Orchestrator): the turn cannot start another run for the same work.
                 "must_ask": true,
-                "must_ask_reason": "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.",
+                "must_ask_reason": reason,
             }),
             correlation_id: Some(&wf.workflow_id),
             causation_id: Some(&wf.workflow_id),
@@ -832,6 +858,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "Cancel a workflow.",
     ),
     (
+        "workflow.ask_person",
+        Some("platform-task:workflow.control"),
+        "mutation",
+        "Give the person the not-done question of a run held for your decision (its escalation says decides: orchestrator). Args: workflow_id.",
+    ),
+    (
         "schedule.run_now",
         Some("platform-task:schedule.control"),
         "mutation",
@@ -1113,6 +1145,66 @@ const ORC_START_FIELDS: &[&str] = &[
 /// moved to the top-level fields. Any other key is refused by name, never dropped.
 const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "lint_command"];
 
+/// The daemon's own `input` keys (the person's request, the chat messages it is made of, and
+/// the failed run a restart takes the asked items of): taken when a model copies them from a
+/// proposal, and always replaced.
+const DAEMON_INPUT_FIELDS: &[&str] = &["original_request", "request_messages", "asked_from"];
+
+/// The most person messages one request gathers, and the most text kept of each.
+const REQUEST_MESSAGES_MAX: usize = 20;
+const REQUEST_MESSAGE_BYTES: usize = 32 * 1024;
+
+/// The person's chat messages a start from `message_id` serves, oldest first: the messages
+/// they wrote since the last run started (or was proposed) from this project's chat, up to and
+/// including `message_id`. A request is often several messages: the work in the first, the
+/// answers to Tamma's questions in the next. Empty when `message_id` is not a person's chat
+/// message.
+fn request_messages(
+    conn: &Connection,
+    project: &str,
+    message_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "WITH cur AS (
+           SELECT seq FROM orc_messages
+           WHERE message_id = ?2 AND project_id = ?1 AND channel = 'chat'
+             AND direction = 'inbound' AND kind = 'user'
+         ),
+         anchor AS (
+           SELECT COALESCE(MAX(m.seq), 0) AS seq FROM orc_messages m, cur
+           WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'outbound'
+             AND m.kind = 'tool.result' AND m.seq < cur.seq
+             AND json_extract(m.body, '$.tool') = 'workflow.start'
+             AND (json_extract(m.body, '$.status') = 'approval_required'
+                  OR (json_extract(m.body, '$.status') = 'completed'
+                      AND json_extract(m.body, '$.workflow_id') IS NOT NULL))
+         )
+         SELECT m.message_id, COALESCE(json_extract(m.body, '$.text'), '')
+         FROM orc_messages m, cur, anchor
+         WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'inbound'
+           AND m.kind = 'user' AND m.seq > anchor.seq AND m.seq <= cur.seq
+         ORDER BY m.seq DESC LIMIT ?3",
+    )?;
+    let max = i64::try_from(REQUEST_MESSAGES_MAX).unwrap_or(i64::MAX);
+    let mut out = stmt
+        .query_map(params![project, message_id, max], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.reverse();
+    for (_, text) in &mut out {
+        if text.len() > REQUEST_MESSAGE_BYTES {
+            let mut end = REQUEST_MESSAGE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+    }
+    out.retain(|(_, text)| !text.trim().is_empty());
+    Ok(out)
+}
+
 /// The `input` keys a start cannot take: keys outside [`ORC_START_INPUT_FIELDS`], and a
 /// proposed command that differs from the same top-level field (one of them would be lost).
 fn refused_input_keys<'a>(
@@ -1122,8 +1214,9 @@ fn refused_input_keys<'a>(
     input
         .iter()
         .filter(|(k, v)| {
-            !ORC_START_INPUT_FIELDS.contains(&k.as_str())
-                || (k.as_str() != "original_request"
+            (!ORC_START_INPUT_FIELDS.contains(&k.as_str())
+                && !DAEMON_INPUT_FIELDS.contains(&k.as_str()))
+                || (!DAEMON_INPUT_FIELDS.contains(&k.as_str())
                     && fields.get(k.as_str()).is_some_and(|top| top != *v))
         })
         .map(|(k, _)| k.as_str())
@@ -1676,6 +1769,7 @@ impl Workflows {
         repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
         let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
         let net = self.net_hosts_for(project);
+        let memory = self.approval_memory_for(project);
         let jev_description = (configured[JEV_REASONING_KEY] == true).then(|| {
             // The mode `jev.decide` enforces for this run (`orc_jev_decide`).
             match self.cfg.ports.decisions.context_mode(run_id) {
@@ -1743,7 +1837,7 @@ impl Workflows {
             out.push_str(&reading.text);
             out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, ..Default::default() }, reading, context_chars })
+            Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, memory, ..Default::default() }, reading, context_chars })
         })
     }
 
@@ -1905,6 +1999,7 @@ impl Workflows {
         let StartFrom {
             cloud_enabled,
             original_request,
+            asked_from,
         } = start;
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
@@ -2004,8 +2099,45 @@ impl Workflows {
                             args["repo_path"] = json!(path);
                         }
                     }
-                    args["input"]["original_request"] =
-                        json!(original_request.unwrap_or(&chat.text));
+                    // The person's request: every message they wrote for it (the work and their
+                    // answers to Tamma's questions), not only the one this turn replies to. A run
+                    // started again keeps the request it already had.
+                    let messages = match original_request {
+                        Some(_) => Vec::new(),
+                        None => match self.read(|c| request_messages(c, project, &chat.message_id))
+                        {
+                            Ok(messages) => messages,
+                            Err(e) => {
+                                return json!({"tool":name,"status":"failed","reason":e.message})
+                            }
+                        },
+                    };
+                    let request = match (original_request, messages.as_slice()) {
+                        (Some(request), _) => request.to_owned(),
+                        (None, [] | [_]) => chat.text.clone(),
+                        (None, many) => many
+                            .iter()
+                            .map(|(_, text)| text.trim())
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                    };
+                    args["input"]["original_request"] = json!(request);
+                    if messages.is_empty() {
+                        if let Some(input) = args["input"].as_object_mut() {
+                            input.remove("request_messages");
+                        }
+                    } else {
+                        args["input"]["request_messages"] = json!(messages
+                            .iter()
+                            .map(|(id, text)| json!({"id": id, "text": text}))
+                            .collect::<Vec<_>>());
+                    }
+                    // A run started again after a failure takes the failed run's asked items
+                    // (what the person added on cards, and what they dropped). The model's
+                    // own `input` was taken above, so no other start names another run's.
+                    if let Some(from) = asked_from {
+                        args["input"]["asked_from"] = json!(from);
+                    }
                     // A person's work request gathers its requirements before planning (a run
                     // started again after a failure keeps the request it already had).
                     if self.requirements_gate_enabled()
@@ -2085,6 +2217,9 @@ impl Workflows {
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
+            "workflow.ask_person" => self
+                .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| self.workflow_ask_person(&args)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)
@@ -3170,6 +3305,7 @@ impl Workflows {
                         StartFrom {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
+                            asked_from: t_wake.asked_from.as_deref(),
                         },
                         root.as_ref(),
                     )
@@ -3365,6 +3501,10 @@ impl Workflows {
                 must_ask: body["must_ask"] == true,
                 must_ask_reason: body["must_ask_reason"].as_str().map(str::to_owned),
                 original_request: body["original_request"].as_str().map(str::to_owned),
+                asked_from: body["original_request"]
+                    .is_string()
+                    .then(|| body["workflow_id"].as_str().map(str::to_owned))
+                    .flatten(),
             };
             Ok(Some((
                 orc_id,
@@ -3526,6 +3666,8 @@ struct StartFrom<'a> {
     /// The person's request behind a failed run this wake-up starts again; otherwise the
     /// chat text is the request.
     original_request: Option<&'a str>,
+    /// The failed run this wake-up starts again: the run started takes its asked items.
+    asked_from: Option<&'a str>,
 }
 
 /// What a wake-up turn may do (#255).
@@ -3538,6 +3680,8 @@ struct WakeRules {
     must_ask_reason: Option<String>,
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
+    /// The failed run, whose asked items the run started again takes.
+    asked_from: Option<String>,
 }
 /// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
 /// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).

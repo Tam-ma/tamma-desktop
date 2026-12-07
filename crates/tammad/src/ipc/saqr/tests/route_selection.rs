@@ -498,7 +498,7 @@ async fn readers_report_store_outages_and_replay_the_same_committed_record_after
     .unwrap();
     let decision =
         || crate::decisions::dispatch(&state, "decision.jev_calls", Some(json!({"run_id":"run"})));
-    let usage = || providers::dispatch(&state, "provider.usage.turns", None);
+    let usage = || providers::dispatch(&state, "test", "provider.usage.turns", None);
     let db = rusqlite::Connection::open(store.db_path()).unwrap();
     let original_head = store.head().unwrap();
     db.execute_batch("ALTER TABLE dcb_events RENAME TO events_offline")

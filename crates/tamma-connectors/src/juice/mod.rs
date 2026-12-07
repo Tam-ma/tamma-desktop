@@ -366,6 +366,7 @@ impl Juice {
                 JuiceOp::GetAccount.tool(),
                 &serde_json::json!({}),
                 CALL_TIMEOUT,
+                false,
             )
         });
         match checked.map_err(|e| e.failure) {
@@ -554,10 +555,11 @@ impl Juice {
             *lock(&self.session) = opened.clone();
             opened
         };
-        let called = mcp.call_tool(bearer, &session, op.tool(), arguments, op.timeout());
-        // Only a create spends credits, so only its lost reply is left unknown; any other
-        // call is safe to send again.
-        if op == JuiceOp::CreateGeneration {
+        // Only a create spends, so only its unclear reply is left unknown; any other call is
+        // safe to send again.
+        let spends = op == JuiceOp::CreateGeneration;
+        let called = mcp.call_tool(bearer, &session, op.tool(), arguments, op.timeout(), spends);
+        if spends {
             called
         } else {
             called.map_err(mcp::nothing_was_done)

@@ -1,5 +1,5 @@
 //! Narrow approval rules for a daemon-owned project turn.
-use crate::driver::{ApprovalDecision, ApprovalRequest};
+use crate::driver::ApprovalRequest;
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use crate::tool_actions::{Own, ToolAction};
 use serde::{Deserialize, Serialize};
@@ -57,8 +57,6 @@ pub enum AskReason {
     ShellOutsideCheckout,
     /// A shell other than a POSIX one, which is never split into parts.
     NonPosixShell,
-    /// The call turns the sandbox off.
-    SandboxOff,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
     ActionMissing,
     /// The tool asks for network access or permissions beyond the sandbox.
@@ -86,7 +84,6 @@ impl AskReason {
             Self::ProtectedDependency => "protected_dependency",
             Self::ShellOutsideCheckout => "shell_outside_checkout",
             Self::NonPosixShell => "non_posix_shell",
-            Self::SandboxOff => "sandbox_off",
             Self::ActionMissing => "action_missing",
             Self::ExtraPermissions => "extra_permissions",
             Self::CheckChanged => "check_changed",
@@ -199,6 +196,10 @@ pub struct ReadPolicy {
     /// no host is approved and nothing is listed.
     #[serde(skip)]
     pub net: tamma_decide::netscan::NetHosts,
+    /// The project's remembered approval decisions ([`tamma_decide::approval_memory`]). Read
+    /// when a request would ask; never serialized. Empty: every ask asks.
+    #[serde(skip)]
+    pub memory: tamma_decide::approval_memory::ApprovalMemory,
     /// Anchor (PID + start time recorded at spawn) for this run's agent process, used to verify
     /// that a loopback listener belongs to this run rather than another run or a reused PID.
     #[serde(skip)]
@@ -396,6 +397,7 @@ impl ReadPolicy {
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
+        let secret_token = crate::tool_actions::secret_token(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
             ToolAction::Request(r) => (r, None),
             ToolAction::Own(own) => (req, Some(*own)),
@@ -703,7 +705,15 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                // Each form the pattern's braces expand to is a target of its own:
+                // `classify_read` follows only groups with a comma, so `{.env}` would stay
+                // literal and miss the secrets rule. In scope, the pattern passed
+                // `relative_glob`, so its braces can be followed.
+                let pats = eff_req.input[pat_key]
+                    .as_str()
+                    .and_then(glob_alternatives)
+                    .unwrap_or_default();
+                for pat in &pats {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -760,7 +770,10 @@ impl ReadPolicy {
                     };
                     let mut targets = vec![from.to_owned()];
                     if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
-                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                        // As written, and each of its forms (`{.env}` is `.env`).
+                        for form in std::iter::once(pat.to_owned()).chain(glob_forms(pat)) {
+                            targets.push(Path::new(from).join(form).to_string_lossy().into_owned());
+                        }
                     }
                     targets.iter().fold(outside, |cls, path| {
                         let read = classify_call(
@@ -987,33 +1000,22 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
-                // Turning the sandbox off is its own action whatever the command is: the card
-                // and the audit name it, and no rule for the ordinary command answers it. The
-                // command's own parts stay in the shape.
-                let sandbox_off = disables_sandbox(req);
-                if sandbox_off {
-                    let off = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: SANDBOX_OFF_ACTION.into(),
-                        },
-                    );
-                    cls.action_id = off.action_id;
-                    cls.about = off.about;
-                    cls.level = cls.level.max(off.level);
-                }
+                // Tamma never honours `dangerouslyDisableSandbox` (the Claude driver strips it
+                // before execution via `without_sandbox_escape`, and Tamma's OS sandbox stays on;
+                // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
+                // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
-                let out_of_scope = canonical_root.is_none()
+                let guard_failed = canonical_root.is_none()
                     || validated_cwd.is_none()
                     || !posix_shell(req)
                     || foreign_revision
-                    || mutates_protected_dep
-                    || (!self.worktree_edits && !shell_reads_only(&cls));
+                    || mutates_protected_dep;
+                let read_only_step = !self.worktree_edits && !shell_reads_only(&cls);
+                let out_of_scope = guard_failed || read_only_step;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                     guard = Some(if canonical_root.is_none() {
@@ -1031,18 +1033,22 @@ impl ReadPolicy {
                     });
                 }
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
-                    .with_out_of_scope(out_of_scope);
+                    .with_out_of_scope(out_of_scope)
+                    .with_read_only_turn(read_only_step && !guard_failed);
                 abs.traits.insert(ActionTrait::Command);
+                // The winning part's traits came across with the classification: a read that
+                // outranks the checks or a write must not leave the whole command read-only.
                 if shell_part_ids(&cls).contains(&"test.run") {
+                    abs.traits.remove(&ActionTrait::ReadOnly);
                     abs.traits.insert(ActionTrait::ConfiguredCommand);
                 } else if shell_reads_only(&cls) {
                     abs.traits.insert(ActionTrait::ReadOnly);
+                } else {
+                    abs.traits.remove(&ActionTrait::ReadOnly);
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if sandbox_off {
-                    Some((Some(AskReason::SandboxOff), ReasonCode::PolicyHumanRequired))
-                } else if cls.action_missing() {
+                let forced = if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if shell_forces_human(req) {
@@ -1203,6 +1209,7 @@ impl ReadPolicy {
                     .collect(),
                 parts: shape_parts,
                 net_target,
+                secret_token,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -1343,28 +1350,111 @@ impl ReadPolicy {
         out
     }
 
-    /// Whether an earlier "allow for this session" may answer this request without asking.
-    /// A refusal, a changed pinned check and anything that must ask a person (ACTION.MISSING,
-    /// extra permissions, no sandbox, network approval) are checked again every time.
-    pub fn session_grant_applies(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let req = &*crate::tool_actions::canonical(req);
-        if self.refused(root, req)
-            || shell_forces_human(req)
-            || self.check_review(root, req).is_some()
-        {
-            return false;
+    /// The remembered-decision key of a request this policy classified as `decision_req`
+    /// ([`tamma_decide::approval_memory::rememberable_key`], which is also the guard), with
+    /// where it runs. `Err` when the request can't be remembered.
+    pub fn memory_key(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        decision_req: &DecisionRequest,
+    ) -> Result<
+        tamma_decide::approval_memory::ShapeKey,
+        tamma_decide::approval_memory::NotRememberable,
+    > {
+        // After the always-ask and guard rules: only an ask the rules escalated for being above
+        // the dial (or a read-only step's out-of-scope command) may be answered from memory.
+        let (_, rules) = tamma_decide::decision::DecisionModule::with_rules(self.dial)
+            .decide_with_audit(decision_req);
+        let (cwd, folder, here) = self.cwd_place(root, req);
+        let key = tamma_decide::approval_memory::rememberable_key(
+            decision_req,
+            cwd,
+            folder.as_deref().unwrap_or(""),
+            rules.reason.code(),
+        )?;
+        // A folder as an argument stands for every file in it (`rm -r src`, `git add sub`):
+        // only the disk says which words are folders.
+        if let Some(here) = here {
+            if decision_req
+                .action
+                .parts
+                .iter()
+                .flat_map(|p| &p.positionals)
+                .any(|w| here.join(w).is_dir())
+            {
+                return Err(tamma_decide::approval_memory::NotRememberable::WideArgument);
+            }
         }
-        // Every entry counts, not just the primary one: a grant for `Read` never covers a
-        // `Read` of `.env` (101) or of a path the floor cannot resolve.
-        let decision_req = self.classify_decision("", "", root, req);
-        let grant_ok = decision_req.action.all_entries().all(|e| {
-            !(e.refused
-                || e.force_human
-                || e.out_of_scope
-                || e.level.is_none()
-                || e.is_always_human())
-        });
-        grant_ok && !self.floor_holds(root, req)
+        Ok(key)
+    }
+
+    /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
+    /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
+    #[cfg(test)]
+    pub(crate) fn memory_key_of(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Result<
+        tamma_decide::approval_memory::ShapeKey,
+        tamma_decide::approval_memory::NotRememberable,
+    > {
+        let canonical = crate::tool_actions::canonical(req);
+        let asking = Self {
+            dial: 0,
+            ..self.clone()
+        };
+        asking.memory_key(
+            root,
+            req,
+            &asking.classify_decision("", "", root, &canonical),
+        )
+    }
+
+    /// Where a request runs: the run's folder (the default), its scratch folder, or outside;
+    /// and, inside the run or scratch folder, the working folder relative to its top (`None`
+    /// for the top itself), with `/` between its parts; and the folder itself.
+    fn cwd_place(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> (
+        tamma_decide::approval_memory::CwdClass,
+        Option<String>,
+        Option<PathBuf>,
+    ) {
+        use tamma_decide::approval_memory::CwdClass;
+        let req = &*crate::tool_actions::canonical(req);
+        let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+            return (CwdClass::Outside, None, None);
+        };
+        let cwd = match req.input.get("cwd") {
+            None | Some(serde_json::Value::Null) => return (CwdClass::Run, None, Some(root)),
+            Some(v) => match v.as_str() {
+                Some(s) => tamma_core::paths::canonicalize(root.join(s)).ok(),
+                None => None,
+            },
+        };
+        let Some(cwd) = cwd else {
+            return (CwdClass::Outside, None, None);
+        };
+        let relative = |top: &Path| {
+            let parts: Vec<String> = cwd
+                .strip_prefix(top)
+                .ok()?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("/"))
+        };
+        if let Some(scratch) = self.validated_scratch(&root).filter(|s| cwd.starts_with(s)) {
+            (CwdClass::Scratch, relative(&scratch), Some(cwd))
+        } else if cwd.starts_with(&root) {
+            (CwdClass::Run, relative(&root), Some(cwd))
+        } else {
+            (CwdClass::Outside, None, None)
+        }
     }
 
     /// True when the environment floor puts this request before a person at this policy's
@@ -1415,7 +1505,7 @@ impl ReadPolicy {
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
-    /// did not ask to disable or widen it.
+    /// did not ask for extra network or permission grants beyond it.
     fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
         self.sandbox_verified && !shell_forces_human(req)
     }
@@ -2677,50 +2767,6 @@ fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> b
 
 /// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
 /// path on Unix/Windows, sidecar triple name like `tamma-aarch64-apple-darwin`, or `.exe`/`.cmd`).
-/// What an "allow for this session" grant remembers (item 6). A shell request is remembered
-/// as that exact command in that folder, with the permissions it asks for, never its program
-/// or the tool, so allowing `git status` never covers `git push`. `None` when a shell request
-/// has no command text or asks for more than the run's folder gives ([`shell_forces_human`]):
-/// the grant then covers only this one request. Other tools keep their name.
-pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
-    // Keyed as the gate judges it: a delete or move is the exact `rm`/`mv` line it equals.
-    let req = &*crate::tool_actions::canonical(req);
-    if !crate::env_access::is_shell(req) {
-        return Some(req.tool_name.clone());
-    }
-    if shell_forces_human(req) {
-        return None;
-    }
-    let command = crate::env_access::command_of(req)?;
-    let cwd = req.input.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-    let extra = |k: &str| {
-        req.input
-            .get(k)
-            .map(ToString::to_string)
-            .unwrap_or_default()
-    };
-    Some(format!(
-        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}\u{0}{}",
-        req.tool_name,
-        extra("dangerouslyDisableSandbox"),
-        extra("additionalPermissions"),
-        extra("networkApprovalContext"),
-    ))
-}
-
-/// A harness that is told "allow for this session" remembers a whole tool or a command
-/// prefix of its own choosing. For a shell request that is wider than item 6 allows, so the
-/// harness hears a single allow; Tamma's own drivers remember the exact command
-/// ([`session_grant_key`]).
-pub fn narrow_session_grant(req: &ApprovalRequest, decision: ApprovalDecision) -> ApprovalDecision {
-    let req = &*crate::tool_actions::canonical(req);
-    if decision == ApprovalDecision::AllowSession && crate::env_access::is_shell(req) {
-        ApprovalDecision::AllowOnce
-    } else {
-        decision
-    }
-}
-
 /// Whether a request costs money (its action, or any shell part's, has `cost` medium or high).
 fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
     let paid = |id: &str| {
@@ -2738,12 +2784,15 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
 
-/// The action a request to run a command without the sandbox is, whatever command it carries.
+/// The action recorded on `ACT.SANDBOX.BYPASSED` (`honored: false`) and Codex permission-widening
+/// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified
+/// as the command it carries, not as this action.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 
-/// True when the request asks to run its command with the sandbox turned off. Any value other
-/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
-/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
+/// True when the request carries a `dangerouslyDisableSandbox` flag requesting the sandbox be
+/// turned off. Any value other than an absent flag, `null` or `false` counts (for example the
+/// string `"true"`), so `ACT.SANDBOX.BYPASSED` (`honored: false`) records it and
+/// [`without_sandbox_escape`] strips it before execution.
 pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
     !matches!(
         req.input.get(SANDBOX_OFF_FLAG),
@@ -2827,8 +2876,9 @@ fn ask_reason_of(
     (level > dial).then_some(reason)
 }
 
-/// A shell request asking for more than the run's own folder gives (network approval, extra
-/// permissions, no sandbox) always asks.
+/// A shell request asking for extra network or permission grants beyond the sandbox always asks.
+/// `dangerouslyDisableSandbox` is not listed here because Tamma strips it unconditionally before
+/// execution (`without_sandbox_escape`) and never honours it.
 fn shell_forces_human(req: &ApprovalRequest) -> bool {
     req.input
         .get("networkApprovalContext")
@@ -2837,7 +2887,6 @@ fn shell_forces_human(req: &ApprovalRequest) -> bool {
             .input
             .get("additionalPermissions")
             .is_some_and(|v| !v.is_null())
-        || disables_sandbox(req)
 }
 
 /// A generic Windows shell (PowerShell, cmd) quotes and redirects differently from the POSIX
@@ -3797,12 +3846,195 @@ fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
-/// and no drive or home spelling.
-fn relative_glob(pattern: &str) -> bool {
+/// and no drive or home spelling, in every form its braces expand to. Glob syntax that could
+/// move the root another way (an extglob group, a character class that can match `.`, a
+/// separator or `:`, a folder part such as `.?` or `.*` that a shell or libc glob matches to
+/// `..`, or leading whitespace before a root) is not followed, so such a pattern counts as
+/// leaving the folder.
+pub(crate) fn relative_glob(pattern: &str) -> bool {
+    glob_alternatives(pattern).is_some_and(|alts| alts.iter().all(|p| plain_relative_glob(p)))
+}
+
+/// One brace-free form of a search pattern stays under its folder.
+fn plain_relative_glob(pattern: &str) -> bool {
     !pattern.is_empty()
+        && !climbs_out(pattern)
+        && !pattern.starts_with(char::is_whitespace)
         && !pattern.starts_with(['/', '\\', '~', '$', '%'])
         && !pattern.contains(':')
-        && !pattern.split(['/', '\\']).any(|part| part == "..")
+        && !["@(", "!(", "+(", "*(", "?("]
+            .iter()
+            .any(|g| pattern.contains(g))
+        && narrow_classes(pattern)
+}
+
+/// Whether a pattern can climb out of its folder through `..`: a `..` part, or a folder part
+/// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
+/// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
+/// `.[.]/x`, `.@(.)/x`), or that opens with an extglob group, whose body may hold that `.`
+/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`.
+/// Both readings of `\` are checked: a separator (Windows) and an escape (POSIX, where
+/// `.\./x` is `../x`).
+pub(crate) fn climbs_out(pattern: &str) -> bool {
+    let unescape = |part: &str| {
+        let mut out = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let windows: Vec<String> = pattern.split(['/', '\\']).map(str::to_owned).collect();
+    let posix: Vec<String> = pattern.split('/').map(unescape).collect();
+    [windows, posix].iter().any(|parts| {
+        parts.iter().any(|p| p == "..")
+            || parts[..parts.len() - 1].iter().any(|p| {
+                matches!(
+                    p.as_bytes(),
+                    [b'.', b'.' | b'?' | b'*' | b'[' | b'@' | b'!' | b'+', ..]
+                        | [b'@' | b'!' | b'+' | b'*' | b'?', b'(', ..]
+                )
+            })
+    })
+}
+
+/// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: closed, not
+/// negated, and each range runs within digits, lowercase or uppercase letters. A wider class
+/// could match `.`, a separator or `:` and so spell a `..`, a root or a drive. A `]` right
+/// after the `[` is a member, as glob engines read it, so `[]/.]` is refused.
+fn narrow_classes(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while chars.by_ref().any(|c| c == '[') {
+        let mut class: Vec<char> = Vec::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == ']' && !class.is_empty() {
+                closed = true;
+                break;
+            }
+            class.push(c);
+        }
+        if !closed || matches!(class.first(), Some('!' | '^')) {
+            return false;
+        }
+        let mut i = 0;
+        while i < class.len() {
+            let c = class[i];
+            if class.get(i + 1) == Some(&'-') && i + 2 < class.len() {
+                let end = class[i + 2];
+                let same_kind = (c.is_ascii_digit() && end.is_ascii_digit())
+                    || (c.is_ascii_lowercase() && end.is_ascii_lowercase())
+                    || (c.is_ascii_uppercase() && end.is_ascii_uppercase());
+                if !same_kind {
+                    return false;
+                }
+                i += 3;
+            } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The most forms a pattern's braces may expand to before it is judged as leaving its folder.
+const MAX_GLOB_ALTERNATIVES: usize = 64;
+/// The longest pattern whose braces are followed.
+const MAX_GLOB_PATTERN_LEN: usize = 1024;
+/// The most partial forms (duplicates included) expanding one pattern may visit, so that
+/// repeated or nested groups cannot make the gate do unbounded work.
+const MAX_GLOB_EXPANSION_STEPS: usize = 4096;
+
+/// Every form a search pattern's braces expand to (`src/*.{ts,tsx}` is `src/*.ts` and
+/// `src/*.tsx`), or `None` when its braces cannot be followed: unbalanced, a `..` sequence
+/// such as `{a..z}` (a character range can spell `.` and `/`), more than
+/// [`MAX_GLOB_ALTERNATIVES`] forms, a pattern over [`MAX_GLOB_PATTERN_LEN`], or more than
+/// [`MAX_GLOB_EXPANSION_STEPS`] steps of work.
+pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > MAX_GLOB_PATTERN_LEN {
+        return None;
+    }
+    let mut work = vec![pattern.to_owned()];
+    let mut out: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+    while let Some(form) = work.pop() {
+        steps += 1;
+        if steps > MAX_GLOB_EXPANSION_STEPS {
+            return None;
+        }
+        match first_brace_group(&form)? {
+            None => {
+                if !out.contains(&form) {
+                    if out.len() == MAX_GLOB_ALTERNATIVES {
+                        return None;
+                    }
+                    out.push(form);
+                }
+            }
+            // Pushed last-first so the forms come out left to right.
+            Some((head, parts, tail)) => {
+                for part in parts.iter().rev() {
+                    if part.contains("..") {
+                        return None;
+                    }
+                    work.push(format!("{head}{part}{tail}"));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every form a pattern's braces expand to; when they cannot be followed (unbalanced, too
+/// many), the pieces between them instead, as a shell expands the groups it can and leaves
+/// the rest (`{.env,x` holds `.env`).
+pub(crate) fn glob_forms(pattern: &str) -> Vec<String> {
+    glob_alternatives(pattern)
+        .unwrap_or_else(|| pattern.split(['{', ',', '}']).map(str::to_owned).collect())
+}
+
+/// A pattern's first top-level brace group as (text before, its comma-separated parts, text
+/// after); `Some(None)` when it has no braces, `None` when they are unbalanced.
+fn first_brace_group(pattern: &str) -> Option<Option<(String, Vec<String>, String)>> {
+    let b: Vec<char> = pattern.chars().collect();
+    let Some(open) = b.iter().position(|&c| c == '{') else {
+        return (!pattern.contains('}')).then_some(None);
+    };
+    let mut depth = 0usize;
+    let mut bounds = vec![open];
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            ',' if depth == 1 => bounds.push(i),
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    bounds.push(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    // The loop ended on the closing `}` (depth is back to 0), which it pushed last.
+    let close = bounds[bounds.len() - 1];
+    let parts = bounds
+        .windows(2)
+        .map(|w| b[w[0] + 1..w[1]].iter().collect())
+        .collect();
+    Some(Some((
+        b[..open].iter().collect(),
+        parts,
+        b[close + 1..].iter().collect(),
+    )))
 }
 
 /// True when `dir` is a real folder (not a link) holding only real folders and plain files
@@ -5696,8 +5928,18 @@ mod tests {
         }
     }
 
+    /// A remembered decision is keyed by the request's shape: `git status` never covers
+    /// `git push`, the same command run outside the run is its own shape, and a tool other
+    /// than the shell is keyed by its action.
     #[test]
-    fn a_session_grant_covers_only_that_command() {
+    fn the_remembered_key_follows_the_command_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path());
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
         let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
             request_id: "id".into(),
             tool_name: tool.into(),
@@ -5706,32 +5948,482 @@ mod tests {
             suggestions: None,
             tool_set: None,
         };
-        let status = session_grant_key(&req("Bash", json!({"command": "git status"})));
-        let push = session_grant_key(&req("Bash", json!({"command": "git push"})));
-        assert!(status.is_some());
+        let key = |r: &ApprovalRequest| policy.memory_key_of(root, r).map(|k| k.key);
+        let status = key(&req("Bash", json!({"command": "git status"})));
+        let push = key(&req("Bash", json!({"command": "git push"})));
+        assert!(status.is_ok());
         assert_ne!(status, push);
+        assert_eq!(status, key(&req("shell", json!({"command": "git status"}))));
+        let outside = std::env::temp_dir();
         assert_ne!(
             status,
-            session_grant_key(&req(
+            key(&req(
                 "Bash",
-                json!({"command": "git status", "cwd": "/elsewhere"})
+                json!({"command": "git status", "cwd": outside.to_string_lossy()})
             ))
         );
-        assert_ne!(status, Some("Bash".to_owned()));
-        assert_eq!(
-            session_grant_key(&req("Read", json!({"file_path": "a"}))),
-            Some("Read".to_owned())
-        );
-        let shell = req("Bash", json!({"command": "git status"}));
-        assert_eq!(
-            narrow_session_grant(&shell, ApprovalDecision::AllowSession),
-            ApprovalDecision::AllowOnce
-        );
-        let read = req("Read", json!({"file_path": "a"}));
-        assert_eq!(
-            narrow_session_grant(&read, ApprovalDecision::AllowSession),
-            ApprovalDecision::AllowSession
-        );
+        let read = policy
+            .memory_key_of(root, &req("Read", json!({"file_path": "a"})))
+            .expect("an in-run read can be remembered");
+        assert_eq!(read.shape, read.action_id);
+    }
+
+    /// Review of #581: keys of real classified commands, at dial 0 (everything asks).
+    fn review_keys(
+        cmds: &[&str],
+    ) -> Vec<(
+        String,
+        Result<
+            tamma_decide::approval_memory::ShapeKey,
+            tamma_decide::approval_memory::NotRememberable,
+        >,
+    )> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        std::fs::write(dir.path().join("a.tar"), "").unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        cmds.iter()
+            .map(|c| {
+                let r = ApprovalRequest {
+                    request_id: "id".into(),
+                    tool_name: "Bash".into(),
+                    input: json!({ "command": c }),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                };
+                ((*c).to_owned(), policy.memory_key_of(Some(dir.path()), &r))
+            })
+            .collect()
+    }
+
+    /// F1: a variable in front of a command is not in the key, and the prefix drops the raise
+    /// (`make` alone is `raised_by: no_sandbox`). Remembering `FOO=1 ls` answers `PATH=/tmp ls`,
+    /// which runs /tmp/ls; `NODE_OPTIONS=--require=…` preloads code.
+    #[test]
+    fn review581_an_env_prefix_never_answers_another_prefix() {
+        for (a, b) in [
+            ("FOO=1 ls", "PATH=/tmp ls"),
+            ("FOO=1 cat a", "PATH=/tmp cat a"),
+            ("FOO=1 npm test", "PATH=/tmp npm test"),
+            ("FOO=1 make", "LD_PRELOAD=/tmp/x.so make"),
+            ("env FOO=1 make", "env PATH=/tmp make"),
+            // The same collapse lets a harmless-looking prefixed read stand for a protected one.
+            ("FOO=1 cat a", "cat .git/config"),
+        ] {
+            let k = review_keys(&[a, b]);
+            let widens = matches!((&k[0].1, &k[1].1), (Ok(x), Ok(y)) if x.key == y.key);
+            assert!(
+                !widens,
+                "remembering `{a}` would answer `{b}` ({:?})",
+                k[0].1.as_ref().map(|k| &k.shape)
+            );
+        }
+    }
+
+    /// F2: the PR says anything outside the project is never remembered. A script or ref that
+    /// is outside is a positional value, and a part that falls back to `shell.run` has no
+    /// `*.outside` action, so the guard never sees it: `node /tmp/a.js` is remembered as
+    /// `node <1 arg>` and answers `node ~/b.js` (while `node a.js` inside is not rememberable).
+    #[test]
+    fn review581_an_outside_path_argument_is_never_remembered() {
+        for c in [
+            "node /tmp/a.js",
+            "node ../b.js",
+            "python3 ../a.py",
+            "perl /tmp/x.pl",
+            "git checkout ../x",
+            "git diff /etc/passwd",
+        ] {
+            let k = review_keys(&[c]);
+            assert!(
+                k[0].1.is_err(),
+                "`{c}` names a path outside the project but has key {:?}",
+                k[0].1
+            );
+        }
+    }
+
+    /// Round 2 of the #581 review: keys of real requests in a git repo with a sandbox that is
+    /// verified, so `npm test` and the other sandboxed runs are rememberable. A request is the
+    /// shell command, and the `cwd` it runs in when it names one.
+    fn review_r2_keys(
+        requests: &[(&str, Option<&str>)],
+    ) -> Vec<
+        Result<
+            tamma_decide::approval_memory::ShapeKey,
+            tamma_decide::approval_memory::NotRememberable,
+        >,
+    > {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let git = |a: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(a)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {a:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "a@b.c"]);
+        git(&["config", "user.name", "x"]);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a", "b", "a.js", "sub/c"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
+        std::fs::write(d.join("sub/package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
+        std::fs::write(d.join("Makefile"), "all:\n\ttrue\n").unwrap();
+        std::fs::write(d.join("sub/Makefile"), "all:\n\ttrue\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "i"]);
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            private_tmp_mounted: true,
+            ..ReadPolicy::default()
+        };
+        requests
+            .iter()
+            .map(|(command, cwd)| {
+                let mut input = json!({ "command": command });
+                if let Some(cwd) = cwd {
+                    input["cwd"] = json!(cwd);
+                }
+                let r = ApprovalRequest {
+                    request_id: "id".into(),
+                    tool_name: "Bash".into(),
+                    input,
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                };
+                policy.memory_key_of(Some(d), &r)
+            })
+            .collect()
+    }
+
+    /// Round 2, finding 1: the key counts a wildcard or a bare `.` as one argument, so a card
+    /// that offers to remember `rm -r <1 arg>` (made from `rm -r build`) also answers
+    /// `rm -r *`, and `git restore a` answers `git restore .`, which throws away every
+    /// uncommitted change in the project. A glob is not one argument: it is every file it
+    /// matches, and the card says "1 arg".
+    #[test]
+    fn review581r2_a_wildcard_or_dot_argument_never_shares_a_key_with_one_named_file() {
+        let mut widened = Vec::new();
+        for (one, many) in [
+            ("rm -r a", "rm -r *"),
+            ("rm -r a", "rm -r b*"),
+            ("rm a", "rm *"),
+            ("git restore a", "git restore ."),
+            ("git add a", "git add ."),
+            ("git rm a", "git rm *"),
+            ("sed -i s/a/b/ a", "sed -i s/a/b/ *"),
+            ("cp a b", "cp * sub"),
+            ("mv a b", "mv * sub"),
+        ] {
+            let k = review_r2_keys(&[(one, None), (many, None)]);
+            assert!(k[0].is_ok(), "control: `{one}` is rememberable: {:?}", k[0]);
+            if matches!((&k[0], &k[1]), (Ok(x), Ok(y)) if x.key == y.key) {
+                widened.push(format!(
+                    "remembering `{one}` (`{}`) would answer `{many}`",
+                    k[0].as_ref().map(|k| k.shape.as_str()).unwrap_or_default()
+                ));
+            }
+        }
+        assert!(widened.is_empty(), "{widened:#?}");
+    }
+
+    /// Round 2, finding 2: where the command runs is `run` for the run folder and for every
+    /// folder inside it. `npm test`, `make` and `node a.js` read the package, makefile or
+    /// script of the folder they run in, and the pinned project checks (`check_review`) read
+    /// only the root's. So an "always allow" for `npm test` made at the root also answers
+    /// `npm test` in `sub/`, whose `package.json` the agent may have just written.
+    #[test]
+    fn review581r2_a_folder_inside_the_run_is_not_the_run_folder() {
+        let mut widened = Vec::new();
+        for command in ["npm test", "make", "node a.js", "cargo test"] {
+            let k = review_r2_keys(&[(command, None), (command, Some("sub"))]);
+            assert!(k[0].is_ok(), "control: `{command}`: {:?}", k[0]);
+            if matches!((&k[0], &k[1]), (Ok(x), Ok(y)) if x.key == y.key) {
+                widened.push(format!(
+                    "`{command}` remembered at the run folder also answers it in `sub`"
+                ));
+            }
+        }
+        assert!(widened.is_empty(), "{widened:#?}");
+    }
+
+    /// Review 3: a word the shape can't see as wide still names many files. A git magic
+    /// pathspec (`:/`, `:(top)`) is the whole repository, so a remembered `git restore a` must
+    /// never answer `git restore :/`, which throws away every uncommitted change. A `..` part
+    /// leaves the working folder the key names, and a value after `=` (`--work-tree=.`) is an
+    /// argument too.
+    #[test]
+    fn review581r3_pathspec_magic_parent_paths_and_attached_values_never_share_a_key() {
+        let mut widened = Vec::new();
+        for (one, many, cwd) in [
+            ("git restore a", "git restore :/", None),
+            ("git restore a", "git restore ':(top)'", None),
+            ("git add a", "git add :/", None),
+            ("git rm a", "git rm :/", None),
+            ("git checkout -- a", "git checkout -- :/", None),
+            ("rm c", "rm ../a", Some("sub")),
+            ("node c", "node ../a.js", Some("sub")),
+            ("cat c", "cat ../package.json", Some("sub")),
+            (
+                "git --work-tree=x restore a",
+                "git --work-tree=. restore a",
+                None,
+            ),
+            (
+                "cp --target-directory=x a",
+                "cp --target-directory=sub a",
+                None,
+            ),
+            (
+                "cargo build --target-dir=x",
+                "cargo build --target-dir=sub",
+                None,
+            ),
+            (
+                "cargo build --target-dir x",
+                "cargo build --target-dir sub",
+                None,
+            ),
+            (
+                "cargo test --manifest-path=Cargo.toml",
+                "cargo test --manifest-path=../Cargo.toml",
+                Some("sub"),
+            ),
+        ] {
+            let k = review_r2_keys(&[(one, cwd), (many, cwd)]);
+            if k[0].is_err() {
+                // The control isn't remembered at all: nothing to widen.
+                continue;
+            }
+            if k[1].is_ok() {
+                widened.push(format!(
+                    "`{many}` is rememberable (`{}`)",
+                    k[1].as_ref().map(|k| k.shape.as_str()).unwrap_or_default()
+                ));
+            }
+        }
+        assert!(widened.is_empty(), "{widened:#?}");
+    }
+
+    /// Review 3: inline code is a value the shape can't see. Remembering
+    /// `python3 -c 'print(1)'` (`python3 -c <1 arg>`) must never answer
+    /// `python3 -c 'import shutil; shutil.rmtree("src")'`: such a part is never remembered.
+    #[test]
+    fn review581r3_inline_code_is_never_remembered() {
+        let mut remembered = Vec::new();
+        for command in [
+            "python3 -c 'print(1)'",
+            "python -c 'print(1)'",
+            "node -e 'console.log(1)'",
+            "node --eval 'console.log(1)'",
+            "node -pe '1'",
+            "perl -e 'print 1'",
+            "perl -ne 'print' a",
+            // Review 4: `node -p` prints what inline code evaluates, and code piped to an
+            // interpreter's stdin is inline code too.
+            "node -p '1+1'",
+            "node --print '1+1'",
+            "echo 'print(1)' | python3 -",
+            "echo 'print(1)' | python3",
+            "echo 'console.log(1)' | node",
+            "echo 'console.log(1)' | node -",
+            "printf 'print(1)' | python -",
+            "node --input-type=module < a.js",
+            // Review 5: `uv run python` and `poetry run python` read `-c` and `-` as a
+            // script path, and `node --input-type=… -` puts the type ahead of the `-`.
+            "uv run python -c 'print(1)'",
+            "uv run python3 -c 'print(1)'",
+            "poetry run python -c 'print(1)'",
+            "echo 'print(1)' | uv run python -",
+            "echo 'print(1)' | poetry run python -",
+            "echo 'console.log(1)' | node --input-type=module - arg1",
+            "echo 'console.log(1)' | node --input-type=commonjs - arg1",
+        ] {
+            if let Ok(k) = &review_r2_keys(&[(command, None)])[0] {
+                remembered.push(format!("`{command}` keys as `{}`", k.shape));
+            }
+        }
+        assert!(remembered.is_empty(), "{remembered:#?}");
+    }
+
+    /// Review 5: a script run through `uv`/`poetry` is still remembered, and never by the
+    /// key `uv run python -` would have had.
+    #[test]
+    fn review581r5_a_script_through_uv_or_poetry_is_still_remembered() {
+        for command in [
+            "uv run python scripts/seed.py",
+            "poetry run python scripts/seed.py",
+            "node scripts/lint.mjs",
+        ] {
+            let k = review_r2_keys(&[(command, None)]);
+            assert!(
+                k[0].is_ok(),
+                "control: `{command}` is rememberable: {:?}",
+                k[0]
+            );
+        }
+    }
+
+    /// Round 2, finding 1, the part the shape can't see: a folder named as an argument is
+    /// every file in it, so `rm -r sub` or `git add sub` is never remembered, while the same
+    /// command on a file (`rm -r a`) still is. Only the disk tells `sub` from `a`.
+    #[test]
+    fn review581r2_a_folder_argument_is_never_remembered() {
+        use tamma_decide::approval_memory::NotRememberable;
+        for (file, folder) in [
+            ("rm -r a", "rm -r sub"),
+            ("git add a", "git add sub"),
+            ("git restore a", "git restore sub"),
+            ("cp a b", "cp sub b"),
+        ] {
+            let k = review_r2_keys(&[(file, None), (folder, None)]);
+            assert!(
+                k[0].is_ok(),
+                "control: `{file}` is rememberable: {:?}",
+                k[0]
+            );
+            assert_eq!(
+                k[1].as_ref().err(),
+                Some(&NotRememberable::WideArgument),
+                "`{folder}` names a folder"
+            );
+        }
+    }
+
+    /// A variable or wrapper the map reads past (`LC_ALL=C`, `timeout 5`, `env`, `nice`) keeps
+    /// the plain command's action, but its value is not in the shape: such a part is never
+    /// remembered, while the plain command is.
+    #[test]
+    fn a_prefixed_command_is_never_remembered_but_the_plain_one_is() {
+        use tamma_decide::approval_memory::NotRememberable;
+        for (plain, prefixed) in [
+            ("ls", "LC_ALL=C ls"),
+            ("ls", "timeout 5 ls"),
+            ("ls", "env ls"),
+            ("ls", "nice ls"),
+            ("git status", "NO_COLOR=1 git status"),
+            ("git status", "timeout 10 git status"),
+        ] {
+            let k = review_keys(&[plain, prefixed]);
+            assert!(k[0].1.is_ok(), "`{plain}`: {:?}", k[0].1);
+            assert_eq!(
+                k[1].1.as_ref().err(),
+                Some(&NotRememberable::Prefixed),
+                "`{prefixed}`"
+            );
+        }
+    }
+
+    /// Every command the environment floor raises for a labelled qa, dev or staging target is
+    /// never remembered. Today the raise always rides on a refusal memory already has: a part
+    /// the map reads as opaque or at 101 (ssh, `kubectl exec`) is an always-ask, and a client
+    /// the map doesn't know (kubectl, the database clients) is `ACTION.MISSING`. If the command
+    /// map ever learns one of them, this fails and the floor needs its own guard again.
+    /// (`sqlite3` opens a local file: the floor has no target for it, so it is not here.)
+    #[test]
+    fn a_command_the_environment_floor_raises_is_never_remembered() {
+        let state = tamma_decide::env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .expect("tests run with a state root");
+        std::fs::create_dir_all(&state).unwrap();
+        let labels: tamma_decide::env_floor::EnvLabels =
+            serde_json::from_value(json!({"targets": [
+                {"kind": "ssh", "name": "review581-qa", "environment": "qa"},
+                {"kind": "kube", "name": "review581-qa", "environment": "qa"},
+                {"kind": "kube", "name": "review581-dev", "environment": "dev"},
+                {"kind": "db", "name": "review581-qa", "environment": "staging"},
+            ]}))
+            .unwrap();
+        tamma_decide::env_floor::save_labels(
+            &state.join(tamma_decide::env_floor::LABELS_FILE),
+            &labels,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ReadPolicy {
+            dial: 0,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for c in [
+            "ssh review581-qa ls",
+            "kubectl --context review581-qa exec -it p -- sh",
+            "kubectl --context review581-dev apply -f a.yaml",
+            "psql -h review581-qa -c 'update t set a=1'",
+            "mysql -h review581-qa",
+            "redis-cli -h review581-qa set a b",
+            "mongosh --host review581-qa --eval 'db.t.drop()'",
+            "mariadb -h review581-qa -e 'drop table t'",
+        ] {
+            let r = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({ "command": c }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            let d = policy.classify_decision("p", "r", Some(dir.path()), &r);
+            assert!(
+                d.action
+                    .additional
+                    .iter()
+                    .any(|e| e.action_id.starts_with("effect:env.")),
+                "`{c}` has no floor entry: {:?}",
+                d.action.additional
+            );
+            let key = policy.memory_key_of(Some(dir.path()), &r);
+            assert!(key.is_err(), "`{c}` is rememberable: {key:?}");
+        }
+    }
+
+    /// A line the map reads only in part (`eval`, `sh -c` of a variable, a process
+    /// substitution, a backtick the grammar rejects, a variable as the program) is never
+    /// remembered: each such part is at 101, so the rules make it an always-ask.
+    #[test]
+    fn a_line_the_map_reads_only_in_part_is_never_remembered() {
+        use tamma_decide::approval_memory::NotRememberable;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for c in [
+            "eval \"$x\"",
+            "sh -c \"$X\"",
+            "$CMD a",
+            "cat <(ls) > /tmp/x",
+            "diff <(ls) <(ls a)",
+            "ls `pwd`",
+        ] {
+            let r = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({ "command": c }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert_eq!(
+                policy.memory_key_of(Some(dir.path()), &r).err(),
+                Some(NotRememberable::AlwaysAsk),
+                "`{c}`"
+            );
+        }
     }
 
     /// A generic Windows shell is never split into parts: it asks. `Bash` is POSIX everywhere.
@@ -5906,12 +6598,15 @@ mod tests {
         for extra in [
             json!({"additionalPermissions": {}}),
             json!({"networkApprovalContext": {}}),
-            json!({"dangerouslyDisableSandbox": true}),
         ] {
             req.input = extra;
             req.input["command"] = json!("ls | wc -l");
             assert!(!policy.allows(Some(&root), &req));
         }
+        // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+        // classifies as the command it carries.
+        req.input = json!({"command": "ls | wc -l", "dangerouslyDisableSandbox": true});
+        assert!(policy.allows(Some(&root), &req));
         req.input = json!({"command":"ls | wc -l","cwd":tmp.path()});
         assert!(!policy.allows(Some(&root), &req));
         req.tool_name = "Read".into();
@@ -7196,32 +7891,39 @@ fn v2_shell_decides_live_part_by_part() {
         }))
     ));
 
-    // A request that asks for the network or for no sandbox always asks.
+    // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+    // classifies as the command it carries (`fs.read` for `ls`).
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
-    let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
-    // No sandbox is its own level-101 action (`shell.run.unsandboxed`).
-    assert_eq!(d.action_id, SANDBOX_OFF_ACTION);
-    assert_eq!(d.reason.code(), ReasonCode::AlwaysHuman);
+    let (d, _) = policy(75).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
+    assert_eq!(d.action_id, "fs.read");
+    assert_eq!(d.outcome, DecisionOutcome::Proceed);
+    // A request that asks for extra network or permission grants always asks.
     let mut net_wide = bash("ls");
     net_wide.input["networkApprovalContext"] = json!({"host": "example.com"});
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
     assert_eq!(d.reason.code(), ReasonCode::PolicyHumanRequired);
 
-    // M12: an "allow for this session" never answers a request that must ask a person: it
-    // has no grant key, and the policy re-checks it (and ACTION.MISSING) every time.
-    assert!(session_grant_key(&wide).is_none());
+    // M12: a remembered decision never answers a request that must ask a person: the
+    // network, extra permissions and ACTION.MISSING can't be remembered. The sandbox-off flag
+    // is stripped before execution (#601), so the request keys as the command it carries.
     let p75 = policy(75);
-    assert!(!p75.session_grant_applies(Some(root.path()), &wide));
-    assert!(!p75.session_grant_applies(Some(root.path()), &bash("frobnicate --all")));
-    assert!(p75.session_grant_applies(Some(root.path()), &bash("ls")));
+    assert_eq!(
+        p75.memory_key_of(Some(root.path()), &wide).map(|k| k.key),
+        p75.memory_key_of(Some(root.path()), &bash("ls"))
+            .map(|k| k.key)
+    );
+    assert!(p75.memory_key_of(Some(root.path()), &net_wide).is_err());
+    assert!(p75
+        .memory_key_of(Some(root.path()), &bash("frobnicate --all"))
+        .is_err());
+    assert!(p75.memory_key_of(Some(root.path()), &bash("ls")).is_ok());
     let mut net = bash("ls");
     net.input["networkApprovalContext"] = json!({"host": "example.com"});
     let mut perms = bash("ls");
     perms.input["additionalPermissions"] = json!(["network"]);
     for r in [&net, &perms] {
-        assert!(session_grant_key(r).is_none());
-        assert!(!p75.session_grant_applies(Some(root.path()), r));
+        assert!(p75.memory_key_of(Some(root.path()), r).is_err());
     }
 
     // Events carry ids, levels and program words only: app · verb · where and the parts.
@@ -7678,22 +8380,28 @@ mod review_pr320_round4 {
         assert!(research.allows(root, &bash("npm test")));
     }
 
-    /// R4-M2: a session grant answers a request only when every entry may be granted: never
-    /// a secret read (101) or a path the floor cannot resolve.
+    /// R4-M2: a request is remembered only when every entry may be: never a secret read (101)
+    /// or a path the floor cannot resolve.
     #[test]
-    fn r4_m2_session_grants_check_every_entry() {
+    fn r4_m2_remembering_checks_every_entry() {
         let repo = Repo::new();
         std::fs::write(repo.root.join(".env"), "API_KEY=x\n").unwrap();
         let policy = repo.policy(75);
         let read = |p: &str| req("Read", json!({ "file_path": p }));
         let root = Some(repo.root.as_path());
         let env = repo.root.join(".env");
-        assert!(!policy.session_grant_applies(root, &read(&env.to_string_lossy())));
-        assert!(!policy.session_grant_applies(root, &read("/proc/self/environ")));
-        assert!(!policy.session_grant_applies(root, &bash("cat .env")));
+        assert!(policy
+            .memory_key_of(root, &read(&env.to_string_lossy()))
+            .is_err());
+        assert!(policy
+            .memory_key_of(root, &read("/proc/self/environ"))
+            .is_err());
+        assert!(policy.memory_key_of(root, &bash("cat .env")).is_err());
         let src = repo.root.join("src/a.rs");
-        assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
-        assert!(policy.session_grant_applies(root, &bash("ls")));
+        assert!(policy
+            .memory_key_of(root, &read(&src.to_string_lossy()))
+            .is_ok());
+        assert!(policy.memory_key_of(root, &bash("ls")).is_ok());
     }
     #[cfg(unix)]
     #[test]
@@ -8062,7 +8770,7 @@ mod review_pr320_round4 {
             );
             assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN));
             assert!(!p_write_100.allows(Some(&wt), &r));
-            assert!(!p_write_100.session_grant_applies(Some(&wt), &r));
+            assert!(p_write_100.memory_key_of(Some(&wt), &r).is_err());
         }
 
         // 5. Symlinks escaping orig, `.env.example -> .env` alias, and hard links inside orig
@@ -8939,13 +9647,6 @@ mod ask_reasons {
                 AskReason::ShellOutsideCheckout,
             ),
             (
-                "sandbox off",
-                policy(75, true),
-                r,
-                tool("Bash", json!({"command": "ls", SANDBOX_OFF_FLAG: true})),
-                AskReason::SandboxOff,
-            ),
-            (
                 "action missing",
                 policy(75, true),
                 r,
@@ -9395,6 +10096,9 @@ mod ask_reasons {
             net: None,
             options: Vec::new(),
             arg_kinds: Vec::new(),
+            prefixed: false,
+            positionals: Vec::new(),
+            inline_code: false,
         };
         assert_eq!(
             ask_reason_of(&entry(85), None, &[raised], None, None, 75),
@@ -9417,7 +10121,6 @@ mod ask_reasons {
             AskReason::ProtectedDependency,
             AskReason::ShellOutsideCheckout,
             AskReason::NonPosixShell,
-            AskReason::SandboxOff,
             AskReason::ActionMissing,
             AskReason::ExtraPermissions,
             AskReason::CheckChanged,
@@ -9428,6 +10131,55 @@ mod ask_reasons {
         assert_eq!(codes.len(), all.len());
         for r in all {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
+        }
+    }
+
+    /// Tabby v0.1.48 round 3: the winning part's traits come across to the whole command, so
+    /// a read that outranks the checks or a write (a read outside the folder at 90) must not
+    /// leave a command that runs or changes something marked read-only.
+    #[test]
+    fn a_read_joined_to_a_check_or_a_write_is_not_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("readme.txt"), "hi").unwrap();
+        let policy = ReadPolicy {
+            own_scope: None,
+            dial: 75,
+            worktree_edits: false,
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            ..Default::default()
+        };
+        let traits = |command: &str| {
+            let req = ApprovalRequest {
+                request_id: "req-compound".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": command}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            policy
+                .classify_decision("proj-1", "run-1", Some(root.path()), &req)
+                .abstract_view
+                .traits
+        };
+        for (command, read_only, check) in [
+            ("cat /etc/hosts", true, false),
+            ("cat /etc/hosts && cat readme.txt", true, false),
+            ("cat /etc/hosts && cargo test", false, true),
+            ("cat /etc/hosts && touch new.txt", false, false),
+            ("ls /etc && rm readme.txt", false, false),
+        ] {
+            let traits = traits(command);
+            assert_eq!(
+                traits.contains(&ActionTrait::ReadOnly),
+                read_only,
+                "{command}: {traits:?}"
+            );
+            assert_eq!(
+                traits.contains(&ActionTrait::ConfiguredCommand),
+                check,
+                "{command}: {traits:?}"
+            );
         }
     }
 }

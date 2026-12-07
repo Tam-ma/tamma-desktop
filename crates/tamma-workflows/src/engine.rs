@@ -2221,6 +2221,10 @@ impl Workflows {
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
+            // A run started again after a failure keeps what the person asked for, item by item.
+            if let Some(from) = wf.params["input"]["asked_from"].as_str() {
+                crate::asked::carry(tx, &wf, from)?;
+            }
             if let (Some(run_id), Some(gate)) = (&requirements_run, &gate) {
                 let request = [&wf.params["input"]["original_request"], &wf.params["brief"], &wf.params["title"]]
                     .into_iter()
@@ -2638,6 +2642,18 @@ impl Workflows {
             "running",
             json!({"resumed_by": principal}),
         )
+    }
+
+    /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
+    /// held for its decision; the person gets the run's not-done question
+    /// ([`crate::done_gates::ask_person`]).
+    pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
+        let id = args["workflow_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
+            .to_owned();
+        let now = self.now();
+        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -4034,6 +4050,10 @@ impl Workflows {
                 Ok(())
             })?;
         }
+        // Held for the Orchestrator's decision: it waits for that, unchecked and unrepaired.
+        if crate::done_gates::held_for_orchestrator(wf) {
+            return Ok(Some("escalated".into()));
+        }
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             // Local-only runs have nothing for a model to check: they finish here.
             if local_only(&wf.graph) && !wf.dry_run {
@@ -4139,7 +4159,7 @@ impl Workflows {
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
-                    *wake.borrow_mut() = crate::done_gates::hold(tx, wf, &check, &now)?;
+                    *wake.borrow_mut() = crate::done_gates::hold_not_done(tx, wf, &check, &now)?;
                     return Ok(Some("escalated".into()));
                 }
                 tx.execute(
@@ -4315,6 +4335,12 @@ impl Workflows {
         // implementation or a Tamma AI run starts; nothing guesses them.
         let gated = match gated {
             None => self.open_points_hold(wf, &stage)?,
+            held => held,
+        };
+        // Part of the request the requirements left out: only the person drops it, on a card
+        // that says what is dropped, before planning or implementation starts.
+        let gated = match gated {
+            None => self.asked_drop_hold(wf, &stage)?,
             held => held,
         };
         let step = if let Some(step) = gated {
@@ -5572,6 +5598,8 @@ impl Workflows {
             // The project's approved hosts and caller-info lists, read on every check, and this
             // computer's secret HMACs (the curl/wget secret scan).
             net: self.net_hosts_for(&wf.project_id),
+            // The project's remembered approval decisions, read when a request would ask.
+            memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
             ..Default::default()
@@ -5780,6 +5808,14 @@ impl Workflows {
                 InputKind::Answers,
                 format!("answers:open-points-{}", wf.workflow_id),
             ));
+        }
+        // What the person asked for, item by item: every later step delivers each one.
+        if let Some(line) = self
+            .read(|c| crate::asked::load(c, &wf.workflow_id))?
+            .and_then(|l| l.brief())
+        {
+            answers.push(line);
+            manifest.push((InputKind::Request, format!("asked:{}", wf.workflow_id)));
         }
         Ok(RequestInputs {
             request,
@@ -8274,7 +8310,7 @@ impl Workflows {
                     now
                 ],
             )?;
-            crate::done_gates::hold(tx, wf, &check, &now)
+            crate::done_gates::hold_not_done(tx, wf, &check, &now)
         })?;
         if let Some(message_id) = wake {
             if self.unprompted_work_allowed()? {

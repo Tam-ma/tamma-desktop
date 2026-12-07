@@ -997,11 +997,7 @@ pub struct ApprovalRequest {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
-    /// Allow, and auto-allow the same tool for the rest of this session.
-    AllowSession,
-    Deny {
-        reason: String,
-    },
+    Deny { reason: String },
 }
 
 impl ApprovalDecision {
@@ -1172,11 +1168,24 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
-    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
-    /// with a policy re-checks refusals and requests that must ask a person.
-    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
-        true
+    /// [`Self::decide`], and whether the call it allows may change something. A handler that
+    /// cannot tell how a call was allowed counts every allowed call but a file read, search or
+    /// listing; one with the rules says `false` only for a read the rules ran by themselves.
+    fn decide_judged(&self, req: &ApprovalRequest) -> (ApprovalDecision, bool) {
+        let decision = self.decide(req);
+        let may_change = decision.is_allow() && !reads_files_only(req);
+        (decision, may_change)
     }
+}
+
+/// A file read, search or listing by its tool alone (its arguments unread). Only a tool the
+/// gate knows for this tool set: an unknown one may do anything.
+pub fn reads_files_only(req: &ApprovalRequest) -> bool {
+    matches!(
+        crate::tool_actions::resolve(req),
+        crate::tool_actions::ToolAction::Request(r)
+            if matches!(r.tool_name.as_str(), "Read" | "Grep" | "Glob")
+    )
 }
 
 /// The fail-closed default: every tool request is denied.
@@ -1352,6 +1361,9 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
+    /// True once the current attempt was allowed a tool call that may change something
+    /// (anything but reading files): its work can no longer be called read-only.
+    side_effects_allowed: Arc<AtomicBool>,
     /// The tools the current attempt used, in order (bounded): what a next account is told
     /// when this attempt stops partway.
     tool_log: Arc<Mutex<ToolLog>>,
@@ -1605,6 +1617,7 @@ impl TurnExecutionContext {
         TurnExecutionContext {
             rate_limits,
             tool_activity,
+            side_effects_allowed: Arc::new(AtomicBool::new(false)),
             tool_log,
             usage,
             sink,
@@ -1722,6 +1735,7 @@ impl TurnExecutionContext {
     /// attempt starts.
     pub fn reset_tool_activity(&self) {
         self.tool_activity.store(false, Ordering::Relaxed);
+        self.side_effects_allowed.store(false, Ordering::Relaxed);
         if let Ok(mut log) = self.tool_log.lock() {
             *log = ToolLog::default();
         }
@@ -1746,19 +1760,19 @@ impl TurnExecutionContext {
         self.tool_activity.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether the current attempt was allowed a tool call that may change something: one a
+    /// person allowed (now or by an earlier session grant), or one the rules ran that does more
+    /// than read ([`ApprovalHandler::decide_judged`]). Reset with [`Self::reset_tool_activity`].
+    pub fn allowed_side_effects(&self) -> bool {
+        self.side_effects_allowed.load(Ordering::Relaxed)
+    }
+
     /// Next pending steer message, if any (non-blocking).
     pub fn try_steer(&self) -> Option<String> {
         if let Some(next) = &self.durable_steer {
             return next();
         }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
-    }
-
-    /// Whether an earlier session grant may answer `req` (no handler: never).
-    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
-        self.approvals
-            .as_ref()
-            .is_some_and(|h| h.session_grant_applies(req))
     }
 
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
@@ -1769,10 +1783,15 @@ impl TurnExecutionContext {
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(handler.decide(&owned));
+            let _ = tx.send(handler.decide_judged(&owned));
         });
-        rx.recv_timeout(self.approval_timeout)
-            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"))
+        let (decision, may_change) = rx
+            .recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
     }
 
     /// Shares a person-wait clock with the approval handler that parks asks for a person.
@@ -2001,9 +2020,9 @@ mod streaming_tests {
         );
 
         let yes = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
-            |_: &ApprovalRequest| ApprovalDecision::AllowSession,
+            |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
         )));
-        assert_eq!(yes.decide(&req), ApprovalDecision::AllowSession);
+        assert_eq!(yes.decide(&req), ApprovalDecision::AllowOnce);
     }
 
     #[test]
@@ -2067,6 +2086,62 @@ mod streaming_tests {
             exec.working_time(t0 + hours(5), t0),
             hours(5) - MAX_PERSON_WAIT_CREDIT
         );
+    }
+
+    /// Tabby v0.1.48 round 2: what an attempt was allowed decides whether its work can be
+    /// called read-only. A handler that cannot tell how a call was allowed counts all but a
+    /// file read; a new attempt starts with nothing allowed.
+    #[test]
+    fn an_attempt_remembers_whether_it_was_allowed_a_change() {
+        let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
+            |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+        )));
+        let read = req("Read", serde_json::json!({"file_path": "src/lib.rs"}));
+        assert!(exec.decide(&read).is_allow());
+        assert!(exec
+            .decide(&req("Grep", serde_json::json!({"pattern": "x"})))
+            .is_allow());
+        assert!(!exec.allowed_side_effects());
+        assert!(exec
+            .decide(&req("Bash", serde_json::json!({"command": "ls"})))
+            .is_allow());
+        assert!(exec.allowed_side_effects());
+        exec.reset_tool_activity();
+        assert!(!exec.allowed_side_effects());
+        // Nothing allowed, nothing changed.
+        let denied = TurnExecutionContext::default();
+        assert!(!denied
+            .decide(&req("Bash", serde_json::json!({"command": "rm x"})))
+            .is_allow());
+        assert!(!denied.allowed_side_effects());
+    }
+
+    /// Only a harness's own read, search or listing tool reads files: a tool named `Read` that
+    /// is not one of its harness's tools is unknown, and may do anything.
+    #[test]
+    fn only_a_known_read_tool_reads_files_only() {
+        let req = |tool: &str, set: Option<crate::tool_actions::ToolSet>| ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: tool.into(),
+            input: serde_json::json!({"file_path": "src/lib.rs"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: set,
+        };
+        use crate::tool_actions::ToolSet;
+        assert!(reads_files_only(&req("Read", None)));
+        assert!(reads_files_only(&req("Read", Some(ToolSet::Claude))));
+        assert!(reads_files_only(&req("read", Some(ToolSet::OpenCode))));
+        assert!(!reads_files_only(&req("Read", Some(ToolSet::Codex))));
+        assert!(!reads_files_only(&req("Bash", None)));
     }
 
     #[test]

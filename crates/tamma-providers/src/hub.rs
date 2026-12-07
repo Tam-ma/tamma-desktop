@@ -738,6 +738,38 @@ pub struct ModelPin {
     pub model: String,
 }
 
+/// Standing sandbox instruction added to every tool-capable turn with a working directory.
+/// Claude's allow reply carries no message field (and a deny stops the command), so the turn
+/// starts knowing the sandbox stays on and `dangerouslyDisableSandbox` is ignored.
+pub const SANDBOX_STANDING_LINE_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, dangerouslyDisableSandbox does nothing, and listening on loopback is allowed.";
+/// Standing sandbox instruction when the person has turned local servers off.
+pub const SANDBOX_STANDING_LINE_NO_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, and dangerouslyDisableSandbox does nothing.";
+
+fn turn_request_input(
+    cwd: Option<&std::path::Path>,
+    tools_enabled: bool,
+    local_servers: bool,
+    input: &str,
+) -> String {
+    match cwd {
+        None => input.to_owned(),
+        Some(p) if tools_enabled => {
+            let sandbox_line = if local_servers {
+                SANDBOX_STANDING_LINE_LOOPBACK
+            } else {
+                SANDBOX_STANDING_LINE_NO_LOOPBACK
+            };
+            format!(
+                "Project working directory: {}\n{sandbox_line}\n{input}",
+                p.display()
+            )
+        }
+        Some(p) => format!("Project working directory: {}\n{input}", p.display()),
+    }
+}
+
 /// What a turn routes by. A turn without a role is Chat work: it follows the Chat ranking.
 fn turn_request(spec: &TurnSpec) -> RoutingRequest {
     RoutingRequest {
@@ -901,6 +933,15 @@ fn entry_key_of(instance_id: &str, model: &str) -> String {
 fn is_review(spec: &TurnSpec) -> bool {
     !spec.review_authors.is_empty()
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+}
+
+/// A review attempt that changed nothing, so its work can always be given to the next reviewer,
+/// even when its own outcome is unknown: the turn may not edit the worktree, and the attempt
+/// was allowed no call but reading files (nothing a person or a session grant let through).
+fn is_read_only_review(spec: &TurnSpec, exec: Option<&TurnExecutionContext>) -> bool {
+    is_review(spec)
+        && !spec.approval_policy.worktree_edits
+        && !exec.is_some_and(TurnExecutionContext::allowed_side_effects)
 }
 
 /// How many failed reviewers the "no reviewer is left" message names, and how long each one's
@@ -7999,13 +8040,17 @@ impl ProviderHub {
                 if let Some(payload) = &explanation {
                     e.explain_model(&mut events, payload.clone());
                 }
+                let local_server = self.local_test_server_enabled();
+                let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
                     model: selection.model.clone(),
-                    input: cwd.as_ref().map_or_else(
-                        || spec.input.clone(),
-                        |p| format!("Project working directory: {}\n{}", p.display(), spec.input),
+                    input: turn_request_input(
+                        cwd.as_deref(),
+                        tools_enabled,
+                        local_server,
+                        &spec.input,
                     ),
                     native_thread_id: handoff.target_native_thread_id.clone(),
                     handoff: handoff.has_prompt().then_some(handoff),
@@ -8159,17 +8204,24 @@ impl ProviderHub {
             // Only fail over on empty zero-work output for strictly tool-disabled turns or
             // read-only review turns where we have positive proof that no tool activity ran.
             // Never replay a turn that may have executed side-effecting tools.
-            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+            let tool_events = exec.is_some_and(TurnExecutionContext::take_tool_activity)
                 || matches!(&result, Ok(o) if o.tool_activity);
-            let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
+            // A call the attempt was allowed that may change something counts as work done,
+            // even when no tool event streamed before the turn ended.
+            let tool_activity =
+                tool_events || exec.is_some_and(TurnExecutionContext::allowed_side_effects);
+            let safe_to_replay =
+                spec.allowed_tools.as_deref() == Some(&[]) || is_read_only_review(&spec, exec);
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
             // A reply that is only a tool call never fails: the turn ran tools. Output tokens
             // with no text and no tool call is a silent reply (the budget went to hidden
             // reasoning, or the reply was cut off or filtered).
+            // An allowed change with no tool event is not a tool-only reply: it fails, and as
+            // it may have changed something it stops rather than replays.
             let empty_reply =
-                !tool_activity && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+                !tool_events && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(
@@ -8287,11 +8339,13 @@ impl ProviderHub {
                     // review changed nothing, and an account that ran out of usage or cannot
                     // use its model stopped cleanly — the next one continues the same task in
                     // the same folder, told what was done. Anything else waits for a person.
-                    let read_only_review = is_review(&spec) && !spec.approval_policy.worktree_edits;
+                    // A read-only review hands over even when its outcome is unknown (the
+                    // session ended without a result): it had nothing to apply.
+                    let read_only_review = is_read_only_review(&spec, exec);
                     let hands_over = tool_activity
-                        && !err.outcome_uncertain
                         && (read_only_review
-                            || (interruption.is_some()
+                            || (!err.outcome_uncertain
+                                && interruption.is_some()
                                 && err.kind.hands_over_mid_work()
                                 && spec.required_session.is_none()));
                     if !hands_over {
@@ -8309,6 +8363,7 @@ impl ProviderHub {
                         &mut budget_excluded,
                         empty_no_work,
                         tool_activity && !hands_over,
+                        read_only_review,
                         spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
@@ -8882,6 +8937,7 @@ impl ProviderHub {
         budget_excluded: &mut BTreeSet<String>,
         force_rotate: bool,
         tool_activity: bool,
+        read_only_review: bool,
         spent: Option<TokenUsage>,
     ) -> Result<bool, HubError> {
         let inst = inner
@@ -8922,9 +8978,10 @@ impl ProviderHub {
             )
             .map(|c| c.policy.clone())
             .unwrap_or_default();
-        let rotate = if err.outcome_uncertain {
+        let rotate = if err.outcome_uncertain && !read_only_review {
             // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
-            // account that said it is out is still marked out.
+            // account that said it is out is still marked out. A read-only review has no
+            // effect to apply, so it goes on to the next reviewer below.
             if err.kind == ErrorKind::QuotaExhausted {
                 record_quota_error(inner, &inst, err, now);
             }
@@ -10673,6 +10730,98 @@ mod account_reuse_tests {
         assert!(!hub.local_test_server_enabled());
         hub.set_local_test_server(true).unwrap();
         assert!(hub.local_test_server_enabled());
+    }
+
+    #[test]
+    fn tool_turns_carry_the_standing_sandbox_instruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_loopback = turn_request_input(Some(dir.path()), true, true, "Run the tests.");
+        assert!(
+            with_loopback.contains("sandbox stays on"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("listening on loopback is allowed"),
+            "{with_loopback}"
+        );
+        assert!(with_loopback.ends_with("Run the tests."));
+
+        let without_loopback = turn_request_input(Some(dir.path()), true, false, "Run the tests.");
+        assert!(
+            without_loopback.contains("sandbox stays on"),
+            "{without_loopback}"
+        );
+        assert!(
+            without_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{without_loopback}"
+        );
+        assert!(
+            !without_loopback.contains("listening on loopback is allowed"),
+            "{without_loopback}"
+        );
+
+        // Tool-less turns and turns without a checkout do not get shell/sandbox instructions.
+        let toolless = turn_request_input(Some(dir.path()), false, true, "Vote.");
+        assert!(
+            !toolless.contains("dangerouslyDisableSandbox"),
+            "{toolless}"
+        );
+        let no_cwd = turn_request_input(None, true, true, "Review the diff.");
+        assert_eq!(no_cwd, "Review the diff.");
+
+        // End-to-end through `ProviderHub::run_turn`: the driver receives the standing line
+        // when `cwd` is set and tools are enabled, and updates when local servers are toggled.
+        let factory = crate::drivers::ScriptedFactory::new();
+        let hub = hub_with(dir.path(), factory.clone());
+        let reg: RegisterSpec = serde_json::from_value(json!({
+            "instance_id": "claude-main",
+            "driver": "claude",
+            "account": "dev@example.com",
+            "account_home": "isolated",
+            "display_name": "Claude",
+            "models": ["m"],
+        }))
+        .unwrap();
+        hub.register(reg).unwrap();
+        let chain: ChainSetSpec = serde_json::from_value(json!({
+            "chain": {
+                "id": "coding",
+                "scope": { "role": "implementer" },
+                "entries": [{ "instance_id": "claude-main", "model": "m" }],
+            }
+        }))
+        .unwrap();
+        hub.set_chain(chain).unwrap();
+        let canonical = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let mut s1: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": "wf-sb", "role": "implementer", "input": "Run tests."
+        }))
+        .unwrap();
+        s1.cwd = Some(canonical);
+        hub.run_turn(s1.clone()).unwrap();
+        hub.set_local_test_server(false).unwrap();
+        hub.run_turn(s1).unwrap();
+        let reqs = factory.account("claude-main").requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].input.contains(SANDBOX_STANDING_LINE_LOOPBACK),
+            "{}",
+            reqs[0].input
+        );
+        assert!(
+            reqs[1].input.contains(SANDBOX_STANDING_LINE_NO_LOOPBACK),
+            "{}",
+            reqs[1].input
+        );
+        assert!(
+            !reqs[1].input.contains("listening on loopback is allowed"),
+            "{}",
+            reqs[1].input
+        );
     }
 
     #[test]

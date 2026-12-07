@@ -194,7 +194,7 @@ describe("the not-done card names its open work", () => {
 describe("not-done wording", () => {
   it("maps every check id to a plain name, and an unknown one to Another check", () => {
     for (const id of ["end_state", "tasks", "review", "tests_on_base", "tests_on_head", "landed", "nothing_waiting",
-      "ask_completed", "visual_verify", "tests_kept", "test_count", "acceptance", "run_command", "decision_gate",
+      "ask_completed", "visual_verify", "tests_kept", "test_count", "acceptance", "exact_strings", "run_command", "decision_gate",
       "base_current", "premerge", "branch_pushed"]) {
       expect(notDoneCheckLabel(id)).not.toMatch(/_|Another check/);
     }

@@ -102,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token", "shell.run.unsandboxed"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token"]   # owner answer v2-1: always ask, can never be overridden
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -4802,15 +4802,14 @@ note     = "Decision 1. Fallback for edits. Moved up from 90."
 id       = "shell.run.unsandboxed"
 level    = 101
 about    = "Run a command without the sandbox, where it can read and change files outside the project."
-examples = ["Bash(npm run lint) with dangerouslyDisableSandbox: true"]
+examples = ["ACT.SANDBOX.BYPASSED (honored: false)", "Codex permissions request"]
 match    = []
-judged   = true                 # picked by the engine from the request's own sandbox flag, never by a rule
+judged   = true                 # recorded on ACT.SANDBOX.BYPASSED and Codex permissions requests, never by a shell rule
 traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "user", cost = "low", flags = ["command"] }
 app      = "shell"
 verb     = ["execute"]
 where    = ["any"]
-locked   = true                 # cannot be overridden
-note     = "A shell request that asks to turn the sandbox off (Claude Code's `dangerouslyDisableSandbox`), whatever command it carries. Above shell.run.elevated (95): it would lift every limit on reach, not one. Always asks; no session grant, override or dial value answers it. Tamma keeps its own sandbox on: an allowed request runs with the flag removed, at the same limits as the agent's other commands."
+note     = "Kept as the ACT.SANDBOX.BYPASSED (honored: false) record and for harness permission-widening asks (Codex permissions). A shell request carrying Claude Code's `dangerouslyDisableSandbox` is never honoured—the driver strips the flag before execution and Tamma's OS sandbox stays on—so it is classified as the command it carries instead of asking here (TAM-96)."
 
 [[action]]
 id       = "git.branch.delete.remote"
@@ -5176,7 +5175,7 @@ traits   = { group = "authoring", scope = "account", undo = "none", affects = "u
 app      = "design"
 verb     = ["write"]
 where    = ["remote"]
-note     = "New with the Juice connector. Always asks a person: each call spends credits, up to four designs at once, so no automation level lets an agent spend them unasked."
+note     = "New with the Juice connector. Each call spends money, up to four separately billed designs at once, so no automation level lets an agent spend it unasked: a person answers, or the project's optional monthly Juice budget (Settings, in US dollars) answers while the whole create fits."
 
 [[action]]
 id       = "design.generation.delete"
