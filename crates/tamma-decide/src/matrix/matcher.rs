@@ -12600,7 +12600,8 @@ fn perl_is_in_place(argv: &[String]) -> bool {
 fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
     let mut args = argv.iter().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--" || !arg.starts_with('-') {
+        // Switches end at `--`, `-` (standard input) or the first operand.
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
             break;
         }
         if arg.starts_with("--") {
@@ -12613,9 +12614,7 @@ fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
         if opt == 'i' && !value.is_empty() {
             return false;
         }
-        // Only `-e`/`-E` (and `-I`/`-M`/`-m`) take the next word as their value; `-F` and `-i`
-        // never do.
-        if value.is_empty() && matches!(opt, 'e' | 'E' | 'I' | 'M' | 'm') {
+        if value.is_empty() && perl_option_takes_next_word(opt) {
             args.next();
         }
     }
@@ -12624,13 +12623,20 @@ fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
 
 /// One word of `perl`'s short options, `-` dropped: the plain flags before the first option
 /// that reads a value, that option, and the rest of the word (its value, maybe empty). `None`
-/// when the whole word is plain flags. `-i`, `-F` and `-x` read the rest of the word (`-pie` is
-/// `-p` and `-i` with the suffix `e`); `-e`, `-E`, `-I`, `-M` and `-m` the rest, or else the
-/// next word.
+/// when the whole word is plain flags. `-i`, `-F`, `-x`, `-C`, `-d`, `-D`, `-V`, `-M` and `-m`
+/// read the rest of the word (`-pie` is `-p` and `-i` with the suffix `e`; `-CI` is `-C` with
+/// `I`); `-e`, `-E` and `-I` the rest, or else the next word ([`perl_option_takes_next_word`]).
 fn perl_option_split(body: &str) -> Option<(&str, char, &str)> {
-    let at = body.find(['e', 'E', 'i', 'F', 'x', 'I', 'M', 'm'])?;
+    let at = body.find(['e', 'E', 'i', 'F', 'x', 'I', 'M', 'm', 'C', 'd', 'D', 'V'])?;
     let opt = body[at..].chars().next()?;
     Some((&body[..at], opt, &body[at + opt.len_utf8()..]))
+}
+
+/// Whether perl's option `opt`, with nothing after it in its word, takes the next word as its
+/// value: only `-e`, `-E` and `-I`. (`-M`/`-m` with no module is an error, not a read of the
+/// next word.)
+fn perl_option_takes_next_word(opt: char) -> bool {
+    matches!(opt, 'e' | 'E' | 'I')
 }
 
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
@@ -19224,22 +19230,24 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     i += 1;
                     continue;
                 }
-                if !after_dd && arg.starts_with('-') {
+                if !after_dd && arg.starts_with('-') && arg != "-" {
                     // Walk the word as perl does: an option that reads a value ends it, and
-                    // only `-e`/`-E`/`-I`/`-M`/`-m` with nothing after them in the word take the
-                    // next word (`-pi -eprint FILE` has its code attached; `-pE'…'` is code).
+                    // only `-e`/`-E`/`-I` with nothing after them in the word take the next
+                    // word (`-pi -eprint FILE` has its code attached; `-pE'…'` is code).
                     let mut skip_next = false;
                     if !arg.starts_with("--") {
                         if let Some((_, opt, value)) = perl_option_split(&arg[1..]) {
                             has_inline_code |= matches!(opt, 'e' | 'E');
-                            skip_next =
-                                value.is_empty() && matches!(opt, 'e' | 'E' | 'I' | 'M' | 'm');
+                            skip_next = value.is_empty() && perl_option_takes_next_word(opt);
                         }
                     }
                     i += if skip_next { 2 } else { 1 };
                     continue;
                 }
+                // Perl reads no switch after its first operand (or `-`): every later word is
+                // a file, whatever it starts with.
                 positional.push(arg.to_owned());
+                after_dd = true;
                 i += 1;
             }
             let file_start = if has_inline_code { 0 } else { 1 };

@@ -186,6 +186,14 @@ fn perl_in_place_outside_the_checkout_on_a_secret_or_with_a_suffix_still_asks() 
         "perl -pi -pE's/a/b/' ~/.zshrc",
         "perl -pi -E 's/a/b/' ~/.zshrc",
         "perl -i -pes/a/b/ test/move.test.js ~/.zshrc",
+        // `-C`/`-d`/`-D`/`-V` read the rest of their word, never the next one.
+        "perl -pi -e 's/a/b/' -CI ~/.zshrc",
+        "perl -pi -e 's/a/b/' -CE ~/.zshrc",
+        "perl -pi -e 's/a/b/' -Dm ~/.zshrc",
+        // No switch after the first operand or `-`: a later `-e` is a file name.
+        "perl -pi -e 's/a/b/' test/move.test.js -e ~/.zshrc",
+        "perl -pi script.pl -e ~/.zshrc",
+        "perl -pi - -e ~/.zshrc",
     ] {
         let (action, level) = classify(&l, line);
         assert_eq!(
