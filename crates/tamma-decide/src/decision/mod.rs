@@ -126,6 +126,8 @@ pub enum DeciderKind {
     LocalModel,
     FastDecisions,
     User,
+    /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
+    Orchestrator,
 }
 
 impl DeciderKind {
@@ -135,6 +137,7 @@ impl DeciderKind {
             Self::LocalModel => "local_model",
             Self::FastDecisions => "fast_decisions",
             Self::User => "user",
+            Self::Orchestrator => "orchestrator",
         }
     }
 }
@@ -187,6 +190,10 @@ pub enum ReasonCode {
     /// know. It asks at every dial value and counts as a failure; the fix is a map entry.
     #[serde(rename = "ACTION.MISSING")]
     ActionMissing,
+    /// The Orchestrator allowed an agent's ask below the dial: the act fits the step.
+    OrchestratorAllowed,
+    /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
+    OrchestratorRefused,
 }
 
 impl ReasonCode {
@@ -226,6 +233,10 @@ impl ReasonCode {
                 "outside-project: changes go through the other project's own thread"
             }
             Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
+            Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
+            Self::OrchestratorRefused => {
+                "the Orchestrator refused it: the act does not fit the step"
+            }
         }
     }
 }
@@ -292,6 +303,32 @@ impl DecisionReason {
         Self {
             code: ReasonCode::HumanResolved,
             message: format!("resolved by user with choice '{token}'"),
+        }
+    }
+
+    /// The Orchestrator's answer to an agent's ask, from a closed set of plain-English reasons
+    /// the agent can act on.
+    pub fn orchestrator(answer: OrchestratorAnswer) -> Self {
+        let (code, message) = match answer {
+            OrchestratorAnswer::ScratchWrite => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a scratch file in the run's temp folder fits a \
+                 read-only step",
+            ),
+            OrchestratorAnswer::LocalRun => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a local run to check the work fits a read-only step",
+            ),
+            OrchestratorAnswer::ProjectWrite => (
+                ReasonCode::OrchestratorRefused,
+                "the Orchestrator refused it: this step is read-only and may not change project \
+                 files. Write scratch files under $TMPDIR instead, or leave the change to the \
+                 implement step",
+            ),
+        };
+        Self {
+            code,
+            message: message.to_owned(),
         }
     }
 
@@ -1227,6 +1264,99 @@ impl PlanForecast {
     }
 }
 
+/// What the Orchestrator answered when it answered an agent's ask itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorAnswer {
+    /// Allowed: a write into the run's own temp folder.
+    ScratchWrite,
+    /// Allowed: a local run (tests, a script, a check) that changes no project file.
+    LocalRun,
+    /// Refused: a read-only step tried to change project files.
+    ProjectWrite,
+}
+
+/// The rule that bound the Orchestrator's routing of an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRule {
+    /// At or below the dial, a read-only step's guard fired: the Orchestrator answers.
+    ReadOnlyStep,
+    /// Above the dial: the person answers.
+    AboveDial,
+    /// An always-ask action (level 101), an unknown action or a program the command map does
+    /// not know: the person answers.
+    AlwaysAsk,
+    /// At or below the dial, a guard other than the read-only step fired (a changed project
+    /// check, a policy that names the person, a revision or folder the run does not own): the
+    /// person answers. The model is not asked: these are policy and scope guards.
+    GuardNeedsPerson,
+    /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
+    /// the rules weigh, nor one a model judged. The owner's rule: the agent asks the
+    /// Orchestrator, which decides whether a person is needed and asks in the main chat (a
+    /// follow-up); until then, the person answers (supervisor's ruling on #578).
+    AgentQuestion,
+}
+
+/// Who answers an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTo {
+    Orchestrator,
+    Person,
+}
+
+/// Which agent and step asked: role names and ids only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskedBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
+/// guard (the rules' own reason code) that made the request an ask.
+///
+/// Every ask records its `rule`; an ask of a kind the router tells apart by what it is (not by
+/// its level) also records its `kind` ([`RouteKind`]). The same shape as #587, which adds the
+/// model's `judge` record and more kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routing {
+    pub to: RouteTo,
+    pub rule: RouteRule,
+    pub guard: ReasonCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<OrchestratorAnswer>,
+    #[serde(default)]
+    pub asked_by: AskedBy,
+    /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
+    /// rather than by level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RouteKind>,
+}
+
+/// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
+/// ruling). This branch builds two; #587 adds `unclear` and `unseeable_value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers.
+    AlwaysAsk,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]).
+    AgentQuestion,
+}
+
+/// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
+/// an automatic answer carries `delayMs`, from the request reaching the turn to the answer.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
+
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).
 ///
@@ -1261,6 +1391,9 @@ pub struct AuditEvent {
     /// For the floor's refusal of Tamma's own state: which trigger fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_root_trigger: Option<StateRootTrigger>,
+    /// For an agent's ask the Orchestrator routed: who answers, the rule and the guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
 }
 
 fn default_count() -> u32 {
@@ -1360,6 +1493,7 @@ impl AuditEvent {
             shape: None,
             net_target: None,
             state_root_trigger: None,
+            routing: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
@@ -1396,6 +1530,7 @@ impl AuditEvent {
             shape: None,
             net_target: None,
             state_root_trigger: None,
+            routing: None,
         }
     }
 
@@ -1444,6 +1579,17 @@ impl AuditEvent {
             if let Ok(v) = serde_json::to_value(net_target) {
                 obj["net_target"] = v;
             }
+        }
+        if let Some(trigger) = &self.state_root_trigger {
+            if let Ok(v) = serde_json::to_value(trigger) {
+                obj["state_root_trigger"] = v;
+            }
+        }
+        if let Some(routing) = &self.routing {
+            if let Ok(v) = serde_json::to_value(routing) {
+                obj["routing"] = v;
+            }
+            obj["guard"] = serde_json::to_value(routing.guard).unwrap_or_default();
         }
         obj
     }
@@ -1511,3 +1657,40 @@ where
 #[cfg(test)]
 #[path = "../../tests/unit/audit_sink.rs"]
 mod audit_sink;
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// `routing.kind` is written as recorded (the router sets it for the kinds it tells apart;
+    /// the other rules carry none), and a written routing reads back the same.
+    #[test]
+    fn a_routing_is_written_with_its_kind_and_reads_back() {
+        for (rule, kind) in [
+            (RouteRule::ReadOnlyStep, None),
+            (RouteRule::AboveDial, None),
+            (RouteRule::GuardNeedsPerson, None),
+            (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk)),
+            (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
+        ] {
+            let routing = Routing {
+                to: RouteTo::Person,
+                rule,
+                guard: ReasonCode::AlwaysHuman,
+                answer: None,
+                asked_by: AskedBy::default(),
+                kind,
+            };
+            let written = serde_json::to_value(&routing).unwrap();
+            assert_eq!(
+                written.get("kind").cloned(),
+                kind.map(|k| serde_json::to_value(k).unwrap()),
+                "{written}"
+            );
+            assert_eq!(written["rule"], serde_json::to_value(rule).unwrap());
+            assert!(written.get("answer").is_none(), "{written}");
+            let read: Routing = serde_json::from_value(written).unwrap();
+            assert_eq!(read, routing);
+        }
+    }
+}

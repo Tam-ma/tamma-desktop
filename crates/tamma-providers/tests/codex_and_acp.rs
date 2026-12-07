@@ -968,6 +968,82 @@ fn codex_failed_turns_are_classified() {
     launcher.join();
 }
 
+/// A Codex exec `error` item (here: no model metadata for a local model) is not a tool call:
+/// the turn that then says nothing shows no tool activity, so the hub fails it as an empty
+/// reply instead of counting it as a tool-only turn.
+#[test]
+fn a_codex_exec_error_item_is_not_a_tool_call() {
+    let jsonl = |a: Agent| {
+        for line in [
+            json!({"type": "thread.started", "thread_id": "th-err"}),
+            json!({"type": "item.completed", "item": {"id": "e1", "type": "error",
+                "message": "Model metadata for qwen2.5-coder:7b not found; using defaults"}}),
+            json!({"type": "item.completed", "item": {"id": "t1", "type": "todo_list", "items": []}}),
+            json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": ""}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 0}}),
+        ] {
+            a.emit(line);
+        }
+    };
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(vec![script(jsonl)]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let out = driver
+        .run_turn_streaming(&f.ctx, &turn("qwen2.5-coder:7b", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "");
+    assert!(!out.tool_activity);
+    assert!(!exec.saw_tool_activity());
+    assert!(!sink.events().iter().any(|e| matches!(
+        e,
+        TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. }
+    )));
+    drop(driver);
+    launcher.join();
+}
+
+/// Every `codex exec` item type: only the tool ones count as tool activity, whether the
+/// stream reports the item starting or completing.
+#[test]
+fn only_codex_exec_tool_items_are_tool_activity() {
+    let items = [
+        ("agent_message", false),
+        ("reasoning", false),
+        ("command_execution", true),
+        ("file_change", true),
+        ("mcp_tool_call", true),
+        ("collab_tool_call", true),
+        ("web_search", true),
+        ("todo_list", false),
+        ("error", false),
+    ];
+    for (ty, tool) in items {
+        for phase in ["item.started", "item.completed"] {
+            let jsonl = move |a: Agent| {
+                for line in [
+                    json!({"type": "thread.started", "thread_id": "th-items"}),
+                    json!({"type": phase, "item": {"id": "i1", "type": ty}}),
+                    json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "done"}}),
+                    json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 3}}),
+                ] {
+                    a.emit(line);
+                }
+            };
+            let f = fixture("codex", json!({"transport": "exec"}));
+            let launcher = MockLauncher::with(vec![script(jsonl)]);
+            let driver = codex(&launcher);
+            let (_sink, exec) = collecting();
+            driver
+                .run_turn_streaming(&f.ctx, &turn("gpt-x", "hi"), &exec)
+                .unwrap();
+            assert_eq!(exec.saw_tool_activity(), tool, "{phase} {ty}");
+            drop(driver);
+            launcher.join();
+        }
+    }
+}
+
 #[test]
 fn codex_exec_transport_and_auto_fallback() {
     let jsonl = |a: Agent| {

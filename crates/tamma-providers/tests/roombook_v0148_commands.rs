@@ -468,14 +468,16 @@ impl Run {
             .classify_decision("", "", Some(&self.worktree), &req);
         let (_, audit) = DecisionModule::with_rules(75).decide_with_audit(&d);
         assert_eq!(audit.action_id, "governance.change", "{line}");
-        let record = serde_json::to_string(&audit).unwrap();
+        // What the store keeps of the decision.
+        let payload = audit.to_payload();
+        let record = payload.to_string();
         for path in [STATE.to_str().unwrap(), HOME.to_str().unwrap()] {
             assert!(
                 !record.contains(path),
                 "{line}: the record holds a path: {record}"
             );
         }
-        serde_json::to_value(&audit.state_root_trigger).unwrap()
+        payload["state_root_trigger"].clone()
     }
 }
 

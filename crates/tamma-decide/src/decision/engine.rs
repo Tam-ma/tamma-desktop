@@ -349,6 +349,7 @@ impl DecisionModule {
             shape: ActionShape::for_action(&action_id, &req.action.parts),
             net_target: req.action.net_target.clone(),
             state_root_trigger: eff.winning.state_root_trigger.clone(),
+            routing: None,
         };
         self.audit_sink.emit(&audit);
 
