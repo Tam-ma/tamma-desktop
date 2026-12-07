@@ -3794,6 +3794,8 @@ version = "0.1.50"
 dependencies = [
  "hex",
  "nix 0.28.0",
+ "proc-macro2",
+ "quote",
  "regex",
  "rusqlite",
  "rustix",
@@ -3803,6 +3805,7 @@ dependencies = [
  "sha2",
  "shlex",
  "socket2",
+ "syn 2.0.119",
  "tamma-computer-use",
  "tamma-connectors",
  "tamma-core",

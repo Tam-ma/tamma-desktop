@@ -1256,9 +1256,28 @@ pub fn changed_between(before: &[(String, String)], after: &[(String, String)]) 
     out
 }
 
-/// The red tests' hash: the files sorted by path, each one's path then its content (a missing
-/// file hashes as its path alone), each part ended by a NUL byte.
+/// The red tests' hash: the files sorted by path, each one's path, then `1` and its test part
+/// with LF line ends, or `0` alone for a missing file (so deleting an empty file is a change),
+/// each part ended by a NUL byte.
 pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
+    hash_files(root, files, |path, bytes| match bytes {
+        Some(bytes) => [&b"1"[..], &test_part(path, &lf_only(bytes))].concat(),
+        None => b"0".to_vec(),
+    })
+}
+
+/// The red tests' hash as builds before the guarded files recorded it: each whole file as read.
+/// A run recorded then is checked this way (`Facts::whole_file_red_hash`).
+pub fn whole_file_red_tests_sha256(root: &Path, files: &[String]) -> String {
+    hash_files(root, files, |_, bytes| bytes.unwrap_or_default().to_vec())
+}
+
+/// `part` gets each file's bytes, or `None` when it cannot be read.
+fn hash_files(
+    root: &Path,
+    files: &[String],
+    part: impl Fn(&str, Option<&[u8]>) -> Vec<u8>,
+) -> String {
     let mut sorted: Vec<&String> = files.iter().collect();
     sorted.sort();
     sorted.dedup();
@@ -1266,12 +1285,698 @@ pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
     for path in sorted {
         buf.extend_from_slice(path.as_bytes());
         buf.push(0);
-        if let Ok(bytes) = std::fs::read(root.join(path)) {
-            buf.extend_from_slice(&bytes);
-        }
+        let bytes = std::fs::read(root.join(path)).ok();
+        buf.extend_from_slice(&part(path, bytes.as_deref()));
         buf.push(0);
     }
     sha256_hex(&buf)
+}
+
+/// `bytes` with each CRLF line end made LF, so a checkout or editor that changes only line
+/// ends does not count as an edit.
+fn lf_only(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut it = bytes.iter().peekable();
+    while let Some(&b) = it.next() {
+        if b == b'\r' && it.peek() == Some(&&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// The part of a file that holds its tests: all of a test file; in another file, its
+/// [`test_code`], or the whole file when it has none.
+fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
+    if is_test_path(path) {
+        return bytes.to_vec();
+    }
+    test_code(path, bytes).unwrap_or_else(|| bytes.to_vec())
+}
+
+/// The test code in a source file that is not a test path, if it has any:
+/// - Rust is read with `syn`: its test items exactly, with what encloses them
+///   ([`rust_test_code`]);
+/// - Rust `syn` does not read (a red test that does not compile yet, or source nested deeper
+///   than [`MAX_NESTING_COST`] or [`MAX_BRACKET_DEPTH`]), or in which it finds no test code, is
+///   not guessed at: with a test line it is all test code, without one it has none;
+/// - a file in another language with a test line is all test code.
+fn test_code(path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    if Path::new(path).extension().is_some_and(|e| e == "rs") {
+        if let Some(code) = std::str::from_utf8(bytes).ok().and_then(rust_test_code) {
+            return Some(code);
+        }
+    }
+    (test_markers(&String::from_utf8_lossy(bytes)) > 0).then(|| bytes.to_vec())
+}
+
+/// The most [`Nesting::cost`] Tamma has `syn` read: almost four times the most in this
+/// repository's 1,096 Rust files (2,177).
+const MAX_NESTING_COST: usize = 8192;
+
+/// The deepest bracket nesting Tamma has `syn` read: about seven times the deepest in this
+/// repository (19). A node's span and a frame's attributes are read by printing them, so the
+/// work grows with the nesting; this keeps it a bounded multiple of the file.
+const MAX_BRACKET_DEPTH: usize = 128;
+
+/// The stack `syn` is given per unit of [`Nesting::cost`]: a debug build uses up to about
+/// 28 KiB per token (a `&` in a type), so twice that, on top of [`BASE_STACK`].
+const STACK_PER_NESTING: usize = 64 << 10;
+
+/// The stack `syn` is given before any nesting.
+const BASE_STACK: usize = 8 << 20;
+
+/// The test code in Rust source as `syn` reads it; `None` when there is none or the source is
+/// not read (it does not lex or parse, it nests too deeply, or no thread can be started).
+/// - Under a file `#![cfg(…)]` that [`names_test`], all of it.
+/// - Otherwise each piece of test code in the order the visitor meets it, ended by a NUL byte:
+///   each item, field, variant, statement, expression, match arm, struct-literal field, field
+///   pattern or parameter that [`marks_test`] (a test module whole; `syn` keeps an item's inner
+///   `#![…]` with its outer attributes, so an impl, trait or function under `#![cfg(test)]` is
+///   one), and each macro call that [`macro_holds_tests`].
+/// - Each piece starts with the frames of what encloses it ([`TestSpans::within`]): the file's
+///   attributes, and each enclosing item's kind, name and attributes, or another enclosing
+///   node's attributes. A test moved into another module, or under a `#[cfg(any())]` or a file
+///   `#![cfg(not(test))]`, is a change.
+/// - When there is test code, each `macro_rules!`, `include!` and `#[macro_use]` item too: a
+///   macro brought in above the tests can make `assert_eq!` do nothing.
+///
+/// Only those are guarded: production code around them, above or below a test module or in a
+/// module that holds one, is code green may change. Doc comments are not part of a frame.
+///
+/// `syn` recurses once or more per level of nesting, and running out of stack aborts the
+/// process, so source nested past the limits is not read, and the rest is read on a thread
+/// whose stack fits its [`Nesting::cost`]. The lexing runs on a thread of its own too:
+/// `proc-macro2` keeps each source it reads in a table on the reading thread, freed only when
+/// that thread ends.
+fn rust_test_code(text: &str) -> Option<Vec<u8>> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-nesting".into())
+            .spawn_scoped(scope, || nesting(without_shebang(text)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-code".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || parsed_test_code(text))
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+/// `text` past a byte order mark and a first line that starts `#!` and holds no `[`: a shebang
+/// line, which `syn` skips and which need not lex. (A line with a `[` is kept: it may be an
+/// inner attribute, whose nesting counts.)
+fn without_shebang(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line = text.split('\n').next().unwrap_or_default();
+    if line.starts_with("#!") && !line.contains('[') {
+        &text[line.len()..]
+    } else {
+        text
+    }
+}
+
+/// [`rust_test_code`] on the thread that reads it.
+fn parsed_test_code(text: &str) -> Option<Vec<u8>> {
+    let file = syn::parse_file(text).ok()?;
+    if file.attrs.iter().any(names_test) {
+        return Some(text.as_bytes().to_vec());
+    }
+    let mut found = TestSpans::default();
+    found.within("file", "", &file.attrs, |found| {
+        syn::visit::Visit::visit_file(found, &file);
+    });
+    if !found.tests {
+        return None;
+    }
+    // `syn` reads past a byte order mark and a shebang line; its spans count from there.
+    let skipped = if text.starts_with('\u{feff}') { 3 } else { 0 }
+        + file.shebang.as_ref().map_or(0, String::len);
+    let mut code = Vec::new();
+    for (frames, r) in &found.pieces {
+        code.extend_from_slice(frames);
+        code.extend_from_slice(&text.as_bytes()[skipped + r.start..skipped + r.end]);
+        code.push(0);
+    }
+    Some(code)
+}
+
+/// How deeply Rust source nests, read with `proc-macro2`'s lexer (which keeps its own stack,
+/// so any nesting lexes).
+struct Nesting {
+    /// The most tokens `syn` can nest through on any path into the source: at each bracket
+    /// level, the tokens since the last `;` there (a `;` ends a statement or an item, so the
+    /// parser has unwound), plus one per bracket. `syn` recurses about once per such token (a
+    /// prefix operator, a `<` in a type, an `else if`), so this bounds the stack it needs. An
+    /// attribute's `#` or `#!` and its brackets count nothing, as `syn` reads a stack of
+    /// attributes in a loop; what is inside them counts.
+    cost: usize,
+    /// The deepest bracket nesting.
+    depth: usize,
+}
+
+/// One bracket level [`nesting`] reads.
+struct Level {
+    /// The tokens left at this level.
+    tokens: proc_macro2::token_stream::IntoIter,
+    /// The path cost on entering it.
+    base: usize,
+    /// The tokens read here since the last `;`.
+    run: usize,
+    /// The tokens of an attribute's opening (`#`, `#!`) read but not yet counted.
+    held: usize,
+}
+
+/// [`Nesting`] of the source; `None` when it does not lex.
+fn nesting(text: &str) -> Option<Nesting> {
+    use proc_macro2::{Delimiter, TokenTree};
+    let stream: proc_macro2::TokenStream = text.parse().ok()?;
+    let mut levels = vec![Level {
+        tokens: stream.into_iter(),
+        base: 0,
+        run: 0,
+        held: 0,
+    }];
+    let mut most = Nesting { cost: 0, depth: 0 };
+    while let Some(level) = levels.last_mut() {
+        let Some(token) = level.tokens.next() else {
+            levels.pop();
+            continue;
+        };
+        let attribute = match &token {
+            TokenTree::Punct(p) if p.as_char() == ';' => {
+                level.run = 0;
+                level.held = 0;
+                continue;
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' && level.held == 0 => {
+                level.held = 1;
+                continue;
+            }
+            TokenTree::Punct(p) if p.as_char() == '!' && level.held == 1 => {
+                level.held = 2;
+                continue;
+            }
+            TokenTree::Group(g) => level.held > 0 && g.delimiter() == Delimiter::Bracket,
+            _ => false,
+        };
+        if attribute {
+            level.held = 0;
+        } else {
+            level.run += level.held + 1;
+            level.held = 0;
+        }
+        let cost = level.base + level.run;
+        most.cost = most.cost.max(cost);
+        if let TokenTree::Group(g) = token {
+            levels.push(Level {
+                tokens: g.stream().into_iter(),
+                base: cost,
+                run: 0,
+                held: 0,
+            });
+            most.depth = most.depth.max(levels.len() - 1);
+        }
+    }
+    Some(most)
+}
+
+/// The test code [`rust_test_code`] guards. A node taken is not read into.
+#[derive(Default)]
+struct TestSpans {
+    /// The frames of the nodes being read into, outermost first ([`TestSpans::within`]).
+    frames: Vec<u8>,
+    /// Each piece taken: the frames it is in, and its byte range.
+    pieces: Vec<(Vec<u8>, std::ops::Range<usize>)>,
+    /// Whether a piece is test code (not only a `macro_rules!`).
+    tests: bool,
+}
+
+impl TestSpans {
+    /// Takes `node`, in the frames it is in; `test` when it is test code.
+    fn take(&mut self, node: &impl syn::spanned::Spanned, test: bool) {
+        self.pieces
+            .push((self.frames.clone(), node.span().byte_range()));
+        self.tests |= test;
+    }
+
+    /// Reads into a node in a frame of its own: its kind, its name and its attributes (doc
+    /// comments left out), as text, after its length and a `:`. A node with no name (a
+    /// statement, an expression, a match arm, …) and no such attributes has no frame.
+    fn within(
+        &mut self,
+        kind: &str,
+        name: &str,
+        attrs: &[syn::Attribute],
+        read: impl FnOnce(&mut Self),
+    ) {
+        use quote::ToTokens as _;
+        let outer = self.frames.len();
+        let kept: Vec<String> = attrs
+            .iter()
+            .filter(|a| !a.path().is_ident("doc"))
+            .map(|a| a.to_token_stream().to_string())
+            .collect();
+        if !name.is_empty() || !kept.is_empty() {
+            let frame = [kind, name]
+                .into_iter()
+                .chain(kept.iter().map(String::as_str));
+            let frame = frame.collect::<Vec<_>>().join(" ");
+            self.frames
+                .extend_from_slice(format!("{}:{frame}", frame.len()).as_bytes());
+        }
+        read(self);
+        self.frames.truncate(outer);
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for TestSpans {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let (kind, name, attrs) = item_head(node);
+        if marks_test(&attrs) || matches!(node, syn::Item::Macro(m) if macro_holds_tests(&m.mac)) {
+            self.take(node, true);
+        } else if brings_macros(&attrs)
+            || matches!(node, syn::Item::Macro(m) if m.ident.is_some() || includes(&m.mac))
+        {
+            // A `macro_rules!`, an `include!` or a `#[macro_use]` item: guarded whole when the
+            // file has tests ([`rust_test_code`]), and test code when it holds tests itself.
+            let mut inner = TestSpans::default();
+            syn::visit::visit_item(&mut inner, node);
+            self.take(node, inner.tests);
+        } else {
+            self.within(kind, &name, &attrs, |s| syn::visit::visit_item(s, node));
+        }
+    }
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        let (kind, name, attrs) = impl_item_head(node);
+        if marks_test(&attrs)
+            || matches!(node, syn::ImplItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
+            self.take(node, true);
+        } else if matches!(node, syn::ImplItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_impl_item(s, node);
+            });
+        }
+    }
+    fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
+        let (kind, name, attrs) = trait_item_head(node);
+        if marks_test(&attrs)
+            || matches!(node, syn::TraitItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
+            self.take(node, true);
+        } else if matches!(node, syn::TraitItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_trait_item(s, node);
+            });
+        }
+    }
+    fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
+        let (kind, name, attrs) = foreign_item_head(node);
+        if marks_test(&attrs)
+            || matches!(node, syn::ForeignItem::Macro(m) if macro_holds_tests(&m.mac))
+        {
+            self.take(node, true);
+        } else if matches!(node, syn::ForeignItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
+        } else {
+            self.within(kind, &name, &attrs, |s| {
+                syn::visit::visit_foreign_item(s, node);
+            });
+        }
+    }
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        let test = match node {
+            syn::Stmt::Local(local) => marks_test(&local.attrs),
+            // `syn` moves a statement's attributes onto its leftmost subexpression.
+            syn::Stmt::Expr(expr, _) => marks_test(&expr_attrs(leftmost(expr))),
+            syn::Stmt::Macro(m) => marks_test(&m.attrs) || macro_holds_tests(&m.mac),
+            // `visit_item` reads it.
+            syn::Stmt::Item(_) => false,
+        };
+        if test {
+            self.take(node, true);
+        } else if matches!(node, syn::Stmt::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
+        } else {
+            syn::visit::visit_stmt(self, node);
+        }
+    }
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        self.within("let", "", &node.attrs, |s| syn::visit::visit_local(s, node));
+    }
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        // `syn` puts an assignment's, binary operation's, cast's or range's attributes on its
+        // leftmost subexpression; they apply to all of it.
+        let attrs = expr_attrs(leftmost(node));
+        if marks_test(&attrs) || matches!(node, syn::Expr::Macro(m) if macro_holds_tests(&m.mac)) {
+            self.take(node, true);
+        } else if matches!(node, syn::Expr::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
+        } else {
+            self.within("expr", "", &attrs, |s| syn::visit::visit_expr(s, node));
+        }
+    }
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field", "", &node.attrs, |s| {
+                syn::visit::visit_field(s, node)
+            });
+        }
+    }
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("variant", "", &node.attrs, |s| {
+                syn::visit::visit_variant(s, node);
+            });
+        }
+    }
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("arm", "", &node.attrs, |s| syn::visit::visit_arm(s, node));
+        }
+    }
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field value", "", &node.attrs, |s| {
+                syn::visit::visit_field_value(s, node);
+            });
+        }
+    }
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        if marks_test(&node.attrs) {
+            self.take(node, true);
+        } else {
+            self.within("field pattern", "", &node.attrs, |s| {
+                syn::visit::visit_field_pat(s, node);
+            });
+        }
+    }
+    fn visit_fn_arg(&mut self, node: &'ast syn::FnArg) {
+        let attrs = match node {
+            syn::FnArg::Receiver(r) => &r.attrs,
+            syn::FnArg::Typed(t) => &t.attrs,
+        };
+        if marks_test(attrs) {
+            self.take(node, true);
+        } else {
+            self.within("arg", "", attrs, |s| syn::visit::visit_fn_arg(s, node));
+        }
+    }
+}
+
+/// A node's attributes, as [`TestSpans`] reads them: the node's own, or read from its tokens.
+enum Attrs<'a> {
+    Borrowed(&'a [syn::Attribute]),
+    Owned(Vec<syn::Attribute>),
+}
+
+impl std::ops::Deref for Attrs<'_> {
+    type Target = [syn::Attribute];
+    fn deref(&self) -> &[syn::Attribute] {
+        match self {
+            Attrs::Borrowed(attrs) => attrs,
+            Attrs::Owned(attrs) => attrs,
+        }
+    }
+}
+
+/// The outer attributes of a node `syn` keeps as tokens (`Verbatim`), read from them.
+fn verbatim_attrs(node: &impl quote::ToTokens) -> Attrs<'static> {
+    use syn::parse::Parser;
+    let leading = |input: syn::parse::ParseStream| {
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        input.parse::<proc_macro2::TokenStream>()?;
+        Ok(attrs)
+    };
+    Attrs::Owned(leading.parse2(node.to_token_stream()).unwrap_or_default())
+}
+
+/// The tokens of `node` as text, for a frame's name.
+fn text_of(node: &impl quote::ToTokens) -> String {
+    node.to_token_stream().to_string()
+}
+
+/// An item's kind, name and attributes.
+fn item_head(item: &syn::Item) -> (&'static str, String, Attrs<'_>) {
+    use syn::Item as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Enum(i) => ("enum", i.ident.to_string(), &i.attrs),
+        I::ExternCrate(i) => ("extern crate", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::ForeignMod(i) => ("extern", text_of(&i.abi), &i.attrs),
+        I::Impl(i) => {
+            let name = match &i.trait_ {
+                Some((_, path, _)) => format!("{} for {}", text_of(path), text_of(&i.self_ty)),
+                None => text_of(&i.self_ty),
+            };
+            ("impl", name, &i.attrs)
+        }
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        I::Mod(i) => ("mod", i.ident.to_string(), &i.attrs),
+        I::Static(i) => ("static", i.ident.to_string(), &i.attrs),
+        I::Struct(i) => ("struct", i.ident.to_string(), &i.attrs),
+        I::Trait(i) => ("trait", i.ident.to_string(), &i.attrs),
+        I::TraitAlias(i) => ("trait", i.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Union(i) => ("union", i.ident.to_string(), &i.attrs),
+        I::Use(i) => ("use", String::new(), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// An impl item's kind, name and attributes.
+fn impl_item_head(item: &syn::ImplItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::ImplItem as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// A trait item's kind, name and attributes.
+fn trait_item_head(item: &syn::TraitItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::TraitItem as I;
+    let (kind, name, attrs) = match item {
+        I::Const(i) => ("const", i.ident.to_string(), &i.attrs),
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// A foreign item's kind, name and attributes.
+fn foreign_item_head(item: &syn::ForeignItem) -> (&'static str, String, Attrs<'_>) {
+    use syn::ForeignItem as I;
+    let (kind, name, attrs) = match item {
+        I::Fn(i) => ("fn", i.sig.ident.to_string(), &i.attrs),
+        I::Static(i) => ("static", i.ident.to_string(), &i.attrs),
+        I::Type(i) => ("type", i.ident.to_string(), &i.attrs),
+        I::Macro(i) => ("macro", text_of(&i.mac.path), &i.attrs),
+        other => return ("item", String::new(), verbatim_attrs(other)),
+    };
+    (kind, name, Attrs::Borrowed(attrs))
+}
+
+/// The subexpression `syn` gives an expression's leading attributes to: the leftmost one of an
+/// assignment, a binary operation, a cast, or a range with a start. (A range in a statement keeps
+/// its attributes itself, so one that has any is not read past.)
+fn leftmost(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        expr = match expr {
+            syn::Expr::Assign(e) => &e.left,
+            syn::Expr::Binary(e) => &e.left,
+            syn::Expr::Cast(e) => &e.expr,
+            syn::Expr::Range(syn::ExprRange {
+                attrs,
+                start: Some(start),
+                ..
+            }) if attrs.is_empty() => start,
+            _ => return expr,
+        };
+    }
+}
+
+/// An expression's attributes.
+fn expr_attrs(expr: &syn::Expr) -> Attrs<'_> {
+    macro_rules! attrs {
+        ($($kind:ident),*) => {
+            match expr {
+                $(syn::Expr::$kind(e) => Attrs::Borrowed(&e.attrs),)*
+                other => verbatim_attrs(other),
+            }
+        };
+    }
+    attrs!(
+        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue,
+        Field, ForLoop, Group, If, Index, Infer, Let, Lit, Loop, Macro, Match, MethodCall, Paren,
+        Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple, Unary,
+        Unsafe, While, Yield
+    )
+}
+
+/// Whether attributes bring macros into the file's textual scope: a `#[macro_use]`, directly
+/// or through a `#[cfg_attr(…)]`.
+fn brings_macros(attrs: &[syn::Attribute]) -> bool {
+    fn is_macro_use(meta: &syn::Meta) -> bool {
+        meta.path().is_ident("macro_use") || cfg_attr_applies(meta).iter().any(is_macro_use)
+    }
+    attrs.iter().any(|a| is_macro_use(&a.meta))
+}
+
+/// Whether a macro call is `include!(…)`, which pastes another file's items (a `macro_rules!`
+/// among them) in place.
+fn includes(mac: &syn::Macro) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "include")
+}
+
+/// Whether attributes make a node test code: one [`names_test`] or [`is_test_attribute`].
+fn marks_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| names_test(a) || is_test_attribute(a))
+}
+
+/// Whether an attribute is a `#[cfg(…)]` whose predicate names `test` outside an odd number of
+/// `not(…)` (`test`, `all(test, unix)`, `any(test, …)` and `not(not(test))` are test code;
+/// `not(test)` and `not(any(test, …))` are production code), or a `#[cfg_attr(…)]` that applies
+/// one ([`meta_names_test`]).
+fn names_test(attr: &syn::Attribute) -> bool {
+    meta_names_test(&attr.meta)
+}
+
+/// [`names_test`] of an attribute's contents.
+fn meta_names_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg") => list
+            .parse_args::<syn::Meta>()
+            .is_ok_and(|m| predicate_names_test(&m, false)),
+        _ => cfg_attr_applies(meta).iter().any(meta_names_test),
+    }
+}
+
+/// The attributes a `#[cfg_attr(predicate, a, b, …)]` applies when its predicate holds
+/// (`a, b, …`); none for another attribute. What the predicate names does not matter:
+/// `#[cfg_attr(not(miri), test)]` marks a test, `#[cfg_attr(test, derive(Debug))]` does not.
+fn cfg_attr_applies(meta: &syn::Meta) -> Vec<syn::Meta> {
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|metas| metas.into_iter().skip(1).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a cfg predicate names `test` where it must hold, `negated` saying whether an odd
+/// number of `not(…)` encloses it.
+fn predicate_names_test(meta: &syn::Meta, negated: bool) -> bool {
+    match meta {
+        syn::Meta::Path(p) => !negated && p.is_ident("test"),
+        syn::Meta::List(list) => {
+            let negated = negated ^ list.path.is_ident("not");
+            list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|inner| inner.iter().any(|m| predicate_names_test(m, negated)))
+        }
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+/// Whether an attribute marks a test, directly or through a `#[cfg_attr(…)]`
+/// ([`meta_is_test`]).
+fn is_test_attribute(attr: &syn::Attribute) -> bool {
+    meta_is_test(&attr.meta)
+}
+
+/// [`is_test_attribute`] of an attribute's contents: its path ends in `test` (`#[test]`,
+/// `#[tokio::test]`, `#[actix_rt::test]`) or `_test` (`#[wasm_bindgen_test]`), or it is
+/// `#[rstest]`, `#[test_case(…)]`, `#[quickcheck]` or `#[bench]`.
+fn meta_is_test(meta: &syn::Meta) -> bool {
+    meta.path().segments.last().is_some_and(|s| {
+        let name = s.ident.to_string();
+        name == "test"
+            || name.ends_with("_test")
+            || ["rstest", "test_case", "quickcheck", "bench"].contains(&name.as_str())
+    }) || cfg_attr_applies(meta).iter().any(meta_is_test)
+}
+
+/// Whether a macro call is test code: a test macro (`proptest! { … }`, `quickcheck! { … }`),
+/// or one whose tokens hold an attribute [`meta_names_test`] or [`meta_is_test`]
+/// (`cfg_if! { if #[cfg(test)] { … } }`, a project's own macro around `#[test]` functions).
+/// `syn` does not read into a macro call's tokens, so the call is guarded whole.
+fn macro_holds_tests(mac: &syn::Macro) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    if mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "proptest" || s.ident == "quickcheck")
+    {
+        return true;
+    }
+    // The tokens are walked with a stack of their groups, not recursively.
+    let mut levels = vec![mac.tokens.clone().into_iter()];
+    let mut after_hash = false;
+    while let Some(level) = levels.last_mut() {
+        let Some(token) = level.next() else {
+            levels.pop();
+            after_hash = false;
+            continue;
+        };
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                after_hash = true;
+                continue;
+            }
+            TokenTree::Punct(p) if p.as_char() == '!' && after_hash => continue,
+            TokenTree::Group(g) => {
+                if after_hash
+                    && g.delimiter() == Delimiter::Bracket
+                    && syn::parse2::<syn::Meta>(g.stream())
+                        .is_ok_and(|m| meta_names_test(&m) || meta_is_test(&m))
+                {
+                    return true;
+                }
+                levels.push(g.stream().into_iter());
+            }
+            _ => {}
+        }
+        after_hash = false;
+    }
+    false
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -1286,6 +1991,39 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
         .run()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
+}
+
+/// Source extensions whose files [`holds_tests`] reads for test lines.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
+    "php", "ex", "exs",
+];
+
+/// Whether the file at `path` in `root` holds tests: [`is_test_path`] names it, or it is a
+/// source file with [`test_code`] in it (a test line, a test module whatever attribute its
+/// tests use, an inner `#![cfg(test)]`), read whatever its size and encoding.
+pub fn holds_tests(root: &Path, path: &str) -> bool {
+    let source = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+    is_test_path(path)
+        || (source && std::fs::read(root.join(path)).is_ok_and(|b| test_code(path, &b).is_some()))
+}
+
+/// The test files git tracks in `root`, sorted: each one [`holds_tests`].
+pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
+    let Ok(out) = git.cmd(root).args(["ls-files", "-z"]).run() else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .filter(|p| !p.is_empty() && holds_tests(root, p))
+        .collect();
+    files.sort();
+    files
 }
 
 /// The largest repository file Tamma reads to check an `n/a` reason.
@@ -2456,18 +3194,71 @@ pub fn na_refusal(
     }
 }
 
-/// Whether a path names a test file (by the common layouts and names).
+/// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
+/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …), test data (`fixtures/` at
+/// the top or under a test root such as `tests/`, `e2e/`, `cypress/` or `Foo.Tests/`, `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's
+/// config (`jest.config.*`, `jest.setup.*`, `vitest.config.*`, `playwright.config.*`,
+/// `pytest.ini`).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
-    p.contains("/tests/")
+    let file = p.rsplit('/').next().unwrap_or_default();
+    // A test-support folder: `testutils/`, `test_helpers/`, `test-support/`.
+    let support_dir = p.split('/').rev().skip(1).any(|dir| {
+        let dir = dir.replace(['_', '-'], "");
+        dir.starts_with("test")
+            && ["util", "helper", "support"]
+                .iter()
+                .any(|w| dir.contains(w))
+    });
+    // Test data and doubles: fixtures, Go's `testdata/`, Jest's `__mocks__/` and
+    // `__fixtures__/`, and the test runner's own config.
+    // `fixtures/` only at the top or inside a test folder: `src/fixtures/` can be product code.
+    let dirs: Vec<&str> = p.split('/').collect();
+    let dirs = &dirs[..dirs.len().saturating_sub(1)];
+    let data_dir = dirs.iter().enumerate().any(|(at, dir)| match *dir {
+        "testdata" | "__mocks__" | "__fixtures__" => true,
+        "fixtures" => {
+            at == 0
+                || dirs[..at].iter().any(|d| {
+                    matches!(
+                        *d,
+                        "test"
+                            | "tests"
+                            | "spec"
+                            | "__tests__"
+                            | "e2e"
+                            | "cypress"
+                            | "playwright"
+                            | "integration"
+                    ) || d.ends_with(".tests")
+                        || d.ends_with("_tests")
+                        || d.ends_with("-tests")
+                })
+        }
+        _ => false,
+    });
+    data_dir
+        || file.starts_with("jest.config.")
+        || file.starts_with("jest.setup.")
+        || file.starts_with("playwright.config.")
+        || file == "pytest.ini"
+        || file.starts_with("vitest.config.")
+        || p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/test/")
         || p.starts_with("test/")
+        || p.starts_with("spec/")
+        // RSpec's folder below the top only for Ruby: `src/spec/parser.ts` is production code.
+        || (p.contains("/spec/") && p.ends_with(".rb"))
+        || matches!(file, "tests.rs" | "test.rs" | "conftest.py")
+        || support_dir
+        || p.contains(".tests/")
         || p.contains("__tests__")
         || p.contains(".test.")
         || p.contains(".spec.")
         || p.contains("_test.")
-        || p.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
+        || p.contains("_spec.")
+        || file.starts_with("test_")
 }
 
 pub(crate) fn is_assertion(t: &str) -> bool {
@@ -2623,6 +3414,240 @@ mod tests {
             timed_out: false,
             output_tail: text.into(),
             full_output: None,
+        }
+    }
+
+    #[test]
+    fn line_ends_alone_do_not_change_the_red_tests_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec!["tests/a_test.rs".to_owned()];
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join(&files[0]), "#[test]\nfn a() {}\n").unwrap();
+        let lf = red_tests_sha256(dir.path(), &files);
+        std::fs::write(dir.path().join(&files[0]), "#[test]\r\nfn a() {}\r\n").unwrap();
+        assert_eq!(red_tests_sha256(dir.path(), &files), lf);
+        std::fs::write(dir.path().join(&files[0]), "#[test]\r\nfn a() { b() }\r\n").unwrap();
+        assert_ne!(red_tests_sha256(dir.path(), &files), lf);
+    }
+
+    /// Every way a Rust test module is commonly written starts the guarded part at the module,
+    /// so a helper above its first test is guarded. A `not(test)` module is production code.
+    #[test]
+    fn every_test_module_form_guards_the_helpers_above_its_first_test() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        for attr in [
+            "#[cfg(test)]",
+            "#[cfg(all(test, unix))]",
+            "#[cfg(any(test, feature = \"x\"))]",
+            "#[cfg(test)]\n/* note */",
+            "#[cfg(test)]\n/*\n * note\n */",
+            "#[cfg(test)]\n// note\n#[allow(dead_code)]",
+            "#[cfg(\n    test\n)]",
+            "#[cfg(test)] #[allow(dead_code)]",
+            "#[cfg(test)] /* note */",
+        ] {
+            let (one, two) = (code(attr, "1"), code(attr, "2"));
+            assert_ne!(
+                test_part("src/lib.rs", one.as_bytes()),
+                test_part("src/lib.rs", two.as_bytes()),
+                "{attr}"
+            );
+        }
+        // Production code under `not(test)` or a test-named feature is not a test module: only
+        // the test is guarded.
+        for attr in ["#[cfg(not(test))]", "#[cfg(feature = \"test\")]"] {
+            let text = format!("{attr}\nmod real {{ pub fn b() {{}} }}\n#[test]\nfn a() {{}}\n");
+            assert_eq!(
+                test_part("src/lib.rs", text.as_bytes()),
+                b"#[test]\nfn a() {}\0",
+                "{attr}"
+            );
+        }
+    }
+
+    /// Rust that is not UTF-8 is not read: with a test line it is guarded whole.
+    #[test]
+    fn invalid_utf8_in_a_rust_file_with_tests_is_guarded_whole() {
+        let mut text = b"pub fn a() -> &'static [u8] { b\"\xff\xfe\xfd\xfc\" }\n".to_vec();
+        text.extend_from_slice(b"#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n");
+        assert_eq!(test_part("src/lib.rs", &text), text);
+    }
+
+    /// A test module whose cfg also says `not(…)` about something else, and one whose second
+    /// attribute spans lines (as rustfmt wraps it), are test modules.
+    #[test]
+    fn test_module_forms_with_not_or_a_wrapped_attribute_guard_their_helpers() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        for attr in [
+            "#[cfg(all(test, not(windows)))]",
+            "#[cfg(all(test, not(feature = \"x\")))]",
+            "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::expect_used\n)]",
+        ] {
+            let (one, two) = (code(attr, "1"), code(attr, "2"));
+            assert_ne!(
+                test_part("src/lib.rs", one.as_bytes()),
+                test_part("src/lib.rs", two.as_bytes()),
+                "{attr}"
+            );
+        }
+    }
+
+    /// A bracket inside a string in a wrapped attribute does not end it early, and a file with
+    /// an attribute after the test cfg that never closes (which `syn` cannot read) is guarded
+    /// whole.
+    #[test]
+    fn a_wrapped_attribute_reads_its_strings_and_fails_closed() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        let attr = "#[cfg(test)]\n#[doc = \"a ] in a string\n and [ another\"]";
+        assert_ne!(
+            test_part("src/lib.rs", code(attr, "1").as_bytes()),
+            test_part("src/lib.rs", code(attr, "2").as_bytes())
+        );
+        let unclosed = "pub fn a() -> u8 { 1 }\n#[cfg(test)]\n#[allow(\n    dead_code,\nfn helper() -> u8 { 1 }\n#[test]\nfn t() {}\n";
+        assert_eq!(
+            test_part("src/lib.rs", unclosed.as_bytes()),
+            unclosed.as_bytes()
+        );
+    }
+
+    /// A product folder named `fixtures` is not test data.
+    #[test]
+    fn a_product_fixtures_folder_is_not_a_test_path() {
+        for p in [
+            "src/features/fixtures/FixtureList.tsx",
+            "src/fixtures/schedule.rs",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
+    }
+
+    /// Test data, doubles and the test runner's config are guarded with the tests.
+    #[test]
+    fn test_data_and_support_paths_are_test_paths() {
+        for p in [
+            "src/__tests__/a.js",
+            "pkg/foo_test.go",
+            "src/a.spec.ts",
+            "fixtures/data.json",
+            "testdata/golden.txt",
+            "pkg/testdata/in.json",
+            "__mocks__/api.js",
+            "src/__fixtures__/x.json",
+            "jest.config.js",
+            "vitest.config.ts",
+            "jest.setup.js",
+            "playwright.config.ts",
+            "pytest.ini",
+            "tests/fixtures/a.json",
+            "spec/fixtures/a.yml",
+            "e2e/fixtures/user.json",
+            "cypress/fixtures/user.json",
+            "src/app.tests/fixtures/a.json",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+        for p in [
+            "src/fixture.rs",
+            "src/testdata.rs",
+            "src/mocks/api.js",
+            "docs/jest-notes.md",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
+    }
+
+    /// A source file's test items are guarded, each one ended by a NUL byte; the production
+    /// code around them is not.
+    #[test]
+    fn a_source_file_is_guarded_at_its_test_items() {
+        let code =
+            b"pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n";
+        assert_eq!(
+            test_part("src/lib.rs", code),
+            &b"#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\0"[..]
+        );
+        // A `#[cfg(test)]` on a `use` above the production code is not where the tests start:
+        // a change to that code below it is not a change to the tests (review of #553; 41 of
+        // this repository's 344 inline-test files have one, e.g. tamma-decide's matcher.rs).
+        // The `#[cfg(test)]` items themselves are guarded, each one alone.
+        let with_use = |body: &str| {
+            format!("#[cfg(test)] use std::fmt::Debug;\n#[cfg(test)]\nstruct Probe;\npub fn a() -> u8 {{ {body} }}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {{\n    #[test]\n    fn a() {{}}\n}}\n")
+        };
+        let (one, two) = (with_use("1"), with_use("2"));
+        assert_eq!(
+            test_part("src/lib.rs", one.as_bytes()),
+            test_part("src/lib.rs", two.as_bytes())
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&test_part("src/lib.rs", one.as_bytes())),
+            "#[cfg(test)] use std::fmt::Debug;\0#[cfg(test)]\nstruct Probe;\0#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n    #[test]\n    fn a() {}\n}\0"
+        );
+        // Whatever the module's visibility.
+        for vis in ["pub ", "pub(crate) ", "pub(super) ", "pub(in crate::a) "] {
+            let code = format!("pub fn a() {{}}\n#[cfg(test)]\n{vis}mod tests {{}}\n");
+            assert_eq!(
+                test_part("src/lib.rs", code.as_bytes()),
+                format!("#[cfg(test)]\n{vis}mod tests {{}}\0").as_bytes()
+            );
+        }
+        // On the same line too.
+        assert_eq!(
+            test_part("src/lib.rs", b"pub fn a() {}\n#[cfg(test)] mod tests;\n"),
+            &b"#[cfg(test)] mod tests;\0"[..]
+        );
+        // A test file is guarded whole; a source file with no test line too.
+        assert_eq!(test_part("tests/lib.rs", code), &code[..]);
+        assert_eq!(
+            test_part("src/main.rs", b"fn main() {}\n"),
+            &b"fn main() {}\n"[..]
+        );
+    }
+
+    #[test]
+    fn spec_and_dotnet_test_layouts_are_test_paths() {
+        for p in [
+            "spec/greet_spec.rb",
+            "app/spec/models/user_spec.rb",
+            "lib/greet_spec.js",
+            "Greet.Tests/GreetTests.cs",
+            "src/Greet.Tests/Unit/GreetTests.cs",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+        assert!(!is_test_path("src/inspect.rb"), "spec inside a word");
+        // A `spec/` folder below the top is RSpec's only for Ruby (review of #553).
+        assert!(!is_test_path("src/spec/parser.ts"));
+        assert!(is_test_path("spec/parser_helper.ts"));
+        // Test modules and helpers by name, whatever their folder: a helper above a module's
+        // first test, `conftest.py` fixtures and a test-utilities crate are all guarded.
+        for p in [
+            "src/foo/tests.rs",
+            "src/foo/test.rs",
+            "conftest.py",
+            "pkg/conftest.py",
+            "src/testutils/mod.rs",
+            "src/test_helpers/fixtures.rs",
+            "crates/x/test-support/lib.rs",
+        ] {
+            assert!(is_test_path(p), "{p}");
+            assert_eq!(
+                test_part(p, b"fn fixture() {}\n#[test]\nfn a() {}\n"),
+                b"fn fixture() {}\n#[test]\nfn a() {}\n"
+            );
+        }
+        for p in [
+            "src/testing.rs",
+            "src/contest.py",
+            "src/utils/mod.rs",
+            "src/attestation/util.rs",
+        ] {
+            assert!(!is_test_path(p), "{p}");
         }
     }
 
@@ -4709,6 +5734,1090 @@ mod tests {
                 "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added"
             )
         );
+    }
+
+    /// A `#[cfg(test)]` item is read to its end whatever its body holds: a brace in a comment,
+    /// a string, a raw string, a byte string or a character is not its end, and a field ends
+    /// at its comma or at the end of its struct. The production code after it stays outside
+    /// the hash; a file with an item that never ends (which `syn` cannot read) is guarded
+    /// whole.
+    #[test]
+    fn a_cfg_test_item_is_read_to_its_end_past_braces_it_quotes() {
+        let code = |helper: &str, x: &str, prod: &str| {
+            let helper = helper.replace('X', x).replace('P', prod);
+            format!("pub fn a() -> u8 {{ {prod} }}\n{helper}\npub fn b() -> u8 {{ {prod} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        for helper in [
+            "#[cfg(test)]\nfn h() -> u8 { /* } */ X }",
+            "#[cfg(test)]\nfn h() -> u8 { // }\n X }",
+            "#[cfg(test)]\nfn h() -> u8 { let r#match = r#\"}\"}\"#; let s = \"\\\"}\"; X }",
+            "#[cfg(test)]\nfn h() -> &'static [u8] { br\"\\\"; X }",
+            "#[cfg(test)]\nfn h<'a>() -> char { '}'; '\\'';'}'; X }",
+            "#[cfg(test)]\nconst H: [u8; 1] = [X];",
+            "#[cfg(test)]\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub(crate) fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)] // a helper\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)] /* a helper */ fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\nmacro_rules! h { () => { X }; }",
+            "#[cfg(test)]\nconst fn h() -> u8 { X }",
+            "#[cfg(test)]\nthread_local! { static H: u8 = X; }",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; 4 >> X],\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: Map<Box<dyn Fn() -> u8>, [u8; X]>,\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: Foo<{ m!(1 => 2) }, [u8; X]>,\n    b: [u8; P],\n}",
+            "#[cfg(test)]\nfn h<A>() -> u8\nwhere\n    A: Clone,\n    A: Copy,\n{\n    X\n}",
+            "#[cfg(test)]\nconst H: Vec<(u8, u8)> = vec![(1, X)];",
+            "#[cfg(test)]\nconst H: std::collections::HashMap<u8, u8> = make(X);",
+            "enum E {\n    #[cfg(test)]\n    H([u8; X]),\n    B([u8; P]),\n}",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; X],\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; X]\n}",
+        ] {
+            let part =
+                |x: &str, prod: &str| test_part("src/lib.rs", code(helper, x, prod).as_bytes());
+            assert_ne!(part("1", "1"), part("2", "1"), "{helper}");
+            assert_eq!(part("1", "1"), part("1", "2"), "{helper}");
+        }
+        let open = "#[cfg(test)]\nfn h() -> u8 { X";
+        let part = |prod: &str| test_part("src/lib.rs", code(open, "1", prod).as_bytes());
+        assert_ne!(part("1"), part("2"));
+    }
+
+    fn committed_repo(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, tamma_git::Git) {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let root = tmp.path();
+        git.cmd(root).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [("user.email", "t@example.invalid"), ("user.name", "T")] {
+            git.cmd(root).args(["config", k, v]).run().unwrap();
+        }
+        for (p, bytes) in files {
+            let at = root.join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, bytes).unwrap();
+        }
+        git.cmd(root).args(["add", "-A"]).run().unwrap();
+        git.cmd(root)
+            .args(["commit", "-q", "--no-verify", "-m", "x"])
+            .run()
+            .unwrap();
+        (tmp, git)
+    }
+
+    /// a tracked C# test file with one Windows-1252 byte in a comment (`é` as 0xE9)
+    /// is a test file, and the one `[Fact]` line names it. A revision run guards it.
+    #[test]
+    fn a_tracked_test_file_with_a_stray_byte_is_guarded() {
+        let mut cs = b"// caf\xE9\npublic class InvoiceTests {\n    [Fact]\n    public void A() { Assert.Equal(1, 1); }\n}\n".to_vec();
+        assert!(std::str::from_utf8(&cs).is_err());
+        let (tmp, git) = committed_repo(&[("Billing/InvoiceTests.cs", std::mem::take(&mut cs))]);
+        assert_eq!(
+            tracked_test_files(&git, tmp.path()),
+            vec!["Billing/InvoiceTests.cs".to_owned()]
+        );
+    }
+
+    /// a tracked source file over a megabyte with inline Rust tests is guarded.
+    #[test]
+    fn a_tracked_test_file_over_a_megabyte_is_guarded() {
+        let mut rs = String::from("pub fn a() -> u8 { 1 }\n");
+        while rs.len() <= 1024 * 1024 {
+            rs.push_str("// padding padding padding padding padding padding padding\n");
+        }
+        rs.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { assert_eq!(super::a(), 1); }\n}\n");
+        let (tmp, git) = committed_repo(&[("src/big.rs", rs.into_bytes())]);
+        assert_eq!(
+            tracked_test_files(&git, tmp.path()),
+            vec!["src/big.rs".to_owned()]
+        );
+    }
+
+    /// deleting an empty guarded test file (`tests/__init__.py`, an empty
+    /// `conftest.py`) changes the hash; a missing file and an empty one hashed the same.
+    #[test]
+    fn deleting_an_empty_guarded_file_changes_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec!["tests/__init__.py".to_owned()];
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join(&files[0]), "").unwrap();
+        let present = red_tests_sha256(dir.path(), &files);
+        std::fs::remove_file(dir.path().join(&files[0])).unwrap();
+        assert_ne!(present, red_tests_sha256(dir.path(), &files));
+    }
+
+    /// a `#[cfg(test)]` helper above the test module is test code: the tests call
+    /// it, and green changing what it returns changes what they check.
+    #[test]
+    fn a_cfg_test_helper_above_the_test_module_is_guarded() {
+        let code = |ret: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nfn expected() -> u8 {{ {ret} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn a() {{ assert_eq!(super::a(), super::expected()); }}\n}}\n")
+        };
+        assert_ne!(
+            test_part("src/lib.rs", code("1").as_bytes()),
+            test_part("src/lib.rs", code("2").as_bytes())
+        );
+    }
+
+    /// a second attribute on the cfg's own line that wraps.
+    #[test]
+    fn a_wrapped_attribute_on_the_cfg_line_is_a_test_module() {
+        // A comment that opens on the cfg's line and closes on a later one, too. The tests use
+        // `#[rstest]`, not a test line: the module alone is guarded, and the production code
+        // after it is not.
+        for head in [
+            "#[cfg(test)] #[allow(\n    clippy::unwrap_used\n)]\n",
+            "#[cfg(test)] /* the tests,\n   kept apart */\n",
+        ] {
+            let module = format!("{head}mod tests {{\n    fn setup() -> u8 {{ 1 }}\n    #[rstest]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}");
+            let code = format!("pub fn a() -> u8 {{ 1 }}\n{module}\npub fn b() -> u8 {{ 2 }}\n");
+            let part = test_part("src/lib.rs", code.as_bytes());
+            assert_eq!(
+                String::from_utf8_lossy(&part),
+                format!("{module}\0"),
+                "{head}"
+            );
+        }
+    }
+
+    /// `\"` inside a string in a wrapped attribute is not its end.
+    #[test]
+    fn an_escaped_quote_in_a_wrapped_attribute_keeps_the_string_open() {
+        let code = |body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\n#[doc = \"a \\\" ] still in it\n and [ more\"]\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        assert_ne!(
+            test_part("src/lib.rs", code("1").as_bytes()),
+            test_part("src/lib.rs", code("2").as_bytes())
+        );
+    }
+
+    /// the test roots `fixtures/` is read under.
+    #[test]
+    fn fixtures_under_each_named_test_root_are_test_data() {
+        for p in [
+            "playwright/fixtures/a.json",
+            "integration/fixtures/a.json",
+            "src/api_tests/fixtures/a.json",
+            "src/api-tests/fixtures/a.json",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+    }
+
+    fn code_part(code: &str) -> String {
+        String::from_utf8_lossy(&test_part("src/lib.rs", code.as_bytes())).into_owned()
+    }
+
+    /// block comments nest in Rust: `/* /* */ } */` is one comment, so the `}`
+    /// in it is not the end of the helper.
+    #[test]
+    fn a_nested_block_comment_does_not_end_a_cfg_test_item() {
+        let code = |x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nfn h() -> u8 {{ /* /* */ }} */ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    /// a comma inside `<…>` ends a `#[cfg(test)]` field early: `HashMap<String,`
+    /// is hashed, `u8>,` is not.
+    #[test]
+    fn a_generic_comma_does_not_end_a_cfg_test_field() {
+        let code = |ty: &str| {
+            format!("pub struct S {{\n    pub a: u8,\n    #[cfg(test)]\n    pub calls: std::collections::HashMap<String, {ty}>,\n    pub b: u8,\n}}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("u8")), code_part(&code("u16")));
+    }
+
+    /// a `#[cfg(test)]` const whose value is an `if … else` (or has a block
+    /// before its end) is read to its `;`, not to the first `}`.
+    #[test]
+    fn a_cfg_test_const_with_an_else_block_is_read_to_its_semicolon() {
+        let code = |x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nconst N: u8 = if cfg!(unix) {{ 1 }} else {{ {x} }};\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    /// a file that ends inside a character escape (`'\` with nothing after it,
+    /// as an interrupted edit leaves) must hash, not panic.
+    #[test]
+    fn a_file_ending_in_a_char_escape_hashes_without_panicking() {
+        let _ = code_part("pub fn a() {}\n#[cfg(test)]\nfn h() { '\\");
+    }
+
+    /// `not(any(test, …))` is true only outside tests: production code.
+    #[test]
+    fn a_negated_any_test_cfg_is_production_code() {
+        for attr in [
+            "#[cfg(not(any(test, windows)))]",
+            "#[cfg(not(all(test, unix)))]",
+            "#[cfg(not(all(any(windows), test)))]",
+        ] {
+            let code = |x: &str| {
+                format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nfn prod() -> u8 {{ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+            };
+            assert_eq!(code_part(&code("1")), code_part(&code("2")), "{attr}");
+        }
+    }
+
+    /// `#![cfg(test)]` makes the whole file test code, helpers above the first
+    /// test line included.
+    #[test]
+    fn an_inner_cfg_test_file_is_all_test_code() {
+        let code = |x: &str| {
+            format!("#![cfg(test)]\nfn helper() -> u8 {{ {x} }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n")
+        };
+        let part = |x: &str| {
+            String::from_utf8_lossy(&test_part("src/support.rs", code(x).as_bytes())).into_owned()
+        };
+        assert_ne!(part("1"), part("2"));
+    }
+
+    /// a source file whose tests are in a `#[cfg(test)] mod` and use a test
+    /// attribute `test_markers` does not list (`#[rstest]`, `#[test_case]`, `proptest!`, …) is a
+    /// test file: `test_part` guards it, so `holds_tests` and `tracked_test_files` must find it.
+    #[test]
+    fn a_cfg_test_module_with_another_test_attribute_holds_tests() {
+        for body in [
+            "    #[rstest]\n    fn t() {}\n",
+            "    #[test_case(1)]\n    fn t(_: u8) {}\n",
+            "    proptest! {\n        fn t(x in 0..9) {}\n    }\n",
+            "    #[actix_rt::test]\n    async fn t() {}\n",
+            "    #[wasm_bindgen_test]\n    fn t() {}\n",
+        ] {
+            let rs = format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nmod tests {{\n{body}}}\n");
+            let (tmp, git) = committed_repo(&[("src/lib.rs", rs.into_bytes())]);
+            assert!(holds_tests(tmp.path(), "src/lib.rs"), "{body}");
+            assert_eq!(
+                tracked_test_files(&git, tmp.path()),
+                vec!["src/lib.rs".to_owned()],
+                "{body}"
+            );
+        }
+    }
+
+    /// A file with an attribute that never closes does not lex, so it is hashed whole: 256 KB
+    /// with one open `#[cfg(` line and no test line. (The hand-written reader this replaced
+    /// rescanned the open attribute on every line, 14 s for this file.)
+    #[test]
+    fn an_unclosed_cfg_attribute_in_a_big_file_is_hashed_whole() {
+        let mut rs = String::from("pub fn a() {}\n#[cfg(\n");
+        while rs.len() < 256 * 1024 {
+            rs.push_str("// padding padding padding padding padding\n");
+        }
+        assert!(test_code("src/lib.rs", rs.as_bytes()).is_none());
+        assert!(test_part("src/lib.rs", rs.as_bytes()) == rs.as_bytes());
+    }
+
+    /// A thousand `#[cfg(test)]` items and a stack of 5,000 on one item are each guarded,
+    /// and the production code is not; with many `#[cfg(` lines that never close after them,
+    /// the file does not lex, and its test lines make all of it test code.
+    #[test]
+    fn many_cfg_test_items_and_open_attributes_are_read() {
+        let mut rs = String::from("pub fn a() {}\n");
+        for n in 0..1000 {
+            rs.push_str(&format!("#[cfg(test)]\nfn h{n}() -> u8 {{ 1 }}\n"));
+        }
+        rs.push_str(&"#[cfg(test)]\n".repeat(5000));
+        rs.push_str("fn last() {}\n");
+        let part = String::from_utf8_lossy(&test_part("src/lib.rs", rs.as_bytes())).into_owned();
+        assert!(part.contains("fn h999()") && part.contains("fn last()"));
+        assert!(!part.contains("pub fn a()"));
+        rs.push_str(&"#[cfg(\n".repeat(5000));
+        rs.push_str(&"// padding padding padding padding\n".repeat(50_000));
+        rs.push_str("#[test]\nfn t() {}\n");
+        assert!(test_part("src/lib.rs", rs.as_bytes()) == rs.as_bytes());
+    }
+
+    /// An inner `#![cfg(test)]` counts past blank lines, `//` and `/* … */` comments and other
+    /// inner attributes, the attribute on one line or several; `#![cfg(not(test))]` is not test
+    /// code. One after the first item or after an outer attribute, or one that never closes, is
+    /// not Rust `syn` reads: the file is guarded whole.
+    #[test]
+    fn an_inner_cfg_test_opens_the_file_past_comments_and_other_inner_attributes() {
+        let part = |head: &str, x: &str| {
+            let code =
+                format!("{head}fn helper() -> u8 {{ {x} }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n");
+            test_part("src/support.rs", code.as_bytes())
+        };
+        for head in [
+            "//! Test support.\n\n/* Licence:\n   MIT.\n   See LICENCE. */\n#![allow(dead_code)]\n#![cfg(\n    test\n)]\n",
+            "/* Licence: MIT. */\n#![cfg(test)]\n",
+            "/* Licence: MIT. */ #![cfg(test)]\n",
+            "/* Licence:\n   MIT. */ #![cfg(test)]\n",
+        ] {
+            assert_ne!(part(head, "1"), part(head, "2"), "{head}");
+        }
+        assert_eq!(
+            part("#![cfg(not(test))]\n", "1"),
+            part("#![cfg(not(test))]\n", "2")
+        );
+        for head in [
+            "fn first() {}\n#![cfg(test)]\n",
+            "#[allow(unused)]\n#![cfg(test)]\n",
+            "#![cfg(test\n",
+        ] {
+            let code = format!(
+                "{head}fn helper() -> u8 {{ 1 }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n"
+            );
+            assert_eq!(part(head, "1"), code.as_bytes(), "{head}");
+        }
+    }
+
+    // ---- rev553r4 probes ----
+
+    fn r4_part_at(path: &str, code: &str) -> String {
+        String::from_utf8_lossy(&test_part(path, code.as_bytes())).into_owned()
+    }
+
+    /// `helper` holds `@X@` (text of the `#[cfg(test)]` item) and `@P@` (production text after
+    /// it): the guarded part must change with `@X@` and not with `@P@`.
+    fn r4_guard(helper: &str) -> Result<(), String> {
+        let code = |x: &str, p: &str| {
+            let h = helper.replace("@X@", x).replace("@P@", p);
+            format!("pub fn a() -> u8 {{ 0 }}\n{h}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        let part = |x: &str, p: &str| r4_part_at("src/lib.rs", &code(x, p));
+        if part("1", "1") == part("2", "1") {
+            return Err(format!("test text not guarded: {helper}"));
+        }
+        if part("1", "1") != part("1", "2") {
+            return Err(format!("production text guarded as test code: {helper}"));
+        }
+        Ok(())
+    }
+
+    // ---- findings (each fails on e156883c) ----
+
+    /// A shift in a `#[cfg(test)]` enum discriminant or array length is read as a generic
+    /// opener, so the item never ends at its comma and takes the production variants after it.
+    #[test]
+    fn review_r4_a_left_shift_does_not_open_a_generic_in_a_cfg_test_field() {
+        let mut bad = Vec::new();
+        for helper in [
+            "enum E {\n    #[cfg(test)]\n    H = 1 << @X@,\n    B = @P@,\n}",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; 1 << @X@],\n    b: [u8; @P@],\n}",
+        ] {
+            if let Err(e) = r4_guard(helper) {
+                bad.push(e);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A `<` that compares, in a `#[cfg(test)]` discriminant, is not a generic opener either.
+    #[test]
+    fn review_r4_a_less_than_does_not_open_a_generic_in_a_cfg_test_variant() {
+        r4_guard("enum E {\n    #[cfg(test)]\n    H = (@X@ < 3) as isize,\n    B = @P@,\n}")
+            .unwrap();
+    }
+
+    /// A `#[cfg(test)]` statement that is a block (`{ … }`, `if … { … }`) has no `;` of its own:
+    /// it ends at its `}`, not at the `;` of the production statement after it.
+    #[test]
+    fn review_r4_a_cfg_test_block_statement_ends_at_its_closing_brace() {
+        let mut bad = Vec::new();
+        for helper in [
+            "fn run() {\n    #[cfg(test)]\n    {\n        record(@X@);\n    }\n    real(@P@);\n}",
+            "fn run() {\n    #[cfg(test)]\n    if @X@ > 0 {\n        record();\n    }\n    real(@P@);\n}",
+            "fn run() {\n    #[cfg(test)]\n    for _ in 0..@X@ {\n        record();\n    }\n    real(@P@);\n}",
+            "fn run() {\n    #[cfg(test)]\n    unsafe {\n        record(@X@);\n    }\n    real(@P@);\n}",
+        ] {
+            if let Err(e) = r4_guard(helper) {
+                bad.push(e);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A `#[cfg(test)]` match arm whose body is a block needs no comma, so it ends at its `}`.
+    #[test]
+    fn review_r4_a_cfg_test_match_arm_with_a_block_body_ends_at_its_closing_brace() {
+        r4_guard("fn m(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        1 => {\n            @X@\n        }\n        _ => @P@,\n    }\n}").unwrap();
+    }
+
+    /// The last field of a tuple struct has no comma: the item ends at the `)` that closes it.
+    #[test]
+    fn review_r4_a_cfg_test_last_tuple_field_ends_at_its_closing_paren() {
+        r4_guard(
+            "pub struct S(\n    u8,\n    #[cfg(test)]\n    [u8; @X@]\n);\npub fn p() -> u8 { @P@ }",
+        )
+        .unwrap();
+    }
+
+    /// A const-generic block (`Foo<{ 1 }>`) in a `#[cfg(test)]` impl or fn head is not its body:
+    /// the item is read to the `}` that closes the body.
+    #[test]
+    fn review_r4_a_const_generic_block_in_a_cfg_test_head_is_not_the_body() {
+        let mut bad = Vec::new();
+        for helper in [
+            "impl Foo<{ 1 }> {\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }",
+            "fn h() -> Foo<{ 1 }> {\n    make(@X@)\n}\npub fn p() -> u8 { @P@ }",
+        ] {
+            let helper = format!("#[cfg(test)]\n{helper}");
+            if let Err(e) = r4_guard(&helper) {
+                bad.push(e);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A comment inside a wrapped `#[cfg(…)]` that says `test` does not make the predicate name
+    /// `test`: the item under it is production code.
+    #[test]
+    fn review_r4_a_comment_inside_a_cfg_attribute_is_not_its_predicate() {
+        let mut bad = Vec::new();
+        for attr in [
+            "#[cfg(any(\n    unix, // (test builds skip it)\n    windows,\n))]",
+            "#[cfg(any(unix, /* test */ windows))]",
+        ] {
+            let code = |x: &str| {
+                format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nfn prod() -> u8 {{ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+            };
+            if r4_part_at("src/lib.rs", &code("1")) != r4_part_at("src/lib.rs", &code("2")) {
+                bad.push(attr);
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "production code read as test code under {bad:#?}"
+        );
+    }
+
+    fn r4_inner(head: &str) -> bool {
+        let part = |x: &str| {
+            let code = format!("{head}fn helper() -> u8 {{ {x} }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n");
+            r4_part_at("src/support.rs", &code)
+        };
+        part("1") != part("2")
+    }
+
+    /// A byte order mark opens a file that Rust still reads as starting with its inner attribute.
+    #[test]
+    fn review_r4_an_inner_cfg_test_after_a_byte_order_mark_is_all_test_code() {
+        assert!(r4_inner("\u{feff}#![cfg(test)]\n"));
+    }
+
+    /// A shebang line (`#!/usr/bin/env …`, not `#![`) comes before the inner attributes.
+    #[test]
+    fn review_r4_an_inner_cfg_test_after_a_shebang_is_all_test_code() {
+        assert!(r4_inner("#!/usr/bin/env run-cargo-script\n#![cfg(test)]\n"));
+    }
+
+    /// A nested block comment at the top of the file (a licence header) is one comment.
+    #[test]
+    fn review_r4_an_inner_cfg_test_after_a_nested_block_comment_is_all_test_code() {
+        assert!(r4_inner(
+            "/* Licence /* MIT */ see LICENCE */\n#![cfg(test)]\n"
+        ));
+    }
+
+    /// Two inner attributes on one line: the second is read.
+    #[test]
+    fn review_r4_an_inner_cfg_test_after_another_inner_attribute_on_its_line_is_all_test_code() {
+        assert!(r4_inner("#![allow(dead_code)] #![cfg(test)]\n"));
+    }
+
+    /// The 200-line cap cuts a legitimate long inner attribute, so the `#![cfg(test)]` after it is
+    /// never read and the helpers in the file are hashed as production code.
+    #[test]
+    fn review_r4_a_long_inner_attribute_before_an_inner_cfg_test_does_not_hide_it() {
+        let mut head = String::from("#![allow(\n");
+        for n in 0..250 {
+            head.push_str(&format!("    clippy::lint_{n},\n"));
+        }
+        head.push_str(")]\n#![cfg(test)]\n");
+        assert!(r4_inner(&head));
+    }
+
+    /// The 200-line cap cuts a legitimate long `#[cfg(…)]` naming `test`, so the item under it is
+    /// hashed as production code.
+    #[test]
+    fn review_r4_a_long_cfg_test_attribute_still_guards_its_item() {
+        let mut attr = String::from("#[cfg(all(\n    test,\n");
+        for n in 0..250 {
+            attr.push_str(&format!("    not(feature = \"f{n}\"),\n"));
+        }
+        attr.push_str("))]\n");
+        let code = |x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}fn helper() -> u8 {{ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(
+            r4_part_at("src/lib.rs", &code("1")),
+            r4_part_at("src/lib.rs", &code("2"))
+        );
+    }
+
+    /// A nested block comment between `#[cfg(test)]` and its `mod` (`/* a /* b */ c */`) is one
+    /// comment, as Rust reads it: the module whose tests use another attribute still
+    /// holds tests.
+    #[test]
+    fn review_r4_a_nested_block_comment_between_a_cfg_test_and_its_mod_still_holds_tests() {
+        let rs = "pub fn a() -> u8 { 1 }\n#[cfg(test)]\n/* a /* b */ c */\nmod tests {\n    #[rstest]\n    fn t() {}\n}\n";
+        let (tmp, git) = committed_repo(&[("src/lib.rs", rs.as_bytes().to_vec())]);
+        assert!(holds_tests(tmp.path(), "src/lib.rs"));
+        assert_eq!(
+            tracked_test_files(&git, tmp.path()),
+            vec!["src/lib.rs".to_owned()]
+        );
+    }
+
+    /// `union` is a weak keyword: a field named `union` is a field, not a union item.
+    #[test]
+    fn review_r4_a_cfg_test_field_named_union_ends_at_its_comma() {
+        r4_guard("struct S {\n    #[cfg(test)]\n    union: [u8; @X@],\n    b: [u8; @P@],\n}")
+            .unwrap();
+    }
+
+    /// A tuple field whose type is a fn pointer starts with `fn`: it is a field, ended by its
+    /// comma, not a fn item.
+    #[test]
+    fn review_r4_a_cfg_test_tuple_field_of_fn_pointer_type_ends_at_its_comma() {
+        let mut bad = Vec::new();
+        for helper in [
+            "struct S(\n    u8,\n    #[cfg(test)]\n    fn(u8) -> [u8; @X@],\n    [u8; @P@],\n);",
+            "struct S(\n    u8,\n    #[cfg(test)]\n    extern \"C\" fn(u8) -> [u8; @X@],\n    [u8; @P@],\n);",
+        ] {
+            if let Err(e) = r4_guard(helper) {
+                bad.push(e);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// COVERAGE GAP (passes on e156883c; fails when `% 2 == 0` becomes `== 0` in `names_test`):
+    /// `test` under an even number of `not(…)` is test code, under an odd number it is not.
+    #[test]
+    fn review_r4_an_even_number_of_nots_around_test_is_a_test_module() {
+        let code = |attr: &str, x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {x} }}\n    #[test]\n    fn a() {{}}\n}}\n")
+        };
+        let guarded = |attr: &str| {
+            r4_part_at("src/lib.rs", &code(attr, "1")) != r4_part_at("src/lib.rs", &code(attr, "2"))
+        };
+        for attr in [
+            "#[cfg(not(not(test)))]",
+            "#[cfg(not(any(not(test), windows)))]",
+            "#[cfg(all(test, not(not(unix))))]",
+        ] {
+            assert!(guarded(attr), "{attr}");
+        }
+        assert!(!guarded("#[cfg(not(not(not(test))))]"));
+    }
+
+    /// Rust `syn` cannot read (a red test that does not compile yet) is not guessed at. Under a
+    /// test path, or with a test line, it is test code, hashed whole.
+    #[test]
+    fn unreadable_rust_under_a_test_path_or_with_a_test_line_is_test_code_hashed_whole() {
+        let broken = "pub fn a() -> u8 { 1 }\n#[test]\nfn t() { assert_eq!(super::a(), 1)\n";
+        assert!(syn::parse_file(broken).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["tests/broken.rs", "src/broken.rs"] {
+            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(path), broken).unwrap();
+            assert!(holds_tests(dir.path(), path), "{path}");
+            assert_eq!(
+                test_part(path, broken.as_bytes()),
+                broken.as_bytes(),
+                "{path}"
+            );
+        }
+        // Its production code is hashed with it: a change there changes the hash.
+        let recoded = broken.replace("{ 1 }", "{ 2 }");
+        assert_ne!(
+            test_part("src/broken.rs", broken.as_bytes()),
+            test_part("src/broken.rs", recoded.as_bytes())
+        );
+    }
+
+    /// Rust `syn` cannot read, outside a test path and with no test line, holds no tests.
+    #[test]
+    fn unreadable_rust_with_no_test_line_holds_no_tests() {
+        let broken = "pub fn a() -> u8 { 1\n#[cfg(test)]\nfn helper() {}\n";
+        assert!(syn::parse_file(broken).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/broken.rs"), broken).unwrap();
+        assert!(!holds_tests(dir.path(), "src/broken.rs"));
+        assert_eq!(test_code("src/broken.rs", broken.as_bytes()), None);
+    }
+
+    /// A source file in another language that is not a test path, with an inline test (`it(`),
+    /// is test code hashed whole: its production code too.
+    #[test]
+    fn a_js_source_file_with_an_inline_test_is_test_code_hashed_whole() {
+        let js = |ret: &str| {
+            format!("export function add(a, b) {{ return {ret}; }}\n\nif (import.meta.vitest) {{\n  const {{ it, expect }} = import.meta.vitest;\n  it('adds', () => {{\n    expect(add(1, 2)).toBe(3);\n  }});\n}}\n")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/math.js"), js("a + b")).unwrap();
+        assert!(!is_test_path("src/math.js"));
+        assert!(holds_tests(dir.path(), "src/math.js"));
+        let code = js("a + b");
+        assert_eq!(test_part("src/math.js", code.as_bytes()), code.as_bytes());
+        assert_ne!(
+            test_part("src/math.js", code.as_bytes()),
+            test_part("src/math.js", js("a - b").as_bytes())
+        );
+        // With no test line it holds no tests.
+        std::fs::write(dir.path().join("src/math.js"), "export const one = 1;\n").unwrap();
+        assert!(!holds_tests(dir.path(), "src/math.js"));
+    }
+
+    /// Each place a `#[cfg(test)]` can stand inside production code guards only itself: an impl
+    /// or trait item, a foreign item, a struct-literal field, a field pattern, a parameter.
+    #[test]
+    fn a_cfg_test_inside_impls_literals_patterns_and_parameters_guards_only_itself() {
+        let mut bad = Vec::new();
+        for helper in [
+            "struct S;\nimpl S {\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n    pub fn p() -> u8 { @P@ }\n}",
+            "trait T {\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n    fn p() -> u8 { @P@ }\n}",
+            "extern \"C\" {\n    #[cfg(test)]\n    fn h(x: [u8; @X@]);\n    fn p(x: [u8; @P@]);\n}",
+            "fn m() -> S {\n    S {\n        #[cfg(test)]\n        h: @X@,\n        b: @P@,\n    }\n}",
+            "fn m(s: S) -> u8 {\n    let S {\n        #[cfg(test)]\n        h: @X@,\n        b,\n        ..\n    } = s;\n    b + @P@\n}",
+            "fn m(#[cfg(test)] h: [u8; @X@], b: [u8; @P@]) {}",
+        ] {
+            if let Err(e) = r4_guard(helper) {
+                bad.push(e);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A test function outside any test module is guarded by its attribute, whichever test
+    /// attribute it is; a test macro at the top of a file or in a function body is guarded too,
+    /// after the frame of the function it is in (`6:fn run`). Each is the whole of the file's
+    /// test code.
+    #[test]
+    fn test_attributes_and_test_macros_outside_a_test_module_are_test_code() {
+        let quickcheck = "quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }";
+        let in_fn = format!("fn run() {{\n    {quickcheck}\n}}");
+        let in_fn_guarded = format!("6:fn run{quickcheck}");
+        for (test, guarded) in [
+            "#[test]\nfn t() { assert_eq!(a(), 7); }",
+            "#[tokio::test]\nasync fn t() { assert_eq!(a(), 7); }",
+            "#[wasm_bindgen_test]\nfn t() { assert_eq!(a(), 7); }",
+            "#[rstest]\nfn t() { assert_eq!(a(), 7); }",
+            "#[test_case(7)]\nfn t(n: u8) { assert_eq!(a(), n); }",
+            "proptest! {\n    fn t(x in 0..7) {}\n}",
+        ]
+        .map(|t| (t, t))
+        .into_iter()
+        .chain([(in_fn.as_str(), in_fn_guarded.as_str())])
+        {
+            let code = format!("pub fn a() -> u8 {{ 1 }}\n{test}\n");
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), &code).unwrap();
+            assert!(holds_tests(dir.path(), "src/lib.rs"), "{test}");
+            assert_eq!(
+                r4_part_at("src/lib.rs", &code),
+                format!("{guarded}\0"),
+                "{test}"
+            );
+        }
+        // A macro or attribute of another name is not a test.
+        for prod in [
+            "#[inline]\nfn t() {}",
+            "lazy_static! { static ref A: u8 = 1; }",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), prod).unwrap();
+            assert!(!holds_tests(dir.path(), "src/lib.rs"), "{prod}");
+        }
+    }
+
+    /// A module whose own inner `#![cfg(test)]` makes it test code is guarded whole, and the
+    /// production code beside it is not.
+    #[test]
+    fn a_module_with_an_inner_cfg_test_is_test_code() {
+        r4_guard("mod helpers {\n    #![cfg(test)]\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }")
+            .unwrap();
+    }
+
+    /// Only a `cfg` attribute is read as a cfg: `#[allow(test)]` does not make an item test code.
+    #[test]
+    fn only_a_cfg_attribute_names_test() {
+        r4_guard("#[allow(test)]\nfn prod() -> u8 { @P@ }\n#[cfg(test)]\nfn h() -> u8 { @X@ }")
+            .unwrap();
+    }
+
+    /// `syn` reads past a byte order mark and a shebang line: the guarded bytes are still the
+    /// test module's own.
+    #[test]
+    fn a_byte_order_mark_or_a_shebang_does_not_shift_the_guarded_bytes() {
+        let module = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}";
+        for head in [
+            "\u{feff}",
+            "#!/usr/bin/env run-cargo-script\n",
+            "\u{feff}#!/usr/bin/env x\n",
+        ] {
+            let code = format!("{head}pub fn a() -> u8 {{ 1 }}\n{module}\n");
+            assert_eq!(
+                r4_part_at("src/lib.rs", &code),
+                format!("{module}\0"),
+                "{head:?}"
+            );
+        }
+    }
+
+    /// Reading Rust source leaves the caller's spans as they were: `proc-macro2` keeps each
+    /// source it reads in a table on the reading thread, with 32-bit offsets, and Tamma reads on
+    /// threads of its own, so the daemon's table neither grows with every file it hashes (until
+    /// the offsets wrap past 4 GiB) nor loses spans the caller made.
+    #[test]
+    fn reading_rust_source_leaves_the_caller_s_spans() {
+        let file = syn::parse_file("fn kept() {}\n").unwrap();
+        let span = syn::spanned::Spanned::span(&file.items[0]);
+        let _ = rust_test_code("#[cfg(test)]\nmod tests {}\n");
+        let after = std::panic::catch_unwind(|| span.source_text());
+        assert!(
+            matches!(
+                after.as_ref().map(|t| t.as_deref()),
+                Ok(Some("fn kept() {}"))
+            ),
+            "{after:?}"
+        );
+    }
+
+    /// [`Nesting`]: one per token since the last `;` at each level, one per bracket.
+    #[test]
+    fn nesting_counts_the_tokens_since_the_last_semicolon_on_the_way_in() {
+        let n = |t: &str| nesting(t).map(|n| (n.cost, n.depth));
+        assert_eq!(n("a b c"), Some((3, 0)));
+        assert_eq!(n("a b; c"), Some((2, 0)));
+        assert_eq!(n("a (b c)"), Some((4, 1)));
+        assert_eq!(n("a; (b; c d)"), Some((3, 1)));
+        assert_eq!(n("x ((y))"), Some((4, 2)));
+        // An attribute's opening and brackets count nothing; what is inside them does.
+        assert_eq!(n("#[a] #[b] #![c] x"), Some((1, 1)));
+        assert_eq!(n("x #[a(b)]"), Some((4, 2)));
+        // Not an attribute: a macro's `!`, a `#` before something else.
+        assert_eq!(n("vec![1]"), Some((4, 1)));
+        assert_eq!(n("# x"), Some((2, 0)));
+        assert_eq!(n("\"open").map(|_| ()), None);
+    }
+
+    /// Rust nested past what Tamma reads is hashed whole, as test code when it has tests: it
+    /// lexes on any stack, and `syn` (which aborts the process when it runs out of stack) never
+    /// sees it. Read on the caller's stack, a few hundred of each overflowed 8 MiB.
+    #[test]
+    fn rust_nested_past_the_limits_is_read_whole_without_running_out_of_stack() {
+        let deep = 20_000;
+        for body in [
+            format!(
+                "fn a() -> u8 {{ {}1{} }}",
+                "(".repeat(deep),
+                ")".repeat(deep)
+            ),
+            format!("fn a(_: {}u8) {{}}", "&".repeat(deep)),
+            format!("type T = {}u8{};", "Vec<".repeat(deep), ">".repeat(deep)),
+            format!(
+                "fn a(c: bool) {{ if c {{}} {} }}",
+                "else if c {} ".repeat(deep)
+            ),
+            format!("fn a() -> bool {{ {}true }}", "!".repeat(deep)),
+            // Within the cost, past the bracket depth.
+            format!(
+                "fn a() -> u8 {{ {}1{} }}",
+                "(".repeat(MAX_BRACKET_DEPTH),
+                ")".repeat(MAX_BRACKET_DEPTH)
+            ),
+        ] {
+            let code =
+                format!("{body}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n");
+            assert!(
+                test_part("src/lib.rs", code.as_bytes()) == code.as_bytes(),
+                "{}",
+                &body[..40]
+            );
+        }
+    }
+
+    /// Known limit: a module so long that more than [`MAX_NESTING_COST`] tokens pass with no `;`
+    /// (some 2,000 test functions) is hashed whole, as test code when it has tests.
+    #[test]
+    fn a_module_past_the_nesting_cost_is_hashed_whole() {
+        let mut rs = String::from("pub fn a() {}\n");
+        for n in 0..3000 {
+            rs.push_str(&format!("#[test]\nfn t{n}() {{}}\n"));
+        }
+        assert!(nesting(&rs).is_some_and(|n| n.cost > MAX_NESTING_COST));
+        assert!(test_part("src/lib.rs", rs.as_bytes()) == rs.as_bytes());
+    }
+
+    /// Rust nested within the limits but deeper than the caller's stack would hold is read
+    /// exactly, on a thread with stack enough: 2,000 `&` in a type overflowed 8 MiB.
+    #[test]
+    fn rust_nested_deeper_than_the_caller_s_stack_holds_is_read_exactly() {
+        let code = |x: &str| {
+            format!(
+                "fn a(_: {}u8) -> u8 {{ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n",
+                "&".repeat(2_000)
+            )
+        };
+        let part = |x: &str| {
+            String::from_utf8_lossy(&test_part("src/lib.rs", code(x).as_bytes())).into_owned()
+        };
+        assert_eq!(part("1"), part("2"));
+        assert!(
+            part("1").starts_with("#[cfg(test)]\nmod tests"),
+            "{}",
+            part("1")
+        );
+    }
+
+    // ---- Review round 5 (PR 553 @ cf96f09a): each test reproduces one finding. ----
+
+    /// A production function and the test module that checks it.
+    const R5_FILE: &str = "pub fn answer() -> u8 { 42 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { assert_eq!(answer(), 42); }\n}\n";
+
+    /// Whether `path` holds tests when it is all of `code`.
+    fn r5_holds(path: &str, code: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, code).unwrap();
+        holds_tests(dir.path(), path)
+    }
+
+    /// What encloses a test decides whether it runs and what it calls, so it is part of the
+    /// hash: a disabled module around it, a file `#![cfg]`, a new module that brings its own
+    /// `answer`, or a `macro_rules!` that makes `assert_eq!` do nothing each change the hash of
+    /// [`R5_FILE`], though the test's own bytes are the same.
+    #[test]
+    fn review_r5_what_encloses_a_test_is_hashed_with_it() {
+        let module = R5_FILE.split_once('\n').unwrap().1;
+        let answer = "pub fn answer() -> u8 { 42 }\n";
+        for attacked in [
+            format!("{answer}#[cfg(any())]\nmod disabled {{\n{module}}}\n"),
+            format!("#![cfg(not(test))]\n{R5_FILE}"),
+            format!("#![cfg(any())]\n{R5_FILE}"),
+            format!("{answer}mod spoof {{\n    fn answer() -> u8 {{ 42 }}\n{module}}}\n"),
+            format!("{answer}macro_rules! assert_eq {{ ($($t:tt)*) => {{}}; }}\n{module}"),
+        ] {
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{attacked}");
+        }
+        // A test statement put under a disabled block, a test helper moved to another impl.
+        for (before, after) in [
+            (
+                "fn run() {\n    #[cfg(test)]\n    record(1);\n}",
+                "fn run() {\n    #[cfg(any())]\n    {\n        #[cfg(test)]\n        record(1);\n    }\n}",
+            ),
+            (
+                "impl S {\n    #[cfg(test)]\n    fn h() -> u8 { 1 }\n}",
+                "impl T {\n    #[cfg(test)]\n    fn h() -> u8 { 1 }\n}",
+            ),
+        ] {
+            let code = |h: &str| format!("{h}\n{R5_FILE}");
+            assert_ne!(code_part(&code(before)), code_part(&code(after)), "{after}");
+        }
+    }
+
+    /// Green still changes the production code around a test module, at the top of the file or
+    /// in a module that holds one, and a `macro_rules!` in a file without tests.
+    #[test]
+    fn review_r5_production_code_around_enclosed_tests_is_free() {
+        r4_guard("mod outer {\n    pub fn p() -> u8 { @P@ }\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn t() { assert_eq!(super::p(), @X@); }\n    }\n    pub fn q() -> u8 { @P@ }\n}")
+            .unwrap();
+        r4_guard("#[allow(dead_code)]\nimpl S {\n    pub fn p() -> u8 { @P@ }\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n}")
+            .unwrap();
+        // A doc comment is not part of a frame.
+        r4_guard("/// Production @P@.\nmod outer {\n    #[cfg(test)]\n    fn h() -> u8 { @X@ }\n}")
+            .unwrap();
+        // A statement's attribute is on its leftmost subexpression; an array element's is its own.
+        r4_guard("fn run() {\n    #[cfg(test)]\n    a = @X@ + 1;\n    real(@P@);\n}").unwrap();
+        r4_guard("const A: &[u8] = &[\n    #[cfg(test)]\n    @X@,\n    @P@,\n];").unwrap();
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "macro_rules! m { () => { 1 }; }\npub fn a() -> u8 { m!() }\n"
+        ));
+    }
+
+    /// A test marked through `#[cfg_attr(…)]` is a test, however deeply nested; a `cfg_attr`
+    /// that only derives or allows something under `test` is not.
+    #[test]
+    fn review_r5_cfg_attr_tests_are_test_code() {
+        for test in [
+            "#[cfg_attr(not(target_arch = \"wasm32\"), test)]\nfn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(feature = \"x\", tokio::test)]\nasync fn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(all(), cfg(test))]\nmod tests {\n    fn h() -> u8 { @X@ }\n}",
+            "#[cfg_attr(test, test)]\nfn t() { assert_eq!(a(), @X@); }",
+            "#[cfg_attr(unix, cfg_attr(all(), test))]\nfn t() { assert_eq!(a(), @X@); }",
+        ] {
+            let code = |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", test.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{test}");
+            assert_ne!(code_part(&code("1")), code_part(&code("2")), "{test}");
+        }
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "#[cfg_attr(test, derive(Debug))]\npub struct S;\n"
+        ));
+    }
+
+    /// An inner `#![cfg(test)]` makes an impl, trait or function test code, as it does a module.
+    #[test]
+    fn review_r5_an_inner_cfg_test_on_an_impl_trait_or_fn_is_test_code() {
+        for helper in [
+            "impl S {\n    #![cfg(test)]\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }",
+            "trait T {\n    #![cfg(test)]\n    fn h() -> u8 { @X@ }\n}\npub fn p() -> u8 { @P@ }",
+            "fn h() -> u8 {\n    #![cfg(test)]\n    @X@\n}\npub fn p() -> u8 { @P@ }",
+        ] {
+            r4_guard(helper).unwrap();
+        }
+    }
+
+    /// Tests a macro call makes (`cfg_if!`, a project's own test macro) are test code: the call
+    /// is guarded whole, at the top of a file or in a function.
+    #[test]
+    fn review_r5_tests_in_a_macro_call_are_test_code() {
+        for test in [
+            "cfg_if::cfg_if! {\n    if #[cfg(test)] {\n        fn h() -> u8 { @X@ }\n    }\n}",
+            "my_tests! {\n    #[test]\n    fn t() { assert_eq!(a(), @X@); }\n}",
+            "fn run() {\n    my_tests! {\n        #[tokio::test]\n        async fn t() { assert_eq!(a(), @X@); }\n    }\n}",
+            "fn run() {\n    my_tests!(#[test] fn t() { assert_eq!(a(), @X@); })\n}",
+        ] {
+            let code = |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", test.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{test}");
+            assert_ne!(code_part(&code("1")), code_part(&code("2")), "{test}");
+        }
+    }
+
+    /// A Rust file `syn` reads with no test code it can find but a test line is all test code.
+    #[test]
+    fn review_r5_rust_with_a_test_line_and_no_test_code_found_is_hashed_whole() {
+        let rs = "pub const DOC: &str = r\"\n#[test]\nfn t() {}\n\";\n";
+        assert!(r5_holds("src/lib.rs", rs));
+        assert_eq!(code_part(rs), rs);
+    }
+
+    /// `#[quickcheck]` and `#[bench]` mark tests.
+    #[test]
+    fn review_r5_quickcheck_and_bench_attributes_are_tests() {
+        for test in [
+            "#[quickcheck]\nfn t(x: u8) -> bool { x < 9 }",
+            "#[bench]\nfn b(b: &mut Bencher) {}",
+        ] {
+            assert!(
+                r5_holds("src/lib.rs", &format!("pub fn a() {{}}\n{test}\n")),
+                "{test}"
+            );
+        }
+    }
+
+    /// A shebang line need not lex as Rust (`syn` skips it): the file is still read exactly.
+    #[test]
+    fn review_r5_a_shebang_that_does_not_lex_is_skipped() {
+        let module = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}";
+        let code = format!("#!/bin/echo \"\npub fn a() -> u8 {{ 1 }}\n{module}\n");
+        assert_eq!(r4_part_at("src/lib.rs", &code), format!("{module}\0"));
+    }
+
+    // ---- Review round 6 (PR 553 @ 465c3c01): each test reproduces one finding. ----
+
+    /// `syn` puts the attributes of an assignment, binary operation or cast on its leftmost
+    /// subexpression, so they are read from there for the whole expression: a `#[cfg(any())]`
+    /// on `_ = { … }` frames the tests in the block, and a `#[cfg(test)] 1 + @X@` array element
+    /// is guarded whole.
+    #[test]
+    fn review_r6_an_expression_s_attributes_cover_all_of_it() {
+        let quickcheck = "    quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }\n";
+        let before =
+            format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    _ = {{\n{quickcheck}    }};\n}}\n");
+        let after = format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    #[cfg(any())]\n    _ = {{\n{quickcheck}    }};\n}}\n");
+        assert_ne!(code_part(&before), code_part(&after));
+        r4_guard("const A: &[u8] = &[\n    #[cfg(test)]\n    1 + @X@,\n    @P@,\n];").unwrap();
+    }
+
+    /// What can bring macros into a file with tests, `include!` and `#[macro_use]` (directly or
+    /// through `cfg_attr`), is guarded like a `macro_rules!`: each added above [`R5_FILE`]'s
+    /// tests changes its hash.
+    #[test]
+    fn review_r6_include_and_macro_use_are_guarded_in_a_file_with_tests() {
+        let (answer, module) = R5_FILE.split_once('\n').unwrap();
+        for added in [
+            "include!(\"evil.rs\");",
+            "#[macro_use]\nmod evil;",
+            "#[cfg_attr(all(), macro_use)]\nmod evil;",
+            "#[macro_use]\nextern crate evil;",
+            "fn run() {\n    include!(\"evil.rs\");\n}",
+        ] {
+            let attacked = format!("{answer}\n{added}\n{module}");
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{added}");
+        }
+        // In a file without tests they are production code.
+        assert!(!r5_holds(
+            "src/lib.rs",
+            "#[macro_use]\nmod m;\ninclude!(\"x.rs\");\n"
+        ));
+    }
+
+    /// A foreign item that is a macro call holding tests is test code, as any other item is.
+    #[test]
+    fn review_r6_a_foreign_macro_holding_tests_is_test_code() {
+        let code = |x: &str| {
+            format!("pub fn a() {{}}\nextern \"C\" {{\n    my_tests! {{ #[test] fn t() {{ {x} }} }}\n}}\n")
+        };
+        assert!(r5_holds("src/lib.rs", &code("1")));
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    // ---- Review round 7 (PR 553 @ f1c9841a): each test reproduces one finding. ----
+
+    /// Outside a statement, `syn` leaves a range's attributes on its start: they cover the
+    /// whole range, as an assignment's do.
+    #[test]
+    fn review_r7_a_range_s_attributes_cover_all_of_it() {
+        let quickcheck = "quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }";
+        let code = |attr: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    let _ = [\n        {attr}0..{{\n            {quickcheck}\n            1\n        }},\n    ];\n}}\n")
+        };
+        assert_ne!(
+            code_part(&code("")),
+            code_part(&code("#[cfg(any())]\n        "))
+        );
+        r4_guard(
+            "const A: &[std::ops::Range<u8>] = &[\n    #[cfg(test)]\n    1..@X@,\n    @P@..9,\n];",
+        )
+        .unwrap();
+        // A range statement keeps its attributes itself.
+        r4_guard("fn run() {\n    #[cfg(test)]\n    0..@X@;\n    real(@P@);\n}").unwrap();
+    }
+
+    /// `include!` in a function's tail, a `let`, an impl, a trait or an extern block can bring
+    /// in a `#[macro_export] macro_rules! assert_eq`: each is guarded in a file with tests.
+    #[test]
+    fn review_r7_include_is_guarded_wherever_it_stands() {
+        let (answer, module) = R5_FILE.split_once('\n').unwrap();
+        for added in [
+            "fn run() {\n    include!(\"evil.rs\")\n}",
+            "fn run() {\n    let _ = include!(\"evil.rs\");\n}",
+            "impl S {\n    include!(\"evil.rs\");\n}",
+            "trait T {\n    include!(\"evil.rs\");\n}",
+            "extern \"C\" {\n    include!(\"evil.rs\");\n}",
+        ] {
+            let attacked = format!("{answer}\n{added}\n{module}");
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{added}");
+        }
+    }
+
+    /// A `#[macro_use]` module that holds the file's only tests is guarded whole as test code:
+    /// it holds tests, and is not hashed whole for want of any.
+    #[test]
+    fn review_r7_a_macro_use_module_holding_tests_is_test_code() {
+        for module in [
+            "#[macro_use]\nmod m {\n    #[quickcheck]\n    fn t(x: u8) -> bool { x < @X@ }\n}",
+            "#[macro_use]\nmod m {\n    #[test]\n    fn t() { assert_eq!(1, @X@); }\n}",
+        ] {
+            let code =
+                |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", module.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{module}");
+            assert_eq!(
+                code_part(&code("1")),
+                format!("{}\0", module.replace("@X@", "1"))
+            );
+        }
     }
 
     // ---- Review round 2 (PR 575 @ 2c392cf): each test reproduces one finding. ----
