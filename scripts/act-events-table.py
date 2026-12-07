@@ -98,7 +98,7 @@ AFTER = [
     ("fs.delete", "act.kind=file_write + COMPLETED.changed (deleted)"),
     ("repo.ignore", "COMPLETED.changed"),
     ("repo.untrack", "COMPLETED.changed"),
-    ("net.listen.local", "act.kind=shell; ACT.SANDBOX.LOOSENED on each call that ran with its ticket"),
+    ("net.listen.local", "act.kind=shell; ACT.SANDBOX.CREATED sandbox.localServers, once per turn (never asked)"),
     ("net.", "act.kind=web_fetch (scheme, host, path, host class) or shell"),
     ("web.", "act.kind=web_fetch (scheme, host, path, host class) or web_search"),
     ("mcp.", "act.kind=mcp: server, tool, sizes, status"),

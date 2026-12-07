@@ -75,6 +75,7 @@ fn a_ranked_requirements_turn_is_live_only_for_its_workflow_and_yields_the_asses
         workflow_id: "work".into(),
         project_id: "shop".into(),
         cwd: None,
+        approval_policy: Default::default(),
         stage: policy::ASSESS.into(),
         action: stages::prompt_action(policy::ASSESS).unwrap().into(),
         prompt: stages::prompt(policy::ASSESS, None, &inputs),

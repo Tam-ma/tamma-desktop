@@ -41,6 +41,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "proxy-authorization",
     "set-cookie",
     "x-api-key",
+    "x-tamma-preview",
     "x-auth-token",
     "x-csrf-token",
     "x-xsrf-token",
@@ -191,9 +192,11 @@ mod tests {
         let h = redact_headers(&[
             ("Cookie".into(), "sid=1".into()),
             ("Accept".into(), "*/*".into()),
+            ("X-Tamma-Preview".into(), "abc".into()),
         ]);
         assert_eq!(h[0].1, MASK);
         assert_eq!(h[1].1, "*/*");
+        assert_eq!(h[2].1, MASK);
         assert_eq!(
             scrub_text("auth Bearer abc.def ok session=xyz"),
             "auth Bearer [REDACTED] ok session=[REDACTED]"

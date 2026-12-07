@@ -1,11 +1,11 @@
 /**
- * Settings → Agents → Sites and secrets: whether the project's confirmed test command may run a
- * local test server (action `net.listen.local`), and what this computer's sandbox can give it.
+ * Settings → Agents → Sites and secrets: local servers (action `net.listen.local`), on by default
+ * and never asked, and what this computer's sandbox gives them.
  *
- * `host_loopback` (macOS): the setting applies; while a granted server is up it can be reached
- * from the local network. `private` (Linux with bubblewrap): tests already meet their server on
- * the sandbox's own network, so there is nothing to turn on. Anything else: the sandbox can't
- * give one here, so the setting has no effect.
+ * `host_loopback` (macOS): commands share this computer's loopback; while a server is up it can
+ * be reached from the local network. `private` (Linux with bubblewrap): a run's commands share a
+ * network of their own. Off turns both off. Anything else: the sandbox doesn't limit commands'
+ * network here, so the setting has no effect.
  */
 import { obj } from "../ipc/daemon-ops";
 

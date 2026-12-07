@@ -2679,7 +2679,9 @@ impl Workflows {
                         message_id: wf.workflow_id.clone(),
                         project_id: project_id_of(wf).to_owned(),
                         cwd: wf.params["repo_path"].as_str().map(Into::into),
-                        approval_policy: Default::default(),
+                        // The run's dial (never dial 0), read-only, and no project commands: the check
+                        // runs in the person's own checkout, where no check is pinned.
+                        approval_policy: self.person_checkout_policy(wf)?,
                         text: "Completion check".into(),
                         prompt,
                         allowed_tools: None,
@@ -2850,7 +2852,9 @@ impl Workflows {
                     message_id: wf.workflow_id.clone(),
                     project_id: project_id_of(wf).to_owned(),
                     cwd: wf.params["repo_path"].as_str().map(Into::into),
-                    approval_policy: Default::default(),
+                    // The run's dial (never dial 0), read-only, and no project commands: the check
+                    // runs in the person's own checkout, where no check is pinned.
+                    approval_policy: self.person_checkout_policy(wf)?,
                     text: "Completion check".into(),
                     prompt,
                     allowed_tools: None,

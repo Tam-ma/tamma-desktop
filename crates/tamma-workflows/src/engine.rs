@@ -5505,6 +5505,22 @@ impl Workflows {
         Some(orig)
     }
 
+    /// A turn's policy where it runs in the person's own checkout, not a managed worktree:
+    /// requirements scoping and the completion check. The run's policy (the global dial, so a
+    /// read under it never asks) without the confirmed commands: no project check is pinned at
+    /// a base commit there, so a confirmed command would run whatever the checkout's script
+    /// says now. Build, test, and lint commands ask, as on the UX design turn. Read-only.
+    pub(crate) fn person_checkout_policy(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let mut policy = self.approval_policy(wf)?;
+        policy.commands.clear();
+        policy.declared_checks = false;
+        policy.worktree_edits = false;
+        Ok(policy)
+    }
+
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
     /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks

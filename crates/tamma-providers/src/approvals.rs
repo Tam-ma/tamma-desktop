@@ -210,7 +210,7 @@ pub struct ReadPolicy {
     /// Known worktrees of the project for pre-existing project-server recognition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_worktrees: Vec<PathBuf>,
-    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay ports).
     #[serde(skip)]
     pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
     /// When the run started (in the same monotonic unit as the listener probe).
@@ -231,6 +231,17 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`, so custom
+    /// Claude config directories outside `~/.claude*` are also fenced by the transcript floor
+    /// and eligible for the active session's own read-only `tool-results/` carve-out.
+    #[serde(default, skip)]
+    pub claude_config_dir: Option<PathBuf>,
+    /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
+    /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
+    /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
+    /// while keeping all other transcript paths refused at level 101.
+    #[serde(default, skip)]
+    pub harness_session_id: Option<String>,
     /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
@@ -1136,6 +1147,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, target),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1226,15 +1239,30 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         ) {
-            MountedTmpRequest::PassThrough(r) => {
-                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
-            }
-            MountedTmpRequest::Translated(r) => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
-            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
+            MountedTmpRequest::PassThrough(r) => crate::env_access::denied(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
@@ -1339,52 +1367,6 @@ impl ReadPolicy {
         grant_ok && !self.floor_holds(root, req)
     }
 
-    /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
-    /// else, from the run folder: the only request a local test server (`net.listen.local`)
-    /// may go with. One plain command: no variable in front, no pipe, no second command, no
-    /// redirection, nothing that asks for more than the sandbox. Returns the command's full
-    /// text, which a ticket is minted for.
-    pub fn confirmed_test_command(
-        &self,
-        root: Option<&Path>,
-        req: &ApprovalRequest,
-    ) -> Option<String> {
-        let req = &*crate::tool_actions::canonical(req);
-        if !crate::env_access::is_shell(req)
-            || !posix_shell(req)
-            || shell_forces_human(req)
-            || self.refused(root, req)
-        {
-            return None;
-        }
-        // The full text, never a shortened one: a long command can't hide a second one past
-        // the cut.
-        let canonical_root = root.and_then(|r| tamma_core::paths::canonicalize(r).ok())?;
-        let command = crate::env_access::shell_command_text(req)?;
-        let words = shlex::split(&command)?;
-        let one_plain = matches!(
-            command_list(&command, true).as_deref(),
-            Some([(Condition::Always, stages)]) if stages.len() == 1 && stages[0] == words.join(" ")
-        );
-        if !one_plain
-            || words.first().is_none_or(|w| is_env_assignment(w))
-            || !self
-                .confirmed_commands(&canonical_root)
-                .iter()
-                .any(|c| same_command(c, &words))
-        {
-            return None;
-        }
-        // The matcher agrees: every entry is `test.run` (so the command ran from the run
-        // folder itself, where a confirmed command counts), none refused or out of scope.
-        let decision = self.classify_decision("", "", root, req);
-        let all_test_run = decision
-            .action
-            .all_entries()
-            .all(|e| e.action_id == "test.run" && !e.refused && !e.out_of_scope && !e.force_human);
-        all_test_run.then_some(command)
-    }
-
     /// True when the environment floor puts this request before a person at this policy's
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
@@ -1413,6 +1395,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
@@ -1420,6 +1404,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
@@ -2432,12 +2418,18 @@ impl ReadPolicy {
                 tamma_core::paths::canonicalize(&s)
                     .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
             });
-        self.read_roots
+        let mut out: Vec<PathBuf> = self
+            .read_roots
             .iter()
+            .cloned()
+            .chain(crate::env_access::own_session_tool_results_dirs(
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ))
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
-                let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
+                let real = tamma_core::paths::canonicalize(&r).ok()?;
+                (real == tamma_core::paths::simplified(&r) && real.is_dir()).then_some(real)
             })
             .filter(|r| {
                 if root.starts_with(r) || r.starts_with(root) {
@@ -2450,7 +2442,10 @@ impl ReadPolicy {
                     Some(_) => true,
                 }
             })
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The read roots the state-root floor lets a request name: for a tool that only reads,
@@ -2737,20 +2732,6 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
         })
     };
     paid(&entry.action_id) || parts.iter().any(|p| paid(&p.action_id))
-}
-
-/// The action a local test server for the confirmed test command is.
-pub const LOCAL_SERVER_ACTION: &str = "net.listen.local";
-
-/// `net.listen.local`'s level and label from the shipped matrix (always ask if it is missing).
-pub fn local_server_action() -> (u8, String) {
-    shipped_matrix().action_by_id(LOCAL_SERVER_ACTION).map_or(
-        (
-            tamma_decide::decision::ALWAYS_HUMAN,
-            LOCAL_SERVER_ACTION.to_owned(),
-        ),
-        |a| (a.level, a.about.clone()),
-    )
 }
 
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox
@@ -9447,78 +9428,6 @@ mod ask_reasons {
         assert_eq!(codes.len(), all.len());
         for r in all {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
-        }
-    }
-}
-
-#[cfg(test)]
-mod local_server_command_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn bash(command: &str) -> ApprovalRequest {
-        ApprovalRequest {
-            request_id: "r".into(),
-            tool_name: "Bash".into(),
-            input: json!({"command": command}),
-            tool_use_id: None,
-            suggestions: None,
-            tool_set: None,
-        }
-    }
-
-    /// A run root with an npm test script and a `pyproject.toml`, and a policy that confirmed
-    /// `commands`.
-    fn confirmed(commands: &[&[&str]]) -> (tempfile::TempDir, PathBuf, ReadPolicy) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            json!({"scripts": {"test": "node --test"}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
-        let policy = ReadPolicy {
-            dial: 50,
-            worktree_edits: true,
-            commands: commands
-                .iter()
-                .map(|c| c.iter().map(|w| (*w).to_owned()).collect())
-                .collect(),
-            ..Default::default()
-        };
-        (tmp, root, policy)
-    }
-
-    #[test]
-    fn the_ticket_is_for_the_full_command_text() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"]]);
-        let long = format!("npm test{}", " ".repeat(20_000));
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash(&long))
-                .as_deref(),
-            Some(long.as_str()),
-            "the text a ticket is minted for is the whole command, never a shortened one"
-        );
-    }
-
-    #[test]
-    fn only_one_plain_command_gets_a_ticket() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"], &["pytest", "-k", "a or b"]]);
-        // The guard is what refuses these: each still splits into the confirmed words.
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash("npm test"))
-                .as_deref(),
-            Some("npm test")
-        );
-        for command in ["npm test # hi", "npm test\n", "pytest -k 'a or b'"] {
-            assert_eq!(
-                policy.confirmed_test_command(Some(&root), &bash(command)),
-                None,
-                "{command:?} is not one plain command"
-            );
         }
     }
 }
