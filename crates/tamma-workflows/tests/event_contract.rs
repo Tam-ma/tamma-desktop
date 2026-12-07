@@ -612,6 +612,45 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     let sq_done = wf.run_side_quest(&sq_project, &sq_id).unwrap();
     assert_eq!(sq_done["status"], "completed", "{sq_done}");
 
+    // An accepted criterion asks for an exact string the change adds as a literal: the
+    // completion check changes it and runs the tests once per change (with the harness's own
+    // implementer, not the failing one above).
+    drop(wf);
+    let wf = h.open();
+    wf.confirm_caller_test_commands_for_tests();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/status.rs",
+            "pub fn status() -> &'static str { \"ready: yes\" }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, false, false, false]);
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let exact = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-EXACT", "project_id": "proj", "repo_path": repo_s, "brief": "Report readiness.", "test_command": ["make", "test"]}), "local:test").unwrap();
+    let exact_id = exact["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs
+            (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin,
+             status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
+         VALUES ('req-exact','adl.requirements','local','proj','thread','wire','chat','completed','done','approve','none',1,0,0);
+         INSERT INTO requirements_data (run_id,request,document)
+         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes''.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",
+        rusqlite::params![
+            json!({"state":"accepted","engine":"local","run_id":"req-exact"}).to_string(),
+            exact_id
+        ],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    respond(&wf, &pending_task(&wf, &exact_id), "accept", json!({}));
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -864,6 +903,35 @@ fn every_emitted_event_appends_to_a_real_store() {
         }
         assert_eq!(i["total"].as_u64(), Some(items.len() as u64));
     }
+    // A mutation run of an asked exact string: ids, the point, the failing tests (count and
+    // names) and the time, never the string itself.
+    let m = first("WORKFLOW.EXACT_STRING.MUTATED");
+    let keys: BTreeSet<_> = m.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "workflow_id",
+            "project_id",
+            "origin",
+            "occurrence",
+            "point",
+            "caught",
+            "failed_tests",
+            "failed_test_names",
+            "duration_ms"
+        ]),
+        "{m}"
+    );
+    // The failing tests' names: bounded, each relative to the checkout.
+    let names = m["failed_test_names"].as_array().unwrap();
+    assert!(names.len() <= 20 && names.len() as u64 <= m["failed_tests"].as_u64().unwrap());
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.as_str().unwrap().contains("tamma-verify-")),
+        "{m}"
+    );
+    assert!(!m.to_string().contains("ready: yes"), "{m}");
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 

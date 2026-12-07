@@ -75,6 +75,7 @@ done_gates! {
     TestsKept => "tests_kept",
     TestCount => "test_count",
     Acceptance => "acceptance",
+    ExactStrings => "exact_strings",
     RunCommand => "run_command",
     DecisionGate => "decision_gate",
     BaseCurrent => "base_current",
@@ -156,6 +157,10 @@ impl DoneGate {
             Self::Acceptance => (
                 Revise,
                 "Add passing tests named for the uncovered acceptance criteria.",
+            ),
+            Self::ExactStrings => (
+                Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally.",
             ),
             Self::RunCommand => (Revise, "Restore or fix the required run command."),
             Self::DecisionGate => (
@@ -1115,6 +1120,12 @@ pub(crate) struct Inputs<'a> {
     /// The named run commands and what became of each (`passed`, `failed`,
     /// `needs_confirmation`, `skipped`).
     pub run_commands: Vec<Value>,
+    /// The exact strings the person asked the program to show or produce, and those of the
+    /// accepted criteria, each with where it comes from ([`crate::asked::exact_to_show`]).
+    pub exact: Vec<(String, String)>,
+    /// The runtime evidence for each of them ([`crate::exact_proof`]); `None` when the
+    /// mutation runs could not be made on this change.
+    pub exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
 }
 
 /// The gates' checks, their local evidence and the counts that may leave it.
@@ -1262,6 +1273,44 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         Vec::new()
     };
 
+    // Each asked exact string needs runtime evidence: every change of its literal in the added
+    // code made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
+    let exact_strings = match (&inp.exact_proofs, inp.landed) {
+        (_, false) => skipped(),
+        _ if inp.exact.is_empty() => Ok(()),
+        (None, true) => Err(
+            "The asked exact strings could not be checked: the change's tests did not run here."
+                .to_owned(),
+        ),
+        (Some(proofs), true) => {
+            use crate::exact_proof::Verdict;
+            let open: Vec<String> = proofs
+                .iter()
+                .filter_map(|p| {
+                    let why = match p.verdict {
+                        Verdict::Proven => return None,
+                        Verdict::NotProven => "no test failed when it was changed",
+                        Verdict::NotFound => {
+                            "the change's added code does not hold it as written: built at run time, or written with escapes"
+                        }
+                        Verdict::BaselineFailed => {
+                            "the tests did not pass on this commit, so changing it proved nothing"
+                        }
+                    };
+                    Some(format!("{}'s \"{}\" written literally ({why})", p.origin, p.exact))
+                })
+                .collect();
+            if open.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Not shown exact: add an enabled test that asserts the produced output equals or contains {}, so that it fails when any character of the string changes.",
+                    open.join("; ")
+                ))
+            }
+        }
+    };
+
     let run_command = if !inp.landed {
         skipped()
     } else if inp.run_commands.iter().all(|r| r["state"] == "passed") {
@@ -1305,6 +1354,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "removal_allowed": allowed,
         "test_diff": diff,
         "run_commands": inp.run_commands,
+        "exact_proofs": inp.exact_proofs,
     });
     let counts = json!({
         "criteria": criteria.len(),
@@ -1324,6 +1374,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             (DoneGate::TestsKept, tests_kept),
             (DoneGate::TestCount, test_count),
             (DoneGate::Acceptance, acceptance),
+            (DoneGate::ExactStrings, exact_strings),
             (DoneGate::RunCommand, run_command),
         ],
         evidence,
@@ -1536,6 +1587,128 @@ pub(crate) fn hold(
     crate::orc::run_not_done(tx, wf, &message, now)
 }
 
+/// Who decides on a run held by [`hold_for_orchestrator`]: the escalation's `decides`.
+pub(crate) const ORCHESTRATOR: &str = "orchestrator";
+
+/// Holds a run whose completion check did not pass. When the only failing check is
+/// `exact_strings` (its repair round did not add the exact tests) on a run the Orchestrator
+/// is responsible for, the Orchestrator decides whether the person is needed
+/// ([`hold_for_orchestrator`]); anything else waits for the person ([`hold`]), and so does a
+/// scheduled occurrence, which ends as not done there. Returns the
+/// Orchestrator's wake-up to dispatch once the transaction commits.
+pub(crate) fn hold_not_done(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
+    if orchestrator_decides(wf, check) {
+        hold_for_orchestrator(tx, wf, check, now).map(Some)
+    } else {
+        hold(tx, wf, check, now)
+    }
+}
+
+/// Whether `wf` is held for the Orchestrator's decision ([`hold_for_orchestrator`]). Nothing
+/// a drive does changes its diff, so a drive leaves it as it is: it is not checked again.
+pub(crate) fn held_for_orchestrator(wf: &WorkflowRow) -> bool {
+    wf.status == "escalated"
+        && wf.escalation.as_ref().map(|e| &e["decides"]) == Some(&json!(ORCHESTRATOR))
+}
+
+/// Whether a not-done `check` on `wf` goes to the Orchestrator alone (see [`hold_not_done`]).
+fn orchestrator_decides(wf: &WorkflowRow, check: &Value) -> bool {
+    let failures = failing_checks(check);
+    !failures.is_empty()
+        && failures
+            .iter()
+            .all(|c| c["id"] == DoneGate::ExactStrings.id())
+        && crate::orc::orc_run(wf)
+        && wf.occurrence_id.is_none()
+}
+
+/// Holds a run not done for the Orchestrator alone: no card goes to the person. The run's
+/// status is `escalated` with an escalation that names the Orchestrator as the one who
+/// decides; it never completes. The Orchestrator is woken (`run.not_done`) to decide whether
+/// the person is needed: `workflow.ask_person` gives them the not-done question
+/// ([`ask_person`]). Returns the wake-up.
+fn hold_for_orchestrator(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<String> {
+    let failed = vec![DoneGate::ExactStrings.id().to_owned()];
+    let message = not_done_message(&failed);
+    let reason = failing_checks(check)
+        .first()
+        .and_then(|c| c["reason"].as_str())
+        .map(|r| tamma_core::redact::sanitize(r, 600))
+        .unwrap_or_default();
+    let escalation = json!({
+        "code": NOT_DONE,
+        "message": message,
+        "failed_checks": failed,
+        "decides": ORCHESTRATOR,
+    });
+    tx.execute(
+        "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+         WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&escalation)?,
+            now,
+            wf.generation
+        ],
+    )?;
+    ev(
+        "WORKFLOW.RUN.NOT_DONE",
+        json!({
+            "workflow_id": wf.workflow_id,
+            "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
+            "status": "escalated",
+            "verdict": check["verdict"],
+            "failed_checks": failed,
+            "task_id": Value::Null,
+            "decides": ORCHESTRATOR,
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(tx)?;
+    crate::orc::run_held_for_orchestrator(tx, wf, &message, &reason, now)
+}
+
+/// `workflow.ask_person`: the Orchestrator decided the person is needed on a run held for it
+/// ([`hold_for_orchestrator`]). The run is held for the person as any not-done run is
+/// ([`hold`]): their not-done question, with the failing check and its reason.
+pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Result<Value> {
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    if !held_for_orchestrator(&wf) {
+        return Err(crate::error::WorkflowError::invalid(
+            "This run is not waiting on the Orchestrator's decision.",
+        ));
+    }
+    let check = wf.outputs["completion_check"].clone();
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
+        [workflow_id],
+    )?;
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    hold(tx, &wf, &check, now)?;
+    // The Orchestrator asked for this: its own wake-up about the card is only noted.
+    tx.execute(
+        "UPDATE orc_messages SET state = 'noted'
+         WHERE correlation_id = ?1 AND channel = 'trigger' AND kind = 'run.not_done' AND state = 'recorded'",
+        [workflow_id],
+    )?;
+    let task = crate::engine::load_workflow(tx, workflow_id)?
+        .escalation
+        .map_or(Value::Null, |e| e["task_id"].clone());
+    Ok(json!({"workflow_id": workflow_id, "status": "escalated", "task_id": task}))
+}
+
 /// The work each failing check found still open, as the person reads it, by check id: the
 /// unfinished plan tasks by name, the items still requested in their words, and each criterion
 /// without evidence with its wording (`AC-2: Admins receive the file by mail`). The card lists
@@ -1661,6 +1834,11 @@ pub(crate) fn release(
     force_retest: bool,
     now: &str,
 ) -> Result<bool> {
+    // A run held for the Orchestrator's decision is released only through
+    // `workflow.ask_person` or new work, never by a check-again or resume.
+    if held_for_orchestrator(wf) {
+        return Ok(false);
+    }
     let Some(esc) = wf.escalation.as_ref().filter(|e| e["code"] == NOT_DONE) else {
         return Ok(false);
     };
@@ -1696,6 +1874,32 @@ pub(crate) fn release(
 mod tests {
     use super::*;
 
+    /// A run held for the Orchestrator's decision is not released by a check-again or resume:
+    /// it stays held, with nothing changed.
+    #[test]
+    fn a_run_held_for_the_orchestrator_is_not_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        let escalation = json!({"code": NOT_DONE, "decides": ORCHESTRATOR});
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                accepted, outputs, escalation, created_at, updated_at)
+             VALUES ('wf-held', 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', ?1, 0, 0, '{}',
+                ?2, '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+            params![definition.stages.len(), graph, escalation.to_string()],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert!(held_for_orchestrator(&wf));
+        assert!(!release(&conn, &wf, "local:test", None, false, "2026-01-02").unwrap());
+        let after = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert_eq!(after.status, "escalated");
+        assert_eq!(after.escalation, Some(escalation));
+    }
+
     #[test]
     fn every_done_gate_rewinds_work_for_check_again_and_resume() {
         let dir = tempfile::tempdir().unwrap();
@@ -1716,6 +1920,7 @@ mod tests {
                 | DoneGate::TestsKept
                 | DoneGate::TestCount
                 | DoneGate::Acceptance
+                | DoneGate::ExactStrings
                 | DoneGate::RunCommand
                 | DoneGate::VisualVerify
                 | DoneGate::Premerge
@@ -2403,6 +2608,110 @@ mod tests {
         let o = evaluate(&inp);
         assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
         assert!(o.acceptance_open.is_empty());
+    }
+
+    /// Each asked exact string needs runtime evidence: only a string every change of which made
+    /// a test fail passes; one not proven, not in the added code, or on a commit whose tests
+    /// failed is not shown exact, and so is one whose runs could not be made.
+    #[test]
+    fn exact_strings_pass_only_on_runtime_evidence() {
+        use crate::exact_proof::{Proof, Verdict};
+        let exact = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
+        let proof = |verdict| Proof {
+            exact: exact[0].0.clone(),
+            origin: exact[0].1.clone(),
+            verdict,
+            occurrences: 1,
+            cap_hit: false,
+            runs: Vec::new(),
+            change: String::new(),
+            reused: false,
+        };
+        let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
+        let mut inp = inputs(diff, "Show the total.", None);
+        // No exact string: nothing to show.
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        inp.exact = exact.clone();
+        inp.exact_proofs = Some(vec![proof(Verdict::Proven)]);
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        for (verdict, why) in [
+            (Verdict::NotProven, "no test failed when it was changed"),
+            (Verdict::NotFound, "does not hold it as written"),
+            (
+                Verdict::BaselineFailed,
+                "the tests did not pass on this commit",
+            ),
+        ] {
+            inp.exact_proofs = Some(vec![proof(verdict)]);
+            let err = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+            assert!(
+                err.starts_with("Not shown exact: add an enabled test that asserts the produced output equals or contains ASK-1's \"€50.00 → $54.25\" written literally (")
+                    && err.contains(why),
+                "{err}"
+            );
+        }
+        inp.exact_proofs = None;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("could not be checked"));
+        // Not landed: skipped.
+        inp.landed = false;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("Skipped"));
+        assert_eq!(
+            DoneGate::ExactStrings.repair(),
+            (
+                RepairRoute::Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally."
+            )
+        );
+    }
+
+    /// Only an Orchestrator's run (not a scheduled occurrence) whose one failing check is
+    /// `exact_strings` is held for the Orchestrator; anything else waits for the person.
+    #[test]
+    fn only_exact_strings_alone_on_an_orchestrator_run_goes_to_the_orchestrator() {
+        let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: serde_json::Map::new(),
+            escalation: None,
+            occurrence_id: occurrence.map(str::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let orc = json!({"input": {"original_request": "Show it like '1 → 2'."}});
+        let checks = |ids: &[&str]| json!({"checks": ids.iter().map(|id| failing(id, "open", &[])).collect::<Vec<_>>()});
+        let exact = checks(&["exact_strings"]);
+        assert!(orchestrator_decides(&row(orc.clone(), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), Some("occ-1")),
+            &exact
+        ));
+        assert!(!orchestrator_decides(&row(json!({}), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["exact_strings", "tests_kept"])
+        ));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["tests_kept"])
+        ));
+        assert!(!orchestrator_decides(&row(orc, None), &checks(&[])));
     }
 
     fn failing(id: &str, reason: &str, open: &[&str]) -> Value {

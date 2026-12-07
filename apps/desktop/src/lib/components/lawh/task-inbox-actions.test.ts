@@ -25,6 +25,7 @@ const subjects = {
   reviewer: {},
   help: { options: [{ id: "option_1", label: "Use metric", recommended: true }] },
   test_command: { candidates: ["pnpm test"] },
+  asked_drop: { item: "ASK-3", source: "msg-1" },
 } satisfies Record<Kind, Record<string, unknown>>;
 
 function task(kind: Kind, id: string = kind) {
@@ -75,6 +76,7 @@ const buttons = {
   peer_message: ["accept", "reject"],
   reviewer: ["accept", "retry", "reject"], help: ["option_1", "request_revision", "reject"],
   test_command: ["command", "reject"],
+  asked_drop: ["accept", "reject"],
 } satisfies Record<Kind, string[]>;
 
 for (const kind of Object.keys(buttons) as Kind[]) {

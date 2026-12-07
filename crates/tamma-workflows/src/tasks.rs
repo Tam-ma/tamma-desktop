@@ -391,6 +391,13 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
         ]);
     }
+    if kind == crate::asked::TASK_KIND {
+        // Keeping what the person asked is the safe choice; dropping it asks to confirm.
+        return json!([
+            {"id": "accept", "label": "Keep it", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Drop it", "votes": 0, "recommended": false},
+        ]);
+    }
     if kind == crate::test_command::KIND {
         return json!([
             {"id": "accept", "label": "Confirm", "votes": 0, "recommended": true},
@@ -851,6 +858,7 @@ impl Workflows {
             // An open point in the requirements or a worktree dependency install is the person's
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {
@@ -897,6 +905,17 @@ impl Workflows {
                     return Err(WorkflowError::invalid("accept the work as it is, try the review again, or reject it"));
                 }
                 _ => {}
+            }
+            // The person's reply in their own words ("PATCH in scope") adds what it asks for
+            // to their request, and the approved requirements gain a criterion for it.
+            if p.response == TaskResponse::RequestRevision && crate::done_gates::by_person(principal) {
+                let feedback = p.feedback.as_deref().filter(|f| !f.trim().is_empty());
+                if let Some(feedback) = feedback {
+                    if crate::asked::load(tx, &task.workflow_id)?.is_some() {
+                        let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                        crate::asked::add_reply(tx, &wf, &task.task_id, feedback)?;
+                    }
+                }
             }
             if task.kind == "governance_change" && !principal.starts_with("local-uid:") {
                 return Err(WorkflowError::coded(

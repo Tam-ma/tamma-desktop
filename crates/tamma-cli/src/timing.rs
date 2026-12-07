@@ -417,6 +417,41 @@ pub fn human(v: &Value) -> String {
             )
         );
     }
+    // Each test run with one asked exact string changed: the cost of its runtime evidence.
+    let rows: Vec<Vec<String>> = v["mutations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            vec![
+                clock(ms(m, "recorded_at_ms")),
+                text(m, "origin"),
+                m["occurrence"].as_u64().unwrap_or_default().to_string(),
+                text(m, "point"),
+                if m["caught"] == true { "yes" } else { "no" }.to_owned(),
+                m["failed_tests"].as_u64().unwrap_or_default().to_string(),
+                dur(ms(m, "ms")),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        let _ = write!(
+            out,
+            "\n\n{}",
+            format::table(
+                &[
+                    "CHECKED AT",
+                    "ASKED",
+                    "PLACE",
+                    "POINT",
+                    "CAUGHT",
+                    "FAILED",
+                    "TIME"
+                ],
+                &rows
+            )
+        );
+    }
     for n in v["notes"].as_array().into_iter().flatten() {
         let _ = write!(out, "\nnote: {} · {}", text(n, "code"), text(n, "detail"));
     }
@@ -603,6 +638,26 @@ mod tests {
             .find(|l| l.contains("claude-sonnet-5-5"))
             .unwrap();
         assert!(review.contains(" unknown "), "{review}");
+    }
+
+    #[test]
+    fn each_exact_string_mutation_run_shows_its_cost() {
+        let v = json!({"mutations": [
+            {"recorded_at_ms": 1_796_540_021_375_i64, "origin": "ASK-28", "occurrence": 1,
+             "point": "first", "caught": true, "failed_tests": 1, "ms": 4_000},
+            {"recorded_at_ms": 1_796_540_021_375_i64, "origin": "ASK-28", "occurrence": 1,
+             "point": "last", "caught": false, "failed_tests": 0, "ms": 65_000},
+        ]});
+        let out = human(&v);
+        assert!(out.contains("CAUGHT"), "{out}");
+        let first = out.lines().find(|l| l.contains("first")).unwrap();
+        assert!(
+            first.contains("ASK-28") && first.contains(" yes ") && first.contains("4s"),
+            "{first}"
+        );
+        let last = out.lines().find(|l| l.contains("last")).unwrap();
+        assert!(last.contains(" no ") && last.contains("1m 05s"), "{last}");
+        assert!(!human(&json!({})).contains("CAUGHT"));
     }
 
     #[test]
