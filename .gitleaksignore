@@ -22,3 +22,6 @@ ace3d90d1ac25760c004dd9cc3c49cd7bdc7e599:crates/tamma-workflows/src/devruns/driv
 # Fake token fixture (not a real key) in #612's guard triage guidance test (branch commit); to be built at runtime in a later commit. Listed on main because gitleaks scans every fetched branch.
 57c7f937d3d7f72206cb15a43114db5a33a58a22:crates/tamma-providers/src/turns/orchestrator_route_tests/guard_triage_tests.rs:generic-api-key:387
 57c7f937d3d7f72206cb15a43114db5a33a58a22:crates/tamma-providers/src/turns/orchestrator_route_tests/guard_triage_tests.rs:github-pat:387
+# Synthetic GitHub PAT fixtures in PR #617's serve.rs tests (replaced with runtime-built strings on the branch)
+70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:151
+70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:200
