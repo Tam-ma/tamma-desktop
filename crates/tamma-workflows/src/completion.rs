@@ -1775,12 +1775,17 @@ impl Workflows {
                 .run(dir, test, self.cfg.limits.test_timeout)
         };
         // The runs are made once: an earlier check's verdict holds while the literal's file
-        // has the same diff (the landed commit after the check before merge).
-        let prior: Vec<crate::exact_proof::Proof> = wf
-            .outputs
-            .get("completion_test_cache")
-            .and_then(|c| serde_json::from_value(c["exact_proofs"].clone()).ok())
-            .unwrap_or_default();
+        // has the same diff (the landed commit after the check before merge). The check before
+        // merge keeps its proofs in the done evidence; a completion check, in its test cache.
+        let prior: Vec<crate::exact_proof::Proof> = ["completion_test_cache", "done_evidence"]
+            .iter()
+            .filter_map(|key| wf.outputs.get(*key))
+            .filter_map(|c| {
+                serde_json::from_value::<Vec<crate::exact_proof::Proof>>(c["exact_proofs"].clone())
+                    .ok()
+            })
+            .flatten()
+            .collect();
         let proofs = crate::exact_proof::prove(
             &ctx.exact,
             diff,
@@ -2351,9 +2356,9 @@ impl Workflows {
                         wf,
                         dir: &tmp.path,
                         revision: &landed_oid,
-                        base_label: base_label,
+                        base_label,
                         pin: pin.as_ref(),
-                        ctx: ctx,
+                        ctx,
                         plan: &plan,
                     },
                     &mut evidence,
@@ -2450,7 +2455,7 @@ impl Workflows {
                     revision: &revision,
                     base_label: base,
                     pin: pin.as_ref(),
-                    ctx: ctx,
+                    ctx,
                     plan: &plan,
                 },
                 &mut evidence,

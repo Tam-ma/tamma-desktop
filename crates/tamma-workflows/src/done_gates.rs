@@ -2593,6 +2593,8 @@ mod tests {
             occurrences: 1,
             cap_hit: false,
             runs: Vec::new(),
+            files: Default::default(),
+            reused: false,
         };
         let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
         let mut inp = inputs(diff, "Show the total.", None);

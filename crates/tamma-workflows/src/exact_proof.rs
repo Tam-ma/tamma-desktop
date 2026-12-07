@@ -420,7 +420,8 @@ mod tests {
     /// The false dones of review round 5, as runs: each leaves some change unnoticed.
     #[test]
     fn a_change_no_test_notices_leaves_the_row_unproven() {
-        let cases: [(&str, &dyn Fn(&str) -> bool); 6] = [
+        type Passes<'a> = &'a dyn Fn(&str) -> bool;
+        let cases: [(&str, Passes); 6] = [
             // A test that never calls the code, a skipped or disabled test, a test comparing
             // a constant of another file: they pass whatever the code says.
             ("never calls the code", &|_| true),
@@ -430,9 +431,7 @@ mod tests {
             ("slice of the start", &|c| c.contains("'€50.00 → $54.2")),
             // A comparison after collapsing or replacing the spaces.
             ("spaces normalised", &|c| {
-                c.replace(' ', "")
-                    .replace('Z', "")
-                    .contains("€50.00→$54.25")
+                c.replace([' ', 'Z'], "").contains("€50.00→$54.25")
             }),
             // Only the end is compared.
             ("ends with", &|c| c.contains("$54.25'")),
