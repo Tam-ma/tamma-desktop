@@ -1566,9 +1566,11 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
         } else if brings_macros(&attrs)
             || matches!(node, syn::Item::Macro(m) if m.ident.is_some() || includes(&m.mac))
         {
-            // A `macro_rules!`, an `include!` or a `#[macro_use]` item: guarded when the file
-            // has tests ([`rust_test_code`]).
-            self.take(node, false);
+            // A `macro_rules!`, an `include!` or a `#[macro_use]` item: guarded whole when the
+            // file has tests ([`rust_test_code`]), and test code when it holds tests itself.
+            let mut inner = TestSpans::default();
+            syn::visit::visit_item(&mut inner, node);
+            self.take(node, inner.tests);
         } else {
             self.within(kind, &name, &attrs, |s| syn::visit::visit_item(s, node));
         }
@@ -1579,6 +1581,8 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
             || matches!(node, syn::ImplItem::Macro(m) if macro_holds_tests(&m.mac))
         {
             self.take(node, true);
+        } else if matches!(node, syn::ImplItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
         } else {
             self.within(kind, &name, &attrs, |s| {
                 syn::visit::visit_impl_item(s, node);
@@ -1591,6 +1595,8 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
             || matches!(node, syn::TraitItem::Macro(m) if macro_holds_tests(&m.mac))
         {
             self.take(node, true);
+        } else if matches!(node, syn::TraitItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
         } else {
             self.within(kind, &name, &attrs, |s| {
                 syn::visit::visit_trait_item(s, node);
@@ -1603,6 +1609,8 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
             || matches!(node, syn::ForeignItem::Macro(m) if macro_holds_tests(&m.mac))
         {
             self.take(node, true);
+        } else if matches!(node, syn::ForeignItem::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
         } else {
             self.within(kind, &name, &attrs, |s| {
                 syn::visit::visit_foreign_item(s, node);
@@ -1630,11 +1638,13 @@ impl<'ast> syn::visit::Visit<'ast> for TestSpans {
         self.within("let", "", &node.attrs, |s| syn::visit::visit_local(s, node));
     }
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
-        // `syn` puts an assignment's, binary operation's or cast's attributes on its leftmost
-        // subexpression; they apply to all of it.
+        // `syn` puts an assignment's, binary operation's, cast's or range's attributes on its
+        // leftmost subexpression; they apply to all of it.
         let attrs = expr_attrs(leftmost(node));
         if marks_test(&attrs) || matches!(node, syn::Expr::Macro(m) if macro_holds_tests(&m.mac)) {
             self.take(node, true);
+        } else if matches!(node, syn::Expr::Macro(m) if includes(&m.mac)) {
+            self.take(node, false);
         } else {
             self.within("expr", "", &attrs, |s| syn::visit::visit_expr(s, node));
         }
@@ -1796,14 +1806,20 @@ fn foreign_item_head(item: &syn::ForeignItem) -> (&'static str, String, Attrs<'_
     (kind, name, Attrs::Borrowed(attrs))
 }
 
-/// The subexpression `syn` gives a statement's attributes to: the leftmost one of an
-/// assignment, a binary operation or a cast.
+/// The subexpression `syn` gives an expression's leading attributes to: the leftmost one of an
+/// assignment, a binary operation, a cast, or a range with a start. (A range in a statement keeps
+/// its attributes itself, so one that has any is not read past.)
 fn leftmost(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         expr = match expr {
             syn::Expr::Assign(e) => &e.left,
             syn::Expr::Binary(e) => &e.left,
             syn::Expr::Cast(e) => &e.expr,
+            syn::Expr::Range(syn::ExprRange {
+                attrs,
+                start: Some(start),
+                ..
+            }) if attrs.is_empty() => start,
             _ => return expr,
         };
     }
@@ -6745,6 +6761,63 @@ mod tests {
         };
         assert!(r5_holds("src/lib.rs", &code("1")));
         assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    // ---- Review round 7 (PR 553 @ f1c9841a): each test reproduces one finding. ----
+
+    /// Outside a statement, `syn` leaves a range's attributes on its start: they cover the
+    /// whole range, as an assignment's do.
+    #[test]
+    fn review_r7_a_range_s_attributes_cover_all_of_it() {
+        let quickcheck = "quickcheck! {\n        fn t(x: u8) -> bool { x < 7 }\n    }";
+        let code = |attr: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\nfn run() {{\n    let _ = [\n        {attr}0..{{\n            {quickcheck}\n            1\n        }},\n    ];\n}}\n")
+        };
+        assert_ne!(
+            code_part(&code("")),
+            code_part(&code("#[cfg(any())]\n        "))
+        );
+        r4_guard(
+            "const A: &[std::ops::Range<u8>] = &[\n    #[cfg(test)]\n    1..@X@,\n    @P@..9,\n];",
+        )
+        .unwrap();
+        // A range statement keeps its attributes itself.
+        r4_guard("fn run() {\n    #[cfg(test)]\n    0..@X@;\n    real(@P@);\n}").unwrap();
+    }
+
+    /// `include!` in a function's tail, a `let`, an impl, a trait or an extern block can bring
+    /// in a `#[macro_export] macro_rules! assert_eq`: each is guarded in a file with tests.
+    #[test]
+    fn review_r7_include_is_guarded_wherever_it_stands() {
+        let (answer, module) = R5_FILE.split_once('\n').unwrap();
+        for added in [
+            "fn run() {\n    include!(\"evil.rs\")\n}",
+            "fn run() {\n    let _ = include!(\"evil.rs\");\n}",
+            "impl S {\n    include!(\"evil.rs\");\n}",
+            "trait T {\n    include!(\"evil.rs\");\n}",
+            "extern \"C\" {\n    include!(\"evil.rs\");\n}",
+        ] {
+            let attacked = format!("{answer}\n{added}\n{module}");
+            assert_ne!(code_part(R5_FILE), code_part(&attacked), "{added}");
+        }
+    }
+
+    /// A `#[macro_use]` module that holds the file's only tests is guarded whole as test code:
+    /// it holds tests, and is not hashed whole for want of any.
+    #[test]
+    fn review_r7_a_macro_use_module_holding_tests_is_test_code() {
+        for module in [
+            "#[macro_use]\nmod m {\n    #[quickcheck]\n    fn t(x: u8) -> bool { x < @X@ }\n}",
+            "#[macro_use]\nmod m {\n    #[test]\n    fn t() { assert_eq!(1, @X@); }\n}",
+        ] {
+            let code =
+                |x: &str| format!("pub fn a() -> u8 {{ 1 }}\n{}\n", module.replace("@X@", x));
+            assert!(r5_holds("src/lib.rs", &code("1")), "{module}");
+            assert_eq!(
+                code_part(&code("1")),
+                format!("{}\0", module.replace("@X@", "1"))
+            );
+        }
     }
 
     // ---- Review round 2 (PR 575 @ 2c392cf): each test reproduces one finding. ----
