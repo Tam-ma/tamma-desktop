@@ -180,6 +180,14 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
+    /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
+    /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
+    /// schedule (`schedule.create`: Claude Code's `ScheduleWakeup` and `CronCreate`, Tamma's
+    /// `tamma_wake_schedule`) is refused by rule at every dial, with no person and no model
+    /// asked ([`Self::sleep_refused`]). Only Tamma sets it, where it starts a step's turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_step: bool,
     /// The run's own evidence folder under Tamma's data home, when present (also included in
     /// `read_roots` for read access). Stored explicitly so prompt notes never guess by path shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1157,6 +1165,12 @@ impl ReadPolicy {
                 ActionEntry::always_human(&p.action_id, "Send this request")
                     .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
             });
+        // A workflow step's agent never puts itself to sleep: refused by rule at every dial.
+        let sleep_refusal = (self.workflow_step && entry.action_id == WAKE_ACTION).then(|| {
+            entry
+                .clone()
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
+        });
         // 5i: the environment access floor rides next to the action and only ever raises it.
         // Never pass raw `/tmp/...` to `env_access` when mounted `/tmp` has no validated scratch;
         // when translated, `eff_req` points into `scratch/<raw_rel>` so host `/tmp` is never read
@@ -1230,6 +1244,7 @@ impl ReadPolicy {
                     .chain(outside)
                     .chain(spend)
                     .chain(net_refusal)
+                    .chain(sleep_refusal)
                     .collect(),
                 parts: shape_parts,
                 net_target,
@@ -1316,6 +1331,15 @@ impl ReadPolicy {
         self.env_denied(root, req)
             || self.outside_project(root, req).is_some()
             || self.net_refused(root, req)
+            || self.sleep_refused(req)
+    }
+
+    /// True when a workflow step's agent asks to put itself to sleep: a wake-up or schedule
+    /// (`schedule.create`) in a [`Self::workflow_step`] turn. Refused by rule at every dial;
+    /// the agent is told to run the command in the foreground and wait on its exit, and the
+    /// wait counts against the run's time like any other.
+    pub fn sleep_refused(&self, req: &ApprovalRequest) -> bool {
+        self.workflow_step && schedules_wake(req)
     }
 
     /// True when the secret scan refuses this shell request (H6).
@@ -2928,6 +2952,34 @@ pub const ELEVATED_ACTION: &str = "shell.run.elevated";
 /// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified
 /// as the command it carries, not as this action.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
+
+/// The action of a tool that puts the agent to sleep or wakes it later: Claude Code's
+/// `ScheduleWakeup` and `CronCreate`, Tamma's `tamma_wake_schedule`. A workflow step's turn
+/// never runs it ([`ReadPolicy::sleep_refused`]).
+pub const WAKE_ACTION: &str = "schedule.create";
+
+/// Whether `req` is a sleep, wake-up or schedule tool ([`WAKE_ACTION`]), by the same reading
+/// the classifier gives it: a harness tool that is the action whatever its input, or an MCP
+/// tool the shipped matrix matches to it. Codex, OpenCode, Pi and ACP have no such tool of
+/// their own; Tamma's MCP tool is matched by name on every harness.
+pub fn schedules_wake(req: &ApprovalRequest) -> bool {
+    match crate::tool_actions::resolve(req) {
+        ToolAction::Own(Own::Fixed(id)) => id == WAKE_ACTION,
+        ToolAction::Own(Own::Unseen(_) | Own::Unknown) => false,
+        ToolAction::Request(r) => {
+            r.tool_name.starts_with("mcp__")
+                && classify_call(
+                    shipped_matrix(),
+                    &MatchContext::default(),
+                    &ToolCall::Mcp {
+                        tool_name: r.tool_name.clone(),
+                    },
+                )
+                .action_id
+                    == WAKE_ACTION
+        }
+    }
+}
 
 /// True when the request carries a `dangerouslyDisableSandbox` flag requesting the sandbox be
 /// turned off. Any value other than an absent flag, `null` or `false` counts (for example the

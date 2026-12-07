@@ -375,6 +375,28 @@ LLM path's delay, kept apart from the clear path, which records none. A timing v
 wait only when `routing.to` is `person`; #552's `answered_by: "orchestrator"` is the matching value
 for the Orchestrator's answers.
 
+## A workflow step never puts itself to sleep
+
+Supervisor's ruling: "in a workflow turn, an agent putting itself to sleep is never right." In a
+workflow step's turn (`ReadPolicy::workflow_step`: research, plan, implement, a review, a coding or
+debug step, a requirements step, a Tamma AI step), a sleep, wake-up or schedule tool
+(`schedule.create`: Claude Code's `ScheduleWakeup` and `CronCreate`, Tamma's `tamma_wake_schedule`;
+Codex, OpenCode, Pi and ACP have none of their own) is refused by the rules at every dial, even 100
+(`ReadPolicy::sleep_refused`). It never reaches `route`: no person card and no model or judge call
+(the fast-decisions point is not asked about a call the rules refuse, as it can only tighten). The
+agent reads "Do not sleep or schedule a wakeup in a workflow step; run the command in the
+foreground and wait on its exit." (`WORKFLOW_SLEEP_REFUSAL`), and the turn goes on.
+
+The audit is the rules': `decider: "rules"`, `outcome: "refuse"`, `escalate: false`,
+`actionId: "schedule.create"`, `reasonCode: "policy_disabled"`, with no `routing`;
+`ACT.TOOL.STARTED` records `decision: "denied"`. A foreground wait (`sleep 30 && npm test`, a
+long test run) is not this rule's: the rules read it as the command it is. Every second of it counts
+against the run's time (tool time, or the turn's agent time), and the run timing view drops no
+wait inside or between a step's turns. Tamma sets the flag where it starts a step's turn
+(`run_provider_turn` in `crates/tamma-workflows/src/ports.rs`, and the Tamma AI step's policy in
+`crates/tammad/src/brain_exec.rs`); the Orchestrator's chat and a person's own turn leave it off,
+and a wake-up there follows the dial (`schedule.create` is 40).
+
 ## For a simulated person (benchmarks)
 
 Watch the main chat strip (`[data-chat-approvals]`), or `provider.turn.events` →

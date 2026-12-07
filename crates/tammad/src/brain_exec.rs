@@ -371,6 +371,8 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // A step's agent never puts itself to sleep.
+            workflow_step: true,
             // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
             net: match (self.workflows.upgrade(), &self.workflow) {
                 (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
@@ -384,6 +386,9 @@ Return a JSON object with:
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                if policy.sleep_refused(request) {
+                    return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+                }
                 if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
                     return ApprovalDecision::deny(
                         "Outside the approved project worktree or commands.",

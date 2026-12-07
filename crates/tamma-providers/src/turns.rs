@@ -1213,8 +1213,9 @@ impl LiveTurn {
             // A known action under the dial that the rules allow runs at once: nothing delays it
             // (owner's rule, 2026-12-06). So no model (the fast-decisions point or its acting
             // decider) is asked (supervisor's option-A ruling on #578), nor for an answer memory
-            // gave. The model may still tighten what the rules do not allow.
-            let review = if baseline == Disposition::Run || meta.remembered.is_some() {
+            // gave, nor for a call the rules refuse (a workflow step's wake-up, the floor): the
+            // model can only tighten, and nothing is tighter. It may still tighten an ask.
+            let review = if baseline != Disposition::Ask || meta.remembered.is_some() {
                 ApprovalReview {
                     disposition: final_disposition,
                     hint: None,
@@ -1784,6 +1785,12 @@ pub const NATIVE_AGENT_REFUSAL: &str = "refused: Tamma's own turn starts no sub-
 it. Start one with the background_agent tool (it runs on its own thread and its result comes \
 back to you as a message), or start a workflow.";
 
+/// Told to a workflow step's agent that asks to sleep or schedule a wake-up
+/// ([`crate::approvals::ReadPolicy::sleep_refused`]): refused by rule at every dial, with no
+/// person and no model asked.
+pub const WORKFLOW_SLEEP_REFUSAL: &str = "refused: Do not sleep or schedule a wakeup in a \
+workflow step; run the command in the foreground and wait on its exit.";
+
 pub const OUTSIDE_REFUSAL: &str = "refused: this changes a repository outside this project. \
 Reading it is fine; to change it, open a thread in that project and hand the work to it";
 
@@ -1866,6 +1873,8 @@ impl ApprovalHandler for RegistryApprovals {
                         ENV_REFUSAL
                     } else if policy.net_refused(cwd, req) {
                         NET_REFUSAL
+                    } else if policy.sleep_refused(req) {
+                        WORKFLOW_SLEEP_REFUSAL
                     } else {
                         "the request is no longer available"
                     }),
