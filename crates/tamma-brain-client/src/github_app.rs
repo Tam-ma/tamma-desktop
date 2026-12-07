@@ -32,6 +32,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use tamma_core::descriptors::{self, Budget, Permit};
 use tamma_core::loopback_requests::RefusalLog;
 use tracing::instrument::WithSubscriber as _;
 
@@ -922,9 +923,8 @@ impl GithubApp {
         let mut accept_errors = 0u32;
         // Each connection's request is read on its own, so one that says nothing (anything on
         // this computer may connect) never holds up the browser's. Dropped with this loop.
-        let mut readers: tokio::task::JoinSet<(TcpStream, Option<String>)> =
-            tokio::task::JoinSet::new();
-        let mut held = VecDeque::new();
+        let mut readers: Readers<(TcpStream, Option<String>)> =
+            Readers::new(descriptors::listeners().clone());
         let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
         let untaken = RefusalLog::new(REFUSAL_LOG_INTERVAL);
         loop {
@@ -940,9 +940,9 @@ impl GithubApp {
                     self.update_connect(&connect_id, ConnectStatus::Expired, Some(copy::EXPIRED));
                     break;
                 }
-                joined = readers.join_next(), if !readers.is_empty() => {
+                joined = readers.next(), if !readers.is_empty() => {
                     // A reader dropped for newer connections has nothing to answer.
-                    let Some(Ok((mut stream, ticket))) = joined else {
+                    let Some((mut stream, ticket)) = joined else {
                         continue;
                     };
                     if !self.still(&a) {
@@ -985,11 +985,11 @@ impl GithubApp {
                     match conn {
                         Ok((mut stream, _)) => {
                             accept_errors = 0;
-                            make_room(&mut held);
-                            held.push_back(readers.spawn(async move {
+                            // With no place for it, the connection is closed unread.
+                            let _ = readers.add(async move {
                                 let ticket = read_ticket(&mut stream).await;
                                 (stream, ticket)
-                            }));
+                            });
                         }
                         Err(_) => {
                             // No tight loop on a failing listener; after many failures in a
@@ -1690,10 +1690,10 @@ impl GithubApp {
 
 // ── loopback listener ───────────────────────────────────────────────────────────────────────
 
-/// Reads one request (bounded, 5 s) and returns the ticket from
-/// `GET /github/linked?ticket=XXXXX-XXXXX`, or `None` for anything else.
-/// Reads the request and its ticket. A connection gets [`READ_WINDOW`] from when it was
-/// accepted to send its whole head, whether it sends nothing or a byte at a time.
+/// Reads one request head and returns the ticket from `GET /github/linked?ticket=XXXXX-XXXXX`,
+/// or `None` for anything else. A connection gets [`READ_WINDOW`] from when it was accepted to
+/// send its whole head, whether it sends nothing or a byte at a time. A head past 8 KiB is
+/// refused; it is read a kilobyte at a time, so up to a kilobyte past that is read first.
 async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -1732,20 +1732,87 @@ async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
 
 /// Loopback connections read at once while connecting; past this the oldest go first (the ones
 /// closest to the end of their [`READ_WINDOW`]). A reader is a task and a socket, so the limit is
-/// set well above what a browser needs while keeping a flood's cost bounded.
+/// set well above what a browser needs while keeping a flood's cost bounded. The process's shared
+/// descriptor budget bounds them too, with every other listener's.
 const MAX_LOOPBACK_READERS: usize = 256;
 /// How long a connection has, from when it was accepted, to send its whole request head.
 const READ_WINDOW: Duration = Duration::from_secs(2);
 /// At most one log line per this long for each kind of request the callback refused.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Makes room for one more reader: the readers that are done no longer count, and past the limit
-/// the oldest go, whatever they have sent.
-fn make_room(held: &mut VecDeque<tokio::task::AbortHandle>) {
-    held.retain(|r| !r.is_finished());
-    let excess = (held.len() + 1).saturating_sub(MAX_LOOPBACK_READERS);
-    for oldest in held.drain(..excess) {
-        oldest.abort();
+/// A reader's task and its socket's place in the shared descriptor budget.
+struct Reader {
+    task: tokio::task::AbortHandle,
+    _place: Permit,
+}
+
+/// The connections being read while connecting. A reader holds its place (under
+/// [`MAX_LOOPBACK_READERS`] and in the shared budget) until it is joined, finished or not, since
+/// a finished reader's socket waits in its output; or until it is dropped for a newer one, which
+/// takes its place, so no other listener can take it meanwhile.
+struct Readers<T> {
+    set: tokio::task::JoinSet<T>,
+    /// Every reader not yet joined, oldest first.
+    held: VecDeque<Reader>,
+    budget: Arc<Budget>,
+}
+
+impl<T: Send + 'static> Readers<T> {
+    fn new(budget: Arc<Budget>) -> Self {
+        Self {
+            set: tokio::task::JoinSet::new(),
+            held: VecDeque::new(),
+            budget,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    /// Readers holding a place, finished or not.
+    #[cfg(test)]
+    fn holding(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Starts `read` in a free place under the limit, or else in the place of the oldest reader
+    /// still reading, whatever it has sent, which is dropped. `false`, and `read` dropped, when
+    /// there is neither: every place this holds is a finished reader waiting to be joined.
+    fn add(&mut self, read: impl std::future::Future<Output = T> + Send + 'static) -> bool {
+        let free = if self.held.len() < MAX_LOOPBACK_READERS {
+            self.budget.try_take()
+        } else {
+            None
+        };
+        if let Some(place) = free {
+            let task = self.set.spawn(read);
+            self.held.push_back(Reader {
+                task,
+                _place: place,
+            });
+            return true;
+        }
+        let Some(at) = self.held.iter().position(|r| !r.task.is_finished()) else {
+            return false;
+        };
+        let held = self.held.make_contiguous();
+        held[at].task.abort();
+        held[at].task = self.set.spawn(read);
+        // The newest now, so the last to go.
+        held[at..].rotate_left(1);
+        true
+    }
+
+    /// The next reader to finish, whose place is given back. `None` for one that was dropped.
+    async fn next(&mut self) -> Option<T> {
+        let joined = self.set.join_next_with_id().await?;
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(e) => e.id(),
+        };
+        self.held.retain(|r| r.task.id() != id);
+        joined.ok().map(|(_, out)| out)
     }
 }
 
@@ -1802,43 +1869,135 @@ fn to_json<T: Serialize>(v: &T) -> BrainResult<Value> {
 mod tests {
     use super::*;
 
-    /// `n` readers that never finish, oldest first.
-    fn readers(n: usize) -> (tokio::task::JoinSet<()>, VecDeque<tokio::task::AbortHandle>) {
-        let mut set = tokio::task::JoinSet::new();
-        let held = (0..n).map(|_| set.spawn(std::future::pending())).collect();
-        (set, held)
+    /// `n` readers that never finish, in a budget with room to spare.
+    fn readers(n: usize) -> Readers<()> {
+        let mut readers = Readers::new(Budget::new(2 * MAX_LOOPBACK_READERS));
+        for _ in 0..n {
+            assert!(readers.add(std::future::pending()));
+        }
+        readers
+    }
+
+    /// The task of the reader `at` places from the oldest.
+    fn task(readers: &Readers<()>, at: usize) -> tokio::task::AbortHandle {
+        readers.held[at].task.clone()
+    }
+
+    /// Lets every spawned and aborted task on the current-thread runtime take a turn (Tokio polls
+    /// up to 61 tasks per tick, so 256+ readers need several yields).
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]
-    async fn past_the_limit_the_oldest_reader_goes() {
-        let (_set, mut held) = readers(MAX_LOOPBACK_READERS);
-        let (first, second) = (held[0].clone(), held[1].clone());
-        make_room(&mut held);
-        tokio::task::yield_now().await;
-        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+    async fn past_the_limit_the_oldest_reader_goes_and_the_newest_is_the_last_to() {
+        let mut readers = readers(MAX_LOOPBACK_READERS);
+        let (first, second) = (task(&readers, 0), task(&readers, 1));
+        assert!(readers.add(std::future::pending()));
+        let newest = task(&readers, MAX_LOOPBACK_READERS - 1);
+        settle().await;
+        assert_eq!(readers.holding(), MAX_LOOPBACK_READERS);
         assert!(first.is_finished(), "the oldest reader was not dropped");
         assert!(!second.is_finished(), "more than one reader went");
+        for _ in 1..MAX_LOOPBACK_READERS {
+            assert!(readers.add(std::future::pending()));
+        }
+        settle().await;
+        assert!(!newest.is_finished(), "the newest went before an older one");
+        assert!(readers.add(std::future::pending()));
+        settle().await;
+        assert!(newest.is_finished());
     }
 
     #[tokio::test]
     async fn under_the_limit_no_reader_goes() {
-        let (_set, mut held) = readers(MAX_LOOPBACK_READERS - 1);
-        make_room(&mut held);
-        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+        let mut readers = readers(MAX_LOOPBACK_READERS - 1);
+        let first = task(&readers, 0);
+        assert!(readers.add(std::future::pending()));
+        settle().await;
+        assert_eq!(readers.holding(), MAX_LOOPBACK_READERS);
+        assert!(!first.is_finished());
+    }
+
+    /// A finished reader's socket waits in its output until it is joined, so it holds its place
+    /// until then: a flood whose readers finish faster than they are joined can't hold more
+    /// sockets than the limit.
+    #[tokio::test]
+    async fn a_finished_reader_holds_its_place_until_it_is_joined() {
+        let mut readers = readers(MAX_LOOPBACK_READERS - 1);
+        assert!(readers.add(async {}));
+        let oldest = task(&readers, 0);
+        settle().await;
+        assert!(readers.add(std::future::pending()));
+        settle().await;
+        assert_eq!(readers.holding(), MAX_LOOPBACK_READERS);
+        assert!(
+            oldest.is_finished(),
+            "a finished reader not yet joined gave up its place"
+        );
+        let second = task(&readers, 0);
+        // Both the finished reader and the aborted oldest reader are ready to join.
+        let mut joined = [readers.next().await, readers.next().await];
+        joined.sort();
+        assert_eq!(joined, [None, Some(())]);
+        assert_eq!(readers.holding(), MAX_LOOPBACK_READERS - 1);
+        assert!(readers.add(std::future::pending()));
+        settle().await;
+        assert!(
+            !second.is_finished(),
+            "a reader went though a place was free"
+        );
     }
 
     #[tokio::test]
-    async fn readers_that_are_done_make_room_before_any_is_dropped() {
-        let (mut set, mut held) = readers(MAX_LOOPBACK_READERS - 1);
-        held.push_back(set.spawn(async {}));
-        let oldest = held[0].clone();
-        tokio::task::yield_now().await;
-        make_room(&mut held);
-        tokio::task::yield_now().await;
-        assert_eq!(held.len(), MAX_LOOPBACK_READERS - 1);
+    async fn readers_take_their_places_from_the_shared_budget_and_give_them_back_when_joined() {
+        let budget = Budget::new(3);
+        let mut readers = Readers::new(budget.clone());
+        assert!(readers.add(async {}));
+        assert!(readers.add(std::future::pending()));
+        assert_eq!(budget.in_use(), 2);
+        assert_eq!(readers.next().await, Some(()));
+        assert_eq!(budget.in_use(), 1);
+        drop(readers);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// With the shared budget spent (by other listeners), a new connection takes the place of
+    /// this pool's oldest reader, handed over directly so no other listener can take it first.
+    #[tokio::test]
+    async fn with_the_budget_spent_a_new_reader_takes_the_oldest_ones_place() {
+        let budget = Budget::new(2);
+        let mut readers = Readers::new(budget.clone());
+        assert!(readers.add(std::future::pending()));
+        let _another_listener = budget.try_take().unwrap();
+        let oldest = task(&readers, 0);
+        assert!(readers.add(std::future::pending()));
+        settle().await;
+        assert!(oldest.is_finished(), "the oldest reader kept its place");
+        assert_eq!(readers.holding(), 1);
+        assert_eq!(budget.in_use(), 2);
+    }
+
+    /// With the budget spent and every place this pool holds a finished reader waiting to be
+    /// joined, a new connection has no place and is closed unread.
+    #[tokio::test]
+    async fn with_no_place_free_and_no_reader_reading_a_connection_is_closed_unread() {
+        let budget = Budget::new(1);
+        let mut readers = Readers::new(budget.clone());
+        assert!(readers.add(async {}));
+        settle().await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(!readers.add(async move {
+            drop(tx);
+        }));
+        assert!(rx.await.is_err(), "the refused read was kept");
+        assert_eq!(readers.holding(), 1);
+        assert_eq!(readers.next().await, Some(()));
         assert!(
-            !oldest.is_finished(),
-            "a reader went while a done one held its place"
+            readers.add(std::future::pending()),
+            "a joined reader's place was not free"
         );
     }
 

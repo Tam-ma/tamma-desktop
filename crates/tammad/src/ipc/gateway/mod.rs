@@ -237,9 +237,12 @@ async fn listen(
     svc.gateway_route(RouteKind::Lan, Some(&format!("ws://{addr}/saqr")))?;
     let _published = Published(svc.clone(), RouteKind::Lan);
     let unreadable = Arc::new(Unreadable::new(UNREADABLE_SOURCES));
-    accept_peers(listener, lan_peers::allowed, |stream| {
-        serve(stream, host.clone(), svc.clone(), unreadable.clone())
-    })
+    accept_peers(
+        listener,
+        lan_peers::allowed,
+        tamma_core::descriptors::listeners().clone(),
+        |stream| serve(stream, host.clone(), svc.clone(), unreadable.clone()),
+    )
     .await
 }
 
@@ -256,10 +259,13 @@ fn wildcard_route(
 }
 
 /// Accepts connections until the listener fails. A peer `allow` refuses is closed before any
-/// read or handshake; at most 64 peers are served at once.
+/// read or handshake; at most 64 peers are served at once, each holding a place in `budget` (the
+/// process's descriptors every listener shares) while it is served. Past either, a peer is
+/// closed unread.
 async fn accept_peers<F, Fut>(
     listener: TcpListener,
     allow: fn(IpAddr) -> bool,
+    budget: Arc<tamma_core::descriptors::Budget>,
     mut serve: F,
 ) -> Result<(), Error>
 where
@@ -275,7 +281,13 @@ where
                     drop(stream);
                     lan_peers::note_refused();
                 } else if peers.len() < 64 {
-                    peers.spawn(serve(stream));
+                    if let Some(place) = budget.try_take() {
+                        let served = serve(stream);
+                        peers.spawn(async move {
+                            let _place = place;
+                            served.await
+                        });
+                    }
                 }
             }
             _ = peers.join_next(), if !peers.is_empty() => {}
@@ -414,20 +426,45 @@ struct Channel {
     svc: Arc<Saqr>,
     session: Option<String>,
     cursor: Option<(String, u64)>,
-    /// The LAN peer's address and the budget its unreadable handshakes spend. `None` through the
+    /// The LAN peer's address and the budget its fruitless handshakes spend. `None` through the
     /// relay, which is not reachable by anyone on the LAN.
     source: Option<(IpAddr, Arc<Unreadable>)>,
 }
 
-/// Unreadable handshakes a LAN address may send a minute before its handshakes are refused
-/// unread. Separate from the pairing budget, which only a real invitation spends.
+/// Fruitless handshakes (see [`fruitless`]) a LAN source may send a minute before its handshakes
+/// are refused unread. Separate from the pairing budget, which only a real invitation spends.
 const UNREADABLE_PER_MINUTE: usize = 30;
-/// LAN addresses tracked at once.
+/// LAN sources tracked at once.
 const UNREADABLE_SOURCES: usize = 4096;
 
-/// Per LAN address, when its last unreadable handshakes (ones the Noise layer could not read)
-/// arrived. Past [`UNREADABLE_PER_MINUTE`] in a minute, the address's handshakes are refused
-/// before any Noise work, so a flood of garbage costs the host a map lookup per packet.
+/// Whether a handshake that failed with `code` cost the host work for nothing, and so spends its
+/// source's budget: one the Noise layer could not read, a session open from a device that is not
+/// paired and has asked for nothing, or a pairing request naming no invitation. Never
+/// `PAIRING.PENDING`: a phone waiting for approval polls with session opens until it is answered.
+fn fruitless(code: &str) -> bool {
+    [
+        codes::NOISE_HANDSHAKE,
+        codes::DEVICE_UNKNOWN,
+        codes::INVITATION_UNKNOWN,
+    ]
+    .contains(&code)
+}
+
+/// The budget an address spends: an IPv4 address its own, an IPv6 address its /64, since a host
+/// on a LAN can send from every address of its prefix. An IPv4 address carried as IPv6
+/// (`::ffff:a.b.c.d`, from a dual-stack socket) is its IPv4 address.
+fn source_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(v6) & !((1u128 << 64) - 1),
+        )),
+        v4 => v4,
+    }
+}
+
+/// Per LAN source (see [`source_of`]), when its last fruitless handshakes arrived. Past
+/// [`UNREADABLE_PER_MINUTE`] in a minute, the source's handshakes are refused before any Noise
+/// work, so a flood costs the host a map lookup per packet.
 struct Unreadable {
     sources: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     max_sources: usize,
@@ -441,8 +478,9 @@ impl Unreadable {
         }
     }
 
-    /// Whether `source` has used its minute's budget.
+    /// Whether `source`'s address has used its minute's budget.
     fn spent(&self, source: IpAddr, now: Instant) -> bool {
+        let source = source_of(source);
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         sources.get_mut(&source).is_some_and(|times| {
             while times
@@ -455,9 +493,10 @@ impl Unreadable {
         })
     }
 
-    /// Counts one unreadable handshake from `source`. With every slot taken by addresses still
-    /// within their minute, a new address goes uncounted: the cost stays bounded either way.
+    /// Counts one fruitless handshake from `source`'s address. With every slot taken by sources
+    /// still within their minute, a new one goes uncounted: the cost stays bounded either way.
     fn spend(&self, source: IpAddr, now: Instant) {
+        let source = source_of(source);
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         let recent = |times: &VecDeque<Instant>| {
             times
@@ -533,7 +572,7 @@ impl Channel {
                         return Err(SaqrError::new(
                             ErrorKind::RateLimited,
                             codes::RATE_LIMITED,
-                            "too many unreadable handshakes from this address; wait a minute",
+                            "too many fruitless handshakes from this address; wait a minute",
                         ));
                     }
                 }
@@ -544,7 +583,7 @@ impl Channel {
                     "remote.session.open"
                 };
                 let v = match self.svc.call(method, json!({"message":b64url(body)})) {
-                    Err(e) if e.code == codes::NOISE_HANDSHAKE => {
+                    Err(e) if fruitless(e.code) => {
                         if let Some((source, unreadable)) = &self.source {
                             unreadable.spend(*source, Instant::now());
                         }
@@ -614,6 +653,8 @@ mod tests {
     };
     use std::time::Duration;
     use std::time::Instant;
+    use tamma_core::descriptors::Budget;
+    use tamma_saqr::codes;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -727,24 +768,101 @@ mod tests {
         );
     }
 
+    /// Review of #580 (round 7): a host on a LAN has a whole /64 of IPv6 addresses to send from
+    /// (every one of them passes `lan_peers::allowed` as ULA or link-local), and each is a budget
+    /// of its own, so "per source" is thirty garbage handshakes per address the sender cares to
+    /// configure, until the 4096 slots are taken and every further address goes uncounted. The
+    /// source of an IPv6 sender is its /64.
     #[test]
-    fn with_every_slot_taken_a_new_address_goes_uncounted_until_a_slot_is_stale() {
+    fn rev580r7_addresses_in_one_ipv6_prefix_share_one_budget() {
+        let unreadable = Unreadable::new(UNREADABLE_SOURCES);
+        let t0 = Instant::now();
+        let in_prefix = |n: u16| IpAddr::from([0xfd00u16, 0, 0, 1, 0, 0, 0, n]);
+        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+            unreadable.spend(in_prefix(n), t0);
+        }
+        assert!(
+            unreadable.spent(in_prefix(1000), t0),
+            "an address of the same /64 had a budget of its own"
+        );
+    }
+
+    /// An address in the IPv6 prefix `prefix`, ending in `n`.
+    fn v6(prefix: u16, n: u16) -> IpAddr {
+        IpAddr::from([0xfd00u16, 0, 0, prefix, 0, 0, 0, n])
+    }
+
+    #[test]
+    fn with_every_slot_taken_a_new_source_goes_uncounted_until_a_slot_is_stale() {
         let unreadable = Unreadable::new(2);
         let t0 = Instant::now();
         unreadable.spend(ip(1), t0);
-        unreadable.spend(ip(2), t0);
-        for _ in 0..UNREADABLE_PER_MINUTE {
-            unreadable.spend(ip(3), t0);
-        }
-        assert!(!unreadable.spent(ip(3), t0), "a third address was counted");
-        let later = t0 + Duration::from_secs(61);
-        for _ in 0..UNREADABLE_PER_MINUTE {
-            unreadable.spend(ip(3), later);
+        unreadable.spend(v6(1, 1), t0);
+        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+            unreadable.spend(v6(2, n), t0);
         }
         assert!(
-            unreadable.spent(ip(3), later),
+            !unreadable.spent(v6(2, 0), t0),
+            "a third source was counted"
+        );
+        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+            unreadable.spend(v6(1, 100 + n), t0);
+        }
+        assert!(
+            unreadable.spent(v6(1, 1), t0),
+            "another address of a counted /64 was not counted against it"
+        );
+        let later = t0 + Duration::from_secs(61);
+        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+            unreadable.spend(v6(2, n), later);
+        }
+        assert!(
+            unreadable.spent(v6(2, 0), later),
             "a stale slot was not given up"
         );
+    }
+
+    #[test]
+    fn ipv4_addresses_and_ipv6_prefixes_are_sources_of_their_own() {
+        let unreadable = Unreadable::new(UNREADABLE_SOURCES);
+        let t0 = Instant::now();
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(v6(1, 1), t0);
+            unreadable.spend(ip(1), t0);
+        }
+        assert!(!unreadable.spent(v6(2, 1), t0), "another /64 was cut off");
+        assert!(
+            !unreadable.spent(ip(2), t0),
+            "another IPv4 address was cut off"
+        );
+        let mapped =
+            |last: u8| IpAddr::from(std::net::Ipv4Addr::from([192, 168, 1, last]).to_ipv6_mapped());
+        assert!(
+            unreadable.spent(mapped(1), t0),
+            "an IPv4 address carried as IPv6 escaped its own budget"
+        );
+        assert!(
+            !unreadable.spent(mapped(2), t0),
+            "every IPv4 address carried as IPv6 shared one budget"
+        );
+    }
+
+    #[test]
+    fn only_handshakes_that_lead_nowhere_spend_the_budget() {
+        for code in [
+            codes::NOISE_HANDSHAKE,
+            codes::DEVICE_UNKNOWN,
+            codes::INVITATION_UNKNOWN,
+        ] {
+            assert!(super::fruitless(code), "{code} spent nothing");
+        }
+        for code in [
+            codes::PAIRING_PENDING,
+            codes::PAIRING_REJECTED,
+            codes::PAIRING_RATE_LIMITED,
+        ] {
+            assert!(!super::fruitless(code), "{code} spent the budget");
+        }
     }
 
     const UPGRADE: &[u8] = b"GET /saqr HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
@@ -757,12 +875,24 @@ mod tests {
         Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        gateway_in(allow, Budget::new(64)).await
+    }
+
+    /// [`gateway`], taking its peers' places from `budget`.
+    async fn gateway_in(
+        allow: fn(std::net::IpAddr) -> bool,
+        budget: Arc<Budget>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = Arc::new(AtomicUsize::new(0));
         let count = served.clone();
         let task = tokio::spawn(async move {
-            let _ = accept_peers(listener, allow, move |mut stream| {
+            let _ = accept_peers(listener, allow, budget, move |mut stream| {
                 count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     // Read the whole request first: on Windows, closing a socket with unread
@@ -806,6 +936,34 @@ mod tests {
         let (addr, served, task) = gateway(lan_peers::allowed).await;
         assert_eq!(first_read(addr).await, b"served");
         assert_eq!(served.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    /// With the shared budget's one place held by a peer still being served, the next peer is
+    /// closed unread; once the first is done its place serves the next.
+    #[tokio::test]
+    async fn past_the_shared_budget_a_peer_is_closed_unread_until_a_place_is_free() {
+        let budget = Budget::new(1);
+        let (addr, served, task) = gateway_in(lan_peers::allowed, budget.clone()).await;
+        // Sends nothing, so its handler waits for the request and holds the place.
+        let holder = TcpStream::connect(addr).await.unwrap();
+        while served.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            first_read(addr).await.is_empty(),
+            "a peer past the budget was served"
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        drop(holder);
+        while budget.in_use() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            first_read(addr).await,
+            b"served",
+            "a place given back did not serve"
+        );
         task.abort();
     }
 }

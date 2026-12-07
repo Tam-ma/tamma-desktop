@@ -17,9 +17,13 @@
 //!   past it the connection is closed, whether it sent nothing or part of a head.
 //! * Past the cap the oldest go first: the ones closest to the end of their window. Sending a
 //!   byte and stalling buys a connection nothing.
+//! * Every connection accepted and not yet handed back holds a place in the process's shared
+//!   [`descriptors::listeners`] budget; with none free, connections wait in the kernel's backlog
+//!   until one is.
 //!
 //! [`RefusalLog`] keeps a flood of refused requests from growing the log without bound.
 
+use crate::descriptors::{self, Budget, Permit};
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +35,8 @@ use std::time::{Duration, Instant};
 /// Connections a pass takes; the rest wait, accepted, for the next pass.
 pub const ACCEPTS_PER_PASS: usize = 16;
 
-/// The longest request head read; one this long is handed back as it is.
+/// The longest request head read; one this long is handed back as it is. Heads are read a
+/// kilobyte at a time, so one handed back may run up to a kilobyte past this.
 pub const MAX_HEAD_BYTES: usize = 8192;
 
 /// The listen backlog asked for (the system may give less: macOS caps it at 128).
@@ -42,7 +47,8 @@ pub const BACKLOG: i32 = 1024;
 const ACCEPT_NAP: Duration = Duration::from_millis(1);
 
 /// Accepted connections waiting for a pass; past this the accepting thread waits, and new
-/// connections wait in the kernel's backlog.
+/// connections wait in the kernel's backlog. The shared budget bounds them too, with every other
+/// listener's.
 const ACCEPTED_QUEUE: usize = 1024;
 
 /// A loopback listener on a port the system picks, with a [`BACKLOG`] backlog.
@@ -80,12 +86,17 @@ pub struct Pass {
     pub busy: bool,
 }
 
-/// A connection whose head is arriving. No `Debug`: the head may hold a secret.
+/// A connection whose head is arriving, and its place in the budget. No `Debug`: the head may
+/// hold a secret.
 struct Held {
     stream: TcpStream,
     since: Instant,
     head: Vec<u8>,
+    _place: Permit,
 }
+
+/// An accepted connection on its way to a pass.
+type Accepted = (TcpStream, Instant, Permit);
 
 enum Arrival {
     More,
@@ -124,7 +135,7 @@ pub struct RequestHeads {
     held: Vec<Held>,
     window: Duration,
     cap: usize,
-    accepted: Receiver<(TcpStream, Instant)>,
+    accepted: Receiver<Accepted>,
     acceptor: Acceptor,
 }
 
@@ -141,29 +152,53 @@ impl std::fmt::Debug for RequestHeads {
 impl RequestHeads {
     /// Starts accepting on `listener` on a thread of its own. A connection gets `window` from
     /// when it is accepted to send its head; at most `cap` are held between passes. The listener
-    /// closes when this is dropped.
+    /// closes when this is dropped. Connections take their places from the process's shared
+    /// budget. An error if the listener can't be made non-blocking or the system refuses a
+    /// thread.
     pub fn new(listener: TcpListener, window: Duration, cap: usize) -> std::io::Result<Self> {
+        Self::with_budget(listener, window, cap, descriptors::listeners().clone())
+    }
+
+    /// [`RequestHeads::new`], taking places from `budget`. A head handed back gives its place
+    /// back: the caller answers it.
+    pub fn with_budget(
+        listener: TcpListener,
+        window: Duration,
+        cap: usize,
+        budget: Arc<Budget>,
+    ) -> std::io::Result<Self> {
         // Not blocking, so the thread looks at its stop flag at least every `ACCEPT_NAP`, and a
         // drop never waits on a connection that may not come.
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, accepted) = sync_channel(ACCEPTED_QUEUE);
         let stopped = stop.clone();
-        let thread = std::thread::spawn(move || {
-            while !stopped.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        // The receiver is gone only once the owner is: nothing to accept for.
-                        if tx.send((stream, Instant::now())).is_err() {
-                            break;
+        let thread = std::thread::Builder::new()
+            .name("loopback-accept".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::SeqCst) {
+                    let Some(taken) = budget.try_take() else {
+                        // Every place taken: connections wait in the backlog for one.
+                        std::thread::sleep(ACCEPT_NAP);
+                        continue;
+                    };
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // The receiver is gone only once the owner is: nothing to accept for.
+                            if tx.send((stream, Instant::now(), taken)).is_err() {
+                                break;
+                            }
+                        }
+                        // Nothing waiting (or out of descriptors, say): release the place so
+                        // other listeners sharing the budget can use it, then nap briefly so a
+                        // burst can't fill the kernel's backlog meanwhile.
+                        Err(_) => {
+                            drop(taken);
+                            std::thread::sleep(ACCEPT_NAP);
                         }
                     }
-                    // Nothing waiting (or out of descriptors, say): a nap short enough that a
-                    // burst can't fill the kernel's backlog meanwhile.
-                    Err(_) => std::thread::sleep(ACCEPT_NAP),
                 }
-            }
-        });
+            })?;
         Ok(Self {
             held: Vec::new(),
             window,
@@ -201,6 +236,7 @@ impl RequestHeads {
                 Arrival::More if now.duration_since(held.since) < self.window => kept.push(held),
                 // Too slow, whether it said nothing or part of a head: closed with nothing said.
                 Arrival::More => {}
+                // Handed back: its place goes back with `held`'s other parts.
                 Arrival::Done => heads.push(RequestHead {
                     stream: held.stream,
                     head: held.head,
@@ -224,12 +260,13 @@ impl RequestHeads {
         }
     }
 
-    fn hold(&mut self, (stream, since): (TcpStream, Instant)) {
+    fn hold(&mut self, (stream, since, place): Accepted) {
         let _ = stream.set_nonblocking(true);
         self.held.push(Held {
             stream,
             since,
             head: Vec::new(),
+            _place: place,
         });
     }
 }
@@ -425,7 +462,9 @@ mod tests {
     #[test]
     fn a_burst_bigger_than_the_backlog_is_accepted_while_no_pass_runs() {
         let (l, addr) = listener();
-        let mut heads = RequestHeads::new(l, Duration::from_secs(60), 64).unwrap();
+        // A budget of its own, so other tests' connections can't take places this one needs.
+        let mut heads =
+            RequestHeads::with_budget(l, Duration::from_secs(60), 64, Budget::new(1024)).unwrap();
         // macOS gives at most 128 of the backlog asked for; the accepting thread takes them as
         // they come, so a burst of 600 with no pass running is never refused.
         let burst: Vec<std::io::Result<TcpStream>> =
@@ -445,6 +484,120 @@ mod tests {
             );
         }
         assert_eq!(got.len(), 1);
+    }
+
+    /// Passes for `long`, and the most places `budget` had taken at once meanwhile.
+    fn most_in_use(heads: &mut RequestHeads, budget: &Budget, long: Duration) -> usize {
+        let started = Instant::now();
+        let mut most = 0;
+        while started.elapsed() < long {
+            let _ = heads.pass();
+            most = most.max(budget.in_use());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        most
+    }
+
+    /// The listeners' share of a 32-file limit is 8 places: a flood of 40 silent connections
+    /// never has more than 8 accepted at once, and the ones that wait in the backlog are accepted
+    /// as the first are closed.
+    #[test]
+    fn connections_past_the_budget_wait_in_the_backlog_until_a_place_is_free() {
+        let budget = Budget::new(descriptors::listener_share(32));
+        assert_eq!(budget.limit(), 8);
+        let (l, addr) = listener();
+        let mut heads =
+            RequestHeads::with_budget(l, Duration::from_millis(300), 64, budget.clone()).unwrap();
+        let mut flood: Vec<TcpStream> = (0..40)
+            .map(|_| TcpStream::connect(&addr).unwrap())
+            .collect();
+        let most = most_in_use(&mut heads, &budget, Duration::from_millis(200));
+        assert_eq!(most, 8, "the budget was not used, or was passed");
+        assert!(heads.held() <= 8);
+        // The first held reach the end of their window and are closed; the next take their places.
+        let most = most_in_use(&mut heads, &budget, Duration::from_millis(500));
+        assert!(most <= 8, "{most} places taken of 8");
+        assert!(
+            closed(&mut flood[0]),
+            "the first connection was never closed"
+        );
+        assert!(
+            !closed(&mut flood[39]),
+            "the last connection was closed before it was accepted and its window ran"
+        );
+    }
+
+    #[test]
+    fn listeners_sharing_a_budget_hold_no_more_than_it_together() {
+        let budget = Budget::new(4);
+        let (la, a_addr) = listener();
+        let (lb, b_addr) = listener();
+        let window = Duration::from_secs(60);
+        let mut a = RequestHeads::with_budget(la, window, 64, budget.clone()).unwrap();
+        let mut b = RequestHeads::with_budget(lb, window, 64, budget.clone()).unwrap();
+        let _flood: Vec<TcpStream> = (0..10)
+            .flat_map(|_| [TcpStream::connect(&a_addr), TcpStream::connect(&b_addr)])
+            .map(Result::unwrap)
+            .collect();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            let _ = (a.pass(), b.pass());
+            assert!(budget.in_use() <= 4);
+            assert!(
+                a.held() + b.held() <= 4,
+                "the listeners held more than their budget together"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(budget.in_use(), 4, "the budget was not used");
+    }
+
+    #[test]
+    fn a_head_handed_back_gives_its_place_back() {
+        let budget = Budget::new(1);
+        let (l, addr) = listener();
+        let mut heads =
+            RequestHeads::with_budget(l, Duration::from_secs(60), 64, budget.clone()).unwrap();
+        let mut first = TcpStream::connect(&addr).unwrap();
+        let mut second = TcpStream::connect(&addr).unwrap();
+        second.write_all(b"GET /second HTTP/1.1\r\n\r\n").unwrap();
+        take_next(&mut heads);
+        let _ = most_in_use(&mut heads, &budget, Duration::from_millis(100));
+        assert_eq!(
+            heads.held(),
+            1,
+            "a second connection was accepted with no place for it"
+        );
+        first.write_all(b"GET /first HTTP/1.1\r\n\r\n").unwrap();
+        let got = handed(&mut heads, 2);
+        let heads_got: Vec<&[u8]> = got.iter().map(|h| h.head.as_slice()).collect();
+        assert_eq!(
+            heads_got,
+            [
+                &b"GET /first HTTP/1.1\r\n\r\n"[..],
+                &b"GET /second HTTP/1.1\r\n\r\n"[..]
+            ],
+            "the second connection did not get the first's place back"
+        );
+    }
+
+    #[test]
+    fn dropping_gives_back_every_place() {
+        let budget = Budget::new(8);
+        let (l, addr) = listener();
+        let mut heads =
+            RequestHeads::with_budget(l, Duration::from_secs(60), 64, budget.clone()).unwrap();
+        let _flood: Vec<TcpStream> = (0..20)
+            .map(|_| TcpStream::connect(&addr).unwrap())
+            .collect();
+        let _ = most_in_use(&mut heads, &budget, Duration::from_millis(100));
+        assert_eq!(budget.in_use(), 8);
+        drop(heads);
+        assert_eq!(
+            budget.in_use(),
+            0,
+            "places held after the listener was dropped"
+        );
     }
 
     #[test]
@@ -576,6 +729,66 @@ mod tests {
             "Debug of a request head prints its bytes: {} chars",
             printed.len()
         );
+    }
+
+    /// Takes the next accepted connection (the accepting thread's, waited for by event, not by
+    /// a pause) and fails if none arrives.
+    fn take_next(heads: &mut RequestHeads) {
+        let before = heads.held();
+        heads.wait(Duration::from_secs(10));
+        assert_eq!(heads.held(), before + 1, "no connection was accepted");
+    }
+
+    /// Review of #580 (round 7): connections made together are held in the order they were
+    /// accepted, and a pass over the cap closes the oldest of them, as many as it takes.
+    #[test]
+    fn rev580r7_a_pass_over_the_cap_closes_the_oldest_in_the_order_accepted() {
+        let (l, addr) = listener();
+        let mut heads = RequestHeads::new(l, Duration::from_secs(60), 2).unwrap();
+        let mut conns: Vec<TcpStream> =
+            (0..4).map(|_| TcpStream::connect(&addr).unwrap()).collect();
+        for _ in 0..4 {
+            take_next(&mut heads);
+        }
+        assert_eq!(heads.held(), 4);
+        let _ = heads.pass();
+        assert_eq!(heads.held(), 2);
+        assert!(closed(&mut conns[0]), "the oldest was kept");
+        assert!(closed(&mut conns[1]), "the second oldest was kept");
+        assert!(!closed(&mut conns[2]), "a newer connection went first");
+        assert!(!closed(&mut conns[3]), "the newest went");
+    }
+
+    /// Review of #580 (round 7): with the cap exactly full of connections that have sent a byte
+    /// and stalled, a real one that arrives takes the oldest's place, and its request, sent in two
+    /// parts, is handed back.
+    #[test]
+    fn rev580r7_at_exactly_the_cap_a_slow_head_costs_the_oldest_its_place_not_the_newest() {
+        let (l, addr) = listener();
+        let mut heads = RequestHeads::new(l, Duration::from_secs(60), 3).unwrap();
+        let mut slow: Vec<TcpStream> = (0..3)
+            .map(|_| {
+                let mut s = TcpStream::connect(&addr).unwrap();
+                s.write_all(b"G").unwrap();
+                s
+            })
+            .collect();
+        for _ in 0..3 {
+            take_next(&mut heads);
+        }
+        let _ = heads.pass();
+        assert_eq!(heads.held(), 3);
+        let mut real = TcpStream::connect(&addr).unwrap();
+        real.write_all(b"GET / HT").unwrap();
+        take_next(&mut heads);
+        let _ = heads.pass();
+        assert_eq!(heads.held(), 3);
+        real.write_all(b"TP/1.1\r\n\r\n").unwrap();
+        let got = handed(&mut heads, 1);
+        assert_eq!(got.len(), 1, "the real request was not handed back");
+        assert_eq!(got[0].head, b"GET / HTTP/1.1\r\n\r\n");
+        assert!(closed(&mut slow[0]), "the oldest slow connection was kept");
+        assert!(!closed(&mut slow[1]) && !closed(&mut slow[2]));
     }
 
     #[test]

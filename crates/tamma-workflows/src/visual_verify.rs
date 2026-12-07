@@ -2779,21 +2779,24 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
     let stop_flag = stop.clone();
     // The server logs where whoever started it logs.
     let logger = tracing::dispatcher::get_default(Clone::clone);
-    let handle = std::thread::spawn(move || {
-        tracing::dispatcher::with_default(&logger, || {
-            let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
-            while !stop_flag.load(Ordering::SeqCst) {
-                let pass = pending.pass();
-                for request in pass.heads {
-                    answer_static_request(request, &root, &access, &refusals);
+    let handle = std::thread::Builder::new()
+        .name("preview-server".into())
+        .spawn(move || {
+            tracing::dispatcher::with_default(&logger, || {
+                let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let pass = pending.pass();
+                    for request in pass.heads {
+                        answer_static_request(request, &root, &access, &refusals, own_thread);
+                    }
+                    if !pass.busy {
+                        pending.wait(Duration::from_millis(5));
+                    }
                 }
-                if !pass.busy {
-                    pending.wait(Duration::from_millis(5));
-                }
-            }
-            log_refusals(refusals.take_unlogged());
-        });
-    });
+                log_refusals(refusals.take_unlogged());
+            });
+        })
+        .map_err(|e| format!("static preview server thread: {e}"))?;
     Ok((
         browser_url,
         AppUnderTest::StaticServer {
@@ -2848,12 +2851,24 @@ impl PreviewAccess {
     }
 }
 
-/// Refuses a request without the token at once; serves the browser's on its own thread.
+/// Starts a job on a thread of its own: an error, and the job dropped, if the system refuses one.
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn own_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("preview-request".into())
+        .spawn(job)
+        .map(drop)
+}
+
+/// Refuses a request without the token at once; serves the browser's on a thread `spawn` starts.
+/// If the system refuses the thread, the connection is closed unanswered and the server goes on.
 fn answer_static_request(
     request: RequestHead,
     root: &Path,
     access: &PreviewAccess,
     refusals: &RefusalLog,
+    spawn: Spawn,
 ) {
     let RequestHead { mut stream, head } = request;
     if head.is_empty() {
@@ -2871,7 +2886,9 @@ fn answer_static_request(
         return;
     }
     let root = root.to_owned();
-    std::thread::spawn(move || serve_static_request(stream, &head, &root));
+    if let Err(error) = spawn(Box::new(move || serve_static_request(stream, &head, &root))) {
+        tracing::warn!(%error, "screen-check preview server could not start a thread for a request; closed it");
+    }
 }
 
 /// One line for many refusals, so a flood of them can't grow the log without bound.
@@ -4036,6 +4053,44 @@ mod rev580r6 {
         assert_eq!(*lines.0.lock().unwrap(), vec![1]);
         drop(app);
         assert_eq!(*lines.0.lock().unwrap(), vec![1, 5]);
+    }
+
+    /// When the system refuses a thread for the browser's request, the connection is closed
+    /// unanswered and the server goes on (no panic), and the next request is served.
+    #[test]
+    fn a_request_the_system_refuses_a_thread_for_is_closed_and_the_server_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let access = PreviewAccess::new();
+        let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: x\r\n{PREVIEW_HEADER}: {}\r\n\r\n",
+            access.token
+        );
+        let answer = |spawn: Spawn| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let request = RequestHead {
+                stream,
+                head: head.clone().into_bytes(),
+            };
+            answer_static_request(request, tmp.path(), &access, &refusals, spawn);
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            got
+        };
+        assert_eq!(
+            answer(|_| Err(std::io::Error::other("no threads"))),
+            "",
+            "a request with no thread to serve it was answered, or left open"
+        );
+        let served = answer(own_thread);
+        assert!(served.starts_with("HTTP/1.1 200"), "{served}");
     }
 
     /// CodeQL alert 129 was a test's failure message printing the preview token. The same kind of

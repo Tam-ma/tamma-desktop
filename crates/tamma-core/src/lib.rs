@@ -18,6 +18,7 @@ pub mod act_own;
 pub mod agent_pids;
 pub mod check_definitions;
 pub mod command;
+pub mod descriptors;
 pub mod error;
 pub mod event;
 pub mod first_start;

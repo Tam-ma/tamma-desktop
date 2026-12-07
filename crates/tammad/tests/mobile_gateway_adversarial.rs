@@ -1554,6 +1554,112 @@ async fn a_flood_of_unreadable_handshakes_from_one_address_is_refused_unread() {
     h.daemon.shutdown().await;
 }
 
+/// Review of #580 (round 7): the per-address budget counts only handshakes the Noise layer could
+/// not read. A handshake it can read, from a device that is not paired, costs the host the same
+/// Noise work plus a database lookup, and is answered `DEVICE.UNKNOWN` without spending anything:
+/// anyone on the LAN who builds one (the host's public key is in its QR and its mDNS record)
+/// bypasses the budget. Sixty of them from one address: at most thirty are answered.
+#[tokio::test]
+async fn rev580r7_readable_session_opens_from_unknown_devices_are_budgeted_per_address() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let mut answered = 0;
+    for _ in 0..60 {
+        let stranger = DeviceKeys::generate();
+        match wire_session(&mut ws, &bundle, &stranger, now).await {
+            Err(code) if code == codes::RATE_LIMITED => {}
+            Err(code) => {
+                assert_eq!(code, codes::DEVICE_UNKNOWN);
+                answered += 1;
+            }
+            Ok(_) => panic!("an unpaired device opened a session"),
+        }
+    }
+    assert!(
+        answered <= 30,
+        "{answered} of 60 session opens from unpaired devices were worked on, one address"
+    );
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// Review of #580 (round 7): the same for a well-formed pairing request that names no invitation
+/// (`INVITATION.UNKNOWN`, which by design spends none of the pairing budget).
+#[tokio::test]
+async fn rev580r7_readable_pair_requests_naming_no_invitation_are_budgeted_per_address() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let (qr, bundle, _) = h.qr(json!({})).await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let mut answered = 0;
+    for _ in 0..60 {
+        let a = DeviceKeys::generate();
+        let (m1, init) = crafted_request(
+            &bundle,
+            &qr,
+            &a,
+            &random_id::<18>(),
+            &a.noise_fingerprint(),
+            a.signing_public(),
+            now,
+        );
+        drop(init);
+        match ws.exchange(2, &m1).await.unwrap_err().as_str() {
+            c if c == codes::RATE_LIMITED => {}
+            c => {
+                assert_eq!(c, codes::INVITATION_UNKNOWN);
+                answered += 1;
+            }
+        }
+    }
+    assert!(
+        answered <= 30,
+        "{answered} of 60 pairing requests naming no invitation were worked on, one address"
+    );
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// A phone waiting for approval polls with session opens and is answered `PAIRING.PENDING` each
+/// time. However long it waits, it is never refused for asking too often, and its session opens
+/// once it is approved.
+#[tokio::test]
+async fn a_phone_polling_for_approval_is_never_refused_for_asking_too_often() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    let now = h.now();
+    let phone = DeviceKeys::generate();
+    let (request, sas) = wire_pair(&mut ws, &bundle, &h.qr(json!({})).await.0, &phone, "P", now)
+        .await
+        .unwrap();
+    for i in 0..3 * UNREADABLE_PER_MINUTE {
+        assert_eq!(
+            wire_session(&mut ws, &bundle, &phone, now)
+                .await
+                .unwrap_err(),
+            codes::PAIRING_PENDING,
+            "poll {i}"
+        );
+    }
+    h.call(
+        "device.pair.approve",
+        json!({"requestId": request, "sas": sas}),
+    )
+    .await;
+    assert!(wire_session(&mut ws, &bundle, &phone, now).await.is_ok());
+    drop(ws);
+    h.daemon.shutdown().await;
+}
+
+/// Fruitless handshakes a LAN address may send a minute (the daemon's own figure).
+const UNREADABLE_PER_MINUTE: usize = 30;
+
 #[tokio::test]
 async fn pairing_rate_limit_is_global_and_recovers() {
     let mut h = Harness::start(Some(0)).await;
