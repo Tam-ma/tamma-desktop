@@ -255,8 +255,8 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
 /// The index is read before the call runs, so the listing stands for it only when nothing the
 /// call runs before it may change git, files or programs (`git add -A && cat $(git ls-files)`,
 /// `git switch other && …` keep the glob requirement): [`crate::matrix::listing_unchanged_before`].
-/// The files it adds to an action do not count toward [`MAX_TARGETS`] (a project may track
-/// more than that; the index reader bounds the listing itself).
+/// Each listing counts as one target toward [`MAX_TARGETS`], not one per file it adds (a project
+/// may track more than that; the index reader bounds the listing itself).
 fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
     let inner = targets_in(ask.input, ask.shell).inner;
     let unchanged = || {
@@ -281,7 +281,8 @@ fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
             match listing(&path) {
                 Some(files) => {
                     named = true;
-                    action.listed += files.len();
+                    // The listing counts as one target, however many files it names.
+                    action.listed += files.len().saturating_sub(1);
                     paths.extend(files);
                 }
                 None => paths.push(path),

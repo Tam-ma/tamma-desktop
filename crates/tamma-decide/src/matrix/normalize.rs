@@ -2365,10 +2365,15 @@ fn may_change_git(text: &str) -> bool {
     })
 }
 
-/// Whether every `git ls-files` in `command` lists what the index holds before the line runs:
-/// no part before the last one (a loop's body is unrolled, so a later iteration counts too) may
-/// change git's state, change files or redefine a program, and the inherited environment does
-/// not redefine programs either. `false` for a line this pass cannot read or with no listing.
+/// Whether every `git ls-files` in `command` lists what the index of the folder it is asked
+/// about holds before the line runs: no part of the line (a loop's body is unrolled, so a later
+/// iteration counts too; a part after the listing counts as well where the line has an `&` or
+/// `|`, since a part put in the background or in a pipeline runs while the listing does) may
+/// change git's state,
+/// change files or redefine a program; no part before the last listing changes folder (`cd`,
+/// `pushd`, `popd`: `cd /other/repo && cat $(git ls-files)` lists another checkout); and the
+/// inherited environment does not redefine programs either. `false` for a line this pass cannot
+/// read or with no listing.
 pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> bool {
     let Some(flat) = flatten(command, None, cwd) else {
         return false;
@@ -2376,10 +2381,31 @@ pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> boo
     let Some(last) = flat.parts.iter().rposition(|p| p.text == "git ls-files") else {
         return false;
     };
+    let moves = |text: &str| {
+        let program = text.split(' ').next().unwrap_or("");
+        let program = program.trim_matches(['\'', '"']);
+        matches!(program, "cd" | "pushd" | "popd") || program.ends_with("/cd")
+    };
+    let unchanged =
+        |text: &str| !may_change_git(text) && !may_change_fs(text) && !may_redefine_programs(text);
+    // A part after the listing runs while it does only where the line puts something in the
+    // background or in a pipeline (`cat $(git ls-files) & git add .env`); the flattened parts
+    // no longer show which, so any `&` or `|` in the line counts.
+    let side_by_side = lex_checked(&join_continuations(command)).map_or(true, |toks| {
+        toks.iter()
+            .any(|t| matches!(t, Tok::Op(op) if matches!(*op, "&" | "|" | "|&")))
+    });
+    // After the listing, a value a substitution gave (the listing itself, in its consumer:
+    // `cat $(git ls-files)`) is not taken as a name of `.git`: such a part that may change
+    // files is still caught as one, and one that changes neither files nor git can't change
+    // the index.
     !inherited_programs_changed()
-        && flat.parts[..last].iter().all(|p| {
-            !may_change_git(&p.text) && !may_change_fs(&p.text) && !may_redefine_programs(&p.text)
-        })
+        && !flat.parts[..last].iter().any(|p| moves(&p.text))
+        && flat.parts[..last].iter().all(|p| unchanged(&p.text))
+        && (!side_by_side
+            || flat.parts[last..]
+                .iter()
+                .all(|p| unchanged(&p.text.replace(UNREAD_VALUE, "_"))))
 }
 
 /// The ports a project server this line surely starts in the background listens on, before any
@@ -2396,8 +2422,25 @@ pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
         return Vec::new();
     };
     let mut ports = Vec::new();
-    // Whether each enclosing group, block or compound command may not run.
-    let mut frames: Vec<bool> = Vec::new();
+    // Each enclosing group, block or compound command, and whether it may not run. Only the
+    // word or token that ends a frame of its own kind closes it: a `case` pattern's `)` is not
+    // the end of a `( … )` group.
+    #[derive(PartialEq)]
+    enum Frame {
+        Paren,
+        Brace,
+        Case,
+        Keyword,
+    }
+    let mut frames: Vec<(Frame, bool)> = Vec::new();
+    let close = |frames: &mut Vec<(Frame, bool)>, kind: Frame| {
+        if frames.last().is_some_and(|f| f.0 == kind) {
+            frames.pop();
+            true
+        } else {
+            false
+        }
+    };
     let mut sep_cond = false;
     let mut cur: Vec<&str> = Vec::new();
     let mut cur_cond = false;
@@ -2405,7 +2448,7 @@ pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
     // The word after a redirection is its target, not an argument.
     let mut target_next = false;
     for tok in &toks {
-        let cond_now = sep_cond || frames.iter().any(|c| *c);
+        let cond_now = sep_cond || frames.iter().any(|f| f.1);
         match tok {
             Tok::Word(w) => {
                 if w.contains("curl") || w.contains("wget") {
@@ -2417,8 +2460,13 @@ pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
                 }
                 if cur.is_empty() {
                     match w.as_str() {
-                        "if" | "while" | "until" | "for" | "case" | "select" | "function" => {
-                            frames.push(true);
+                        "if" | "while" | "until" | "for" | "select" | "function" => {
+                            frames.push((Frame::Keyword, true));
+                            prev_word = false;
+                            continue;
+                        }
+                        "case" => {
+                            frames.push((Frame::Case, true));
                             prev_word = false;
                             continue;
                         }
@@ -2428,12 +2476,21 @@ pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
                             continue;
                         }
                         "fi" | "done" | "esac" | "}" => {
-                            frames.pop();
+                            let kind = match w.as_str() {
+                                "esac" => Frame::Case,
+                                "}" => Frame::Brace,
+                                _ => Frame::Keyword,
+                            };
+                            // A closing word this pass did not see opened: the line is not
+                            // read as it runs, so it serves nothing.
+                            if !close(&mut frames, kind) {
+                                return Vec::new();
+                            }
                             prev_word = false;
                             continue;
                         }
                         "{" => {
-                            frames.push(cond_now);
+                            frames.push((Frame::Brace, cond_now));
                             sep_cond = false;
                             prev_word = false;
                             continue;
@@ -2466,12 +2523,18 @@ pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
                 if prev_word {
                     return Vec::new();
                 }
-                frames.push(cond_now);
+                frames.push((Frame::Paren, cond_now));
                 cur.clear();
                 sep_cond = false;
             }
             Tok::Close => {
-                frames.pop();
+                // A `case` pattern's `)` ends the pattern, not a group; any other `)` that
+                // closes no group leaves the line unread.
+                if !close(&mut frames, Frame::Paren)
+                    && !frames.last().is_some_and(|f| f.0 == Frame::Case)
+                {
+                    return Vec::new();
+                }
                 cur.clear();
                 prev_word = false;
             }
@@ -2569,20 +2632,76 @@ fn assignment_name(name: &str) -> bool {
 /// `.git` matches (`test/*.js`): a listing of tracked files expanded into a later command
 /// (`wc -l $(git ls-files)` over a checkout with a `.gitignore`, gridcalc v0.1.54 ask 1) no
 /// longer reads as changing git.
+///
+/// Quotes are dropped before a component is read, since the shell joins what they hold to
+/// the rest of the word (`?""g?t`, `"."g'i't`). A component that still holds an expansion
+/// (`$`, `` ` ``) may become any name, `.git` included (`"$D/index"` with `D=.git`), so it
+/// counts too; values the line sets are already written out when this reads a flattened part.
+/// Two expansions are known not to: the run's scratch folder (`$TMPDIR`, which a line that
+/// sets it has written out) and the tracked files a whole `$(git ls-files)` lists.
 fn names_git_dir(text: &str) -> bool {
-    const EXPANDS: &[char] = &['$', '`', '\'', '"'];
+    let text = text.replace("$(git ls-files)", "_");
     text.split(|c: char| {
         c.is_whitespace() || matches!(c, '/' | '=' | ':' | ';' | '<' | '>' | '(' | ')' | '|' | '&')
     })
-    .map(|component| component.trim_matches(['\'', '"']))
-    .any(|c| {
+    .any(|component| {
+        let c: String = component
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"'))
+            .collect();
+        if matches!(c.as_str(), "$TMPDIR" | "${TMPDIR}") {
+            return false;
+        }
+        if expands(component) {
+            return true;
+        }
         let lower = c.to_ascii_lowercase();
         lower == ".git"
             || c.contains('{')
             || (c.contains(['*', '?', '[', '\\']) && glob_may_match_git(&lower))
-            || (c.contains(EXPANDS)
-                && (lower.starts_with('.') || lower.contains("git") || lower.contains(".g")))
     })
+}
+
+/// Whether `word` holds an expansion the shell makes: a backquote, or a `$` that starts one
+/// (`$x`, `${…}`, `$(…)`, `$1`, `$@`, …), outside single quotes. A `$` in single quotes or one
+/// that starts nothing (`grep -E 'js$'`, `a$`) stays itself.
+fn expands(word: &str) -> bool {
+    let b = word.as_bytes();
+    let (mut in_single, mut in_double) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if !in_single => i += 1,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'`' if !in_single => return true,
+            b'$' if !in_single
+                && b.get(i + 1).is_some_and(|n| {
+                    n.is_ascii_alphanumeric()
+                        || matches!(
+                            n,
+                            b'_' | b'{'
+                                | b'('
+                                | b'['
+                                | b'@'
+                                | b'*'
+                                | b'#'
+                                | b'?'
+                                | b'$'
+                                | b'!'
+                                | b'-'
+                                | b'\''
+                                | b'"'
+                        )
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether the shell pattern `pattern` (lowercase) may match `.git` in any case: `*`, `?` and
@@ -3272,7 +3391,9 @@ impl State {
     /// so every name of the listing is one git may print, and only plain regular files inside
     /// the folder are given.
     fn tracked_listing(&self, toks: &[&Tok]) -> Option<String> {
-        if self.git_changed {
+        // A program that may change files may change the index too (`node -e` writing
+        // `.git/index`): the listing read before it would be stale.
+        if self.git_changed || self.fs_changed {
             return None;
         }
         let mut segments = toks.split(|t| matches!(t, Tok::Op("|")));
@@ -5725,6 +5846,12 @@ mod tests {
             ("PORT=5000 cat s.js & curl http://127.0.0.1:5000/", vec![]),
             ("f() { PORT=5000 node s.js & }; curl http://127.0.0.1:5000/", vec![]),
             ("x=$(curl -s a); PORT=5000 node s.js & curl http://127.0.0.1:5000/", vec![]),
+            // PR #625 review r2, should-fix 7: a `case` pattern's `)` closes no group.
+            ("case x in foo) PORT=5000 node s.js & ;; esac; curl http://127.0.0.1:5000/", vec![]),
+            ("case x in (foo) PORT=5000 node s.js & ;; esac; curl http://127.0.0.1:5000/", vec![]),
+            ("(true); PORT=5000 node s.js & curl http://127.0.0.1:5000/", vec![5000]),
+            ("true) ; PORT=5000 node s.js & curl http://127.0.0.1:5000/", vec![]),
+            ("if true; then true; } PORT=5000 node s.js & curl http://127.0.0.1:5000/", vec![]),
         ] {
             assert_eq!(ports_served_in_background(line), want, "{line}");
         }
@@ -5748,6 +5875,13 @@ mod tests {
             "ls .[a-z]it",
             "ls '.git'",
             "ls .$x",
+            // PR #625 review r2, blocking 2: quotes inside a glob, and any expansion.
+            "ls ?\"\"g?t",
+            "ls \".\"g'i't",
+            "touch \"$D/index\"",
+            "touch $x\".\"g\"\"i\"\"t/index.lock",
+            "touch `p`/index.lock",
+            "touch \"'\"$x/index.lock",
         ] {
             assert!(names_git_dir(text), "{text}");
         }
@@ -5758,6 +5892,10 @@ mod tests {
             "ls src/?.txt",
             "ls [!.]git",
             "ls a.git",
+            "grep -E 'js$'",
+            "grep 'a$b'",
+            "cat \"$TMPDIR/x\"",
+            "wc -l $(git ls-files)",
         ] {
             assert!(!names_git_dir(text), "{text}");
         }
@@ -6931,6 +7069,36 @@ mod tests {
             "xargs echo",
         ] {
             assert!(!line_filter(&w(c)), "{c}");
+        }
+    }
+
+    /// PR #625 review r2, blocking 3: a listing stands for the index of the folder the call is
+    /// asked about only when no part of the line, before it or running beside it, changes
+    /// folder, git, files or programs.
+    #[test]
+    fn a_listing_is_unchanged_only_with_nothing_beside_it() {
+        let wt = Some(Path::new("/run/wt"));
+        for line in [
+            "wc -l $(git ls-files)",
+            "git ls-files; cat package.json; wc -l $(git ls-files)",
+            // After the listing has run.
+            "wc -l $(git ls-files); touch x",
+            "wc -l $(git ls-files | grep -E 'js$') | sort",
+        ] {
+            assert!(listing_unchanged_before(line, wt), "{line}");
+        }
+        for line in [
+            "cd /other/repo && cat $(git ls-files)",
+            "cd /other/repo; wc -l $(git ls-files)",
+            "pushd /other/repo; wc -l $(git ls-files)",
+            "cat $(git ls-files) & git add .env",
+            "cat $(git ls-files) | git add .env",
+            "cat $(git ls-files) & touch x",
+            "(cat $(git ls-files) &); git add .env",
+            "wc $(git ls-files) && touch x &",
+            "git add -A && cat $(git ls-files)",
+        ] {
+            assert!(!listing_unchanged_before(line, wt), "{line}");
         }
     }
 

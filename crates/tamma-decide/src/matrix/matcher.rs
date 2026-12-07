@@ -5601,7 +5601,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                 }
                 "<>" => {
                     if let Some(target) = raw_tokens.get(i + 1) {
-                        if target.text != "/dev/null" && !target.text.starts_with('&') {
+                        if target.text != "/dev/null" {
                             input_targets.push(target.text.clone());
                             output_targets.push(target.text.clone());
                         }
@@ -5628,7 +5628,6 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                                 target.text.as_str(),
                                 "/dev/null" | "/dev/stdout" | "/dev/stderr"
                             )
-                            && !target.text.starts_with('&')
                         {
                             output_targets.push(target.text.clone());
                         }
@@ -13196,6 +13195,7 @@ fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
 fn args_may_inject_option(
     cmd0: &str,
     argv: &[String],
+    dynamic: &[bool],
     starts_with_var: &[bool],
     starts_with_glob: &[bool],
     ctx: &MatchContext,
@@ -13203,11 +13203,10 @@ fn args_may_inject_option(
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
         return false;
     }
-    // `printf` takes options only before its format: after a literal format that is not an
-    // option, every word is data the format prints (`printf '%s' "$d"`).
+    // `printf` takes options only before its format: after a typed format that only prints
+    // text, every word is data it prints (`printf '%s' "$d"`).
     if cmd0 == "printf"
-        && argv.get(1).is_some_and(|f| !f.starts_with('-'))
-        && !starts_with_var.get(1).copied().unwrap_or(true)
+        && printf_format_is_typed_text(argv, dynamic)
         && !starts_with_glob.get(1).copied().unwrap_or(true)
     {
         return false;
@@ -13238,6 +13237,49 @@ fn args_may_inject_option(
         }
     }
     false
+}
+
+/// `printf`'s format (`argv[1]`) is typed whole, is not an option, and each of its `%`
+/// directives prints its operand as text: `%%`, or `%s`/`%b`/`%q`/`%c` with plain flags and a
+/// typed width and precision. A number directive (`%d`, `%x`, `%f`, …), a `*` width, a
+/// positional `%1$s` or zsh's `%(…)T` is refused: zsh reads those operands as arithmetic,
+/// which runs `$(…)` inside a subscript (`X='x[$(id)]'; printf '%d' "$X"`).
+fn printf_format_is_typed_text(argv: &[String], dynamic: &[bool]) -> bool {
+    let Some(format) = argv.get(1) else {
+        return false;
+    };
+    if dynamic.get(1).copied().unwrap_or(true) || format.starts_with('-') {
+        return false;
+    }
+    let mut bytes = format.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            continue;
+        }
+        if bytes.peek() == Some(&b'%') {
+            bytes.next();
+            continue;
+        }
+        while bytes
+            .peek()
+            .is_some_and(|c| matches!(c, b'-' | b'+' | b' ' | b'#' | b'0'))
+        {
+            bytes.next();
+        }
+        while bytes.peek().is_some_and(u8::is_ascii_digit) {
+            bytes.next();
+        }
+        if bytes.peek() == Some(&b'.') {
+            bytes.next();
+            while bytes.peek().is_some_and(u8::is_ascii_digit) {
+                bytes.next();
+            }
+        }
+        if !matches!(bytes.next(), Some(b's' | b'b' | b'q' | b'c')) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What the tokenizer saw in each word of a simple command, from the program word on.
@@ -13350,9 +13392,10 @@ fn unknown_value_picks_action(
         return Unknown::Nothing;
     }
     // `printf` takes no option after its format: past a typed format every word is data.
-    let data_from = match argv.get(1) {
-        Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
-        _ => argv.len(),
+    let data_from = if cmd0 == "printf" && printf_format_is_typed_text(argv, words.dynamic) {
+        2
+    } else {
+        argv.len()
     };
     let code = CODE_OPERANDS.contains(&cmd0);
     let options_pick = !OPTIONS_ONLY_READ.contains(&cmd0);
@@ -14002,7 +14045,13 @@ fn classify_bash_segment_inner(
     // inside a sandbox that confines signals it reaches only what this command started. So does
     // `pkill` (its options only pick processes or read a pid file); without `-P` its form does
     // not match and it stays `process.kill.other`.
-    if matches!(raw_cmd0, "kill" | "pkill") && *unknown == Unknown::Action && signals_confined(ctx)
+    // `pkill` reads a pid file (`-F`) or lists names (`-l`) too: only a value the shell does not
+    // split into words (quoted, or a number) stays one `-P` operand.
+    let pkill_values_whole = raw_cmd0 != "pkill" || stripped_unquoted.iter().all(|u| !u.0);
+    if matches!(raw_cmd0, "kill" | "pkill")
+        && pkill_values_whole
+        && *unknown == Unknown::Action
+        && signals_confined(ctx)
     {
         *unknown = Unknown::Nothing;
     }
@@ -14344,10 +14393,13 @@ fn classify_bash_segment_inner(
     // Any option a value could make `kill` take still only sends a signal, which a sandbox that
     // confines signals keeps to this command's own processes.
     let opt_inject = !is_confirmed_project_command
-        && !(matches!(raw_cmd0, "kill" | "pkill") && signals_confined(eff_ctx))
+        && !(matches!(raw_cmd0, "kill" | "pkill")
+            && pkill_values_whole
+            && signals_confined(eff_ctx))
         && args_may_inject_option(
             raw_cmd0,
             &stripped.argv,
+            stripped_dynamic,
             stripped_starts_var,
             stripped_starts_glob,
             eff_ctx,
@@ -18788,14 +18840,24 @@ fn extract_read_command_paths(cmd0: &str, argv: &[String]) -> Vec<String> {
                 }
                 // Clustered short flags ending in `e` (`grep -re KEY path`) or with attached
                 // pattern (`grep -reKEY path`) supply the pattern without consuming a positional.
+                // Whichever of `e` and `f` comes first takes the rest of the word (or the next
+                // word) as its value: after `f` that is a file of patterns it reads
+                // (`grep -f.env`, `grep -vf .env`), after `e` a pattern (`grep -efoo`).
                 if matches!(cmd0, "grep" | "egrep" | "fgrep")
                     && arg.starts_with('-')
                     && !arg.starts_with("--")
                     && arg.len() > 2
                 {
-                    if let Some(pos_e) = arg[1..].find('e') {
+                    if let Some(pos) = arg[1..].find(['e', 'f']) {
                         needs_script_or_pattern = false;
-                        if 1 + pos_e + 1 == arg.len() {
+                        let value = &arg[1 + pos + 1..];
+                        if arg.as_bytes()[1 + pos] == b'f' {
+                            if value.is_empty() {
+                                next_is_read_file = true;
+                            } else if value != "-" && value != "/dev/null" {
+                                paths.push(value.to_owned());
+                            }
+                        } else if value.is_empty() {
                             skip_next = true;
                         }
                         continue;

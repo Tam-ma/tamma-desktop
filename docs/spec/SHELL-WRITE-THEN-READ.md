@@ -198,5 +198,32 @@ person.
 - **`tar -x -C`** into scratch counts only when the folder, links followed, is inside scratch.
 - **A read-only step's own answer** (`read_only_step`) never covers a project write: `perl -i` on
   a project file, or a `curl`/`wget` that saves outside scratch or sends data, goes to its rules.
-- **A tracked listing** (`$(git ls-files)`) stands for the index only when nothing before it in
-  the line may change the index, the files or the programs.
+- **A tracked listing** (`$(git ls-files)`) stands for the index of the asked folder only when
+  no part of the line may change the index, the files or the programs: not before it, and not
+  after it either (a part put in the background with `&` or joined by `|` runs while the listing
+  does: `cat $(git ls-files) & git add .env`). No `cd`, `pushd` or `popd` may come before it
+  (`cd /other/repo && cat $(git ls-files)` lists another checkout). A program that may change
+  files may rewrite `.git/index` too, so the shell reader drops the listing after one.
+- **A name built from a value** (`"$D/index"`, `` `p`/x ``) or quoted apart (`?""g?t`,
+  `"."g'i't`) may be `.git`. Only `$TMPDIR` (the run's scratch folder) and a whole
+  `$(git ls-files)` are known not to be; a `$` in single quotes or that starts nothing
+  (`grep -E 'js$'`) is no expansion.
+- **Each tracked listing counts as one target** toward the judge's target limit, however many
+  files it names.
+
+### Review round 2
+
+- **`printf`** reads its operands as data only after a format typed whole whose `%` directives
+  print text: `%%`, and `%s`, `%b`, `%q`, `%c` with plain flags and a typed width or
+  precision. zsh reads the operand of a number directive (`%d`, `%x`, `%f`, …), a `*` width and
+  `%(…)T` as arithmetic, which runs `$(…)` in a subscript
+  (`X='x[$(id)]'; printf '%d' "$X"`); a format built from a value (`printf "a$FMT" "$X"`), or
+  with a positional `%1$s`, may be any of them. These ask as any program given an unknown value.
+- **`grep -f`** in any spelling reads its pattern file: attached (`-f.env`) or at the end of a
+  cluster (`-vf .env`). Of `e` and `f` in a cluster, the first takes the rest as its value.
+- **A quoted redirection target starting with `&`** (`> "&pwn"`) is a file of that name;
+  `2>&1` is still a duplication.
+- **`case` patterns**: a pattern's `)` closes no group when reading which servers a line starts,
+  so a server in a `case` branch stays conditional.
+- **`pkill -P`** keeps its sandbox exemption only when no value in it stands outside quotes
+  (an unquoted unknown value may split into `-F file` or `-l`); a `$!` the line set is a number.

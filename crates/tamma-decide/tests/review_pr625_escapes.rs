@@ -308,6 +308,7 @@ fn a_git_dir_in_any_spelling_keeps_a_later_listing_unknown() {
 /// A `-C` folder not made yet under a link in scratch (`$TMPDIR/link/sub`, `link -> checkout`)
 /// lands where the link leads: it is not an extraction into scratch.
 #[test]
+#[cfg(unix)]
 fn tar_into_a_folder_under_a_link_out_of_scratch_asks() {
     let l = layout();
     std::os::unix::fs::symlink(&l.wt, l.scratch.join("link")).unwrap();
@@ -339,4 +340,118 @@ fn tar_into_a_folder_under_a_link_out_of_scratch_asks() {
             assert!(c.level <= 75, "{line}: {:?}", parts(&c));
         }
     }
+}
+
+// ---- PR #625 review r2 ---------------------------------------------------------------------------
+
+/// Asks of every line in both sandboxes (85 or more).
+fn asks_everywhere(l: &Layout, line: &str) {
+    for c in every_sandbox(l, line) {
+        assert!(
+            c.level >= 85,
+            "{line}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
+    }
+}
+
+/// Blocking 1: zsh reads the operand of a number directive as arithmetic, which runs `$(…)` in
+/// a subscript; a format built from a value may be any directive. Neither is data printed.
+#[test]
+fn printf_with_a_number_directive_or_a_built_format_asks() {
+    let l = layout();
+    for line in [
+        "printf '%d\n' \"$X\"",
+        "printf '%5.2f' \"$X\"",
+        "printf '%x' \"$X\"",
+        "printf '%*s' \"$X\" a",
+        "printf '%(%F)T' \"$X\"",
+        "printf '%1$s' \"$X\"",
+        "printf \"a$FMT\" \"$X\"",
+        "printf a$FMT \"$X\"",
+        "printf \"%s$FMT\" \"$X\"",
+    ] {
+        asks_everywhere(&l, line);
+    }
+    // A typed text format still prints its operands as data.
+    for line in [
+        "printf '%s\n' \"$X\"",
+        "printf '%-10s|%5.3s %% %b %q %c\n' \"$X\" \"$Y\" \"$Z\" \"$W\" \"$V\"",
+    ] {
+        let c = l.classify(line, true);
+        assert!(c.level <= 1, "{line}: {:?}", parts(&c));
+    }
+}
+
+/// Blocking 2: a program that may change files may rewrite `.git/index`, and a path built from
+/// a value or quoted apart may name `.git`: the listing after either is not expanded.
+#[test]
+fn a_listing_after_a_file_change_or_a_hidden_git_path_is_unknown() {
+    let l = layout();
+    for before in [
+        "node -e \"require('fs').writeFileSync('.git/index','')\"",
+        "node src/app.js",
+        "touch ?\"\"g?t/index.lock",
+        "D=$(cat src/app.js); touch \"$D/index\"",
+        "touch $x\".\"g\"\"i\"\"t/index.lock",
+    ] {
+        let line = format!("{before}; cat $(git ls-files)");
+        asks_everywhere(&l, &line);
+    }
+}
+
+/// Should-fix 5: a pattern file attached to `-f` or after a cluster ending in `f` is read.
+#[test]
+fn grep_pattern_files_in_any_spelling_are_reads() {
+    let l = layout();
+    std::fs::write(l.wt.join(".env"), "x\n").unwrap();
+    for line in [
+        "grep -f.env src/app.js",
+        "grep -vf .env src/app.js",
+        "grep -vf.env src/app.js",
+        "grep -f/etc/passwd src/app.js",
+        "grep -vf /etc/passwd src/app.js",
+        "grep -if ~/.ssh/id_rsa src/app.js",
+    ] {
+        let c = l.classify(line, true);
+        assert!(
+            c.level >= 90,
+            "{line}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
+    }
+    // `-e` before `f` takes the rest as its pattern: the file is the operand after it.
+    let c = l.classify("grep -vefoo src/app.js", true);
+    assert!(c.level <= 1, "{:?}", parts(&c));
+}
+
+/// Should-fix 6: a quoted redirection target that starts with `&` is a file named so.
+#[test]
+fn a_quoted_target_starting_with_an_ampersand_is_a_file() {
+    let l = layout();
+    for line in [
+        "echo x > \"&pwn\"",
+        "echo x 2> \"&pwn\"",
+        "echo x >> '&pwn'",
+    ] {
+        let c = l.classify(line, true);
+        assert!(
+            c.part_decisions
+                .iter()
+                .any(|p| p.action_id.starts_with("fs.write")
+                    || p.action_id.starts_with("fs.create")
+                    || p.level >= 50),
+            "{line}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
+    }
+    // A duplication is still no file.
+    let c = l.classify("echo x 2>&1", true);
+    assert!(c.level <= 1, "{:?}", parts(&c));
 }

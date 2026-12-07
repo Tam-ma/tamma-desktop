@@ -536,8 +536,17 @@ fn asks_37_42_stderr_to_a_scratch_file_and_a_long_loop_are_read() {
     runs(&l, more::ASK42);
     runs(
         &l,
-        "D=\"$TMPDIR/v\"; PORT=3917 node src/server.js > \"$D/o\" 2> \"$D/e\" & P=$!; kill $P",
+        "D=\"$TMPDIR/v\"; PORT=3917 node src/server.js > \"$D/o\" 2> \"$D/e\" & P=$!",
     );
+    // `kill` of an unknown pid stops only this command's own server where the sandbox confines
+    // signals (macOS Seatbelt); elsewhere it stays `process.kill.other` and asks.
+    let with_kill =
+        "D=\"$TMPDIR/v\"; PORT=3917 node src/server.js > \"$D/o\" 2> \"$D/e\" & P=$!; kill $P";
+    if cfg!(target_os = "macos") {
+        runs(&l, with_kill);
+    } else {
+        asks(&l, &l.git_ctx(true), with_kill);
+    }
     runs(&l, "node src/cli.js 2> \"$TMPDIR/e\"");
     let ctx = l.git_ctx(true);
     asks(&l, &ctx, "node src/cli.js 2> /etc/x");
@@ -645,9 +654,15 @@ fn ask_24_pkill_of_the_servers_children_inside_the_sandbox() {
     let l = layout();
     let ctx = l.git_ctx(true);
     if cfg!(target_os = "macos") {
-        runs(&l, "kill $SPID; pkill -P $SPID 2>/dev/null");
-    } else {
+        runs(&l, "kill $SPID; pkill -P \"$SPID\" 2>/dev/null");
+        runs(
+            &l,
+            "sleep 9 & SPID=$!; kill $SPID; pkill -P $SPID 2>/dev/null",
+        );
+        // Unquoted, an unknown value may split into more words: `-F ~/.ssh/id_rsa`, `-l`.
         asks(&l, &ctx, "pkill -P $SPID");
+    } else {
+        asks(&l, &ctx, "pkill -P \"$SPID\"");
     }
     asks(&l, &ctx, "pkill node");
     asks(&l, &ctx, "pkill -f server");
