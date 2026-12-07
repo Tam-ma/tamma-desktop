@@ -75,6 +75,9 @@ pub struct ModelPrice {
     /// Context tiers: higher prices for a request whose prompt exceeds a threshold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<PriceTier>,
+    /// The model's context window in tokens (the source's `max_input_tokens`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// A context price tier: applies to a request whose prompt exceeds `above_prompt_tokens`.
@@ -224,9 +227,6 @@ impl Pricing {
         if key.is_empty() {
             return None;
         }
-        // The id before date / `-latest` stripping, so a table id like `codex-mini-latest`
-        // stays reachable.
-        let raw = lookup_base(model);
         if let Some(o) = self
             .overrides
             .iter()
@@ -241,6 +241,44 @@ impl Pricing {
                 tiers: Vec::new(),
             });
         }
+        self.table_model(model).map(|(m, exact)| ResolvedPrice {
+            model: m.model.clone(),
+            prices: m.prices,
+            exact,
+            source: PriceSource::Table,
+            derived: m.derived.clone(),
+            tiers: m.tiers.clone(),
+        })
+    }
+
+    /// The context window of `model` in tokens, found like its price (exact id, alias, without
+    /// an effort suffix, then family); `None` when the table does not know it.
+    pub fn context_tokens(&self, model: &str) -> Option<u64> {
+        self.table_model(model).and_then(|(m, _)| m.context_tokens)
+    }
+
+    /// The median context window the table knows: what a model the table does not know (or an
+    /// account's unnamed default) is assumed to hold.
+    pub fn typical_context_tokens(&self) -> Option<u64> {
+        let mut windows: Vec<u64> = self
+            .table
+            .models
+            .iter()
+            .filter_map(|m| m.context_tokens)
+            .collect();
+        windows.sort_unstable();
+        windows.get(windows.len() / 2).copied()
+    }
+
+    /// The table's row for `model`, and whether the match is exact (not a family estimate).
+    fn table_model(&self, model: &str) -> Option<(&ModelPrice, bool)> {
+        let key = normalize_model(model);
+        if key.is_empty() {
+            return None;
+        }
+        // The id before date / `-latest` stripping, so a table id like `codex-mini-latest`
+        // stays reachable.
+        let raw = lookup_base(model);
         let by_name = |name: &str| {
             self.table
                 .models
@@ -255,29 +293,14 @@ impl Pricing {
             .or_else(|| by_name(&key))
             .or_else(|| effortless.and_then(by_name))
         {
-            return Some(ResolvedPrice {
-                model: m.model.clone(),
-                prices: m.prices,
-                exact: true,
-                source: PriceSource::Table,
-                derived: m.derived.clone(),
-                tiers: m.tiers.clone(),
-            });
+            return Some((m, true));
         }
         self.table
             .families
             .iter()
             .filter(|f| key.starts_with(&f.prefix))
             .max_by_key(|f| f.prefix.len())
-            .and_then(|f| by_name(&f.model).map(|m| (f, m)))
-            .map(|(f, m)| ResolvedPrice {
-                model: m.model.clone(),
-                prices: m.prices,
-                exact: f.exact,
-                source: PriceSource::Table,
-                derived: m.derived.clone(),
-                tiers: m.tiers.clone(),
-            })
+            .and_then(|f| by_name(&f.model).map(|m| (m, f.exact)))
     }
 }
 
@@ -350,6 +373,37 @@ mod tests {
     }
 
     #[test]
+    fn context_windows_resolve_like_prices() {
+        let p = Pricing::shipped();
+        assert_eq!(p.context_tokens("claude-haiku-4-5"), Some(200_000));
+        assert_eq!(
+            p.context_tokens("anthropic/claude-haiku-4-5-20251001"),
+            Some(200_000)
+        );
+        assert_eq!(
+            p.context_tokens("opus"),
+            p.context_tokens("claude-opus-5-5"),
+            "an alias"
+        );
+        assert!(p.context_tokens("claude-opus-5-5").is_some());
+        assert_eq!(p.context_tokens("no-such-model"), None);
+        let typical = p.typical_context_tokens().unwrap();
+        let windows: Vec<u64> = p
+            .table()
+            .models
+            .iter()
+            .filter_map(|m| m.context_tokens)
+            .collect();
+        let below = windows.iter().filter(|c| **c < typical).count();
+        let above = windows.iter().filter(|c| **c > typical).count();
+        assert!(
+            below <= windows.len() / 2 && above <= windows.len() / 2,
+            "{typical}"
+        );
+        assert!(windows.iter().any(|c| *c < typical) && windows.iter().any(|c| *c > typical));
+    }
+
+    #[test]
     fn exact_alias_family_and_unknown() {
         let p = Pricing::shipped();
         let exact = p.resolve("claude-sonnet-4-5-20250929").unwrap();
@@ -409,6 +463,7 @@ mod tests {
             },
             derived: Vec::new(),
             tiers: Vec::new(),
+            context_tokens: None,
         });
         let p = Pricing::new(table, Vec::new());
         assert_eq!(

@@ -211,6 +211,9 @@ impl Phase {
 struct RunContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<Value>,
+    /// `previous` is a reply that is not JSON, cut to [`MAX_PREVIOUS_REPLY`] bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    previous_cut: bool,
     #[serde(default)]
     violations: Vec<Violation>,
     #[serde(default)]
@@ -259,6 +262,19 @@ fn is_person_note(note: &str) -> bool {
 }
 
 impl RunContext {
+    /// Shows a rejected reply to its repair turn; `cut`: a reply that is not JSON, cut to
+    /// [`MAX_PREVIOUS_REPLY`] bytes.
+    fn show_reply(&mut self, previous: Option<Value>, cut: bool) {
+        self.previous = previous;
+        self.previous_cut = cut;
+    }
+
+    /// Shows a document (or nothing) as the next turn's previous output: never a cut reply.
+    fn show_document(&mut self, previous: Option<Value>) {
+        self.previous = previous;
+        self.previous_cut = false;
+    }
+
     fn person_notes(&self) -> Vec<String> {
         self.notes
             .iter()
@@ -504,6 +520,7 @@ fn review_title(output: &AgentOutput) -> String {
 }
 
 fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) -> Result<Value> {
+    let not_json_reply = output.body.is_none().then(|| bounded_reply(&output.raw));
     let stored = json!({
         "body": output.body,
         "raw_len": output.raw.len(),
@@ -519,6 +536,11 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "reviewer_independence_basis": output.reviewer_independence_basis,
         "reviewer_independence_failed": output.reviewer_independence_failed,
         "reviewer_model_listed": output.reviewer_model_listed,
+        // What was wrong with a reply that is not JSON, and the reply itself (bounded), for the
+        // repair turn: a fresh session, which repairs only a reply its prompt shows.
+        "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
+        "not_json_reply": not_json_reply.as_ref().map(|(reply, _)| reply),
+        "not_json_reply_cut": not_json_reply.as_ref().is_some_and(|(_, cut)| *cut),
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -546,11 +568,29 @@ fn op_annotate(
     Ok(())
 }
 
-fn output_violation() -> Violation {
+/// The largest previous reply a repair turn is shown, in bytes.
+const MAX_PREVIOUS_REPLY: usize = 65_536;
+
+/// `raw` cut to [`MAX_PREVIOUS_REPLY`] bytes at a character boundary, and whether it was cut.
+/// The flag travels beside the text, so a reply that itself ends like a cut is not taken for one.
+fn bounded_reply(raw: &str) -> (String, bool) {
+    if raw.len() <= MAX_PREVIOUS_REPLY {
+        return (raw.to_owned(), false);
+    }
+    let mut cut = MAX_PREVIOUS_REPLY;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (raw[..cut].to_owned(), true)
+}
+
+/// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
+/// an op stored before that was kept says only that there was no JSON object.
+fn output_violation(problem: Option<&str>) -> Violation {
     Violation::new(
         "OUTPUT.NOT_JSON",
         String::new(),
-        "the producer reply did not contain a JSON object",
+        problem.unwrap_or("the producer reply did not contain a JSON object"),
         true,
     )
 }
@@ -1729,6 +1769,7 @@ impl Workflows {
             brief,
             inputs: stage_inputs(ctx),
             previous: run.context.previous.clone(),
+            previous_cut: run.context.previous_cut,
             violations: run.context.violations.clone(),
             review_notes,
             subject: spec.subject.clone(),
@@ -1805,7 +1846,9 @@ impl Workflows {
             }
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
-                None => ValidationReport::from_violations(vec![output_violation()]),
+                None => ValidationReport::from_violations(vec![output_violation(
+                    output["not_json"].as_str(),
+                )]),
             };
             let mut report = match &body {
                 Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
@@ -1898,11 +1941,19 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB) and at most 25
-                // violations so repeated repair attempts never accumulate unbounded state.
-                run.context.previous = body.clone().filter(|b| {
-                    serde_json::to_string(b).is_ok_and(|s| s.len() <= 65_536)
-                });
+                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
+                // not JSON as text) and at most 25 violations so repeated repair attempts never
+                // accumulate unbounded state.
+                let previous = match &body {
+                    Some(b) => Some(b.clone()).filter(|b| {
+                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
+                    }),
+                    None => output["not_json_reply"]
+                        .as_str()
+                        .map(|reply| Value::String(reply.to_owned())),
+                };
+                let cut = output["not_json_reply_cut"] == true;
+                run.context.show_reply(previous, cut);
                 report.violations.truncate(25);
                 run.context.violations = report.violations;
                 save_run(tx, &run, None, &now)?;
@@ -1973,12 +2024,14 @@ impl Workflows {
                 "DOCUMENT.VALIDATE.PASSED",
                 &env,
                 DocumentState::Validated,
-                json!({"repair_attempts": run.repair_attempt}),
+                // The run and round tie this pass to the run's repair turns and to an
+                // earlier exhaustion the person retried (scripts/queries/document-first-try.sql).
+                json!({"repair_attempts": run.repair_attempt, "run_id": run.run_id, "round": run.round}),
             )?;
             op_annotate(tx, &op_id, &[], Some(&env.document_id))?;
             run.current_document_id = Some(env.document_id.clone());
             run.repair_attempt = 0;
-            run.context.previous = None;
+            run.context.show_document(None);
             run.context.violations.clear();
             if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
                 match body["recommendation"].as_str() {
@@ -2191,6 +2244,7 @@ impl Workflows {
                 brief,
                 inputs: inputs.clone(),
                 previous: None,
+                previous_cut: false,
                 violations: Vec::new(),
                 review_notes: person_notes.clone(),
                 subject: Some(subject.clone()),
@@ -2613,7 +2667,7 @@ impl Workflows {
                         );
                     }
                     run.round += 1;
-                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.show_document(Some(doc.envelope.body.clone()));
                     run.context.notes = review_issue_notes(&review_body);
                     if run.context.notes.is_empty() {
                         run.context.notes.push(String::new());
@@ -2782,7 +2836,7 @@ impl Workflows {
                 settle::Choice::Revise if !needs_person => {
                     run.context.settle_rounds += 1;
                     run.round += 1;
-                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.show_document(Some(doc.envelope.body.clone()));
                     run.context.notes = review_issue_notes(&review);
                     if run.context.notes.is_empty() {
                         run.context.notes.push(String::new());
@@ -3514,7 +3568,7 @@ impl Workflows {
                         && bm.request["evidence"]["settle"]["action"] == settle::REVISE
                     {
                         if let Some(doc) = &doc {
-                            run.context.previous = Some(doc.envelope.body.clone());
+                            run.context.show_document(Some(doc.envelope.body.clone()));
                         }
                         run.round += 1;
                         run.repair_attempt = 0;
@@ -3567,7 +3621,7 @@ impl Workflows {
                         run.phase = Phase::Done;
                     } else {
                         if let Some(doc) = &doc {
-                            run.context.previous = Some(doc.envelope.body.clone());
+                            run.context.show_document(Some(doc.envelope.body.clone()));
                         }
                         run.round += 1;
                         run.repair_attempt = 0;
@@ -3643,7 +3697,7 @@ impl Workflows {
                 }
                 (_, "request_revision") => {
                     if let Some(doc) = &doc {
-                        run.context.previous = Some(doc.envelope.body.clone());
+                        run.context.show_document(Some(doc.envelope.body.clone()));
                         emit_doc(
                             tx,
                             "DOCUMENT.REVISION.REQUESTED",
@@ -4120,6 +4174,37 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
+    /// a character boundary and flagged as cut.
+    #[test]
+    fn a_reply_that_is_not_json_is_kept_bounded() {
+        assert_eq!(bounded_reply("not json"), ("not json".to_owned(), false));
+        let exact = "a".repeat(MAX_PREVIOUS_REPLY);
+        assert_eq!(bounded_reply(&exact), (exact, false));
+        // `é` is two bytes and straddles the limit: the cut falls before it.
+        let long = format!("{}é tail", "a".repeat(MAX_PREVIOUS_REPLY - 1));
+        assert_eq!(
+            bounded_reply(&long),
+            ("a".repeat(MAX_PREVIOUS_REPLY - 1), true)
+        );
+        // A short reply that ends like a cut is not flagged as one.
+        let marked = format!("in full{}", crate::ports::REPLY_CUT_MARK);
+        assert_eq!(bounded_reply(&marked), (marked.clone(), false));
+    }
+
+    /// A document shown after a cut reply is not shown as cut.
+    #[test]
+    fn a_document_shown_after_a_cut_reply_is_not_cut() {
+        let mut context = RunContext::default();
+        context.show_reply(Some(Value::String("start".into())), true);
+        assert!(context.previous_cut);
+        context.show_document(Some(Value::String("the document".into())));
+        assert!(!context.previous_cut);
+        context.show_reply(Some(Value::String("start".into())), true);
+        context.show_document(None);
+        assert_eq!((context.previous, context.previous_cut), (None, false));
+    }
 
     #[test]
     fn a_step_run_again_says_why() {

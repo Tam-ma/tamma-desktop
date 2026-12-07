@@ -1,0 +1,74 @@
+{
+  "description": "A complete design brief: every section the design step requires, grounded in a plain HTML/CSS project.",
+  "input": {
+    "screens": [
+      {
+        "id": "inbox",
+        "name": "Inbox",
+        "purpose": "Decide pending items.",
+        "layout": "A single column of rows inside the page card, newest first.",
+        "components": [
+          "inbox",
+          "rows",
+          {
+            "name": "DecisionBadge",
+            "new": true,
+            "reason": "The project has no badge for a decision state."
+          }
+        ],
+        "copy": "Heading 'Inbox'; empty text 'All caught up'; retry button 'Try again'.",
+        "states": {
+          "empty": { "description": "The text 'All caught up' centred in the card." },
+          "loading": { "description": "Three skeleton rows the height of a real row." },
+          "error": { "description": "A banner with the failure and a 'Try again' button." },
+          "longContent": { "description": "Long titles wrap to two lines, then end in an ellipsis." },
+          "rtl": { "description": "Rows mirror: the badge sits on the left, text aligns right." }
+        },
+        "accessibility": "Every row is reachable with Tab; a decision is announced in a live region."
+      }
+    ],
+    "flows": [
+      {
+        "id": "decide",
+        "name": "Accept a decision",
+        "steps": [
+          { "screenId": "inbox", "action": "Select a row and press Accept" }
+        ]
+      }
+    ],
+    "designSystem": {
+      "summary": "Plain CSS: one card, system font, spacing in 8px steps.",
+      "sourceFiles": ["public/styles.css", "public/index.html"],
+      "tokens": [{ "name": ".inbox padding", "value": "16px" }],
+      "components": ["inbox", "rows"]
+    },
+    "accessibility": {
+      "contrast": "Text and buttons meet WCAG AA 4.5:1 on the card background.",
+      "focusOrder": "Heading, then each row top to bottom, then the retry button.",
+      "keyboard": "Enter opens a row, A accepts it, Escape closes the detail."
+    },
+    "responsive": {
+      "breakpoints": [
+        { "name": "Phone", "range": "below 600px", "layout": "Full-width rows, badge below the title." },
+        { "name": "Desktop", "range": "600px and up", "layout": "Card 720px wide, badge beside the title." }
+      ]
+    },
+    "avoid": [
+      "Gradient hero banners above the list.",
+      "Icon-only buttons without a text label.",
+      "Modal dialogs for a single-field decision."
+    ],
+    "checkableItems": [
+      { "id": "c1", "section": "design_system", "expectation": "The card keeps 16px padding from the project stylesheet." },
+      { "id": "c2", "section": "accessibility", "expectation": "Tab reaches every row in order and each has a visible focus ring." },
+      { "id": "c3", "section": "responsive", "expectation": "At 375px wide no row scrolls sideways." },
+      { "id": "c4", "section": "layout", "screenId": "inbox", "expectation": "Rows stack in one column, newest at the top." },
+      { "id": "c5", "section": "copy", "screenId": "inbox", "expectation": "The heading reads 'Inbox' and the retry button 'Try again'." },
+      { "id": "c6", "section": "empty", "screenId": "inbox", "expectation": "With no items the card shows 'All caught up'." },
+      { "id": "c7", "section": "loading", "screenId": "inbox", "expectation": "While loading three skeleton rows show and no real rows." },
+      { "id": "c8", "section": "error", "screenId": "inbox", "expectation": "A failed load shows the banner with a working 'Try again' button." },
+      { "id": "c9", "section": "long_content", "screenId": "inbox", "expectation": "A 200-character title wraps to two lines and ends in an ellipsis." },
+      { "id": "c10", "section": "rtl", "screenId": "inbox", "expectation": "With dir=rtl the badge is on the left and text aligns right." }
+    ]
+  }
+}
