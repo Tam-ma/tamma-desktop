@@ -981,7 +981,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.askedBy.currentStep": "طلب {agent} ذلك في الخطوة الحالية",
   "approval.route.above_dial": "أعلى من مستوى الاستقلالية لديك، لذا يسألك Tamma",
   "approval.route.always_ask": "هذا الإجراء يسألك دائمًا",
-  "approval.route.guard_needs_person": "فحص أمان يحتاج إليك",
+  "approval.route.guard_needs_person": "قاعدة في المشروع أو نطاقه تطلب سؤالك",
   "approval.route.unclear": "لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك",
   "approval.route.agent_question": "الوكيل يطرح عليك سؤالًا",
   "approval.route.unseeable_value": "يحمل قيمة لا يراها أحد قبل تشغيله، لذا يسألك Tamma",

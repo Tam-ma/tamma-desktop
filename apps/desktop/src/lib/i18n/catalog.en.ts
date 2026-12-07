@@ -936,7 +936,7 @@ export const en = {
   "approval.askedBy.currentStep": "{agent} asked in the current step",
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
-  "approval.route.guard_needs_person": "a safety check needs you",
+  "approval.route.guard_needs_person": "a project or scope rule says to ask you",
   "approval.route.unclear": "Tamma could not read all of it, and what its model said it does needs you, so it asks you",
   "approval.route.agent_question": "the agent asks you a question",
   "approval.route.unseeable_value": "it holds a value nobody can see before it runs, so Tamma asks you",

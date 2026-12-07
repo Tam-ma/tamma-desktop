@@ -10,7 +10,7 @@
 //! Before this change each one parked a person card with `reasonCode: out_of_scope`.
 use super::*;
 use std::path::{Path, PathBuf};
-use tamma_decide::decision::RouteRule;
+use tamma_decide::decision::{RouteKind, RouteRule};
 
 /// A run like the benchmark's: a node project checkout and its scratch folder.
 struct Run {
@@ -496,26 +496,23 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
         &rules,
         AskedBy::default(),
     );
-    assert_eq!(
-        crate::orchestrator_route::route(&ask).rule,
-        RouteRule::ReadOnlyStep
-    );
+    let routed = crate::orchestrator_route::route(&ask);
+    assert_eq!((routed.rule, routed.kind), (RouteRule::ReadOnlyStep, None));
     ask.guard = ReasonCode::AlwaysHuman;
+    let routed = crate::orchestrator_route::route(&ask);
     assert_eq!(
-        crate::orchestrator_route::route(&ask).rule,
-        RouteRule::AlwaysAsk
+        (routed.rule, routed.kind),
+        (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk))
     );
     ask.guard = ReasonCode::OutOfScope;
     ask.level = 80;
-    assert_eq!(
-        crate::orchestrator_route::route(&ask).rule,
-        RouteRule::AboveDial
-    );
+    let routed = crate::orchestrator_route::route(&ask);
+    assert_eq!((routed.rule, routed.kind), (RouteRule::AboveDial, None));
 }
 
 /// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
 /// its own kind, `agent_question`: not always-ask, and not unclear, which is only for asks a
-/// model judged. The Orchestrator is to decide whether a person is needed (follow-up); the
+/// model judges (#587). The Orchestrator is to decide whether a person is needed (follow-up); the
 /// person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes shown).
 #[test]
 fn the_agents_question_to_the_person_is_an_agent_question_the_person_answers() {
@@ -572,6 +569,7 @@ fn an_always_ask_action_goes_to_the_person() {
     assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "always_ask", "{a}");
+    assert_eq!(a["routing"]["kind"], "always_ask", "{a}");
 }
 
 /// A read-only step that writes a project file is refused by the Orchestrator with a reason
@@ -618,9 +616,10 @@ fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
 }
 
 /// A guard other than the read-only step below the dial (here a changed project check would
-/// be one; a cwd outside the run is the simplest) goes to the person.
+/// be one; a cwd outside the run is the simplest) goes to the person, as
+/// `guard_needs_person` with no kind.
 #[test]
-fn another_guard_below_the_dial_goes_to_the_person() {
+fn another_guard_below_the_dial_needs_the_person() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-guard", "verify", false);
     let outside = tempfile::tempdir().unwrap();
@@ -636,9 +635,10 @@ fn another_guard_below_the_dial_goes_to_the_person() {
     assert!(carded(&turn, "cwd-out"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["routing"]["to"], "person", "{a}");
-    // A scope guard, not missing proof: the person answers and the model is not asked.
+    // A policy or scope guard: no model judges it, and it is not one of the kinds.
     assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
     assert_eq!(a["routing"].get("judge"), None, "{a}");
+    assert!(a["routing"].get("kind").is_none(), "{a}");
     assert_eq!(a["guard"], "out_of_scope", "{a}");
 }
 
@@ -646,7 +646,7 @@ fn another_guard_below_the_dial_goes_to_the_person() {
 /// it out of scope for a step that may edit, too) goes to the person, even when it writes only
 /// into the temp folder.
 #[test]
-fn a_below_dial_ask_with_another_guard_besides_read_only_goes_to_the_person() {
+fn a_below_dial_ask_with_another_guard_besides_read_only_needs_the_person() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-two-guards", "verify", false);
     let req = bash("two-guards", r"mkdir -p $TMPDIR/a\b");

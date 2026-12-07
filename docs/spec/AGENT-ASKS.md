@@ -8,7 +8,7 @@ Orchestrator either way.
 
 Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 `LiveTurn::approval` in `crates/tamma-providers/src/turns.rs`. Types (`Routing`, `RouteRule`,
-`RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
+`RouteKind`, `RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
 
 ## The rules
 

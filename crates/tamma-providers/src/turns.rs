@@ -714,14 +714,20 @@ impl LiveTurn {
         )
     }
 
-    /// Journals the running read-only summary of `key` (it replaces the one before).
+    /// Journals the running read-only summary of `key`. It replaces the one before unless
+    /// that one counts more: two answers count under the turn's lock and journal after it, so
+    /// the one that counted second can get here first.
     fn journal_readonly_summary(
         &self,
         key: &(String, String, DeciderKind),
         summed: (u8, u32, u64),
     ) {
         if let Some(writer) = &self.store_writer {
-            writer.provisional(&self.readonly_key(key), self.readonly_summary(key, summed));
+            writer.provisional(
+                &self.readonly_key(key),
+                u64::from(summed.1),
+                self.readonly_summary(key, summed),
+            );
         }
     }
 
@@ -2012,8 +2018,8 @@ impl ActiveTurnRegistry {
         self.store_writer.as_ref().map_or(0, |w| w.flush())
     }
 
-    /// Why answered approvals are not journaled (the journal could not be opened, or its last
-    /// write failed): a process kill could lose a record until it is written again.
+    /// Why the approval journal is in trouble (it could not be opened, tidied when opened, or
+    /// written): a process kill could lose a record. It stays until the daemon restarts.
     pub fn journal_trouble(&self) -> Option<String> {
         self.journal_unopened
             .clone()
@@ -2475,11 +2481,17 @@ impl ActiveTurnRegistry {
                     count,
                 )
                 .with_decider(decider);
-                turn.emit_decision_audit(&audit, None, Some(slowest));
-            }
-            // The final summary is journaled: the running one is no longer needed.
-            if let Some(writer) = &turn.store_writer {
-                writer.settle(&turn.readonly_key(&key));
+                match &turn.store_writer {
+                    // One journal line holds the final summary and retires the running one.
+                    Some(writer) => {
+                        writer.send_final(
+                            &turn.readonly_key(&key),
+                            turn.decision_event(&audit, None, Some(slowest)),
+                        );
+                        turn.tell_agent(&audit, None);
+                    }
+                    None => turn.emit_decision_audit(&audit, None, Some(slowest)),
+                }
             }
         }
         turn.act_finish(status);
@@ -3468,7 +3480,7 @@ mod tests {
         spec.place.step_role = Some("tester".into());
         // A read-only step. A plain `rm` of a project file there the Orchestrator refuses
         // itself; one whose path the shell and Windows read differently (a backslash) is not
-        // clear to the rules, so it goes to the person within the dial (`unclear`).
+        // clear to the rules, so it goes to the person within the dial (`guard_needs_person`).
         spec.approval_policy = crate::approvals::ReadPolicy {
             dial: 80,
             worktree_edits: false,

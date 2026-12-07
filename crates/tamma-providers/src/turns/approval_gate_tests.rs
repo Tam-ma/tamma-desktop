@@ -815,3 +815,95 @@ fn a_finished_turn_settles_its_running_read_only_summary() {
     let (_, left) = store_writer::Journal::open(&journal).unwrap();
     assert!(left.is_empty(), "replayed after a clean finish: {left:?}");
 }
+
+/// A read-only call, as the first of these tests asks it.
+fn read_only_request(id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "cat src/server.js | head -5", "description": "read"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+/// R4-1. Every read-only answer journals its running summary before it is answered, and each
+/// one retires the one before it. The retired lines pile up, and once they outweigh the open
+/// ones (8 KiB) `retire` compacts: a temporary file, `sync_all` (F_FULLFSYNC on macOS), a
+/// rename and a reopen, all on the thread that is answering, inside the journal's lock that
+/// every other answer's journal write waits on. The supervisor's ruling is a plain write, no
+/// fsync, before the answer; the owner's budget for an answer the rules give is 100 ms. Here
+/// nothing but the answering thread touches the journal (no record is queued, so the writer
+/// thread never retires anything), so a changed inode means the answers did the rewrite.
+#[cfg(unix)]
+#[test]
+fn r4_1_read_only_answers_do_not_rewrite_the_journal_on_the_answering_thread() {
+    use std::os::unix::fs::MetadataExt;
+    let mut run = PinnedRun::new();
+    let state = tempfile::tempdir().unwrap();
+    let journal = state.path().join("journal/approval-records.jsonl");
+    run.registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(|_: &store_writer::StoreRecord| Ok(())),
+        Some(&journal),
+        store_writer::Retry::default(),
+    );
+    let exec = run.verify_turn("wf-r4-compaction");
+    // Held open, so the first file's inode cannot be handed out again.
+    let held = std::fs::File::open(&journal).unwrap();
+    let before = held.metadata().unwrap().ino();
+    for i in 0..60 {
+        let (decision, _) = approve(&exec, &read_only_request(&format!("read-{i}")));
+        assert!(
+            matches!(decision, ApprovalDecision::AllowOnce),
+            "{decision:?}"
+        );
+    }
+    let after = std::fs::metadata(&journal).unwrap().ino();
+    assert_eq!(
+        before, after,
+        "60 read-only answers replaced the journal file (temp file, fsync, rename) on the answering thread"
+    );
+}
+
+/// R4-2. Two read-only answers of one turn run on two threads (the drivers decide on a thread of
+/// their own). Each takes the turn's lock to count itself and journals its running summary
+/// after letting go of it, so the one that counted second can journal first. The journal then
+/// holds the lower count as the running summary, and a kill replays a summary that says 1
+/// where the turn answered 2. Here the two calls come in the order the second thread can get
+/// there: count 2, then count 1.
+#[test]
+fn r4_2_a_running_summary_that_is_journaled_late_does_not_replace_a_later_one() {
+    let mut run = PinnedRun::new();
+    let state = tempfile::tempdir().unwrap();
+    let journal = state.path().join("journal/approval-records.jsonl");
+    run.registry = ActiveTurnRegistry::recording_after_answers(
+        Arc::new(|_: &store_writer::StoreRecord| Ok(())),
+        Some(&journal),
+        store_writer::Retry::default(),
+    );
+    let exec = run.verify_turn("wf-r4-order");
+    let turn = run.registry.lock().values().next().cloned().unwrap();
+    let key = (
+        "shell.read".to_owned(),
+        "Read files".to_owned(),
+        DeciderKind::Rules,
+    );
+    turn.journal_readonly_summary(&key, (10, 2, 7));
+    turn.journal_readonly_summary(&key, (10, 1, 3));
+    // A kill: nothing finishes the turn. The next start reads the journal.
+    drop(turn);
+    drop(exec);
+    drop(run);
+    let (_, left) = store_writer::Journal::open(&journal).unwrap();
+    let counts: Vec<u64> = left
+        .iter()
+        .filter(|r| r.payload["reasonCode"] == "read_only_summary")
+        .map(|r| r.payload["count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        counts,
+        vec![2],
+        "the turn answered 2 read-only calls; the replayed summary says {counts:?}"
+    );
+}

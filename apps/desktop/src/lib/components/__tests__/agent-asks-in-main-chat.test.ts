@@ -161,7 +161,7 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(line({ rule: "unclear", kind: "unseeable_value" })).toContain("it holds a value nobody can see before it runs");
     expect(line({ rule: "unclear", kind: "unclear" })).toContain(modelSaid);
     // A guard: the rule is the reason.
-    expect(line({ rule: "guard_needs_person" })).toContain("a safety check needs you");
+    expect(line({ rule: "guard_needs_person" })).toContain("a project or scope rule says to ask you");
   });
 
   it("an unclear ask says what the model named needs the person, in English and Arabic", () => {
@@ -173,6 +173,17 @@ describe("the card is in the main chat, not the agent's thread", () => {
     i18n.setLocale("ar");
     render(Approvals, { props: { projectId: "p" } });
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك");
+  });
+
+  it("an ask a project or scope rule sends to the person says so, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("a project or scope rule says to ask you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("قاعدة في المشروع أو نطاقه تطلب سؤالك");
   });
 
   it("the agent's own question says so, in English and Arabic", () => {

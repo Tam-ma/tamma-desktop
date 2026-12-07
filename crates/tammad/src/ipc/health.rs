@@ -118,13 +118,13 @@ fn records_pending(waiting: usize) -> Option<crate::telemetry::Finding> {
     })
 }
 
-/// Answered approvals are not journaled (the journal could not be opened or written): they are
-/// still answered and stored, but a process kill could lose one until the journal works again.
+/// The approval journal could not be opened, written or tidied: answered approvals are
+/// still answered and stored, but a process kill could lose one. It stays until a restart.
 fn journal_unavailable(trouble: Option<String>) -> Option<crate::telemetry::Finding> {
     trouble.map(|error| crate::telemetry::Finding {
         code: "JOURNAL_UNAVAILABLE",
         detail: format!(
-            "approval records are not journaled ({error}): a process kill could lose one"
+            "the approval journal is in trouble ({error}): a process kill could lose a record"
         ),
         healable: false,
     })
