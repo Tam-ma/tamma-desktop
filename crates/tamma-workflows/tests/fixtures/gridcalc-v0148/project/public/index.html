@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gridcalc</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <h1>Gridcalc</h1>
+      <label class="formula">
+        <span id="selected-name" class="name">A1</span>
+        <input data-testid="editor" id="editor" autocomplete="off" spellcheck="false"
+               aria-label="Cell input" placeholder="Type a value or a formula, then Enter" />
+      </label>
+      <button type="button" data-testid="export" id="export">Export</button>
+      <label class="import">Import
+        <input type="file" data-testid="import" id="import" accept=".json,application/json" />
+      </label>
+    </header>
+    <nav class="tools" aria-label="Editing">
+      <button type="button" data-testid="undo" id="undo" title="Undo (Ctrl/Cmd+Z)">Undo</button>
+      <button type="button" data-testid="redo" id="redo" title="Redo (Ctrl/Cmd+Shift+Z)">Redo</button>
+      <span class="sep"></span>
+      <button type="button" data-testid="insert-row" id="insert-row">Insert row</button>
+      <button type="button" data-testid="delete-row" id="delete-row">Delete row</button>
+      <button type="button" data-testid="insert-col" id="insert-col">Insert column</button>
+      <button type="button" data-testid="delete-col" id="delete-col">Delete column</button>
+      <span class="hint">Ctrl/Cmd+C, Ctrl/Cmd+V to copy and paste cells</span>
+    </nav>
+    <p id="message" data-testid="message" role="status"></p>
+    <main class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Sheet">
+      <table id="grid" class="grid" role="grid"></table>
+    </main>
+    <script type="module" src="/src/app.js"></script>
+  </body>
+</html>

@@ -1019,6 +1019,31 @@ pub struct StartAt {
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
 /// turn.
 pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
+/// A turn was refused because its route (`workflow_id`) already has a live turn: one route key
+/// holds one live turn. A caller that must not wait (a person's message to the Orchestrator)
+/// runs on a key of its own instead.
+pub const ROUTE_BUSY: &str = "route_busy";
+/// The Orchestrator's routing role: its turns start no native sub-agent.
+pub const ORCHESTRATOR_ROLE: &str = "orchestrator";
+/// Marks an Orchestrator background agent's own key: `orc-{project}:quest:{id}`.
+pub const QUEST_KEY: &str = ":quest:";
+/// Marks an Orchestrator wake-up turn's own key: `orc-{project}:wake:{message id}`.
+pub const WAKE_KEY: &str = ":wake:";
+/// Prefix of the key an agent's help reply is written on.
+pub const HELP_KEY_PREFIX: &str = "orc-help-";
+/// Prefix of the key a peer-message reply is written on.
+pub const PEER_KEY_PREFIX: &str = "orc-peer-";
+
+/// A key the person's own messages to the Orchestrator run on: the project's chat key, or a
+/// message's own key when the chat key is busy. Background agents, wake-ups, help replies and
+/// peer replies run on keys of their own.
+pub fn is_person_chat_key(key: &str) -> bool {
+    key.starts_with("orc-")
+        && !key.starts_with(HELP_KEY_PREFIX)
+        && !key.starts_with(PEER_KEY_PREFIX)
+        && !key.contains(QUEST_KEY)
+        && !key.contains(WAKE_KEY)
+}
 
 /// `provider.routing.chain.set` params.
 #[derive(Debug, Clone, Deserialize)]
@@ -7257,6 +7282,95 @@ impl ProviderHub {
         Ok(result)
     }
 
+    /// Whether `pin` can still run: its account is live (not removed) and offers the model
+    /// (an empty model is the account's default).
+    pub fn serves(&self, pin: &ModelPin) -> bool {
+        let inner = self.lock();
+        let Ok(inst) = inner.state.registry.live(&pin.instance_id) else {
+            return false;
+        };
+        let model = if pin.model.is_empty() {
+            inst.default_model.as_deref().unwrap_or_default()
+        } else {
+            pin.model.as_str()
+        };
+        model.is_empty()
+            || inst.models.iter().any(|m| m == model)
+            || inst.custom_models.iter().any(|m| m == model)
+    }
+
+    /// The account and model a route's next turn was switched to, while that switch waits.
+    pub fn pending_switch(&self, workflow_id: &str) -> Option<ModelPin> {
+        self.lock()
+            .state
+            .pending_switches
+            .get(workflow_id)
+            .map(|switch| ModelPin {
+                instance_id: switch.selection.instance_id.clone(),
+                model: switch.selection.model.clone(),
+            })
+    }
+
+    /// Where a route's next turn goes when nothing pins it: its pending switch, else the entry
+    /// it is on (unless that entry was for one turn only), else the first live entry of its
+    /// role's ranking.
+    pub fn next_turn_pin(&self, spec: RouteSpec) -> Option<ModelPin> {
+        let candidate = if let Some(wf) = spec.workflow_id.as_deref() {
+            let inner = self.lock();
+            inner
+                .state
+                .pending_switches
+                .get(wf)
+                .map(|switch| &switch.selection)
+                .or_else(|| {
+                    inner
+                        .state
+                        .routes
+                        .get(wf)
+                        .filter(|r| !r.one_turn)
+                        .and_then(|r| r.current.as_ref())
+                })
+                .map(|selection| ModelPin {
+                    instance_id: selection.instance_id.clone(),
+                    model: selection.model.clone(),
+                })
+        } else {
+            None
+        };
+        if let Some(pin) = candidate.filter(|p| self.serves(p)) {
+            return Some(pin);
+        }
+        let chain = self.effective_chain(spec);
+        chain["chain"]["entries"]
+            .as_array()?
+            .iter()
+            .filter_map(|entry| {
+                Some(ModelPin {
+                    instance_id: entry["instance_id"].as_str()?.to_owned(),
+                    model: entry["model"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .find(|pin| self.serves(pin))
+    }
+
+    /// Drops what the hub keeps for a key used once (a background agent's, a wake-up's or a
+    /// busy message's own key) after its turn: its route, lineage and any pending switch. A
+    /// key with a live attempt is left alone.
+    pub fn forget_route(&self, workflow_id: &str) -> Result<(), HubError> {
+        let mut inner = self.lock();
+        if inner.attempts.in_flight(workflow_id) {
+            return Ok(());
+        }
+        let route = inner.state.routes.remove(workflow_id);
+        let lineage = inner.state.lineages.remove(workflow_id);
+        let switch = inner.state.pending_switches.remove(workflow_id);
+        inner.pending_model_hints.remove(workflow_id);
+        if route.is_none() && lineage.is_none() && switch.is_none() {
+            return Ok(());
+        }
+        self.save(&inner)
+    }
+
     /// `provider.routing.select`: an admission episode at a safe boundary (or an explicit
     /// manual switch when `target_instance_id` is given).
     pub fn select(&self, spec: RouteSpec) -> Result<Value, HubError> {
@@ -7545,7 +7659,8 @@ impl ProviderHub {
                     return Err(HubError::conflict(format!(
                         "workflow `{}` already has a live attempt",
                         spec.workflow_id
-                    )));
+                    ))
+                    .with_data(json!({"reason": ROUTE_BUSY})));
                 }
                 // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
                 // consuming pending switches, reserving budget, or dispatching to the provider.
@@ -7803,6 +7918,7 @@ impl ProviderHub {
                 }
                 if let Some(e) = exec {
                     e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                    e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
@@ -7935,6 +8051,7 @@ impl ProviderHub {
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
                     options,
+                    no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
