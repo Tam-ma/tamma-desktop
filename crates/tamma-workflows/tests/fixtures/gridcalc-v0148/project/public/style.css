@@ -1,0 +1,28 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #1d2430; background: #f6f7f9; }
+.bar { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #fff;
+  border-bottom: 1px solid #d9dde3; position: sticky; top: 0; z-index: 2; }
+.bar h1 { font-size: 18px; margin: 0 8px 0 0; color: #1a7f4b; }
+.formula { flex: 1; display: flex; align-items: center; gap: 8px; }
+.formula .name { min-width: 40px; font-weight: 600; color: #555; }
+#editor { flex: 1; padding: 6px 8px; font: 14px ui-monospace, monospace; border: 1px solid #c6ccd4;
+  border-radius: 4px; }
+button, .import { padding: 6px 12px; border: 1px solid #c6ccd4; border-radius: 4px;
+  background: #fff; cursor: pointer; font: inherit; }
+.import input { display: none; }
+#message { margin: 0; padding: 0 16px; min-height: 20px; color: #b3261e; }
+.grid-wrap { overflow: auto; padding: 0 16px 16px; }
+.grid { border-collapse: collapse; background: #fff; }
+.grid th { background: #eef0f3; color: #555; font-weight: 500; padding: 2px 6px;
+  border: 1px solid #d9dde3; position: sticky; }
+.grid td { min-width: 84px; max-width: 160px; height: 24px; padding: 2px 6px; overflow: hidden;
+  white-space: nowrap; text-overflow: ellipsis; border: 1px solid #e3e6ea; cursor: cell; }
+.grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.grid td.err { color: #b3261e; font-weight: 600; }
+.grid td.bool { text-align: center; }
+.grid td.selected { outline: 2px solid #1a7f4b; outline-offset: -2px; }
+.tools { display: flex; gap: 8px; align-items: center; padding: 8px 16px; flex-wrap: wrap; }
+.tools .sep { width: 1px; height: 22px; background: #d9dde3; }
+.tools .hint { color: #6b7380; font-size: 12px; }
+.grid-wrap:focus { outline: none; }
+.grid td.in-selection { background: #e7f4ec; }
