@@ -123,10 +123,14 @@ its sandbox (`shell.run.unsandboxed`, 101; Claude's `dangerouslyDisableSandbox` 
 it runs, #601), a known level-101 action, an always-ask rule, a part whose own action is above the
 dial, and an ask that is also out of scope. Because the engine decides a call it cannot read before
 its other guards, those guards are checked again before the judge (`ReadPolicy::held_beyond_reading`):
-extra network or permission grants, a changed project check and a call out of scope (no
-checkout, a folder outside it, a protected dependency) send an unclear call to the person
-(`guard_needs_person`). The environment floor is in the rules' own decision already: a call it
-holds is not unclear (an opaque read of an agent's transcripts is `always_ask`). A structural disqualifier the
+extra network or permission grants, a changed project check, a call out of scope (no
+checkout, a folder outside it, a protected dependency), and an entry beside the unread action
+that asks (an environment floor, the spend limit, a refused or out-of-scope target, which the
+audit drops behind its unread action) send an unclear call to the person (`guard_needs_person`).
+The floor's "paths Tamma cannot resolve" is the call being unread, not a guard: each path the
+list names is classed against the floor. A refused floor is in the rules' own decision (an
+opaque read of an agent's transcripts is `always_ask`), and a command the engine reads in an
+unclear call is classed with its floor (`printf x | xargs grep kubectl README`: `always_ask`). A structural disqualifier the
 engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 101; a
 remote host, a protected path, a secret) is policy too: only a disqualifier nothing raised
 (`nohup`) is unclear.
@@ -205,10 +209,13 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
 `PATH=…` change what runs) or in a tool input's environment object (any key naming one, such
 as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
 - **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
-  substitution may reach the model only when the engine itself classes its inner command a plain
-  read inside the project within the dial (every part `fs.read`, run by the rules) that lists
-  names (`ls`, `find`, `fd`, `git ls-files`), its output is not run as code (`eval`, `sh -c`,
-  `xargs`, `source` and other runners), and the model maps the outer action to a project glob
+  substitution may reach the model only when its inner command is one simple command (no `;`,
+  `&&`, pipe or redirect) that lists names (`ls`, `find`, `fd` as `fs.read`; `git ls-files` as
+  `git.read`), the engine classes it as that one read inside the project within the dial and
+  runs it, its output is not run (as the program, `./$(ls)`, or after assignments or a keyword,
+  `CI=1 $(ls)`, `if $(ls)`), not given to a runner (`eval`, `sh -c`, `xargs`, `source`) or an
+  interpreter (`python3`, `node`, `perl`, `ruby`, `php`, `lua`, `awk`, `osascript`), and the
+  model maps the outer action to a project glob
   the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
   any text and is never bounded. A glob is classed as the rules class a `Glob` call on its fixed
   folder (`src`), which scans it for secrets and links out, and by what the links under it lead
@@ -225,10 +232,16 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   `directory`, `workingDirectory`, `workdir` naming anything but the project).
 - **The list's verb never lowers a target.** Every path the list names is also classed as a
   write to it (a file in it, for a folder) in an editing step, so a protected path
-  (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. A host is classed
-  as a command reaching it (`curl`), as a send when the action writes or deletes remotely, so a
-  metadata, local or LAN address asks. An action that runs a program in a read-only step, or a
-  paid action (`process.long`, `agent.delegate`) past the spend limit, goes to the person.
+  (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
+  name the list gives only as a host (`opencode.json`), and every file and folder a glob
+  reaches (`.claude/**`, `./**`); a glob reaching more than 1,000 is refused. A host is classed
+  as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when
+  the action writes or deletes remotely, so a metadata, local or LAN address asks. A port the
+  call names is the host's: the list must name `127.0.0.1:4321`, and the rules class the host at
+  that port (Tamma's own service, a control port such as Docker's or DevTools', always asks). An
+  action that runs a program, or writes Tamma's own records (`doc.accept.*`), in a read-only
+  step, or a paid action (`process.long`, `agent.delegate`) past the spend limit, goes to the
+  person.
 - **The engine's literal evaluation comes first.** A literal the engine reads itself
   (`eval '…'`, `bash -c '…'`) is decided by the rules and never reaches the judge. #585 adds
   literal `printf`/`echo` and pure filters to that evaluation, so the six `$(printf …)` replay
