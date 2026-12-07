@@ -265,6 +265,12 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
     fn add_answered_tools(&self, token: &str, _tools: &missing_tool::Answered) -> Result<String> {
         Ok(token.to_owned())
     }
+    /// `token` with work counted against its run's budget: a step's measured `work_ms`, or a
+    /// finished debug hand-off's `steps` and `work_ms` (its coding run's). The server's run
+    /// keeps its own count.
+    fn charge_work(&self, token: &str, _steps: u32, _work_ms: i64) -> Result<String> {
+        Ok(token.to_owned())
+    }
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
     fn available(&self) -> bool {
         true
@@ -344,6 +350,15 @@ impl DevBackend for LocalBackend {
             Kind::Coding => serde_json::from_str::<coding::State>(token).map(|s| s.tools),
         };
         tools.unwrap_or_default()
+    }
+
+    fn charge_work(&self, token: &str, steps: u32, work_ms: i64) -> Result<String> {
+        if self.kind != Kind::Coding {
+            return Ok(token.to_owned());
+        }
+        let mut s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+        s.charge_work(steps, work_ms);
+        Ok(serde_json::to_string(&s)?)
     }
 
     fn add_answered_tools(&self, token: &str, tools: &missing_tool::Answered) -> Result<String> {

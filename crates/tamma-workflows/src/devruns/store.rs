@@ -505,6 +505,25 @@ pub struct Facts {
     pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
+    /// The guarded test files as they were at each red hash a step may be held to: red's, and
+    /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
+    /// edits them without a reason, or the reviewer rejects the change (newest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_snapshots: Vec<RedSnapshot>,
+    /// What Tamma put back of the red tests before a step (its prompt names the files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_restored: Option<RedRestore>,
+    /// The red hash the run is held to now (red's, or a change the reviewer accepted), read
+    /// from the local policy before each step: a snapshot for it is never pruned.
+    #[serde(skip)]
+    pub held_red_sha256: Option<String>,
+    /// The working time of the step whose receipt waits to be sent (ms), charged to the run
+    /// once the policy takes it.
+    #[serde(default)]
+    pub pending_work_ms: i64,
+    /// The run's working time so far (ms): its steps' measured time, never its waits.
+    #[serde(default)]
+    pub work_ms: i64,
     #[serde(default)]
     pub tests_written: Option<u32>,
     #[serde(default)]
@@ -585,6 +604,29 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+}
+
+/// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedSnapshot {
+    pub sha256: String,
+    pub files: Vec<(String, Option<String>)>,
+}
+
+impl RedSnapshot {
+    /// Snapshots kept per run: red's first one always stays.
+    pub const MAX_KEPT: usize = 6;
+}
+
+/// What Tamma put back of the red tests before step `step_seq`: the files it restored, and the
+/// ones that still differ that it left (it could not write them, or they hold product code
+/// beside inline tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedRestore {
+    pub step_seq: u32,
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 /// The local data of a run.

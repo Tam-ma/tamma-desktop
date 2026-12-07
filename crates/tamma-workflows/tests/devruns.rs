@@ -4009,11 +4009,16 @@ fn a_verify_that_weakens_a_red_test_goes_back_to_green() {
         .map(|c| c.prompt.clone())
         .collect();
     assert_eq!(greens.len(), 2, "verify's edit sent the run back to green");
+    // Tamma put the red test back itself before green ran again, and says which file.
     assert!(
-        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        greens[1].contains(&format!(
+            "{} (`tests/greet_test.rs`)",
+            coding::RED_TESTS_RESTORED
+        )),
         "{}",
         greens[1]
     );
+    assert!(!greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE));
     let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
@@ -4065,8 +4070,12 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
         .map(|c| c.prompt.clone())
         .collect();
     assert_eq!(greens.len(), 2, "the edited existing test sent green back");
+    // The edited existing test was put back by Tamma, and green is told which file.
     assert!(
-        greens[1].contains("The red tests were edited"),
+        greens[1].contains(&format!(
+            "{} (`tests/greet_test.rs`)",
+            coding::RED_TESTS_RESTORED
+        )),
         "{}",
         greens[1]
     );
@@ -5370,11 +5379,29 @@ fn late_edit_run(
 fn assert_sent_back_to_green(greens: &[String], r: &Value) {
     assert_eq!(r["status"], "completed", "{r}");
     assert_eq!(greens.len(), 2, "the late edit sent the run back to green");
+    // Tamma restored the edited test file itself before green ran again (the policy's "restore
+    // them" note is replaced by the files it restored).
     assert!(
-        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        greens[1].contains(coding::RED_TESTS_RESTORED),
         "{}",
         greens[1]
     );
+    assert!(!greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE));
+}
+
+/// The late edit was to inline tests beside product code: Tamma does not write red's copy of
+/// that file back (it would undo the change above the tests); green is told to put the tests
+/// back itself, and which file.
+fn assert_left_for_green(greens: &[String], r: &Value, path: &str) {
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(greens.len(), 2, "the late edit sent the run back to green");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE)
+            && greens[1].contains(&format!("Tamma did not restore `{path}`")),
+        "{}",
+        greens[1]
+    );
+    assert!(!greens[1].contains(coding::RED_TESTS_RESTORED));
 }
 
 const INLINE_RUST: &str = "pub fn greet() -> &'static str { \"hi\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::greet(), \"hi\");\n    }\n}\n";
@@ -5391,7 +5418,7 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         coding::VERIFY,
         ("src/lib.rs", INLINE_RUST, &weakened),
     );
-    assert_sent_back_to_green(&greens, &r);
+    assert_left_for_green(&greens, &r, "src/lib.rs");
     // Green may change the code above the tests.
     let recoded = INLINE_RUST.replace("\"hi\" }", "\"hey\" }");
     let (greens, r) = late_edit_run(
@@ -5400,7 +5427,7 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         coding::VERIFY,
         ("src/lib.rs", &recoded, &weakened),
     );
-    assert_sent_back_to_green(&greens, &r);
+    assert_left_for_green(&greens, &r, "src/lib.rs");
 }
 
 /// red writes a test file (`tests/greet_test.rs`) and a new module with inline unit
@@ -5461,7 +5488,7 @@ fn a_new_inline_test_file_beside_a_red_test_file_is_guarded() {
         .filter(|c| c.stage == coding::GREEN)
         .map(|c| c.prompt.clone())
         .collect::<Vec<_>>();
-    assert_sent_back_to_green(&greens, &get(&wf, &id));
+    assert_left_for_green(&greens, &get(&wf, &id), "src/extra.rs");
 }
 
 /// red writes inline tests (`src/invoice.rs`) and a stub for the code they call
@@ -5962,9 +5989,11 @@ fn green_that_passes(agent: &ScriptedDevAgent) {
     );
 }
 
-/// Skipped in coding, the program stays skipped in the debug hand-off and back in coding: the
-/// person is not asked again (the debug run, blocked by it under another name, escalates), and
-/// every later turn of the chain is told to report its checks as n/a.
+/// Skipped in coding, the program stays skipped in the debug hand-off: the person is not asked
+/// again (the debug run, blocked by it under another name, escalates), and every later turn of
+/// the chain is told to report its checks as n/a. The debug run ended without a root cause, so
+/// the coding run escalates with it instead of trying green again the same way (#roombook
+/// v0.1.51: green ⇄ debug went round for 2h18m after a debug run escalated).
 #[test]
 fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
     let f = fx();
@@ -5987,9 +6016,8 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
         json!({"status": "blocked", "document": "The logs need wrangler tail.",
             "missing_tool": {"tool": "npx wrangler tail", "why": "offline"}}),
     );
-    green_that_passes(&f.agent);
-    script_coding_rest(&f.agent, 0);
-    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
     let coding_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
     assert_eq!(
         get(&wf, &coding_id)["wait"]["reason_code"],
@@ -6005,9 +6033,14 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
         tamma_workflows::devruns::missing_tool::STILL_MISSING
     );
     let coding_run = get(&wf, &coding_id);
-    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    assert_eq!(coding_run["status"], "escalated", "{coding_run}");
+    assert_eq!(coding_run["outcome_code"], coding::DEBUG_ESCALATED);
+    assert_eq!(coding_run["answered_by"], "debug_handoff");
     let calls = f.agent.calls();
     assert!(calls.iter().any(|c| c.kind == Kind::Debug));
+    // Green never ran again after the debug run escalated.
+    let last_debug = calls.iter().rposition(|c| c.kind == Kind::Debug).unwrap();
+    assert!(calls[last_debug..].iter().all(|c| c.kind == Kind::Debug));
     // Every turn after the answer, coding and debug alike, carries the skip note.
     for c in calls.iter().skip(1) {
         assert!(
@@ -6018,7 +6051,6 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
             c.prompt
         );
     }
-    assert_past_implement(&wf, &work);
 }
 
 /// Skipped in a debug hand-off, the program stays skipped in its coding run: green's retry is
