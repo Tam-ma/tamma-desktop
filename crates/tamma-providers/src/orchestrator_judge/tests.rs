@@ -2430,6 +2430,43 @@ fn a_glob_whose_walk_meets_a_link_out_is_not_cleared_for_writes() {
     assert_ne!(read(&high, "*"), JudgeOutcome::Allowed);
 }
 
+/// Round 5. A glob's fixed folder is checked like any folder the walk reaches: one that
+/// leads out of the project (an empty folder in a read root, or a link to one or to a file
+/// there) stops the walk, and a fixed file is itself a write the glob stands for.
+#[cfg(unix)]
+#[test]
+fn a_glob_whose_fixed_folder_leads_out_or_is_a_file_is_not_cleared_for_writes() {
+    let outside = tempfile::tempdir().unwrap();
+    let out = outside.path().canonicalize().unwrap();
+    std::fs::create_dir_all(out.join("empty")).unwrap();
+    std::fs::write(out.join("note.txt"), "x").unwrap();
+    let mut f = Fixture::new();
+    f.policy.read_roots = vec![out.clone()];
+    let sub = f.root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::os::unix::fs::symlink(out.join("empty"), sub.join("link")).unwrap();
+    std::os::unix::fs::symlink(out.join("note.txt"), sub.join("file")).unwrap();
+    std::fs::write(sub.join("opencode.json"), "{}").unwrap();
+    let read = |glob: &str| {
+        let req = ApprovalRequest {
+            input: json!({ "pattern": glob }),
+            tool_name: "FrobTool".into(),
+            ..bash("")
+        };
+        f.map(&req, &list(&[&[("fs.read", &[glob], &[])]])).outcome
+    };
+    let empty = format!("{}/empty/*", out.display());
+    for glob in [empty.as_str(), "sub/link/*", "sub/file/*"] {
+        assert!(glob_write_probes(f.root.path(), glob).is_none(), "{glob}");
+        assert_ne!(read(glob), JudgeOutcome::Allowed, "{glob}");
+    }
+    assert_eq!(
+        glob_write_probes(f.root.path(), "sub/opencode.json/*"),
+        Some(vec!["sub/opencode.json".to_owned()])
+    );
+    assert_ne!(read("sub/opencode.json/*"), JudgeOutcome::Allowed);
+}
+
 /// Round 4, finding B. A program's name is matched without case, as a case-insensitive disk
 /// finds it (`Python3` runs `python3` on macOS).
 #[test]
