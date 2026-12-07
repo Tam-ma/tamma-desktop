@@ -7,6 +7,8 @@
   Appearance follows the app theme and locale (`data-lawh-mode` /
   `data-lawh-lang`). Trusted controls — outline, link confirmation, media
   lightbox, open externally — always render OUTSIDE the frame.
+  `origin` pins the hosted content origin tammad reported with the signed URL
+  (`lawh.hosted_view`); without it the build's `VITE_LAWH_CONTENT_ORIGIN` is used.
 -->
 <script lang="ts">
   import { openExternal } from "../../shell/open-external";
@@ -18,9 +20,15 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  let { contentUrl, title, height = "18rem" }: { contentUrl: string | null | undefined; title: string; height?: string } = $props();
+  let {
+    contentUrl,
+    title,
+    height = "18rem",
+    origin: hostedOrigin = null,
+  }: { contentUrl: string | null | undefined; title: string; height?: string; origin?: string | null } = $props();
 
-  const origin = $derived(contentOrigin());
+  // Hosted Lawh reports its content origin with each signed URL; otherwise the build's origin.
+  const origin = $derived(hostedOrigin ? contentOrigin(hostedOrigin) : contentOrigin());
   const plan = $derived(planFrame(contentUrl, origin, title));
   const uid = $props.id();
 

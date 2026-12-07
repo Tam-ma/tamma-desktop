@@ -298,6 +298,11 @@ cases! {
     LawhDecisions "lawh_decisions" => "lawh.decisions", r#"{"workspace":"acme","project":"default","page":"design","status":"open"}"#;
     LawhInbox "lawh_inbox" => "lawh.inbox", r#"{"workspace":"acme"}"#;
     LawhDecisionAnswer "lawh_decision_answer" => "lawh.decision_answer", r#"{"decision_id":"dc_01","revision":2,"option_id":"accept","expected_seq":3,"idempotency_key":"answer-id"}"#;
+    LawhHostedStatus "lawh_hosted_status" => "lawh.hosted_status", "{}";
+    LawhHostedView "lawh_hosted_view" => "lawh.hosted_view", r#"{"page":"design","project":"default"}"#;
+    LawhHostedOpen "lawh_hosted_open" => "lawh.hosted_open", r#"{"page":"design"}"#;
+    LawhHostedSync "lawh_hosted_sync" => "lawh.hosted_sync", "{}";
+    LawhCommentPost "lawh_comment_post" => "lawh.comment_post", r#"{"page":"design","body":"Looks right","client_id":"c-1"}"#;
     ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
         => r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;
     ComputerUseModeSet "computer_use_mode_set" => "computer_use.mode.set", r#"{"mode":"confirm_each_mutation","human_confirmed":true}"#

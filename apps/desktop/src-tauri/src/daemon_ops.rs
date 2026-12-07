@@ -1173,6 +1173,33 @@ pub enum DaemonOp {
         #[serde(default)]
         workspace: Option<String>,
     },
+    /// Hosted Lawh (Tamma account only): mirror state, the in-app view of a hosted page,
+    /// a one-time browser sign-in link, a sync now, and in-app comments.
+    LawhHostedStatus {},
+    LawhHostedView {
+        page: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    LawhHostedOpen {
+        #[serde(default)]
+        page: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    LawhHostedSync {},
+    LawhCommentPost {
+        page: String,
+        body: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+    },
     // -- D11 native consent (kernel-verified; see `native_consent`) --------------
     // Each of these is consent-gated in tammad. The host attaches the consent attestation
     // only when the UI's confirmation flow set `human_confirmed`; otherwise it refuses the
@@ -3893,6 +3920,43 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             );
             put(&mut m, "workspace", opt_id("workspace", workspace)?);
             "lawh.decision_answer"
+        }
+        DaemonOp::LawhHostedStatus {} => "lawh.hosted_status",
+        DaemonOp::LawhHostedSync {} => "lawh.hosted_sync",
+        DaemonOp::LawhHostedView {
+            page,
+            project,
+            workspace,
+        } => {
+            m.insert("page".into(), json!(id("page", page)?));
+            put(&mut m, "project", opt_id("project", project)?);
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            "lawh.hosted_view"
+        }
+        DaemonOp::LawhHostedOpen { page, project } => {
+            put(&mut m, "page", opt_id("page", page)?);
+            put(&mut m, "project", opt_id("project", project)?);
+            "lawh.hosted_open"
+        }
+        DaemonOp::LawhCommentPost {
+            page,
+            body,
+            project,
+            workspace,
+            client_id,
+        } => {
+            if body.trim().is_empty() || body.chars().count() > 4000 {
+                return Err(bad("comment must be 1 to 4000 characters"));
+            }
+            m.insert("page".into(), json!(id("page", page)?));
+            m.insert("body".into(), json!(text("body", body, MAX_BODY)?));
+            put(&mut m, "project", opt_id("project", project)?);
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            m.insert(
+                "client_id".into(),
+                json!(opt_id("client_id", client_id)?.unwrap_or_else(new_command_id)),
+            );
+            "lawh.comment_post"
         }
         DaemonOp::ComputerUseLeaseAcquire {
             thread_id,

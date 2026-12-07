@@ -1,5 +1,8 @@
 <!--
   Collapsible Right Pane (⌘⇧B): Lawh Decisions · Browser · Simulator · Diff/PR.
+  Decisions exist only for people signed in with a Tamma account: the page is the hosted Lawh
+  copy (signed content URL on the hosted content origin), with "Open in browser", the sync
+  state (on hosted Lawh, or saved here until online) and in-app comments.
   Auto-open (persisted) slides it in on new attention; every tab offers
   "Open Externally ↗" through the native broker (validated host-side against the browser allowlist).
 -->
@@ -16,6 +19,8 @@
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { paneDecisions } from "../../lawh/pane-decisions";
+  import { lawhAccess } from "../../lawh/access.svelte";
+  import { hostedLawh, syncChip } from "../../lawh/hosted.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import PrPanel from "./PrPanel.svelte";
@@ -46,6 +51,36 @@
     }
   });
   const projectDecisions = $derived(paneDecisions(daemon.state.decisions, daemon.state.activeProjectId, ui.focusDecision));
+  /** The Lawh page behind the top card (task gates have none). */
+  const topPage = $derived.by(() => {
+    const d = projectDecisions[0];
+    return d && d.pageId && d.source !== "task" && !d.id.startsWith("task-") ? { pageId: d.pageId, workspace: d.workspace } : null;
+  });
+  $effect(() => {
+    if (daemon.connection.phase !== "connected" || ui.rightTab !== "lawh" || !lawhAccess.signedIn) return;
+    void hostedLawh.refreshStatus();
+    const page = topPage;
+    if (page) void hostedLawh.view(page.pageId, page.workspace);
+  });
+  const hostedView = $derived(topPage ? (hostedLawh.views[topPage.pageId] ?? null) : null);
+  const chip = $derived(syncChip(hostedView, hostedLawh.status));
+  const CHIP_TONE = { ok: "border-ok/40 bg-ok/10 text-ok", warn: "border-warn/40 bg-warn/10 text-warn", danger: "border-danger/40 bg-danger/10 text-danger", muted: "text-muted" } as const;
+  let commentDraft = $state("");
+  let commentBusy = $state(false);
+  let commentNote = $state<string | null>(null);
+  async function postComment(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    const page = topPage;
+    const body = commentDraft.trim();
+    if (!page || !body || commentBusy) return;
+    commentBusy = true;
+    commentNote = null;
+    if (await hostedLawh.comment(page.pageId, body, page.workspace)) {
+      commentDraft = "";
+      commentNote = i18n.t("lawh.commentSaved");
+    }
+    commentBusy = false;
+  }
   const projectApprovals = $derived(
     daemon.approvals
       .slice()
@@ -176,6 +211,11 @@
   });
 
   async function openExternally(): Promise<void> {
+    // Signed in, a Lawh page opens on hosted Lawh in the browser (signed in there too).
+    if (ui.rightTab === "lawh" && hostedLawh.status?.configured) {
+      await hostedLawh.openInBrowser(topPage?.pageId);
+      return;
+    }
     const target = externalTarget;
     if (!target) return;
     externalError = null;
@@ -247,9 +287,22 @@
     </div>
     {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
 
-    <!-- Lawh ---------------------------------------------------------------->
+    <!-- Lawh (signed in with a Tamma account only) -------------------------->
+    {#if lawhAccess.signedIn}
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
+        <div class="flex flex-wrap items-center gap-2" data-testid="lawh-hosted-bar">
+          <span class="chip !h-6 gap-1.5 text-2xs {CHIP_TONE[chip.tone]}" data-testid="lawh-sync-state" data-state={hostedView?.state ?? (hostedLawh.status?.configured ? "checking" : "local")}>
+            <Icon name={chip.tone === "ok" ? "globe" : chip.tone === "danger" ? "shield" : chip.tone === "warn" ? "clock" : "monitor"} size={12} />{i18n.t(chip.key, { count: chip.count })}
+          </span>
+          {#if hostedLawh.status?.configured}
+            {#if chip.tone === "warn"}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={() => void hostedLawh.syncNow()} data-testid="lawh-sync-now"><Icon name="refresh" size={12} />{i18n.t("lawh.syncNow")}</button>
+            {/if}
+            <button type="button" class="btn btn-sm ml-auto" onclick={() => void hostedLawh.openInBrowser(topPage?.pageId)} data-testid="lawh-open-browser"><Icon name="external" size={12} />{i18n.t("lawh.openInBrowser")}</button>
+          {/if}
+        </div>
+        {#if hostedLawh.error}<p class="text-xs text-danger" role="alert" data-testid="lawh-hosted-error">{hostedLawh.error}</p>{/if}
         {#if pendingStarts.length}
           <section class="flex flex-col gap-2" aria-label={i18n.t("right.startsHeading")} data-testid="right-pane-starts">
             {#each pendingStarts as start (start.item.projectId + "/" + start.proposalId)}
@@ -278,9 +331,21 @@
         {/if}
         {#if projectDecisions[0]}
           {@const top = projectDecisions[0]}
-          {#if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
+          {#if hostedView?.contentUrl}
+            <LawhFrame contentUrl={hostedView.contentUrl} origin={hostedView.contentOrigin} title={top.title} height="14rem" />
+          {:else if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
+        {/if}
+        {#if topPage}
+          <form class="flex flex-col gap-1.5" onsubmit={(e) => void postComment(e)} data-testid="lawh-comment-form">
+            <label class="text-2xs font-medium text-muted" for="lawh-comment">{i18n.t("lawh.commentLabel")}</label>
+            <textarea {...plainText} id="lawh-comment" rows="2" maxlength="4000" class="min-h-14 w-full resize-y rounded-control border border-border bg-bg px-2.5 py-1.5 text-xs outline-none placeholder:text-faint focus:border-accent" placeholder={i18n.t("lawh.commentPlaceholder")} bind:value={commentDraft}></textarea>
+            <div class="flex items-center gap-2">
+              {#if commentNote}<span class="text-2xs text-ok" role="status">{commentNote}</span>{/if}
+              <button type="submit" class="btn btn-sm ml-auto" disabled={!commentDraft.trim() || commentBusy} data-testid="lawh-comment-send"><Icon name="message" size={12} />{i18n.t("lawh.commentSend")}</button>
+            </div>
+          </form>
         {/if}
         {#if projectDecisions.length}
           {#each projectDecisions as d (d.id)}
@@ -297,6 +362,7 @@
         {/if}
       </div>
     </Tabs.Content>
+    {/if}
 
     <!-- Browser ------------------------------------------------------------->
     {#if i18n.browserEnabled}

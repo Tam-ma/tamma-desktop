@@ -70,6 +70,7 @@ import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
 import { commandCandidates } from "../lawh/test-command";
 import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
+import { lawhAccess } from "../lawh/access.svelte";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
@@ -1197,6 +1198,8 @@ export class DaemonStore {
 
   /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */
   async refreshDecisions(opts: { workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" } = {}): Promise<LawhDecision[]> {
+    // Signed out there is no Lawh: workflow decisions still arrive as tasks and are answered inline.
+    if (!lawhAccess.signedIn) return [];
     const raw = await this.request("daemon_call", {
       op: {
         op: "lawh_decisions",

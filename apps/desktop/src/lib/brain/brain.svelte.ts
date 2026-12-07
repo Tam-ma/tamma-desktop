@@ -14,6 +14,7 @@ import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
 import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
+import { lawhAccess } from "../lawh/access.svelte";
 import { deriveAccount, linkFailureFor, signInToast, type AccountState, type LinkFailure } from "./account-state";
 import { guidanceFor, normalizeBrainLogin, normalizeBrainStatus, normalizeBrainWaits, type BrainEngine, type BrainGuidance, type BrainLogin, type BrainStatus, type BrainWait } from "./tamma-ai";
 
@@ -82,6 +83,7 @@ class TammaAiStore {
     try {
       const st = normalizeBrainStatus(await this.call({ op: "brain_status" }));
       this.status = st;
+      lawhAccess.signedIn = st.signedIn;
       this.watchExpiry();
       // Re-attach to a sign-in started earlier (e.g. the panel was closed meanwhile).
       if (st.activeLogin?.status === "pending" && this.timer === null) {
@@ -91,6 +93,7 @@ class TammaAiStore {
     } catch (e) {
       // A daemon without `brain.*` simply hides the Tamma AI surfaces.
       this.status = null;
+      lawhAccess.signedIn = false;
       const t = toTransportError(e);
       if (guidanceFor(t.code)) this.fail(e);
     }

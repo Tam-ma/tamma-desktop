@@ -4003,6 +4003,7 @@ dependencies = [
  "mdns-sd",
  "nix 0.28.0",
  "notify",
+ "reqwest",
  "rusqlite",
  "rustix",
  "security-framework 3.7.0",
