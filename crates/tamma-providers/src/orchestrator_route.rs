@@ -242,6 +242,7 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
         Segment::Runs(commands) => commands,
         Segment::Hidden => Vec::new(),
     });
+    let backquoted = shell::backquoted(ask.req);
     commands
         .collect::<std::collections::BTreeSet<_>>()
         .iter()
@@ -255,10 +256,12 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             };
             let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
-            // A piece the split cut out of a call the shell accepts whole (`fi`, `;; esac`) is
-            // not shell on its own: the engine's reading of the whole call holds its commands.
+            // The split drops quotes, so a command the shell accepts whole may not parse on its
+            // own (`ssh host 'echo >'`). Only a piece of the grammar (`fi`, `esac`, a `for`
+            // header) is passed over: the engine's reading of the whole call holds its
+            // commands. Any other command the rules cannot read alone holds the call.
             if audit.action_id == "shell.invalid" {
-                return false;
+                return !shell::grammar_piece(command, backquoted);
             }
             let parts = audit
                 .shape

@@ -620,6 +620,25 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
     );
 }
 
+/// #584 reads `xargs cat` as `cat` of paths Tamma cannot resolve (90). In a sandboxed turn
+/// the floor does not ask about those paths, so the call is above the dial only through its
+/// unread part, and the model maps it (outside a sandbox the person answers: see
+/// `orchestrator_judge` tests).
+#[test]
+fn xargs_cat_in_a_sandboxed_turn_is_mapped_by_the_model() {
+    let run = Run::new();
+    let judge = FakeJudge::new(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash("xargs-cat", "printf 'src/a.txt' | xargs cat");
+    let (_, decision, a) = ask_in(&run, "wf-xargs-cat", "implement", true, &req);
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
+    assert_eq!(a["actionId"], "fs.read.outside", "{a}");
+    assert_eq!(a["level"], 90, "{a}");
+    assert_eq!(a["decider"], "llm_judged", "{a}");
+    assert_eq!(a["routing"]["kind"], "unclear", "{a}");
+    assert_eq!(judge.calls(), 1, "{a}");
+}
+
 /// The engine's own evaluation of a literal comes first: a command whose literal the engine
 /// reads itself (`eval '…'`, `bash -c '…'`) is decided by the rules, and the judge is never
 /// asked. #585 adds literal `printf`/`echo` and pure filters to that evaluation.

@@ -156,9 +156,12 @@ The supervisor's ruling on opaque values (it replaces anything earlier that conf
 - **What #584 names, it routes.** `shell.invalid` (no shell accepts it) and `shell.oversize` (past
   what one decision reads, 16 KiB of parts among its limits) are locked at 101: the person answers
   as `always_ask`, and the model is never shown them. A known escalation is looked for in each
-  command the split cuts out; a piece that is not shell on its own (`fi`, `;; esac`) is
-  `shell.invalid` alone and is skipped, since the reader's parts for the whole call hold its
-  commands. A construct #584 reads into a part of its own leaves `shell.opaque`: `xargs cat` is
+  command the split cuts out (quotes dropped; a redirection's `&`, as in `2>&1`, is not a
+  separator). A piece of the shell's grammar is `shell.invalid` alone and is passed over, since
+  the reader's parts for the whole call hold its commands: `fi`, `done` or `esac`, or a `for`,
+  `select` or `case` header, in a call with no backquote. Any other command that is
+  `shell.invalid` alone (`ssh host 'echo >'`, read without its quotes) holds the call for the
+  person as `always_ask`. A construct #584 reads into a part of its own leaves `shell.opaque`: `xargs cat` is
   `cat` of paths Tamma cannot resolve (90), so outside a verified sandbox the floor's entry for
   those paths (101) is the rules' action and the person answers; in a sandboxed turn it is
   above the dial only through its unread part, and the judge maps it.
