@@ -130,13 +130,73 @@ The OS denies every read, and the script's own read of a file in the run succeed
   operand (`kill $P` after `P=$!`, `kill "$(cat "$TMPDIR/server.pid")"`, a signal option) is
   `process.stop.own` (25), form `kill.same_sandbox`, guard `requires_signal_confined`. On Linux
   (Landlock scopes signals only from ABI 6) and without a verified sandbox it stays
-  `process.kill.other` (85). `pkill` and `killall` pick processes by name and always stay there.
+  `process.kill.other` (85). `pkill -P <pid>` (a process's children, `kill $SPID; pkill -P
+  $SPID`) is the same `process.stop.own` (form `pkill.children_same_sandbox`); `pkill` by name
+  and `killall` always stay `process.kill.other`.
 - **`tar -x` into scratch.** `git archive <run commit> | tar -x -C "$TMPDIR/base"` is not raised
   as an archive extraction when the sandbox is verified on macOS or Linux and the one `-C`
   (`--directory`) resolves inside the run's scratch folder. A second `-C`, a clustered `-xC`, or a
   folder anywhere else keeps the raise.
-- **A loopback request to the line's own server.** A port that nothing listens on when the
-  command is decided, that the same command starts a server on (`PORT=3917 node src/server.js &`,
-  a `node`/`npm`/`python` run with a numeric `PORT` of 1024 or more), and that is not a Tamma,
-  control or risky port, is classed `run` (`local_service::ports_the_line_serves`). This does not
-  need the sandbox.
+- **A loopback request to the line's own server.** A port is classed `run`
+  (`local_service::ports_the_line_serves`, `tamma_decide::matrix::ports_served_in_background`)
+  only when all of these hold; this does not need the sandbox:
+  - the same command starts a server on it in the background (`&`), unconditionally (not after
+    `&&`, `||` or `|`, not inside `if`/`while`/`for`/`case` or a function), before its first
+    `curl`/`wget`: `PORT=3917 node src/server.js &`, `PORT=3187 npm start &`;
+  - the runner is `node`, `npm`/`pnpm`/`yarn` (`start`, `run`, `dev`, `serve`, `preview`), `npx`,
+    `bun`, `deno` or `python`, with a script and no info or inline-code option (`--version`,
+    `-e`, `-c`, `-m`, `--check`, …), and a literal numeric `PORT` of 1024 or more;
+  - nothing listens on the port when the command is decided: the listener snapshot (which on
+    macOS cannot see other users' sockets) and a live bind of `0.0.0.0` and `[::]` without
+    address reuse both find it free;
+  - it is not a Tamma, control or risky port.
+  A request to a port no server in the line starts (gridcalc v0.1.54 ask 25, `curl
+  localhost:3187` alone) still asks.
+
+## Shell shapes the reader reads (gridcalc v0.1.54 full run, asks 20-69)
+
+- **`2>` to a file** is a write like `>`: the redirect's own rules judge where it goes
+  (`node src/server.js > "$D/srv.out" 2> "$D/srv.err" &` writes scratch; `2> ~/.zshrc` asks).
+- **`printf` after a literal format** prints data: `printf '%s' "$d"` with `d=$(…)` is a read.
+  `printf -v NAME` and an unknown format still ask.
+- **A loop's values inside double quotes** next to an unknown one are written back with `\"`,
+  `\$`, `\\` and `` \` ``, each one literal character (`echo "$n $t  $s"` over
+  `'data-testid="sort-asc"'` or `'$A$1'`). Any other backslash, backquote or `$(` there is still
+  unread shell.
+- **A loop's glob with `-` inside it** (`for f in .run-output/*-test-output.txt`) keeps naming
+  files; one that starts with `-` stays dynamic.
+- **A loop past 256 parts** (ask 42: 43 strings, six commands each) is read once ahead and
+  then once with its value unknown, as a list longer than 64 words is; whatever its body writes
+  is still judged. The flattened command may be 64 KB (known values such as `$TMPDIR` spelled
+  out in every pass); the typed command keeps its 16 KB cap.
+- **An unquoted heredoc that expands only plain parameters** (`cat > "$T/probe.mjs" <<EOF` with
+  `'$W/src/ops.js'` in it) is data written to its target, like a quoted one. `$(…)`, backquotes,
+  `$[…]` and `${…}` operators keep it code. The governance check reads its body as data; and a
+  word that is a path segment (`grep -v 'config/git'`) is not an argument to `tamma`.
+- **New read forms:** `cmp`, `git check-ignore`, `git for-each-ref`, `grep -f <file>`, `git show`
+  of several `<rev>:<path>` blobs, and `--no-ext-diff`/`--no-textconv` on `git log`; `curl
+  --path-as-is` on a local request.
+
+What still asks from that run: a request to a port no server in the line started (ask 25);
+`cd "$OLDPWD"` as the first command (ask 38: the folder the previous command left is not known);
+`git config --list --show-origin` (ask 57: every setting on the computer, credentials included);
+reads of Tamma's checkpoint commits by short id, `$(git rev-parse <short>)`, `git ls-tree <rev>`
+and `git grep <rev>` (asks 50-56, 62: #315 admits only the run's own commits as full ids). Ask
+58 (`git show` of the base's blobs without `--no-textconv`) goes to the Orchestrator, not the
+person.
+
+## PR #625 review hardening
+
+- **`perl -0`** takes its octal digits as one option (`-0777`, `-00`): `-0pi` is the in-place
+  form; `-0pi123`, `-08pi` and any in-place suffix are not, and an in-place edit of a file outside
+  the checkout asks.
+- **Process substitution** reads as the name `/dev/fd/tamma-process-pipe`, never a real path; a
+  line that spells that name, `/dev/fd/N` or `/proc/self/fd/N` itself is read as written.
+- **`cd` with `CDPATH`** set (inherited or assigned) leaves the folder unknown; `cd -` after
+  `OLDPWD` changes is unknown too.
+- **`.git` in any spelling** (`.GIT`, `.g?t`, `[.]git`, `\.git`, braces) counts as the git folder.
+- **`tar -x -C`** into scratch counts only when the folder, links followed, is inside scratch.
+- **A read-only step's own answer** (`read_only_step`) never covers a project write: `perl -i` on
+  a project file, or a `curl`/`wget` that saves outside scratch or sends data, goes to its rules.
+- **A tracked listing** (`$(git ls-files)`) stands for the index only when nothing before it in
+  the line may change the index, the files or the programs.

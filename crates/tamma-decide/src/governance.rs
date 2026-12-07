@@ -357,7 +357,10 @@ fn argument_words(lower: &str) -> impl Iterator<Item = &str> {
         let member = s >= 2
             && bytes[s - 1] == b'.'
             && (bytes[s - 2].is_ascii_alphanumeric() || matches!(bytes[s - 2], b'_' | b')' | b']'));
-        if !member {
+        // A segment of a path (`config/git`, `a/config`) names a folder or file, not a word
+        // passed to `tamma` (gridcalc v0.1.54 ask 59, `node --test … | grep -v 'config/git'`).
+        let path_part = (s > 0 && bytes[s - 1] == b'/') || bytes.get(i) == Some(&b'/');
+        if !member && !path_part {
             out.push(&lower[s..i]);
         }
     }

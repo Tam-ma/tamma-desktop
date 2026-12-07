@@ -324,6 +324,11 @@ pub struct CommandFormSpec {
     /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
     #[serde(default)]
     pub short_numeric_flag: bool,
+    /// perl's `-0[octal]`: the listed `-0` flag takes the octal digits right after it (`-0`,
+    /// `-0777`, `-0pi`, `-00pi`) as its own value. No other digits pass (`-pi123` is rejected:
+    /// after `-i` they are a backup suffix).
+    #[serde(default)]
+    pub octal_zero_flag: bool,
     /// Whether options may appear after positional arguments (default `true`, matching GNU/git/find).
     #[serde(default = "default_true")]
     pub options_after_positionals: bool,
@@ -400,6 +405,7 @@ pub(crate) struct CompiledForm {
     pub allow_short_clusters: bool,
     pub guards_step_aside: bool,
     pub short_numeric_flag: bool,
+    pub octal_zero_flag: bool,
     pub options_after_positionals: bool,
     pub required_any_option: Vec<String>,
     pub required_all_options: Vec<String>,
@@ -1966,6 +1972,7 @@ fn validate_and_compile_form(
         allow_short_clusters: spec.allow_short_clusters,
         guards_step_aside: spec.guards_step_aside,
         short_numeric_flag: spec.short_numeric_flag,
+        octal_zero_flag: spec.octal_zero_flag,
         options_after_positionals: spec.options_after_positionals,
         required_any_option: spec.required_any_option,
         required_all_options: spec.required_all_options,
@@ -2492,7 +2499,14 @@ fn match_compiled_form(
                 .chars()
                 .next()
                 .ok_or(MapRejectionReason::UnlistedOption)?;
-            let next_idx = cur_idx + ch.len_utf8();
+            let mut next_idx = cur_idx + ch.len_utf8();
+            if ch == '0' && form.octal_zero_flag {
+                // `-0[0-7]*`: the record separator's octal value is part of the flag.
+                next_idx += body[next_idx..]
+                    .bytes()
+                    .take_while(|b| (b'0'..=b'7').contains(b))
+                    .count();
+            }
             let Some(opt) = form.short_options.get(&ch) else {
                 return Err(MapRejectionReason::UnlistedOption);
             };

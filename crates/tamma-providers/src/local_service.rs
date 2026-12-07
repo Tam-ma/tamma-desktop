@@ -51,38 +51,55 @@ pub struct ServiceCheckContext<'a> {
     pub line_ports: &'a [u16],
 }
 
-/// Programs that run the project's own server code from the run folder.
-const SERVER_RUNNERS: &[&str] = &[
-    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3",
-];
-
-/// The ports a server this command itself starts listens on: a project program run with a
-/// numeric `PORT` above the well-known range in its environment (`PORT=3917 node src/server.js
-/// &`). A loopback request to such a port that nothing listens on yet can only reach that
-/// server (see [`classify_loopback_url`]).
+/// The ports a project server this command surely starts in the background, before its first
+/// request, listens on (`PORT=3917 node src/server.js & … curl …`): see
+/// [`tamma_decide::matrix::ports_served_in_background`]. A server after a condition (`false &&
+/// …`), one run for its version or help, one in the foreground, or one after the request
+/// serves nothing. A loopback request to such a port that nothing listens on now can only reach
+/// that server (see [`classify_loopback_url`]).
 pub fn ports_the_line_serves(command: &str) -> Vec<u16> {
-    let mut ports = Vec::new();
-    for argv in shell_part_argvs(command).unwrap_or_default() {
-        let stripped = strip_shell_wrappers(argv);
-        let runs_server = stripped.argv.first().is_some_and(|raw0| {
-            SERVER_RUNNERS.contains(&raw0.rsplit(['/', '\\']).next().unwrap_or(raw0))
-        });
-        if !runs_server {
-            continue;
+    tamma_decide::matrix::ports_served_in_background(command)
+}
+
+/// Whether nothing is bound to TCP `port` on any local address right now, checked live (never
+/// from the cached listener snapshot): a socket of this process binds the IPv4 and IPv6
+/// wildcard addresses without `SO_REUSEADDR`, which fails while any socket holds the port, a
+/// listener of another user or of root included (which a process listing may not see).
+/// `false` whenever that cannot be shown; an IPv6 stack that is not there holds nothing.
+fn port_unbound_now(port: u16) -> bool {
+    use socket2::{Domain, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let free = |domain: Domain, addr: SocketAddr| -> Option<bool> {
+        let socket = match Socket::new(domain, Type::STREAM, None) {
+            Ok(s) => s,
+            Err(_) if domain == Domain::IPV6 => return None,
+            Err(_) => return Some(false),
+        };
+        if socket.set_reuse_address(false).is_err() {
+            return Some(false);
         }
-        for (key, value) in &stripped.env_assignments {
-            if let Some(port) = (key == "PORT")
-                .then(|| value.parse::<u16>().ok())
-                .flatten()
-                .filter(|p| *p >= 1024)
+        if domain == Domain::IPV6 && socket.set_only_v6(true).is_err() {
+            return Some(false);
+        }
+        match socket.bind(&addr.into()) {
+            Ok(()) => Some(true),
+            Err(e)
+                if domain == Domain::IPV6 && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
             {
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
+                None
             }
+            Err(_) => Some(false),
         }
-    }
-    ports
+    };
+    let v4 = free(
+        Domain::IPV4,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+    );
+    let v6 = free(
+        Domain::IPV6,
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+    );
+    v4 == Some(true) && v6 != Some(false)
 }
 
 /// Output of inspecting one or more `curl`/`wget` parts in a shell command.
@@ -202,10 +219,14 @@ fn classify_loopback_url(
         // Nothing listens on the port yet and the command itself starts a server there: the
         // request can only reach that server, the run's own. A Tamma, control or risky port
         // keeps its class.
+        // The snapshot may be a second old, and on macOS it does not see another user's
+        // listener (`libproc` is refused for it and reports none): the port must be free now,
+        // checked live.
         let own_server = matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
             && lookup.listeners.is_empty()
             && svc == LocalServiceClass::Unidentified
-            && ctx.line_ports.contains(&port);
+            && ctx.line_ports.contains(&port)
+            && port_unbound_now(port);
         if own_server {
             return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
         }
@@ -837,11 +858,16 @@ mod tests {
         );
 
         // 10b. No listener yet on a port the same line starts its own server on: the run's.
-        let line_ports = ports_the_line_serves(
-            "PORT=7777 node src/server.js > log 2>&1 & curl -s http://127.0.0.1:7777/; \
-             PORT=5432 node src/server.js &",
-        );
-        assert_eq!(line_ports, [7777, 5432]);
+        // A free port of this machine, so the live check finds nothing bound there.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap();
+        let line_ports = ports_the_line_serves(&format!(
+            "PORT={free} node src/server.js > log 2>&1 & PORT=5432 node src/server.js & \
+             curl -s http://127.0.0.1:{free}/"
+        ));
+        assert_eq!(line_ports, [free, 5432]);
         let own_ctx = ServiceCheckContext {
             line_ports: &line_ports,
             ..svc_ctx.clone()
@@ -849,7 +875,7 @@ mod tests {
         // (The request alone: the server's own `node` asks here, outside any sandbox.)
         let own = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:7777/",
+            &format!("curl -s http://127.0.0.1:{free}/"),
             base_match_ctx(),
             &own_ctx,
         );
@@ -863,9 +889,36 @@ mod tests {
         );
         assert!(pg.level >= 90, "{} {}", pg.action_id, pg.level);
         assert!(
-            ports_the_line_serves("PORT=80 node s.js & PORT=x node s.js & PORT=3000 cat f")
+            ports_the_line_serves("PORT=80 node s.js & PORT=x node s.js & PORT=3000 cat f &")
                 .is_empty()
         );
+
+        // 10c. PR #625 review, blocking 2: a listener the snapshot does not see (macOS
+        // `libproc` is refused another user's or root's sockets, and the snapshot is cached)
+        // still holds the port: checked live, the request is not the line's own server's.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let held_ports = [held_port];
+        let blind_ctx = ServiceCheckContext {
+            line_ports: &held_ports,
+            ..svc_ctx.clone()
+        };
+        let blind = classify_shell_with_probe(
+            &probe,
+            &format!("curl -s -X POST http://127.0.0.1:{held_port}/admin"),
+            base_match_ctx(),
+            &blind_ctx,
+        );
+        assert!(blind.level > 75, "{} {}", blind.action_id, blind.level);
+        drop(held);
+        // The spoofed launches serve no port: run for their version, or after `false &&`.
+        for line in [
+            "PORT=8080 node --version; curl -s -X POST http://127.0.0.1:8080/admin",
+            "false && PORT=5000 python3 --version; curl -s http://127.0.0.1:5000/",
+            "false && PORT=5000 python3 app.py & curl -s http://127.0.0.1:5000/",
+        ] {
+            assert!(ports_the_line_serves(line).is_empty(), "{line}");
+        }
 
         // 11. No listener on distinctive Postgres port 5432 -> Risky 95!
         let dnat_pg = classify_shell_with_probe(

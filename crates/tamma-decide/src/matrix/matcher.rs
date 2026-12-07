@@ -223,6 +223,9 @@ pub struct MatchContext {
     /// The folder the line's first part surely enters with `cd` ([`super::normalize::Flat::sure_cd`]),
     /// set only for the whole-line pass: later parts never run where the line started.
     pub(crate) sure_first_cd: Option<PathBuf>,
+    /// The line spells [`super::normalize::PROCESS_PIPE`]'s name itself: no word is taken for a
+    /// process substitution's pipe. Set for the whole line.
+    pub(crate) pipe_name_spelled: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -284,6 +287,7 @@ impl Default for MatchContext {
             git_no_other_program: false,
             run_commits: Vec::new(),
             sure_first_cd: None,
+            pipe_name_spelled: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -1627,6 +1631,11 @@ const MAX_SHELL_RECURSION: usize = 8;
 
 /// Upper bound on shell command byte length before short-circuiting to the opaque fallback (85).
 const MAX_BASH_COMMAND_BYTES: usize = 16_384;
+
+/// The most the flattened command may be with the run's scratch path spelled out: the 16 KB cap
+/// counts each spelled `$TMPDIR` as the 7 bytes it was typed as (gridcalc v0.1.54 ask 42: 5 KB
+/// typed, 16 KB once its 43 loop passes spelled the scratch path 86 times).
+const MAX_FLAT_COMMAND_BYTES: usize = 64 * 1024;
 
 /// Upper bound on a shell script as typed, heredoc bodies included, before it is split into parts.
 const MAX_BASH_SCRIPT_BYTES: usize = 256 * 1024;
@@ -4291,7 +4300,15 @@ fn is_in_simple_subset(command: &str) -> bool {
                     matched_fixed_redir = true;
                     break;
                 }
-                return false;
+                // Any other target is a file the part writes, as `>` to one simple word: the
+                // redirect's own rules judge where it writes (gridcalc v0.1.54 ask 37,
+                // `node src/server.js > "$D/srv.out" 2> "$D/srv.err" &`).
+                i = j;
+                if parse_simple_word(bytes, &mut i, false).is_none() {
+                    return false;
+                }
+                matched_fixed_redir = true;
+                break;
             }
         }
         if matched_fixed_redir {
@@ -4417,7 +4434,15 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 let c = bytes[i];
-                // Disallow `\`, backticks, `$(`, and `${` inside double quotes.
+                // A backslash that makes `"`, `\`, `$` or `` ` `` itself is one literal
+                // character (a loop's value spliced next to an unknown one, gridcalc v0.1.54
+                // ask 42: `echo "$n $t  data-testid=\"sort-asc\""`).
+                if c == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) {
+                    word.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                // Disallow any other `\`, backticks, `$(`, and `${` inside double quotes.
                 if c == b'\\' || c == b'`' {
                     return None;
                 }
@@ -5746,22 +5771,28 @@ fn classify_bash(
         // The 16 KB cap is on the command text that runs: a heredoc body is data the
         // normalizer drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same
         // write through Edit.
-        super::normalize::Split::Parts(f) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => Some(f),
+        super::normalize::Split::Parts(f) if flat_within_caps(&f.joined(), ctx) => Some(f),
         super::normalize::Split::Parts(_) => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole_ctx = ctx.clone();
+    whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
     whole_ctx.sure_first_cd = flat
         .as_ref()
         .and_then(|f| f.sure_cd.as_deref())
         .map(PathBuf::from);
-    let mut whole = classify_bash_depth(
+    let mut whole = classify_bash_within(
         matrix,
         &whole_ctx,
         joined.as_deref().unwrap_or(command),
         map,
         resolver,
         0,
+        if joined.is_some() {
+            MAX_FLAT_COMMAND_BYTES
+        } else {
+            MAX_BASH_COMMAND_BYTES
+        },
     );
     // Valid shell in a shape the reader does not model yet, or past one of its limits, never
     // runs at any dial: it keeps main's parser's decision only when that already always asks
@@ -6069,6 +6100,260 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
             Some(crate::netscan::NetPart::of(&scan, verdict))
         })
         .collect()
+}
+
+/// What the `curl`/`wget` parts of a shell command write and send, read from their options
+/// (wrappers removed, `$TMPDIR` resolved as the matcher resolves it): the files they write (an
+/// output, header dump, cookie jar, trace or log; a download named by the server is
+/// [`REMOTE_NAME`] in the folder it lands in), and whether any request may change the state
+/// of what it reaches (a method other than `GET`/`HEAD`/`OPTIONS`, a body, a form, an upload,
+/// or a config file read for more options). `None` when the command cannot be read into parts.
+pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let start = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let flat = super::normalize::flatten(command, ctx.scratch_root.as_deref(), start)?;
+    let matrix = super::shipped_matrix();
+    let mut effects = NetEffects::default();
+    for p in &flat.parts {
+        let parsed = parse_segment_redirects(&p.text);
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let Some(program) = stripped.argv.first() else {
+            continue;
+        };
+        match program.rsplit(['/', '\\']).next().unwrap_or(program) {
+            "curl" => curl_effects(&stripped.argv[1..], &mut effects),
+            "wget" => wget_effects(&stripped.argv[1..], &mut effects),
+            _ => {}
+        }
+    }
+    Some(effects)
+}
+
+/// What [`shell_net_effects`] finds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetEffects {
+    /// Each file a request writes, as written (relative to where the part runs).
+    pub writes: Vec<String>,
+    /// Whether any request may change what it reaches.
+    pub sends: bool,
+}
+
+/// The file a download the server names is written to, in the folder it runs in.
+pub const REMOTE_NAME: &str = "./tamma-remote-name";
+
+/// Whether an HTTP method only reads.
+fn reading_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+fn curl_effects(args: &[String], out: &mut NetEffects) {
+    // Short options that take a value (the rest of the word, or the next word).
+    const SHORT_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+    let mut output_dir: Option<String> = None;
+    let mut remote = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_owned())),
+                None => (long, None),
+            };
+            let takes = matches!(
+                name,
+                "output"
+                    | "output-dir"
+                    | "dump-header"
+                    | "cookie-jar"
+                    | "trace"
+                    | "trace-ascii"
+                    | "stderr"
+                    | "libcurl"
+                    | "etag-save"
+                    | "hsts"
+                    | "alt-svc"
+                    | "request"
+                    | "config"
+                    | "header"
+                    | "user-agent"
+                    | "user"
+                    | "referer"
+                    | "cookie"
+                    | "proxy"
+                    | "resolve"
+                    | "connect-to"
+                    | "max-time"
+                    | "connect-timeout"
+                    | "write-out"
+                    | "url"
+                    | "cacert"
+                    | "cert"
+                    | "key"
+                    | "retry"
+                    | "retry-delay"
+                    | "retry-max-time"
+                    | "range"
+                    | "time-cond"
+                    | "interface"
+                    | "upload-file"
+                    | "json"
+                    | "form"
+                    | "form-string"
+                    | "unix-socket"
+                    | "abstract-unix-socket"
+            ) || name.starts_with("data");
+            let value = if takes && attached.is_none() {
+                let v = args.get(i).cloned();
+                i += 1;
+                v
+            } else {
+                attached
+            };
+            match name {
+                "output" | "dump-header" | "cookie-jar" | "trace" | "trace-ascii" | "stderr"
+                | "libcurl" | "etag-save" | "hsts" | "alt-svc" => {
+                    out.writes.extend(value);
+                }
+                "output-dir" => output_dir = value,
+                "remote-name" | "remote-name-all" | "remote-header-name" => remote = true,
+                "request" => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+                "config" | "upload-file" | "json" | "form" | "form-string" => out.sends = true,
+                n if n.starts_with("data") => out.sends = true,
+                _ => {}
+            }
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        for (at, c) in cluster.char_indices() {
+            if !SHORT_VALUE.contains(c) {
+                if matches!(c, 'O' | 'J') {
+                    remote = true;
+                }
+                continue;
+            }
+            let rest = &cluster[at + c.len_utf8()..];
+            let value = if rest.is_empty() {
+                let v = args.get(i).cloned();
+                i += 1;
+                v
+            } else {
+                Some(rest.to_owned())
+            };
+            match c {
+                'o' | 'D' | 'c' => out.writes.extend(value),
+                'X' => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+                'd' | 'F' | 'T' | 'K' => out.sends = true,
+                _ => {}
+            }
+            break;
+        }
+    }
+    if remote {
+        out.writes.push(match output_dir {
+            Some(dir) => format!("{}/tamma-remote-name", dir.trim_end_matches('/')),
+            None => REMOTE_NAME.to_owned(),
+        });
+    } else if let Some(dir) = output_dir {
+        // `--output-dir` places every `-o` name under it.
+        out.writes
+            .push(format!("{}/tamma-remote-name", dir.trim_end_matches('/')));
+    }
+}
+
+fn wget_effects(args: &[String], out: &mut NetEffects) {
+    let mut document: Option<String> = None;
+    let mut prefix: Option<String> = None;
+    let mut spider = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        let (name, attached) = match a.split_once('=') {
+            Some((n, v)) if a.starts_with("--") => (n, Some(v.to_owned())),
+            _ => (a, None),
+        };
+        let (name, attached) = match name {
+            n if !n.starts_with("--") && n.len() > 2 && n.starts_with('-') => {
+                // `-Ofile`, `-qO-`: the last value option in a cluster takes the rest.
+                match n[1..].char_indices().find(|(_, c)| "OoaPeU".contains(*c)) {
+                    Some((at, c)) => {
+                        let rest = &n[1 + at + c.len_utf8()..];
+                        let opt = ["-", &c.to_string()].concat();
+                        let value = (!rest.is_empty()).then(|| rest.to_owned());
+                        (opt, value)
+                    }
+                    None => (n.to_owned(), None),
+                }
+            }
+            n => (n.to_owned(), attached),
+        };
+        let takes = matches!(
+            name.as_str(),
+            "-O" | "--output-document"
+                | "-o"
+                | "--output-file"
+                | "-a"
+                | "--append-output"
+                | "-P"
+                | "--directory-prefix"
+                | "--post-data"
+                | "--post-file"
+                | "--body-data"
+                | "--body-file"
+                | "--method"
+                | "-e"
+                | "--execute"
+                | "--header"
+                | "-U"
+                | "--user-agent"
+                | "-T"
+                | "--timeout"
+                | "-t"
+                | "--tries"
+                | "-i"
+                | "--input-file"
+        );
+        let value = if takes && attached.is_none() {
+            let v = args.get(i).cloned();
+            i += 1;
+            v
+        } else {
+            attached
+        };
+        match name.as_str() {
+            "-O" | "--output-document" => document = value,
+            "-o" | "--output-file" | "-a" | "--append-output" => out.writes.extend(value),
+            "-P" | "--directory-prefix" => prefix = value,
+            "--spider" => spider = true,
+            "--post-data" | "--post-file" | "--body-data" | "--body-file" | "-e" | "--execute"
+            | "-i" | "--input-file" => out.sends = true,
+            "--method" => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+            _ => {}
+        }
+    }
+    match document {
+        Some(d) if d == "-" => {}
+        Some(d) => out.writes.push(d),
+        None if spider => {}
+        None => out.writes.push(match prefix {
+            Some(dir) => format!("{}/tamma-remote-name", dir.trim_end_matches('/')),
+            None => REMOTE_NAME.to_owned(),
+        }),
+    }
 }
 
 /// One command of a flattened shell script (see [`shell_parts`]).
@@ -7577,6 +7862,12 @@ fn extract_literal_pipe_payload(matrix: &ActionMatrix, seg: &str) -> Option<Stri
     }
 }
 
+/// Whether `value` is a process substitution's pipe the normalizer wrote, never a path the
+/// line spells itself (`cat /dev/fd/63` is a read outside the run).
+fn is_process_pipe(ctx: &MatchContext, value: &str) -> bool {
+    value == super::normalize::PROCESS_PIPE && !ctx.pipe_name_spelled
+}
+
 /// Returns true for `source`/`.` of a script whose name is only known while the command runs: a
 /// variable (`source $x`) or a process substitution (`source <(curl …)`). Like `bash <(curl …)`,
 /// the script's text is unread.
@@ -7585,8 +7876,12 @@ fn sources_unread_script(argv: &[String]) -> bool {
     if !matches!(args.next(), Some("source" | ".")) {
         return false;
     }
-    args.find(|a| *a != "--")
-        .is_some_and(|script| script.contains('$') || script == super::normalize::PROCESS_PIPE)
+    args.find(|a| *a != "--").is_some_and(|script| {
+        script.contains('$')
+            || script == super::normalize::PROCESS_PIPE
+            || script.starts_with("/dev/fd/")
+            || script.starts_with("/proc/self/fd/")
+    })
 }
 
 /// Returns true if `seg` invokes a shell interpreter reading commands from stdin (e.g. `| sh`, `| bash`).
@@ -7611,6 +7906,42 @@ fn classify_bash_depth(
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
+    classify_bash_within(
+        matrix,
+        ctx,
+        command,
+        map,
+        resolver,
+        depth,
+        MAX_BASH_COMMAND_BYTES,
+    )
+}
+
+/// Whether a flattened command is within the 16 KB cap, the scratch path counted as the
+/// `$TMPDIR` it was typed as, and within [`MAX_FLAT_COMMAND_BYTES`] as spelled.
+fn flat_within_caps(joined: &str, ctx: &MatchContext) -> bool {
+    let spelled = ctx
+        .scratch_root
+        .as_deref()
+        .map(|s| s.to_string_lossy())
+        .filter(|s| s.len() > "$TMPDIR".len())
+        .map_or(0, |s| {
+            joined.matches(&*s).count() * (s.len() - "$TMPDIR".len())
+        });
+    joined.len() <= MAX_FLAT_COMMAND_BYTES
+        && joined.len().saturating_sub(spelled) <= MAX_BASH_COMMAND_BYTES
+}
+
+/// [`classify_bash_depth`] with `cap` bytes as the most it reads.
+fn classify_bash_within(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    command: &str,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+    cap: usize,
+) -> Classification {
     if ctx.is_path_budget_exceeded() {
         return oversize(matrix, resolver, "more paths than one decision walks");
     }
@@ -7623,8 +7954,16 @@ fn classify_bash_depth(
     if depth > MAX_SHELL_RECURSION {
         return oversize(matrix, resolver, "nesting deeper than 8");
     }
-    if trimmed.len() > MAX_BASH_COMMAND_BYTES {
-        return oversize(matrix, resolver, "over 16384 bytes once split into parts");
+    if trimmed.len() > cap {
+        return oversize(
+            matrix,
+            resolver,
+            if cap == MAX_BASH_COMMAND_BYTES {
+                "over 16384 bytes once split into parts"
+            } else {
+                "over 65536 bytes once split into parts"
+            },
+        );
     }
     // A' positive simple-subset gate: anything outside the strict simple subset (compound
     // keywords, subshells/groups, lone `&`, `|&`, substitutions, `${...}`, `$'...'`/`$"..."`,
@@ -8498,11 +8837,21 @@ fn tar_extracts_into_scratch(argv: &[String], ctx: &MatchContext) -> bool {
     };
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let resolved = resolve_logical_paths_ctx(dir, cwd, ctx);
+    // The folder as the system will find it: every link on the way followed, even in a parent
+    // of a folder not made yet (`$TMPDIR/link/sub` with `link -> $PWD`). A `..` is never taken
+    // lexically (after a link it climbs from where the link leads): such a folder is not placed.
+    let scratch = canonicalize_if_exists(scratch.to_path_buf());
     !resolved.is_empty()
         && !ctx.is_path_budget_exceeded()
-        && resolved
-            .iter()
-            .all(|r| !r.unplaceable && canonicalize_if_exists(r.path.clone()).starts_with(scratch))
+        && resolved.iter().all(|r| {
+            !r.unplaceable
+                && !r
+                    .raw_joined
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                && canonicalize_with_suffix(&r.raw_joined, ctx)
+                    .is_some_and(|real| real.starts_with(&scratch))
+        })
 }
 
 /// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
@@ -12705,17 +13054,37 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     (write_targets, is_opaque_or_mutating)
 }
 
-/// Returns true if `perl` is invoked with in-place editing (`-i`, `-i.bak`, `-pi`, `-pie`, etc.).
+/// Returns true if `perl` is invoked with in-place editing (`-i`, `-i.bak`, `-pi`, `-pie`,
+/// `-0pi`, `-0777pi`, `-pi123`, …). Each option word is walked as perl reads it
+/// ([`perl_option_split`]): the plain flags before the first option that takes a value (digits
+/// such as `-0`'s octal value included) are skipped, so an `i` anywhere among them, or as that
+/// option, is the in-place switch. The value words of `-e`/`-E`/`-I` are code or a folder, not
+/// switches. Every word is looked at (not only those before the first operand), so a misplaced
+/// `-i` still counts: this only ever widens what asks.
 fn perl_is_in_place(argv: &[String]) -> bool {
-    for arg in argv.iter().skip(1) {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
-        if !arg.starts_with('-') || arg.starts_with("--") {
+        if !arg.starts_with('-') || arg.starts_with("--") || arg == "-" {
             continue;
         }
-        if arg == "-i" || arg.starts_with("-i") || short_flag_contains(arg, 'i') {
-            return true;
+        let body = &arg[1..];
+        match perl_option_split(body) {
+            Some((flags, opt, value)) => {
+                if opt == 'i' || flags.contains('i') {
+                    return true;
+                }
+                if value.is_empty() && perl_option_takes_next_word(opt) {
+                    args.next();
+                }
+            }
+            None => {
+                if body.contains('i') {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -12832,6 +13201,15 @@ fn args_may_inject_option(
     ctx: &MatchContext,
 ) -> bool {
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
+        return false;
+    }
+    // `printf` takes options only before its format: after a literal format that is not an
+    // option, every word is data the format prints (`printf '%s' "$d"`).
+    if cmd0 == "printf"
+        && argv.get(1).is_some_and(|f| !f.starts_with('-'))
+        && !starts_with_var.get(1).copied().unwrap_or(true)
+        && !starts_with_glob.get(1).copied().unwrap_or(true)
+    {
         return false;
     }
     let allow_dd = command_allows_double_dash_paths(cmd0, argv);
@@ -13264,7 +13642,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || value == "/dev/null"
                     // A process substitution's pipe (`diff <(sort a) <(sort b)`), read by a
                     // program that only reads: the commands inside are classified on their own.
-                    || (read_only && value == super::normalize::PROCESS_PIPE)
+                    || (read_only && is_process_pipe(self.eff_ctx, value))
                     || self.validate_path_in_project(value, false, false, read_only)
             }
             ArgKind::AwkFileOperand => {
@@ -13621,8 +13999,11 @@ fn classify_bash_segment_inner(
         has_subcommands,
     );
     // `kill` only sends a signal: whichever process or option a value not known here names,
-    // inside a sandbox that confines signals it reaches only what this command started.
-    if raw_cmd0 == "kill" && *unknown == Unknown::Action && signals_confined(ctx) {
+    // inside a sandbox that confines signals it reaches only what this command started. So does
+    // `pkill` (its options only pick processes or read a pid file); without `-P` its form does
+    // not match and it stays `process.kill.other`.
+    if matches!(raw_cmd0, "kill" | "pkill") && *unknown == Unknown::Action && signals_confined(ctx)
+    {
         *unknown = Unknown::Nothing;
     }
 
@@ -13840,7 +14221,10 @@ fn classify_bash_segment_inner(
     infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
     // A signal sent inside a sandbox that confines signals reaches only this command's own
     // processes ([`signals_confined`]).
-    if cmd0 == "kill" && signals_confined(eff_ctx) && !facts.contains_key("process.owner") {
+    if matches!(cmd0, "kill" | "pkill")
+        && signals_confined(eff_ctx)
+        && !facts.contains_key("process.owner")
+    {
         facts.set("process.owner", "run");
     }
     // `git init` (`git.init`) is in the run's own folder only when it runs exactly there: no
@@ -13960,7 +14344,7 @@ fn classify_bash_segment_inner(
     // Any option a value could make `kill` take still only sends a signal, which a sandbox that
     // confines signals keeps to this command's own processes.
     let opt_inject = !is_confirmed_project_command
-        && !(raw_cmd0 == "kill" && signals_confined(eff_ctx))
+        && !(matches!(raw_cmd0, "kill" | "pkill") && signals_confined(eff_ctx))
         && args_may_inject_option(
             raw_cmd0,
             &stripped.argv,
@@ -14935,10 +15319,12 @@ fn classify_bash_segment_inner(
     // `perl -pi -e CODE FILE…` the map read as `perl.inplace.eval` (every file a path in the project,
     // `-i` with no backup suffix) is the inline code it is, in the run; any other in-place edit
     // asks as a script.
+    // The suffix check holds whenever the map read the line as `perl.inplace.eval`, whatever
+    // [`perl_is_in_place`] says.
+    let perl_inplace_form = phase_a_form.as_deref() == Some("perl.inplace.eval");
     let perl_in_place = cmd0 == "perl"
-        && perl_is_in_place(argv)
-        && !(phase_a_form.as_deref() == Some("perl.inplace.eval")
-            && perl_in_place_has_no_suffix(argv));
+        && (perl_is_in_place(argv) || perl_inplace_form)
+        && !(perl_inplace_form && perl_in_place_has_no_suffix(argv));
     // `tar -x` the map read as `tar.extract` (no `-P`, no program run) into a folder under the
     // run's scratch folder, inside the verified OS sandbox: whatever the archive holds, its
     // members land under that folder (tar strips a leading `/` and refuses `..` without `-P`),
@@ -15252,10 +15638,7 @@ fn classify_bash_segment_inner(
         let cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
         // A process substitution's pipe (`diff <(sort a) <(sort b)`) is no file: the commands
         // inside are classified on their own.
-        for p in path_args
-            .iter()
-            .filter(|p| *p != super::normalize::PROCESS_PIPE)
-        {
+        for p in path_args.iter().filter(|p| !is_process_pipe(eff_ctx, p)) {
             let read_cls = classify_read(matrix, eff_ctx, p, resolver);
             if read_cls.level > 1 {
                 let mut elevated_read = read_cls;

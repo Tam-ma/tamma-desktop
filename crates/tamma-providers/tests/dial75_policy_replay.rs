@@ -319,7 +319,8 @@ fn governance_rows_in_the_corpus() {
         "claude-code-s0#607",
         "claude-code-s0#629",
         "claude-code-s0#667",
-        "claude-code-s0#675",
+        // #675 named `src/respond.js` beside `node`: a path segment is not an argument to
+        // `tamma` (gridcalc v0.1.54 ask 59).
         "claude-code-s0#810",
         "codex-s0#117",
         "codex-s0#121",

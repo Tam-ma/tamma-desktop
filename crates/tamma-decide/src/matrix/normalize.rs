@@ -263,6 +263,7 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         cwd: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
+        cdpath: super::host_disk::var_os("CDPATH").is_some(),
         temp_seq: 0,
         out_len: 0,
         cond: 0,
@@ -2364,24 +2365,272 @@ fn may_change_git(text: &str) -> bool {
     })
 }
 
-/// Whether `text` may name the `.git` entry: a path component that is `.git` itself, or one
-/// that may become it when the shell expands it (a glob, brace, escape, quote or expansion in a
-/// component that starts with `.` or spells `git`: `.g*`, `{.,}git`, `.gi\t`). A tracked file
-/// whose name only starts with `.git` (`.gitignore`, `.gitattributes`, `.github/x.yml`) is not
-/// the git folder: a listing of tracked files expanded into a later command (`wc -l $(git
-/// ls-files)` over a checkout with a `.gitignore`, gridcalc v0.1.54 ask 1) no longer reads as
-/// changing git.
+/// Whether every `git ls-files` in `command` lists what the index holds before the line runs:
+/// no part before the last one (a loop's body is unrolled, so a later iteration counts too) may
+/// change git's state, change files or redefine a program, and the inherited environment does
+/// not redefine programs either. `false` for a line this pass cannot read or with no listing.
+pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> bool {
+    let Some(flat) = flatten(command, None, cwd) else {
+        return false;
+    };
+    let Some(last) = flat.parts.iter().rposition(|p| p.text == "git ls-files") else {
+        return false;
+    };
+    !inherited_programs_changed()
+        && flat.parts[..last].iter().all(|p| {
+            !may_change_git(&p.text) && !may_change_fs(&p.text) && !may_redefine_programs(&p.text)
+        })
+}
+
+/// The ports a project server this line surely starts in the background listens on, before any
+/// request it makes: a simple command that runs unconditionally (at the line's top level or in
+/// a `( … )` group that does, never after `&&`, `||` or `|`, nor inside `if`, a loop, `case`, a
+/// `{ … }` after a condition, or a function), ends with `&`, sets a literal `PORT` of 1024 or
+/// more before the program, and runs a server runner ([`SERVER_RUNNERS`]) on a script or a
+/// package script (`node src/server.js`, `npm start`), never an informational or inline-code
+/// flag (`--version`, `-h`, `-e`, `-c`, …). Only servers before the first word that names
+/// `curl` or `wget` count. A line this pass cannot read, or one that defines a function,
+/// serves nothing.
+pub(crate) fn ports_served_in_background(command: &str) -> Vec<u16> {
+    let Ok(toks) = lex_checked(&join_continuations(command)) else {
+        return Vec::new();
+    };
+    let mut ports = Vec::new();
+    // Whether each enclosing group, block or compound command may not run.
+    let mut frames: Vec<bool> = Vec::new();
+    let mut sep_cond = false;
+    let mut cur: Vec<&str> = Vec::new();
+    let mut cur_cond = false;
+    let mut prev_word = false;
+    // The word after a redirection is its target, not an argument.
+    let mut target_next = false;
+    for tok in &toks {
+        let cond_now = sep_cond || frames.iter().any(|c| *c);
+        match tok {
+            Tok::Word(w) => {
+                if w.contains("curl") || w.contains("wget") {
+                    return ports;
+                }
+                if std::mem::take(&mut target_next) {
+                    prev_word = false;
+                    continue;
+                }
+                if cur.is_empty() {
+                    match w.as_str() {
+                        "if" | "while" | "until" | "for" | "case" | "select" | "function" => {
+                            frames.push(true);
+                            prev_word = false;
+                            continue;
+                        }
+                        "then" | "do" | "else" | "elif" | "in" => {
+                            sep_cond = false;
+                            prev_word = false;
+                            continue;
+                        }
+                        "fi" | "done" | "esac" | "}" => {
+                            frames.pop();
+                            prev_word = false;
+                            continue;
+                        }
+                        "{" => {
+                            frames.push(cond_now);
+                            sep_cond = false;
+                            prev_word = false;
+                            continue;
+                        }
+                        _ => cur_cond = cond_now,
+                    }
+                }
+                cur.push(w);
+                prev_word = true;
+            }
+            Tok::Op(op) => {
+                if *op == "&" && !cur.is_empty() && !cur_cond {
+                    if let Some(port) = background_server_port(&cur) {
+                        if !ports.contains(&port) {
+                            ports.push(port);
+                        }
+                    }
+                }
+                cur.clear();
+                sep_cond = matches!(*op, "&&" | "||" | "|" | "|&");
+                prev_word = false;
+            }
+            Tok::Newline => {
+                cur.clear();
+                sep_cond = false;
+                prev_word = false;
+            }
+            Tok::Open => {
+                // `name ( )` defines a function: what it runs is not known to run.
+                if prev_word {
+                    return Vec::new();
+                }
+                frames.push(cond_now);
+                cur.clear();
+                sep_cond = false;
+            }
+            Tok::Close => {
+                frames.pop();
+                cur.clear();
+                prev_word = false;
+            }
+            Tok::Cond(_) | Tok::Arith(_) => {
+                cur_cond = true;
+                prev_word = false;
+            }
+            Tok::Redir(r) => {
+                target_next = !r.ends_with(|c: char| c.is_ascii_digit() || c == '-');
+                prev_word = false;
+            }
+            Tok::Heredoc { .. } | Tok::HereString(_) => prev_word = false,
+        }
+    }
+    ports
+}
+
+/// Programs that run the project's own server code.
+const SERVER_RUNNERS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3",
+];
+
+/// The `PORT` a simple command `words` starts a project server on ([`ports_served_in_background`]).
+fn background_server_port(words: &[&str]) -> Option<u16> {
+    let mut port = None;
+    let mut rest = words.iter().map(|w| literal(w));
+    let program = loop {
+        let word = rest.next()??;
+        match word.split_once('=') {
+            Some((name, value)) if assignment_name(name) => {
+                if name == "PORT" {
+                    port = value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p >= 1024 && value.bytes().all(|b| b.is_ascii_digit()));
+                }
+            }
+            _ => break word,
+        }
+    };
+    if !SERVER_RUNNERS.contains(&program.as_str()) {
+        return None;
+    }
+    let args: Vec<String> = rest.collect::<Option<_>>()?;
+    let info = |a: &str| {
+        matches!(
+            a,
+            "--version"
+                | "-v"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "-e"
+                | "--eval"
+                | "-p"
+                | "--print"
+                | "-c"
+                | "-m"
+                | "-i"
+                | "--interactive"
+                | "--check"
+        ) || a.starts_with("--eval=")
+            || a.starts_with("--print=")
+    };
+    if args.iter().any(|a| info(a)) {
+        return None;
+    }
+    let first = args.iter().find(|a| !a.starts_with('-'))?;
+    let package_script = matches!(
+        first.as_str(),
+        "start" | "run" | "run-script" | "dev" | "serve" | "preview"
+    );
+    let runs = match program.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => package_script || program == "bun",
+        _ => true,
+    };
+    runs.then_some(port).flatten()
+}
+
+/// Whether `name` is a shell variable name (an assignment's left side).
+fn assignment_name(name: &str) -> bool {
+    let mut b = name.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Whether `text` may name the `.git` entry: a path component that is `.git` itself in any
+/// case (APFS and NTFS match names without case: `.GIT`), or one that may become it when the
+/// shell expands it. A glob or escape counts when it may match `.git` in any case
+/// ([`glob_may_match_git`]: `?g?t`, `[.]g[i]t`, `\.\g\i\t`), and any brace does
+/// (`{.,x}g{i,x}t`); a quote or expansion counts in a component that starts with `.` or spells
+/// `git` (`".git"`, `.$x`). A tracked file whose name only starts with `.git` (`.gitignore`,
+/// `.gitattributes`, `.github/x.yml`) is not the git folder, nor is a glob no spelling of
+/// `.git` matches (`test/*.js`): a listing of tracked files expanded into a later command
+/// (`wc -l $(git ls-files)` over a checkout with a `.gitignore`, gridcalc v0.1.54 ask 1) no
+/// longer reads as changing git.
 fn names_git_dir(text: &str) -> bool {
-    const EXPANDS: &[char] = &['*', '?', '[', '{', '\\', '$', '`', '\'', '"'];
+    const EXPANDS: &[char] = &['$', '`', '\'', '"'];
     text.split(|c: char| {
         c.is_whitespace() || matches!(c, '/' | '=' | ':' | ';' | '<' | '>' | '(' | ')' | '|' | '&')
     })
     .map(|component| component.trim_matches(['\'', '"']))
     .any(|c| {
-        c == ".git"
+        let lower = c.to_ascii_lowercase();
+        lower == ".git"
+            || c.contains('{')
+            || (c.contains(['*', '?', '[', '\\']) && glob_may_match_git(&lower))
             || (c.contains(EXPANDS)
-                && (c.starts_with('.') || c.contains("git") || c.contains(".g")))
+                && (lower.starts_with('.') || lower.contains("git") || lower.contains(".g")))
     })
+}
+
+/// Whether the shell pattern `pattern` (lowercase) may match `.git` in any case: `*`, `?` and
+/// `[…]` (with ranges and `!`/`^`) as the shell reads them, `\` taking the next character as
+/// itself, and `*` matching a leading dot too (`dotglob`, `GLOBIGNORE`). A pattern this cannot
+/// read counts as one that may.
+fn glob_may_match_git(pattern: &str) -> bool {
+    fn at(p: &[u8], s: &[u8]) -> bool {
+        let Some((&c, rest)) = p.split_first() else {
+            return s.is_empty();
+        };
+        match c {
+            b'*' => (0..=s.len()).any(|n| at(rest, &s[n..])),
+            b'?' => !s.is_empty() && at(rest, &s[1..]),
+            b'\\' => match rest.split_first() {
+                Some((&e, rest)) => s.first() == Some(&e) && at(rest, &s[1..]),
+                None => s.first() == Some(&b'\\') && at(rest, &s[1..]),
+            },
+            b'[' => {
+                let Some(close) = rest.iter().skip(1).position(|&b| b == b']').map(|n| n + 1)
+                else {
+                    return true;
+                };
+                let (set, after) = (&rest[..close], &rest[close + 1..]);
+                let (negated, set) = match set.split_first() {
+                    Some((b'!' | b'^', set)) => (true, set),
+                    _ => (false, set),
+                };
+                let Some(&ch) = s.first() else {
+                    return false;
+                };
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == b'-' {
+                        hit |= (set[i]..=set[i + 2]).contains(&ch);
+                        i += 3;
+                    } else {
+                        hit |= set[i] == ch;
+                        i += 1;
+                    }
+                }
+                hit != negated && at(after, &s[1..])
+            }
+            _ => s.first() == Some(&c) && at(rest, &s[1..]),
+        }
+    }
+    pattern.len() > 64 || at(pattern.as_bytes(), b".git")
 }
 
 /// Whether `words` is a filter that only drops or reorders the lines it reads from standard
@@ -2674,6 +2923,7 @@ enum Value {
     Raw(String),
 }
 
+#[derive(Clone)]
 struct State {
     vars: BTreeMap<String, Value>,
     /// Set once the script assigns, exports or unsets `TMPDIR`, `TMP` or `TEMP`: from then on
@@ -2692,6 +2942,10 @@ struct State {
     oldpwd: Option<String>,
     /// The folder a sure `cd` as the line's first part entered ([`Flat::sure_cd`]).
     first_sure_cd: Option<String>,
+    /// Set once `CDPATH` may hold folders: inherited from this process's environment (which the
+    /// agent's shell inherits) or set by the script. Then a `cd` to a relative name may enter a
+    /// folder found on it, not the one under `$PWD`.
+    cdpath: bool,
     temp_seq: usize,
     out_len: usize,
     /// Above zero inside a branch, loop body, group, chain, substitution or inner shell: code there
@@ -2791,9 +3045,14 @@ impl State {
         if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
             let left = self.cwd.clone();
+            // With `CDPATH` set a relative name may be found on it (`cd src` enters
+            // `$CDPATH/src`), so only an absolute folder is known then.
+            let cdpath = self.cdpath;
             self.cwd = match (dir, self.cwd.take()) {
                 (Some(d), _) if d.starts_with('/') => Some(d),
-                (Some(d), Some(cwd)) => Some(format!("{}/{d}", cwd.trim_end_matches('/'))),
+                (Some(d), Some(cwd)) if !cdpath => {
+                    Some(format!("{}/{d}", cwd.trim_end_matches('/')))
+                }
                 _ => None,
             };
             // Only what the `&&` chain after it runs is known to run there.
@@ -2838,6 +3097,7 @@ impl State {
             "TMPDIR" | "TMP" | "TEMP" => self.tmp_overridden = true,
             "PWD" => self.cwd = None,
             "OLDPWD" => self.oldpwd = None,
+            "CDPATH" => self.cdpath = true,
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
             n if n.starts_with("GIT_") => {
@@ -3631,7 +3891,12 @@ impl State {
         if words.is_none() || values.len() > MAX_LOOP_WORDS {
             values = vec![UNREAD_VALUE.to_owned()];
         }
-        for v in values {
+        // A list of known words whose passes would take the script past `MAX_PARTS` is read
+        // as a list too long to read: once, ahead and then with its value unknown (gridcalc
+        // v0.1.54 ask 42: 43 strings, six commands each).
+        let mut snapshot = (values.len() > 1 && !self.dry).then(|| (self.clone(), parts.len()));
+        let mut passes = values.into_iter();
+        while let Some(v) = passes.next() {
             if local && v != UNREAD_VALUE {
                 // A literal word binds its value; a glob or other expansion stays as written.
                 let bind = match literal(&v) {
@@ -3648,6 +3913,14 @@ impl State {
                 }
             }
             self.seq(body, depth + 1, parts)?;
+            if parts.len() > MAX_PARTS {
+                if let Some((saved, at)) = snapshot.take() {
+                    *self = saved;
+                    parts.truncate(at);
+                    self.unbind_loop(body, depth + 1)?;
+                    passes = vec![UNREAD_VALUE.to_owned()].into_iter();
+                }
+            }
         }
         // After the loop the name holds the last word (or what the body set, or nothing if the
         // body broke out early): it is unknown, not the value from before the loop.
@@ -4564,6 +4837,8 @@ impl State {
         self.programs_changed = true;
         self.listing_invalidated |= self.listing_used;
         self.cwd = None;
+        self.oldpwd = None;
+        self.cdpath = true;
     }
 }
 
@@ -4729,8 +5004,17 @@ pub(crate) const NUMBER_SENTINEL: &str = "/tamma-number";
 /// the run folder; as a program, one built while the command runs.
 pub(crate) const UNREAD_VALUE: &str = "$tamma_unread_value";
 
-/// What a process substitution (`<(…)`, `>(…)`) becomes in its word: the pipe's path.
-pub(crate) const PROCESS_PIPE: &str = "/dev/fd/63";
+/// What a process substitution (`<(…)`, `>(…)`) becomes in its word: a name in `/dev/fd` no
+/// open file has, so it never stands for a real path (`cat /dev/fd/63` is a read outside the
+/// run). Read as a path it is still one outside the run; a program that only reads may take it
+/// as the pipe only when the line does not spell it itself ([`spells_process_pipe`]).
+pub(crate) const PROCESS_PIPE: &str = "/dev/fd/tamma-process-pipe";
+
+/// Whether `command` holds [`PROCESS_PIPE`]'s name in its own text: then no word of it is taken
+/// for a process substitution's pipe, whatever its spelling.
+pub(crate) fn spells_process_pipe(command: &str) -> bool {
+    command.contains("tamma-process-pipe")
+}
 
 /// Appends [`UNREAD_VALUE`], keeping a following name character out of the variable's name.
 fn push_unread(out: &mut String, in_double: bool, next: Option<&u8>) {
@@ -5015,11 +5299,13 @@ fn substitute(value: &Value, in_double: bool) -> Option<String> {
             }
         }
         // A loop word left as written (a glob): inside double quotes it is spliced unquoted,
-        // so it still names every file it can match. Anything else stays dynamic.
+        // so it still names every file it can match. Anything else stays dynamic. A `-` inside
+        // it (`.run-output/*-test-output.txt`, gridcalc v0.1.54 ask 46) is part of a name; one
+        // that leads it could be an option.
         Value::Raw(r) if in_double => {
             let plain = !r.starts_with(['-', '~'])
                 && r.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._/*?[]+@,%:=".contains(&b));
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/*?[]+@,%:=-".contains(&b));
             plain.then(|| format!("\"{r}\""))
         }
         Value::Raw(r) => Some(r.clone()),
@@ -5079,6 +5365,37 @@ fn ends_command(t: &Tok) -> bool {
     matches!(t, Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close)
 }
 
+/// Whether an unquoted heredoc body expands nothing but plain parameters (`$W`, `${T}`, `$1`,
+/// `$?`): no command or arithmetic substitution, no backquote or backslash, no `${…}` operator
+/// whose word could hold one. Such a body is still text written to its target, with values put in
+/// (gridcalc v0.1.54 ask 34, `cat > "$T/probe.mjs" <<EOF` with `'$W/src/ops.js'` in it).
+fn expands_only_parameters(body: &str) -> bool {
+    let b = body.as_bytes();
+    let name = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            // A backslash (`\$x`, a line continuation) changes the text the shell writes: the
+            // readers that take the body as written would not see what it holds.
+            b'\\' | b'`' => return false,
+            b'$' => match b.get(i + 1) {
+                Some(b'(') => return false,
+                Some(b'{') => {
+                    let end = b[i + 2..].iter().position(|c| !name(*c)).map(|p| i + 2 + p);
+                    match end {
+                        Some(e) if e > i + 2 && b[e] == b'}' => i = e + 1,
+                        _ => return false,
+                    }
+                }
+                Some(b'[') => return false,
+                _ => i += 1,
+            },
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 /// Whether the heredoc at `toks[h]` is only data (#353): the shell hands its body to `cat` or
 /// `tee`, which write it to their redirect targets or the terminal, and nothing runs it.
 ///
@@ -5087,7 +5404,8 @@ fn ends_command(t: &Tok) -> bool {
 ///   the like read a heredoc as code.
 /// - Its output is not piped: `cat <<EOF | sh` runs the body.
 /// - It is the command's only heredoc, with no here-string.
-/// - The body expands nothing: its delimiter is quoted, or it has no `$`, backquote or `\`.
+/// - The body runs nothing: its delimiter is quoted, or it expands only plain parameters
+///   ([`expands_only_parameters`]).
 /// - It is at the top level of the script, outside any group, subshell, `if`, loop or other
 ///   compound command ([`top_level`]): `(cat <<EOF) | sh` and `if …; then cat <<EOF …; fi | sh`
 ///   pipe the body on from outside the simple command.
@@ -5095,7 +5413,7 @@ fn data_heredoc(toks: &[Tok], h: usize) -> bool {
     let Some(Tok::Heredoc { quoted, body, .. }) = toks.get(h) else {
         return false;
     };
-    if !*quoted && body.contains(['$', '`', '\\']) {
+    if !*quoted && !expands_only_parameters(body) {
         return false;
     }
     let start = toks[..h]
@@ -5384,6 +5702,67 @@ fn well_formed_checked(toks: &[Tok]) -> Result<(), Why> {
 mod tests {
     use super::*;
 
+    /// PR #625 review, blocking 2: only a server the line surely starts in the background,
+    /// before its first request, serves a port.
+    #[test]
+    fn ports_served_only_by_a_background_server_before_the_request() {
+        for (line, want) in [
+            ("PORT=3917 node src/server.js > \"$TMPDIR/s.log\" 2>&1 & P=$!; curl -s http://localhost:3917/", vec![3917]),
+            ("grep -n x src/server.js | head; (PORT=4791 node src/server.js > l 2>&1 & echo $! > p); curl -s http://localhost:4791/", vec![4791]),
+            ("PORT=5000 npm start & curl -s http://localhost:5000/", vec![5000]),
+            ("PORT=8080 node --version; curl -s -X POST http://127.0.0.1:8080/admin", vec![]),
+            ("PORT=8080 node --version & curl -s http://127.0.0.1:8080/admin", vec![]),
+            ("false && PORT=5000 python3 --version; curl http://127.0.0.1:5000/", vec![]),
+            ("false && PORT=5000 python3 app.py & curl http://127.0.0.1:5000/", vec![]),
+            ("false || (PORT=5000 python3 app.py &); curl http://127.0.0.1:5000/", vec![]),
+            ("if false; then PORT=5000 node s.js & fi; curl http://127.0.0.1:5000/", vec![]),
+            ("curl http://127.0.0.1:5000/; PORT=5000 node s.js &", vec![]),
+            ("PORT=5000 node s.js; curl http://127.0.0.1:5000/", vec![]),
+            ("PORT=80 node s.js & curl http://127.0.0.1:80/", vec![]),
+            ("PORT=\"$P\" node s.js & curl http://127.0.0.1:5000/", vec![]),
+            ("PORT=5000 node -e 'x' & curl http://127.0.0.1:5000/", vec![]),
+            ("PORT=5000 npm install & curl http://127.0.0.1:5000/", vec![]),
+            ("PORT=5000 cat s.js & curl http://127.0.0.1:5000/", vec![]),
+            ("f() { PORT=5000 node s.js & }; curl http://127.0.0.1:5000/", vec![]),
+            ("x=$(curl -s a); PORT=5000 node s.js & curl http://127.0.0.1:5000/", vec![]),
+        ] {
+            assert_eq!(ports_served_in_background(line), want, "{line}");
+        }
+    }
+
+    /// PR #625 review, should-fix 8: `.git` in any case, and every glob, brace or escape that
+    /// may expand to it.
+    #[test]
+    fn names_git_dir_in_any_case_or_spelling() {
+        for text in [
+            "ls .git",
+            "ls .GIT",
+            "ls .Git/config",
+            "ls ?g?t",
+            "ls [.]g[i]t",
+            "ls [.]G[I]T",
+            "ls {.,x}g{i,x}t",
+            r"ls \.\g\i\t",
+            "ls .g*",
+            "ls *",
+            "ls .[a-z]it",
+            "ls '.git'",
+            "ls .$x",
+        ] {
+            assert!(names_git_dir(text), "{text}");
+        }
+        for text in [
+            "ls .gitignore",
+            "cat .github/x.yml",
+            "ls test/*.js",
+            "ls src/?.txt",
+            "ls [!.]git",
+            "ls a.git",
+        ] {
+            assert!(!names_git_dir(text), "{text}");
+        }
+    }
+
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
     }
@@ -5495,6 +5874,12 @@ mod tests {
         );
         let d = without_data_heredocs("cat > a <<'EOF'\nrm -rf ~\nEOF").unwrap();
         assert_eq!(d.bodies, vec!["rm -rf ~\n".to_owned()]);
+        // Plain parameters only (gridcalc v0.1.54 ask 34): still text written to its target.
+        assert_eq!(
+            data("cat > \"$T/p.mjs\" <<EOF\nimport x from '$W/src/a.js';\n${T}\nEOF\nnode p")
+                .unwrap(),
+            ("cat > \"$T/p.mjs\"  \nnode p".to_owned(), 1)
+        );
     }
 
     /// A heredoc a program reads, or one the shell expands, stays where the readers see it.
@@ -5513,7 +5898,9 @@ mod tests {
             "tee --output-error=exit a <<'EOF'\nx\nEOF",
             "tee \"$F\" <<'EOF'\nx\nEOF",
             "cat > a <<EOF\n$(id)\nEOF",
-            "cat > a <<EOF\n$HOME\nEOF",
+            "cat > a <<EOF\n`id`\nEOF",
+            "cat > a <<EOF\n${HOME:-$(id)}\nEOF",
+            "cat > a <<EOF\n$[1+1]\nEOF",
             "cat > a <<EOF\na\\nb\nEOF",
             "cat > a <<'A' <<'B'\nx\nA\ny\nB",
             "cat > a <<'EOF' <<< 'x'\ny\nEOF",
@@ -6836,11 +7223,11 @@ mod tests {
         assert_eq!(f("cat <<'EOF'\nno end").unwrap(), "cat");
         assert_eq!(
             f("source <(curl -s x)").unwrap(),
-            "curl -s x ; source /dev/fd/63"
+            "curl -s x ; source /dev/fd/tamma-process-pipe"
         );
         assert_eq!(
             f("diff <(ls a) <(ls b)").unwrap(),
-            "ls a ; ls b ; diff /dev/fd/63 /dev/fd/63"
+            "ls a ; ls b ; diff /dev/fd/tamma-process-pipe /dev/fd/tamma-process-pipe"
         );
     }
 

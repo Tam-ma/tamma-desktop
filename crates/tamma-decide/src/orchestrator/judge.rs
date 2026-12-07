@@ -150,6 +150,10 @@ struct NamedAction {
     paths: Vec<String>,
     #[serde(default)]
     hosts: Vec<String>,
+    /// How many of `paths` the engine put in for a `$(git ls-files)` the model named
+    /// ([`listings_named`]): never the model's own.
+    #[serde(skip)]
+    listed: usize,
 }
 
 /// The actions one numbered part performs.
@@ -247,14 +251,27 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
 /// whether every substitution of the call was so named. Such a listing can name only the
 /// project's tracked files: a model that lists the substitution where the files it names go
 /// has listed them all (gridcalc v0.1.54 ask 1). Any other listing still needs a glob.
+///
+/// The index is read before the call runs, so the listing stands for it only when nothing the
+/// call runs before it may change git, files or programs (`git add -A && cat $(git ls-files)`,
+/// `git switch other && …` keep the glob requirement): [`crate::matrix::listing_unchanged_before`].
+/// The files it adds to an action do not count toward [`MAX_TARGETS`] (a project may track
+/// more than that; the index reader bounds the listing itself).
 fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
     let inner = targets_in(ask.input, ask.shell).inner;
+    let unchanged = || {
+        ask.input
+            .get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| crate::matrix::listing_unchanged_before(c, ask.root))
+    };
     let listing = |path: &str| {
         path.trim()
             .strip_prefix("$(")
             .and_then(|rest| rest.strip_suffix(')'))
             .map(str::trim)
             .filter(|body| *body == "git ls-files" && inner.iter().any(|i| i == body))
+            .filter(|_| unchanged())
             .and_then(|_| crate::matrix::tracked_listing(ask.root?))
     };
     let mut named = false;
@@ -264,6 +281,7 @@ fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
             match listing(&path) {
                 Some(files) => {
                     named = true;
+                    action.listed += files.len();
                     paths.extend(files);
                 }
                 None => paths.push(path),
@@ -384,7 +402,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
             {
                 return Err(format!("{} names no path or host", entry.id));
             }
-            if named.paths.len() + named.hosts.len() > MAX_TARGETS {
+            if named.paths.len() - named.listed + named.hosts.len() > MAX_TARGETS {
                 return Err("an action lists too many targets".into());
             }
             if held.is_none() {

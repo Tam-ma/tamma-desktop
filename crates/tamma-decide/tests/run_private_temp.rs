@@ -306,14 +306,20 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
             "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
         ] {
             let (id, level) = classify_bash(&ctx, &cmd);
+            // Where the system temp folder is `/tmp` itself (Linux), its quoted spelling is the
+            // same mounted private `/tmp` as the plain one.
+            let shared_is_tmp = shared.to_string() == "/tmp"
+                && cmd
+                    == format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'");
             let private_tmp = mounted
                 && cfg!(any(target_os = "macos", target_os = "linux"))
-                && [
-                    "npm test > /tmp/test.log 2>&1; grep ok /tmp/test.log",
-                    "T=/tmp; npm test > \"$T/x\" 2>&1; grep ok \"$T/x\"",
-                    "npm test > //tmp/./x 2>&1; grep ok /tmp/x",
-                ]
-                .contains(&cmd.as_str());
+                && (shared_is_tmp
+                    || [
+                        "npm test > /tmp/test.log 2>&1; grep ok /tmp/test.log",
+                        "T=/tmp; npm test > \"$T/x\" 2>&1; grep ok \"$T/x\"",
+                        "npm test > //tmp/./x 2>&1; grep ok /tmp/x",
+                    ]
+                    .contains(&cmd.as_str()));
             if private_tmp {
                 assert!(level <= 75, "mounted={mounted} `{cmd}`: got {id} ({level})");
             } else {

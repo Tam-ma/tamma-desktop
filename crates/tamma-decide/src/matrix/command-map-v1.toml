@@ -371,6 +371,24 @@ options = [
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
 examples = { match = ["grep -n -e TODO src/app.js"] }
 
+# Patterns read from a file (`-f`, as `-e` from the line): the file is a read like the others
+# (gridcalc v0.1.54 ask 48, `grep -vxF -f <(grep … a) b`).
+[[form]]
+id = "grep.pattern_file"
+command = "grep"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-f", "--file"]
+options = [
+  { names = ["-n", "-H", "-h", "-i", "-w", "-x", "-v", "-c", "-l", "-L", "-q", "-o", "-E", "-F", "-G", "-s", "-I", "-a", "-b", "--line-number", "--ignore-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--quiet", "--only-matching", "--extended-regexp", "--fixed-strings"], arity = "flag" },
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["grep -vxF -f src/a.txt src/b.txt"], not_match = ["grep -f /etc/shadow src/a.txt", "grep -rf src/a.txt ."] }
+
 [[form]]
 id = "find.read"
 command = "find"
@@ -464,7 +482,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--no-ext-diff", "--no-textconv", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -485,7 +503,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--no-ext-diff", "--no-textconv", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -506,7 +524,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--no-ext-diff", "--no-textconv", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -615,6 +633,40 @@ options = [
 positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_same_repo"]
 examples = { match = ["git ls-files", "git ls-files src"] }
+
+# Which ignore rule covers a path: reads the ignore files only (gridcalc v0.1.54 ask 32).
+[[form]]
+id = "git.check_ignore"
+command = "git"
+subcommand = ["check-ignore"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-v", "--verbose", "-n", "--non-matching", "-q", "--quiet", "-z", "--no-index"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git check-ignore -v .run-output", "git check-ignore -q -- dist"], not_match = ["git check-ignore -v /etc/hosts"] }
+
+# The refs and the commits they name, as a format prints them: no program runs, nothing is
+# written (gridcalc v0.1.54 asks 50 and 51). `git log --all` already reads as much.
+[[form]]
+id = "git.for_each_ref"
+command = "git"
+subcommand = ["for-each-ref"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["--shell", "--perl", "--python", "--tcl", "--ignore-case", "--omit-empty"], arity = "flag" },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["--sort", "--count", "--points-at", "--merged", "--no-merged", "--contains", "--no-contains"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git for-each-ref --format='%(refname) %(objectname:short)'", "git for-each-ref refs/heads"], not_match = ["git for-each-ref --format=x --stdin"] }
 
 [[form]]
 id = "git.merge_base"
@@ -1269,6 +1321,24 @@ positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "
 guards = ["requires_signal_confined"]
 examples = { match = ["kill 4312", "kill -9 4312", "kill -TERM %1", "kill -s TERM 4312"], not_match = ["kill", "kill -l"] }
 
+# `pkill -P <pid>`: the children of a process, under the same confinement as `kill` above
+# (gridcalc v0.1.54 ask 24, `kill $SPID; pkill -P $SPID`). By name it stays
+# `process.kill.other`.
+[[form]]
+id = "pkill.children_same_sandbox"
+command = "pkill"
+action_id = "process.stop.own"
+verb = ["execute"]
+where = ["in"]
+short_numeric_flag = true
+required_any_option = ["-P"]
+options = [
+  { names = ["-P"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-TERM", "-KILL", "-INT", "-HUP", "-SIGTERM", "-SIGKILL", "-SIGINT", "-SIGHUP"], arity = "flag" },
+]
+guards = ["requires_signal_confined"]
+examples = { match = ["pkill -P 4312", "pkill -TERM -P 4312"], not_match = ["pkill node", "pkill -f server"] }
+
 [[form]]
 id = "break.loop"
 command = "break"
@@ -1444,6 +1514,21 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
 examples = { match = ["diff -u a.txt b.txt", "diff -r src lib"] }
+
+# Byte-compare two files: reads both, prints where they differ (gridcalc v0.1.54 asks 40, 68).
+[[form]]
+id = "cmp.read"
+command = "cmp"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "--silent", "--quiet", "-l", "--verbose", "-b", "--print-bytes"], arity = "flag" },
+  { names = ["-n", "--bytes", "-i", "--ignore-initial"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
+examples = { match = ["cmp src/a.txt src/b.txt", "cmp -s src/a.txt src/b.txt"], not_match = ["cmp src/a.txt /etc/hosts"] }
 
 [[form]]
 id = "comm.read"
@@ -1801,8 +1886,8 @@ verb = ["execute"]
 where = ["in"]
 allow_short_clusters = true
 # `-0` sets the input record separator (`-0`, `-00`, `-0777`; `-0pi` clusters it): it reads
-# no file and runs nothing of its own.
-short_numeric_flag = true
+# no file and runs nothing of its own. Only `-0`'s own octal digits pass, never other digits.
+octal_zero_flag = true
 options_after_positionals = false
 required_any_option = ["-e", "-E"]
 options = [
@@ -1825,8 +1910,9 @@ action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
 allow_short_clusters = true
-# `-0` as in `perl.eval` (`perl -0pi -e …`, `perl -0777 -pi -e …`).
-short_numeric_flag = true
+# `-0` as in `perl.eval` (`perl -0pi -e …`, `perl -0777 -pi -e …`). Only `-0`'s octal digits:
+# digits after `-i` (`-pi123`) are a backup suffix and never match.
+octal_zero_flag = true
 options_after_positionals = false
 required_all_options = ["-i"]
 required_any_option = ["-e", "-E"]
@@ -1837,7 +1923,7 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt", "perl -0pi -e 's/a/b/' a.txt", "perl -0777 -pi -e 's/a/b/' a.txt"], not_match = ["perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt", "perl -pi -F -i.bak -e 's/a/b/' a.txt", "perl -pi -F -MPOSIX -e 's/a/b/' a.txt", "perl -pi -F -I/tmp -e 's/a/b/' a.txt"] }
+examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt", "perl -0pi -e 's/a/b/' a.txt", "perl -0777 -pi -e 's/a/b/' a.txt", "perl -00pi -e 's/a/b/' a.txt"], not_match = ["perl -pi123 -e 's/a/b/' a.txt", "perl -0pi123 -e 's/a/b/' a.txt", "perl -08pi -e 's/a/b/' a.txt", "perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt", "perl -pi -F -i.bak -e 's/a/b/' a.txt", "perl -pi -F -MPOSIX -e 's/a/b/' a.txt", "perl -pi -F -I/tmp -e 's/a/b/' a.txt"] }
 
 [[form]]
 id = "npm.test"
@@ -1953,7 +2039,7 @@ verb = ["read"]
 where = ["in"]
 allow_short_clusters = true
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--path-as-is"], arity = "flag" },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
   { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
@@ -1976,7 +2062,7 @@ verb = ["read"]
 where = ["in"]
 allow_short_clusters = true
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--path-as-is"], arity = "flag" },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
   { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
@@ -1999,7 +2085,7 @@ verb = ["read"]
 where = ["out"]
 allow_short_clusters = true
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--path-as-is"], arity = "flag" },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
   { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
@@ -2022,7 +2108,7 @@ verb = ["write"]
 where = ["in"]
 allow_short_clusters = true
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get", "--path-as-is"], arity = "flag" },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X", "-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
   { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" }, cluster_tail = true },
@@ -2046,7 +2132,7 @@ where = ["in"]
 allow_short_clusters = true
 required_all_options = ["--unix-socket"]
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--path-as-is"], arity = "flag" },
   { names = ["--unix-socket"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
@@ -2071,7 +2157,7 @@ where = ["in"]
 allow_short_clusters = true
 required_all_options = ["--unix-socket"]
 options = [
-  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get"], arity = "flag" },
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get", "--path-as-is"], arity = "flag" },
   { names = ["--unix-socket"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X", "-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
@@ -2221,9 +2307,9 @@ double_dash = "forbidden"
 options = [
   { names = ["--no-textconv"], arity = "flag" },
 ]
-positionals = { pre_dd = [{ kind = { kind = "rev_colon_path" }, repeat = { type = "exact", count = 1 } }] }
+positionals = { pre_dd = [{ kind = { kind = "rev_colon_path" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_same_repo"]
-examples = { match = ["git show HEAD:src/app.js"], not_match = ["git show HEAD:/etc/passwd"] }
+examples = { match = ["git show HEAD:src/app.js", "git show HEAD:SPEC.md HEAD:src/app.js"], not_match = ["git show HEAD:/etc/passwd", "git show HEAD:src/app.js HEAD:/etc/passwd"] }
 
 [[form]]
 id = "git.checkout.restore_path"

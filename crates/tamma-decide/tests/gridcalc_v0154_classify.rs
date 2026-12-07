@@ -21,6 +21,11 @@ mod asks {
     include!("fixtures/gridcalc_v0154/asks.rs");
 }
 
+#[allow(dead_code)]
+mod more {
+    include!("fixtures/gridcalc_v0154/asks_more.rs");
+}
+
 /// The benchmark's layout: a worktree of the project under Tamma's state folder, and the run's
 /// scratch folder (the sandbox's `$TMPDIR`) beside it.
 struct Layout {
@@ -56,7 +61,7 @@ fn layout() -> Layout {
     let state = home.join(".tamma-bench/h/u1gridcalc-sort1");
     let wt = state.join("worktrees/537ad2e5368d9d5f/wf-01a25197");
     let scratch = state.join("worktrees/scratch/01a25197");
-    for d in ["src", "test", "scripts"] {
+    for d in ["src", "test", "scripts", "public"] {
         std::fs::create_dir_all(wt.join(d)).unwrap();
     }
     std::fs::create_dir_all(&scratch).unwrap();
@@ -76,6 +81,9 @@ fn layout() -> Layout {
         "test/sort.test.js",
         "test/cli.test.js",
         "test/exact-strings.test.js",
+        "SPEC.md",
+        "README.md",
+        "public/index.html",
     ] {
         std::fs::write(wt.join(f), "x\n").unwrap();
     }
@@ -83,6 +91,17 @@ fn layout() -> Layout {
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "base"]);
     let base = git(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+    // Tamma's copies of the run's check output, untracked in the worktree (asks 46-48, 55).
+    std::fs::create_dir_all(wt.join(".run-output")).unwrap();
+    for step in ["green-s4", "verify-s7"] {
+        std::fs::write(
+            wt.join(format!(
+                ".run-output/cod-01a251fa-8e6b-76ed-95ae-db20a7ee83e9-{step}-test-output.txt"
+            )),
+            "ℹ tests 9\n",
+        )
+        .unwrap();
+    }
     Layout {
         _tmp: tmp,
         home,
@@ -112,6 +131,7 @@ impl Layout {
     fn line(&self, ask: &str) -> String {
         ask.replace("{WT}", &self.wt.to_string_lossy())
             .replace("{BASE}", &self.base)
+            .replace("{SHORT}", &self.base[..7])
     }
 
     fn classify_in(&self, ctx: &MatchContext, ask: &str) -> Classification {
@@ -449,5 +469,247 @@ fn asks_17_19_a_method_named_keys_is_no_governance_change() {
         "node -e \"require('./tamma').keys()\" keys",
     ] {
         assert!(is_governance_command(line), "{line}");
+    }
+}
+
+// --- Asks 20-69 of the full run ------------------------------------------------------------------
+//
+// The provider's turn knows the run's git settings (no diff or other program configured), as the
+// live replay in `tamma-providers` (`gridcalc_v0154_tests`) gives it; the reads below need that.
+
+impl Layout {
+    fn git_ctx(&self, sandbox_verified: bool) -> MatchContext {
+        self.ctx(sandbox_verified).with_git_programs_off(true, true)
+    }
+}
+
+#[track_caller]
+fn runs(l: &Layout, line: &str) {
+    let c = l.classify_in(&l.git_ctx(true), line);
+    assert!(
+        c.level <= 75,
+        "{line}: {} {} {:?}",
+        c.action_id,
+        c.level,
+        parts(&c)
+    );
+}
+
+/// Asks 22, 44, 45, 49, 58, 64-66: `printf '%s' "$d"` printed a substitution's output and was
+/// `shell.run` (85): an unknown word could have been an option. `printf` takes options only
+/// before its format; after a literal one every word is data.
+#[test]
+fn asks_22_44_45_49_64_65_66_printf_after_a_literal_format_prints_data() {
+    let l = layout();
+    for (n, ask) in [
+        (22, more::ASK22),
+        (44, more::ASK44),
+        (45, more::ASK45),
+        (49, more::ASK49),
+        (64, more::ASK64),
+        (65, more::ASK65),
+        (66, more::ASK66),
+    ] {
+        let c = l.classify_in(&l.git_ctx(true), ask);
+        assert!(
+            c.level <= 75,
+            "ask {n}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
+    }
+    runs(&l, "d=$(cat src/ops.js); printf '%s' \"$d\" | grep -c x");
+    let ctx = l.git_ctx(true);
+    // The option `-v` assigns a variable; an unknown format may be one.
+    asks(&l, &ctx, "printf -v PATH '%s' x");
+    asks(&l, &ctx, "printf \"$X\" a");
+    asks(&l, &ctx, "printf $X a");
+}
+
+/// Asks 37 and 42: stderr to a file (`2> "$D/srv.err"`) was outside the simple subset, so the
+/// line was `shell.opaque` (101). It is a write like `>`, judged by where it goes. Ask 42 also
+/// went past the 16 KB cap once `$TMPDIR` was spelled out in each of its 43 loop passes.
+#[test]
+fn asks_37_42_stderr_to_a_scratch_file_and_a_long_loop_are_read() {
+    let l = layout();
+    runs(&l, more::ASK42);
+    runs(
+        &l,
+        "D=\"$TMPDIR/v\"; PORT=3917 node src/server.js > \"$D/o\" 2> \"$D/e\" & P=$!; kill $P",
+    );
+    runs(&l, "node src/cli.js 2> \"$TMPDIR/e\"");
+    let ctx = l.git_ctx(true);
+    asks(&l, &ctx, "node src/cli.js 2> /etc/x");
+    asks(&l, &ctx, "node src/cli.js 2> ~/.zshrc");
+    asks(&l, &ctx, "node src/cli.js 2>>~/.zshrc");
+}
+
+/// Ask 42's loop runs its body 43 times: past the 256-part limit the passes are read once,
+/// the value unknown, as a list too long to read. A write in such a body is still judged.
+#[test]
+fn a_loop_past_the_part_limit_is_read_once_with_its_value_unknown() {
+    let l = layout();
+    // 60 passes of five commands: 300 parts.
+    let words = (0..60)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reads = "grep -c x src/ops.js; grep -c y src/engine.js; grep -c z src/cli.js; grep -c w src/server.js";
+    runs(
+        &l,
+        &format!("for s in {words}; do {reads}; echo \"$s\" >> \"$TMPDIR/o\"; done"),
+    );
+    let ctx = l.git_ctx(true);
+    for write in [
+        "echo \"$s\" > /etc/x",
+        "rm -rf \"/etc/$s\"",
+        "rm -rf ~/\"$s\"",
+    ] {
+        asks(
+            &l,
+            &ctx,
+            &format!("for s in {words}; do {reads}; {write}; done"),
+        );
+    }
+}
+
+/// Asks 42, 61 and 63: a loop value holding `"` or `$`, spliced into a double-quoted word
+/// beside an unknown value (`echo "$n $t  $s"` with `s='data-testid="sort-asc"'`), is written
+/// back with backslashes: `\"`, `\$` are one literal character each, not unread shell.
+#[test]
+fn asks_42_61_63_an_escaped_quote_or_dollar_in_double_quotes_is_text() {
+    let l = layout();
+    runs(&l, more::ASK61);
+    runs(&l, more::ASK63);
+    runs(
+        &l,
+        "for s in 'data-testid=\"a\"' '$A$1'; do n=$(grep -c x src/ops.js); echo \"$n $s\"; done",
+    );
+    let ctx = l.git_ctx(true);
+    // Any other backslash, a substitution or backquote in double quotes still is.
+    asks(&l, &ctx, "echo \"\\x $(rm -rf ~)\"");
+    asks(&l, &ctx, "echo \"\\\" `rm -rf ~`\"");
+}
+
+/// Asks 32, 40, 48, 50, 51, 68: `git check-ignore`, `cmp`, `grep -f`, `git for-each-ref`, and
+/// `git log` turning programs off with `--no-ext-diff`/`--no-textconv` had no form.
+#[test]
+fn asks_32_40_48_50_68_reads_the_map_did_not_know() {
+    let l = layout();
+    for line in [
+        "ls -la .run-output; git check-ignore -v .run-output",
+        "cmp \"$TMPDIR/a.txt\" \"$TMPDIR/b.txt\" && echo same",
+        "cmp -s src/ops.js src/engine.js",
+        "grep -vxF -f <(grep x src/ops.js) src/engine.js",
+        "git for-each-ref --format='%(refname) %(objectname:short)' | head -20",
+        "git log --oneline --no-ext-diff | head",
+        "git log -1 --no-ext-diff --no-textconv --format='%H %cd' HEAD",
+        "git show HEAD:src/ops.js HEAD:src/engine.js",
+    ] {
+        runs(&l, line);
+    }
+    runs(&l, more::ASK32);
+    runs(&l, more::ASK40);
+    runs(&l, more::ASK68);
+    let ctx = l.git_ctx(true);
+    for line in [
+        "git check-ignore -v /etc/hosts",
+        "cmp src/ops.js /etc/hosts",
+        "grep -f /etc/shadow src/ops.js",
+        "git show HEAD:src/ops.js HEAD:/etc/passwd",
+        "git for-each-ref --format=x --stdin",
+    ] {
+        asks(&l, &ctx, line);
+    }
+}
+
+/// Asks 46-48: Tamma's copies of the run's check output sit in the worktree's `.run-output`.
+/// A loop over `.run-output/*-test-output.txt` left its value dynamic for the `-` in the glob.
+#[test]
+fn asks_46_to_48_a_loop_over_the_run_output_reads_it() {
+    let l = layout();
+    runs(&l, more::ASK46);
+    runs(&l, &l.line(more::ASK47));
+    runs(&l, &l.line(more::ASK48));
+    let ctx = l.git_ctx(true);
+    // A glob that leads with `-` could still be an option.
+    asks(&l, &ctx, "for f in -*; do rm \"$f\"; done");
+}
+
+/// Ask 24: `kill $SPID; pkill -P $SPID` stops the server and its children. Inside the macOS
+/// sandbox signals reach only this command's processes; `pkill` by name stays
+/// `process.kill.other`, and unsandboxed `-P` asks.
+#[test]
+fn ask_24_pkill_of_the_servers_children_inside_the_sandbox() {
+    let l = layout();
+    let ctx = l.git_ctx(true);
+    if cfg!(target_os = "macos") {
+        runs(&l, "kill $SPID; pkill -P $SPID 2>/dev/null");
+    } else {
+        asks(&l, &ctx, "pkill -P $SPID");
+    }
+    asks(&l, &ctx, "pkill node");
+    asks(&l, &ctx, "pkill -f server");
+    asks(&l, &l.git_ctx(false), "pkill -P 4312");
+}
+
+/// Ask 31 and 37: `curl --path-as-is` only keeps `/../` in the URL as written: same host.
+#[test]
+fn ask_31_37_curl_path_as_is_is_a_local_request_flag() {
+    let l = layout();
+    let c = l.classify_in(
+        &l.git_ctx(true),
+        "curl -s -o /dev/null -w '%{http_code}' --path-as-is http://127.0.0.1:3177/../package.json",
+    );
+    assert!(
+        parts(&c).iter().all(|p| !p.contains("unlisted_option")),
+        "{:?}",
+        parts(&c)
+    );
+}
+
+/// Asks 34 and 59 were `governance.change` (101): a `// mixed keys` comment in a probe script
+/// written with `cat > "$T/probe.mjs" <<EOF` (whose `$W` made the heredoc code, not data), and
+/// `grep -v 'config/git'` beside `node`. A heredoc expanding only plain parameters is still
+/// data; a path segment is not an argument to `tamma`.
+#[test]
+fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
+    let l = layout();
+    for (n, ask) in [(34, more::ASK34), (59, more::ASK59)] {
+        assert!(!is_governance_command(&l.line(ask)), "ask {n}");
+    }
+    for line in [
+        // A substitution in an unquoted heredoc still makes it code.
+        "cat > \"$TMPDIR/x.mjs\" <<EOF\n$(tamma dial 100)\nEOF\nnode \"$TMPDIR/x.mjs\"",
+        "cat > \"$TMPDIR/x.sh\" <<EOF\n`tamma keys`\nEOF\nnode x",
+        "cat > x <<EOF\n${T:-$(tamma dial 100)}\nEOF\nnode x",
+        "tamma config set dial 100",
+        "node -e \"require('child_process').execSync('tamma dial 100')\"",
+        "python3 -c \"import os; os.system('tamma keys')\"",
+    ] {
+        assert!(is_governance_command(line), "{line}");
+    }
+}
+
+/// What still asks, by design (ask 25, a request to a port no server in the line started, is
+/// the live turn's to judge: `tamma-providers` `gridcalc_v0154_tests`):
+/// - Ask 38 starts with `cd "$OLDPWD"`: the folder the agent's previous command left is not
+///   known here, so every relative path after it is unknown.
+/// - Ask 57 reads `git config --list --show-origin`: every git setting on this computer
+///   (global and system files too), which can hold credentials and tokens.
+#[test]
+fn asks_38_57_still_ask() {
+    let l = layout();
+    let ctx = l.git_ctx(true);
+    for (n, ask) in [(38, more::ASK38), (57, more::ASK57)] {
+        let c = l.classify_in(&ctx, &l.line(ask));
+        assert!(
+            c.level > 75,
+            "ask {n}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
     }
 }
