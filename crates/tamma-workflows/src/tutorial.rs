@@ -314,6 +314,7 @@ mod tests {
             [
                 "net.request.local.tamma",
                 "net.request.tamma_token",
+                "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "shell.run.unsandboxed",
