@@ -107,6 +107,11 @@ impl PinnedRun {
 
     /// A verify step's turn: read-only, its declared checks pinned at the commit.
     fn verify_turn(&self, workflow: &str) -> TurnExecutionContext {
+        self.verify_turn_at(workflow, 75)
+    }
+
+    /// A verify step's turn at the given dial.
+    fn verify_turn_at(&self, workflow: &str, dial: u8) -> TurnExecutionContext {
         let base = rev_parse_head(&self.root);
         let mut pin = crate::project_checks::ProjectChecks::live(&self.root, true).unwrap();
         pin.ignored_baseline =
@@ -119,7 +124,7 @@ impl PinnedRun {
         .turn_spec();
         spec.cwd = Some(self.root.clone());
         spec.approval_policy = crate::approvals::ReadPolicy {
-            dial: 75,
+            dial,
             project_checks: Some(pin),
             declared_checks: true,
             worktree_edits: false,
@@ -906,4 +911,111 @@ fn r4_2_a_running_summary_that_is_journaled_late_does_not_replace_a_later_one() 
         vec![2],
         "the turn answered 2 read-only calls; the replayed summary says {counts:?}"
     );
+}
+
+/// Asked as the drivers ask, through the execution context: the approval event, then the
+/// decision. Returns whether it was allowed, and whether the attempt may now have changed
+/// something (Tabby v0.1.48 round 2).
+fn judged(exec: &TurnExecutionContext, req: &ApprovalRequest) -> (bool, bool) {
+    exec.reset_tool_activity();
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    let allowed = exec.decide(req).is_allow();
+    (allowed, exec.allowed_side_effects())
+}
+
+/// A read-only review that ran only reads may be handed to the next reviewer when its outcome
+/// is unknown. A command the rules run as a read (`cat`, `git status`, `ls`) is a read; a
+/// project check the rules run, or an edit they run on an editing turn, may change something.
+#[test]
+fn only_a_read_the_rules_run_leaves_the_attempt_read_only() {
+    let run = PinnedRun::new();
+    let exec = run.verify_turn("wf-judged");
+    for (i, command) in ["cat src/server.js | head -5", "git status", "ls src"]
+        .into_iter()
+        .enumerate()
+    {
+        let req = ApprovalRequest {
+            request_id: format!("read-{i}"),
+            tool_name: "Bash".into(),
+            input: json!({"command": command, "description": "read"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert_eq!(judged(&exec, &req), (true, false), "{command}");
+    }
+    let read = ApprovalRequest {
+        request_id: "read-file".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": run.root.join("src/server.js").display().to_string()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    assert_eq!(judged(&exec, &read), (true, false));
+    // The project's checks run by the rules too, and may write (build output, a cache).
+    assert_eq!(judged(&exec, &run.checks_request("checks-1")), (true, true));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let registry = written_after_answers(|_| {});
+    let (_turn, exec, edit) = editing_turn(&registry, &root, "wf-judged-edit");
+    assert_eq!(judged(&exec, &edit), (true, true));
+}
+
+/// Whatever a person allows may change something, even on a read-only step.
+#[test]
+fn a_call_a_person_allows_may_change_something() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let registry = written_after_answers(|_| {});
+    let (turn, exec, _) = editing_turn(&registry, &root, "wf-judged-person");
+    let exec = Arc::new(exec);
+    let req = agent_question("ask-1");
+    let (answered, answer) = std::sync::mpsc::channel();
+    let asking = exec.clone();
+    std::thread::spawn(move || {
+        let _ = answered.send(judged(&asking, &req));
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !turn.lock().pending.contains_key("ask-1") {
+        assert!(Instant::now() < deadline, "the card was never put");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    registry
+        .respond(&turn.turn_id, "ask-1", ApprovalChoice::AllowOnce, None)
+        .unwrap();
+    assert_eq!(
+        answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (true, true)
+    );
+}
+
+/// Tabby v0.1.48 round 3: a command that reads and also runs the project's checks runs the
+/// checks, which may write (build output, a cache), so the attempt is no longer read-only,
+/// even when the reading part outranks the checks (a read outside the folder at 90 over
+/// `test.run` at 30, which the rules run at dial 100). An in-folder read joined to the checks
+/// is the control: the checks win it.
+#[test]
+fn a_read_joined_to_a_project_check_may_change_something() {
+    let run = PinnedRun::new();
+    for (i, (dial, command)) in [
+        (100, "cat /etc/hosts && npm run test"),
+        (75, "cat src/server.js && npm run test"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let exec = run.verify_turn_at(&format!("wf-judged-compound-{i}"), dial);
+        let req = ApprovalRequest {
+            request_id: format!("compound-{i}"),
+            tool_name: "Bash".into(),
+            input: json!({"command": command, "description": "checks"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert_eq!(judged(&exec, &req), (true, true), "{command}");
+    }
 }
