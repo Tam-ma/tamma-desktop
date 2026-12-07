@@ -53,6 +53,13 @@ pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
 pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+/// Stable code: only a much weaker model is left for a step (every comparable account is out
+/// or excluded). The step stops and the person is asked; Tamma never runs it again by itself.
+pub const WEAKER_MODEL_ONLY: &str = tamma_providers::hub::WEAKER_MODEL_ONLY;
+/// Stable code: the prompt is larger than the context window of every model that may run the
+/// step. The step stops with the hub's words (how many tokens it needs, the largest window);
+/// nothing retries it, since no wait makes the prompt fit.
+pub const CONTEXT_TOO_SMALL: &str = tamma_providers::hub::CONTEXT_TOO_SMALL;
 /// A step that stopped because the daemon is stopping: the run is not failed, it goes on
 /// after the restart.
 pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
@@ -484,7 +491,8 @@ pub struct AgentOutput {
     /// The turn's models by kind; only `models.reported` is the model that ran.
     #[serde(flatten)]
     pub models: TurnModels,
-    /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
+    /// For a review: `cross_provider`, `cross_model`, `fresh_session` or `weak_fallback` (the
+    /// reviewer ran on a weak model, whatever its company).
     #[serde(default)]
     pub reviewer_independence: Option<String>,
     /// For a review: which kind of model the independence was judged on: `reported` (the
@@ -2270,23 +2278,7 @@ impl ChatModel for HubChat {
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
-            // Out of usage: the real reason, the reset time and the account it may switch to.
-            if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
-                return Err(PortError {
-                    reason: Some(QUOTA_EXHAUSTED.into()),
-                    message: quota["message"]
-                        .as_str()
-                        .unwrap_or("The account is out of usage.")
-                        .to_owned(),
-                    retryable: false,
-                    outcome_unknown: v["reconcile_required"] == true,
-                    data: Some(quota.clone()),
-                });
-            }
-            return Err(PortError {
-                reason: v["status"].as_str().map(str::to_owned),
-                ..PortError::retryable("The provider did not complete the reply.")
-            });
+            return Err(incomplete_reply(&v));
         }
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let mut text = Vec::new();
@@ -2310,6 +2302,41 @@ impl ChatModel for HubChat {
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
         })
+    }
+}
+
+/// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
+fn incomplete_reply(v: &Value) -> PortError {
+    // Out of usage: the real reason, the reset time and the account it may switch to.
+    if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
+        return PortError {
+            reason: Some(QUOTA_EXHAUSTED.into()),
+            message: quota["message"]
+                .as_str()
+                .unwrap_or("The account is out of usage.")
+                .to_owned(),
+            retryable: false,
+            outcome_unknown: v["reconcile_required"] == true,
+            data: Some(quota.clone()),
+        };
+    }
+    // Only a much weaker model is left, or the prompt fits no model's window: the person is
+    // asked, and nothing retries it.
+    if let Some(kind @ (WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL)) = v["error"]["kind"].as_str() {
+        return PortError {
+            reason: Some(kind.into()),
+            ..PortError::fatal(v["error"]["message"].as_str().unwrap_or(
+                if kind == WEAKER_MODEL_ONLY {
+                    "Only a much weaker model is left."
+                } else {
+                    "The prompt is larger than every available model's context window."
+                },
+            ))
+        };
+    }
+    PortError {
+        reason: v["status"].as_str().map(str::to_owned),
+        ..PortError::retryable("The provider did not complete the reply.")
     }
 }
 
@@ -2418,6 +2445,31 @@ mod tests {
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));
         assert_eq!(reply.models.reported, None);
         assert_eq!(reply.provider_instance_id.as_deref(), Some("acct"));
+    }
+
+    #[test]
+    fn a_chat_turn_stopped_for_a_weaker_model_says_so_and_is_not_retried() {
+        let weaker = incomplete_reply(&json!({"status": "suspended",
+            "error": {"kind": "weaker_model_only", "message": "Only a much weaker model is left."}}));
+        assert_eq!(weaker.reason.as_deref(), Some(WEAKER_MODEL_ONLY));
+        assert_eq!(weaker.message, "Only a much weaker model is left.");
+        assert!(!weaker.retryable);
+        let too_big = incomplete_reply(&json!({"status": "suspended",
+            "error": {"kind": "context_too_small", "message": "The prompt needs about 20000 tokens."}}));
+        assert_eq!(too_big.reason.as_deref(), Some(CONTEXT_TOO_SMALL));
+        assert_eq!(too_big.message, "The prompt needs about 20000 tokens.");
+        assert!(!too_big.retryable);
+        for kind in [WEAKER_MODEL_ONLY, CONTEXT_TOO_SMALL] {
+            let bare = incomplete_reply(&json!({"status": "suspended", "error": {"kind": kind}}));
+            assert!(!bare.message.is_empty() && !bare.retryable, "{kind}");
+        }
+        let quota = incomplete_reply(&json!({"status": "suspended",
+            "quota": {"message": "Out until 5pm."}, "reconcile_required": true}));
+        assert_eq!(quota.reason.as_deref(), Some(QUOTA_EXHAUSTED));
+        assert!(quota.outcome_unknown && !quota.retryable);
+        let other = incomplete_reply(&json!({"status": "failed"}));
+        assert_eq!(other.reason.as_deref(), Some("failed"));
+        assert!(other.retryable);
     }
 
     #[test]

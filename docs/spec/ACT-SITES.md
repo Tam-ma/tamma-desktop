@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 392 | 382 |
+| fs_write | 399 | 389 |
 | network | 101 | 101 |
 | durable_state | 599 | 235 |
-| **all** | **1095** | **718** |
+| **all** | **1102** | **725** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -83,6 +83,14 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `sandbox.rs` | `drop`: 8 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 14 fs_write; `redeem_ticket`: 2 fs_write; `take_local_server_ticket`: 1 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_ticket`: 1 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+
+## Approval journal: records journaled before the answer, under the state root
+
+`crates/tamma-providers/src/turns/store_writer.rs`. **Event after:** gap: no act event yet: approval journal under the state root, internal record keeping (the records it holds are the store events themselves), not an agent act.
+
+| File | Function: sites | Event today |
+|---|---|---|
+| `turns/store_writer.rs` | `open`: 2 fs_write; `open_append`: 1 fs_write; `restrict`: 1 fs_write; `temp_for`: 2 fs_write; `tidy_with`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
