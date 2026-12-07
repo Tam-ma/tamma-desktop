@@ -15,6 +15,7 @@
 //! * **Never bootstraps.** The server attaches to a running daemon only; it never spawns one.
 //!
 //! [Model Context Protocol]: https://modelcontextprotocol.io
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};
@@ -74,6 +75,8 @@ pub trait ControlPlane {
 enum ArgType {
     Str,
     Int,
+    Bool,
+    HelpOptions,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +111,10 @@ const LIMIT: Arg = Arg {
     required: false,
     description: "Maximum rows to return.",
 };
+
+/// How long `tamma_git_commit` / `tamma_git_push` wait: the commit's hooks and the push's
+/// (10 minutes each, `tamma_git::hygiene::HOOK_TIMEOUT`), and a minute for git itself.
+pub const GIT_TOOL_TIMEOUT_MS: u64 = 2 * 600_000 + 60_000;
 
 /// A daemon method exposed through an argument allowlist.
 #[derive(Debug)]
@@ -164,7 +171,7 @@ pub static TOOLS: &[ToolDef] = &[
         needs_agent_token: false,
         wait_timeout: false,
         name: "tamma_workflow_status",
-        description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`.",
+        description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`. A `waiting` workflow says what it waits on in `waiting_on`: `person` (a decision, a question or a tool approval), `coding` (its coding run is busy; nothing waits on you) or `stalled` (its coding run stopped on a failed call and nothing runs it; `workflow.resume` tries again). `coding` gives that run's step, whether it is stalled, and its pending tool approval count.",
         args: &[
             s("workflow_id", "Workflow id to inspect."),
             s("status", "Filter the list by workflow status."),
@@ -323,12 +330,49 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "tamma_providers_limits",
-        description: "See every account's limits: whether it is out, nearly used up or fine, its used percent and window, and when it resets (exact, estimated or unknown). Read-only.",
+        description: "Check limits for visible ACP, CLI and API accounts, including accounts outside the fallback list. See how much is used, the window and when it resets.",
         read_only: true,
         needs_agent_token: true,
         wait_timeout: false,
         args: &[],
         route: |_| "orc.tool.providers.limits",
+    },
+    ToolDef {
+        name: "tamma_providers_models",
+        description: "List all models reported by visible provider accounts. Refreshes by default. Set refresh to false to read the saved catalog.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("account_id", "Exact account ID, case-insensitive."),
+            s("provider", "Provider name or driver key, case-insensitive."),
+            Arg {name: "refresh", ty: ArgType::Bool, required: false, description: "Discover models now (default: true)."},
+        ],
+        route: |_| "orc.tool.providers.models",
+    },
+    // Commit and push through the `git-commit-push` workflow: the staged-secret check runs
+    // first, the project's automation level decides, and only the person answers a question.
+    // The checkout is the agent's own (from its token). Answers carry enums only.
+    ToolDef {
+        name: "tamma_git_commit",
+        description: "Commit what you staged (`git add` first) in your checkout, with `message`; `push: true` pushes the branch after. Tamma first checks by file name that no secret file (.env, keys, …) is staged, and stops if one is. When the project's automation level needs the person's OK, the answer is `needs_you`: check later with tamma_workflow_status. You cannot answer it yourself.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("message", "The commit message."),
+            Arg {name: "push", ty: ArgType::Bool, required: false, description: "Push the branch after committing."},
+        ],
+        route: |_| "orc.tool.git.commit",
+    },
+    ToolDef {
+        name: "tamma_git_push",
+        description: "Push your checkout's branch to its remote (the branch of the same name; never forced). Tamma first checks by file name that no commit being pushed adds a secret file, and stops if one does. When the person's OK is needed, the answer is `needs_you`.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.git.push",
     },
     ToolDef {
         name: "tamma_watch_cancel",
@@ -339,7 +383,243 @@ pub static TOOLS: &[ToolDef] = &[
         args: &[req("watch_id", "The watcher to cancel.")],
         route: |_| "orc.tool.watch.cancel",
     },
+    ToolDef {
+        name: "tamma_chat_history",
+        description: "Read this project's chat history between the person and Tamma (the Orchestrator), newest first. Strictly scoped to your own project.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            Arg {
+                name: "before_seq",
+                description: "Exclusive sequence cursor for older chat messages.",
+                ..LIMIT
+            },
+            LIMIT,
+        ],
+        route: |_| "orc.tool.chat.history",
+    },
+    ToolDef {
+        name: "tamma_thread_history",
+        description: "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in your project. Omit `thread_id` or set `predecessor: true` to read your predecessor/parent thread's history.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("thread_id", "Target thread id in your project (omit to read your predecessor/parent thread)."),
+            Arg {
+                name: "predecessor",
+                ty: ArgType::Bool,
+                required: false,
+                description: "Read your predecessor/parent thread in this project.",
+            },
+            s("workflow_id", "Optional workflow id in your project to include provider-switch lineage."),
+            Arg {
+                name: "before_ordinal",
+                description: "Exclusive transcript ordinal cursor.",
+                ..LIMIT
+            },
+            LIMIT,
+        ],
+        route: |_| "orc.tool.thread.history",
+    },
+    ToolDef {
+        name: "tamma_ask_orchestrator",
+        description: "Ask your project's Orchestrator (Tamma) a question mid-work and receive its context-grounded answer, or escalate to Needs you when human intent is required. Continue your work using the reply.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("question", "Your question for the project's Orchestrator."),
+            s("request_id", "Optional idempotency key (auto-generated if omitted)."),
+            Arg {
+                name: "options",
+                ty: ArgType::HelpOptions,
+                required: false,
+                description: "Optional list of up to 8 choices (strings or {label, text, recommended} objects).",
+            },
+            s("context", "Optional brief context for the Orchestrator (redacted and treated as untrusted data)."),
+            Arg {
+                name: "needs_user_intent",
+                ty: ArgType::Bool,
+                required: false,
+                description: "Set true when only the person can decide (escalates to Needs you).",
+            },
+        ],
+        route: |_| "orc.tool.orc.ask",
+    },
+    ToolDef {
+        name: "tamma_ask_orchestrator_reply",
+        description: "Check or wait for the reply to a question previously asked via `tamma_ask_orchestrator` (for example after it escalated to Needs you).",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: true,
+        args: &[
+            req("request_id", "The request_id returned by tamma_ask_orchestrator."),
+            Arg {
+                name: "timeout_ms",
+                description: "Optional wait deadline in milliseconds (0-600000).",
+                ..LIMIT
+            },
+        ],
+        route: |_| "orc.tool.orc.ask.reply",
+    },
+    // The designer's Juice tools (the Juice connector). The daemon holds the sign-in and decides
+    // each call by the caller's role and the project's automation level.
+    ToolDef {
+        name: "tamma_juice_get_account",
+        description: "Juice (design service, designer role only): read the account's credits, designs in progress and limits. Every answer has a `status` and a typed `outcome`; on `needs_you`, stop and ask the person instead of designing without Juice.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.juice.get_account",
+    },
+    ToolDef {
+        name: "tamma_juice_list_models",
+        description: "Juice (designer role only): list the design models the account can use.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.juice.list_models",
+    },
+    ToolDef {
+        name: "tamma_juice_list_generations",
+        description: "Juice (designer role only): list designs already made, newest first.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[Arg {name:"limit",description:"How many to return (1-100).",..LIMIT}, s("cursor","Where the previous page ended."), s("status","pending, processing, completed, failed or canceled.")],
+        route: |_| "orc.tool.juice.list_generations",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation",
+        description: "Juice (designer role only): read one design's status, title, progress and warnings.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_wait_for_generation",
+        description: "Juice (designer role only): wait until a design is finished. Outcome `timeout` means it is not done yet (call again); any other failure is how the design ended. Give `id`, or `ids` for up to 4.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[s("id","One design's id."), s("ids","Up to 4 design ids, comma-separated.")],
+        route: |_| "orc.tool.juice.wait_for_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_html",
+        description: "Juice (designer role only): get a finished design's page. It is saved in the project's designs folder (`path`) and returned as text (`html`). The page is the design direction: build from it and keep its look.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_html",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_download_url",
+        description: "Juice (designer role only): download a finished design's page into the project's designs folder and return where it is (`path`).",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_download_url",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_share",
+        description: "Juice (designer role only): read a design's public link, if it has one.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_share",
+    },
+    ToolDef {
+        name: "tamma_juice_create_generation",
+        description: "Juice (designer role only): ask Juice to make a design from a brief. Each design spends credits from the person's account, so the automation level may hold the call for their OK. Every answer has a `status` and a typed `outcome`; on `needs_you`, stop and ask the person instead of designing without Juice.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("prompt","The brief: what to design, for whom, and what any image or reference is for."), Arg {name:"count",description:"How many directions to make (1-4, default 1).",..LIMIT}, s("model","A model id from tamma_juice_list_models."), s("reference_ids","Up to 5 earlier design ids to build on, comma-separated."), s("images","Up to 4 https image links, separated by spaces.")],
+        route: |_| "orc.tool.juice.create_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_cancel_generation",
+        description: "Juice (designer role only): stop a design that is still being made.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.cancel_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_share_generation",
+        description: "Juice (designer role only): make a finished design readable by anyone who has the link. Needs the person's OK at most automation levels.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.share_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_unshare_generation",
+        description: "Juice (designer role only): turn off a design's public link.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.unshare_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_delete_generation",
+        description: "Juice (designer role only): delete a design and its images from Juice for good. Always needs the person's OK.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.delete_generation",
+    },
 ];
+
+fn valid_help_options(v: &Value) -> bool {
+    let Some(items) = v.as_array() else {
+        return false;
+    };
+    if items.len() > 8 {
+        return false;
+    }
+    items.iter().all(|item| match item {
+        Value::String(s) => !s.trim().is_empty() && s.len() <= 500,
+        Value::Object(m) => {
+            if !m
+                .keys()
+                .all(|k| matches!(k.as_str(), "label" | "text" | "action_key" | "recommended"))
+            {
+                return false;
+            }
+            let text_ok = m.get("text").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 500)
+            });
+            let label_ok = m.get("label").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 500)
+            });
+            let has_wording = m.contains_key("text") || m.contains_key("label");
+            let action_ok = m.get("action_key").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 160)
+            });
+            let rec_ok = m.get("recommended").is_none_or(Value::is_boolean);
+            text_ok && label_ok && has_wording && action_ok && rec_ok
+        }
+        _ => false,
+    })
+}
 
 fn tool(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
@@ -348,9 +628,19 @@ fn tool(name: &str) -> Option<&'static ToolDef> {
 impl ToolDef {
     fn bounds(&self, name: &str) -> (u64, u64) {
         match name {
+            "timeout_ms" if self.name == "tamma_ask_orchestrator_reply" => (0, 600_000),
             "timeout_ms" => (1000, 600000),
-            "before_ordinal" => (1, i64::MAX as u64),
-            "limit" if self.name == "tamma_thread_messages" => (1, 100),
+            "before_ordinal" | "before_seq" => (1, i64::MAX as u64),
+            "limit"
+                if matches!(
+                    self.name,
+                    "tamma_thread_messages" | "tamma_chat_history" | "tamma_thread_history"
+                ) =>
+            {
+                (1, 100)
+            }
+            "limit" if self.name == "tamma_juice_list_generations" => (1, 100),
+            "count" => (1, 4),
             "interval_minutes" => (5, 1440),
             "in_minutes" => (1, 527_040),
             _ => (1, 1000),
@@ -368,6 +658,27 @@ impl ToolDef {
                 ArgType::Int => {
                     json!({"type": "integer", "minimum": self.bounds(a.name).0, "maximum": self.bounds(a.name).1, "description": a.description})
                 }
+                ArgType::Bool => json!({"type": "boolean", "description": a.description}),
+                ArgType::HelpOptions => json!({
+                    "type": "array",
+                    "maxItems": 8,
+                    "description": a.description,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "text": {"type": "string"},
+                                    "action_key": {"type": "string"},
+                                    "recommended": {"type": "boolean"}
+                                },
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                }),
             };
             props.insert(a.name.into(), ty);
             if a.required {
@@ -387,7 +698,12 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema(),
-            "annotations": {"readOnlyHint": self.read_only, "destructiveHint": false, "openWorldHint": false},
+            // Juice tools reach a service outside this computer, and one of them deletes for good.
+            "annotations": {
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.name == "tamma_juice_delete_generation",
+                "openWorldHint": JUICE_TOOLS.contains(&self.name),
+            },
         })
     }
 
@@ -411,15 +727,19 @@ impl ToolDef {
                 ArgType::Str => v.as_str().is_some_and(|s| {
                     !s.is_empty()
                         && s.len()
-                            <= if matches!(k.as_str(), "text" | "comment") {
-                                32768
-                            } else {
-                                256
+                            <= match k.as_str() {
+                                "text" | "comment" => 32768,
+                                "message" => 16384,
+                                "context" => 8000,
+                                "question" => 4000,
+                                _ => 256,
                             }
                 }),
+                ArgType::Bool => v.is_boolean(),
                 ArgType::Int => v
                     .as_u64()
                     .is_some_and(|n| (self.bounds(k).0..=self.bounds(k).1).contains(&n)),
+                ArgType::HelpOptions => valid_help_options(v),
             };
             if !ok {
                 return Err(format!("argument `{k}` has an invalid value"));
@@ -472,6 +792,22 @@ impl ToolPolicy {
     }
     pub fn narrow(mut self, other: Self) -> Self {
         self.enabled.retain(|k| other.enabled.contains(k));
+        self
+    }
+
+    fn without(mut self, names: &[&'static str]) -> Self {
+        for name in names {
+            self.enabled.remove(name);
+        }
+        self
+    }
+
+    fn with_from(mut self, original: &Self, names: &[&'static str]) -> Self {
+        for name in names {
+            if original.enabled.contains(name) {
+                self.enabled.insert(name);
+            }
+        }
         self
     }
 
@@ -554,7 +890,11 @@ pub fn scrub(v: Value) -> Value {
 pub struct McpServer<C> {
     plane: C,
     policy: ToolPolicy,
+    base_policy: ToolPolicy,
     agent_token: Option<String>,
+    turn_id: Option<String>,
+    turn_token: Option<String>,
+    agent_session: bool,
     initialized: bool,
 }
 
@@ -579,33 +919,149 @@ fn tool_text(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
+const THREAD_READ_TOOLS: &[&str] = &[
+    "tamma_thread_messages",
+    "tamma_thread_read",
+    "tamma_thread_list",
+];
+const TURN_ASK_TOOLS: &[&str] = &["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"];
+/// The designer's Juice tools. A workflow's design step has no agent token, only its turn's
+/// credential, so these are also offered to a turn-authenticated session; the daemon then
+/// checks the turn's role.
+const JUICE_TOOLS: &[&str] = &[
+    "tamma_juice_get_account",
+    "tamma_juice_list_models",
+    "tamma_juice_list_generations",
+    "tamma_juice_get_generation",
+    "tamma_juice_wait_for_generation",
+    "tamma_juice_get_generation_html",
+    "tamma_juice_get_generation_download_url",
+    "tamma_juice_get_generation_share",
+    "tamma_juice_create_generation",
+    "tamma_juice_cancel_generation",
+    "tamma_juice_share_generation",
+    "tamma_juice_unshare_generation",
+    "tamma_juice_delete_generation",
+];
+
+/// Tools a running turn may call with its turn credential when it has no agent token.
+fn turn_auth_tool(name: &str) -> bool {
+    TURN_ASK_TOOLS.contains(&name) || JUICE_TOOLS.contains(&name)
+}
+
 impl<C: ControlPlane> McpServer<C> {
     pub fn new(plane: C, policy: ToolPolicy) -> Self {
-        let token = if let Some(path) = std::env::var_os("TAMMA_AGENT_CONFIG") {
-            std::fs::read(path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| {
-                    v.pointer("/mcpServers/tamma/env/TAMMA_AGENT_TOKEN")?
-                        .as_str()
-                        .map(str::to_owned)
-                })
-        } else {
-            std::env::var("TAMMA_AGENT_TOKEN").ok()
-        };
-        Self::with_token(plane, policy, token)
+        let config = std::env::var_os("TAMMA_AGENT_CONFIG")
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        Self::from_config_and_env(plane, policy, config.as_ref(), |k| std::env::var(k).ok())
     }
-    pub fn with_token(plane: C, mut policy: ToolPolicy, token: Option<String>) -> Self {
-        let agent_token = token.filter(|s| !s.is_empty());
-        if agent_token.is_none() {
-            policy = policy.narrow(ToolPolicy::read_only());
-        }
-        McpServer {
-            agent_token,
+
+    /// Constructs an MCP server directly from a `TAMMA_AGENT_CONFIG` JSON file written by
+    /// `private_agent_config` (reading `TAMMA_AGENT_TOKEN`, `TAMMA_TURN_ID`, `TAMMA_TURN_TOKEN`,
+    /// and `TAMMA_AGENT_SESSION` strictly from that file without touching process env vars).
+    pub fn from_agent_config_file(
+        plane: C,
+        policy: ToolPolicy,
+        config_path: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let bytes = std::fs::read(config_path)?;
+        let config: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Self::from_config_and_env(
             plane,
             policy,
+            Some(&config),
+            |_| None,
+        ))
+    }
+
+    fn from_config_and_env(
+        plane: C,
+        policy: ToolPolicy,
+        config: Option<&Value>,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let read_cfg = |key: &str| {
+            config
+                .and_then(|v| v.pointer(&format!("/mcpServers/tamma/env/{key}")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let read_cfg_or_env =
+            |key: &str| read_cfg(key).or_else(|| env_var(key).filter(|s| !s.trim().is_empty()));
+        let token = read_cfg_or_env("TAMMA_AGENT_TOKEN");
+        // Turn credentials live strictly in the 0600 TAMMA_AGENT_CONFIG file; never fall back
+        // to process environment variables when TAMMA_AGENT_CONFIG is absent or incomplete.
+        let turn_id = read_cfg("TAMMA_TURN_ID");
+        let turn_token = read_cfg("TAMMA_TURN_TOKEN");
+        let agent_session = read_cfg_or_env(tamma_core::AGENT_SESSION_ENV).is_some();
+        let mut server = Self::with_token(plane, policy, token);
+        server.turn_id = turn_id;
+        server.turn_token = turn_token;
+        server.agent_session = agent_session;
+        server.recompute_policy();
+        server
+    }
+    pub fn with_token(plane: C, policy: ToolPolicy, token: Option<String>) -> Self {
+        let agent_token = token.filter(|s| !s.is_empty());
+        let mut server = McpServer {
+            agent_token,
+            turn_id: None,
+            turn_token: None,
+            agent_session: false,
+            plane,
+            base_policy: policy.clone(),
+            policy,
             initialized: false,
+        };
+        server.recompute_policy();
+        server
+    }
+
+    /// Associates a running turn id (e.g. `TAMMA_TURN_ID`) for ask-orchestrator session binding.
+    pub fn with_turn_id(mut self, turn_id: Option<String>) -> Self {
+        self.turn_id = turn_id.filter(|s| !s.trim().is_empty());
+        self.recompute_policy();
+        self
+    }
+
+    /// Associates a running turn credential (`TAMMA_TURN_ID`, `TAMMA_TURN_TOKEN`) for workflow
+    /// stage turns authenticating to `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`.
+    pub fn with_turn_auth(mut self, turn_id: Option<String>, turn_token: Option<String>) -> Self {
+        self.turn_id = turn_id.filter(|s| !s.trim().is_empty());
+        self.turn_token = turn_token.filter(|s| !s.is_empty());
+        self.recompute_policy();
+        self
+    }
+
+    /// Marks whether this MCP server is running inside an agent session (`TAMMA_AGENT_SESSION`).
+    /// When `true` and no `agent_token` is present, tokenless thread-history reads are disabled.
+    pub fn with_agent_session(mut self, agent_session: bool) -> Self {
+        self.agent_session = agent_session;
+        self.recompute_policy();
+        self
+    }
+
+    fn has_turn_auth(&self) -> bool {
+        self.turn_id.is_some() && self.turn_token.is_some()
+    }
+
+    fn recompute_policy(&mut self) {
+        let mut effective = self.base_policy.clone();
+        if self.agent_token.is_none() {
+            effective = effective.narrow(ToolPolicy::read_only());
+            if self.has_turn_auth() {
+                effective = effective
+                    .with_from(&self.base_policy, TURN_ASK_TOOLS)
+                    .with_from(&self.base_policy, JUICE_TOOLS);
+            }
+            if self.agent_session {
+                effective = effective.without(THREAD_READ_TOOLS);
+            }
         }
+        self.policy = effective;
     }
 
     pub fn initialized(&self) -> bool {
@@ -690,10 +1146,62 @@ impl<C: ControlPlane> McpServer<C> {
             Err(e) => return rpc_result(id, tool_text(e, true)),
         };
         if def.needs_agent_token {
-            args["agent_token"] = json!(self.agent_token);
+            if let Some(token) = &self.agent_token {
+                args["agent_token"] = json!(token);
+            } else if !turn_auth_tool(def.name) || !self.has_turn_auth() {
+                return rpc_result(
+                    id,
+                    tool_text(
+                        "missing required agent credential for this tool".into(),
+                        true,
+                    ),
+                );
+            }
+        } else if THREAD_READ_TOOLS.contains(&def.name) {
+            if let Some(token) = &self.agent_token {
+                args["agent_token"] = json!(token);
+            } else if self.agent_session {
+                return rpc_result(
+                    id,
+                    tool_text(
+                        "agent sessions require an agent_token to read thread history".into(),
+                        true,
+                    ),
+                );
+            }
+        }
+        if turn_auth_tool(def.name) {
+            if let Some(turn_id) = &self.turn_id {
+                args["turn_id"] = json!(turn_id);
+            }
+            if let Some(turn_token) = &self.turn_token {
+                args["turn_token"] = json!(turn_token);
+            }
         }
         let timeout = if def.wait_timeout {
-            args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+            if def.name == "tamma_ask_orchestrator_reply" {
+                match args["timeout_ms"].as_u64() {
+                    Some(ms) if ms > 0 => ms.min(600_000) + 10_000,
+                    _ => 30_000,
+                }
+            } else {
+                args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+            }
+        } else if def.name == "tamma_juice_wait_for_generation" {
+            // Juice holds a wait open for up to two and a half minutes.
+            200_000
+        } else if JUICE_TOOLS.contains(&def.name) {
+            // One call to Juice, a sign-in renewal and, for a download, the page itself.
+            135_000
+        } else if def.name == "tamma_ask_orchestrator" {
+            // Orchestrator reply may invoke a chat model turn.
+            120_000
+        } else if matches!(def.name, "tamma_git_commit" | "tamma_git_push") {
+            // A commit's hooks and then a push's each get up to 10 minutes.
+            GIT_TOOL_TIMEOUT_MS
+        } else if def.name == "tamma_providers_models" && args["refresh"] != false {
+            // Catalog refresh may probe several accounts in one call.
+            120_000
         } else {
             30000
         };
@@ -809,7 +1317,18 @@ impl ControlPlane for DaemonControlPlane {
                     let rpc = e.rpc().expect("checked above");
                     return Err(rpc_error_text(&rpc.message, rpc.data.as_ref()));
                 }
-                Err(e) if attempt == 1 || matches!(method, "thread.send" | "thread.wait") => {
+                Err(e)
+                    if attempt == 1
+                        || matches!(
+                            method,
+                            "thread.send"
+                                | "thread.wait"
+                                | "orc.agent.request"
+                                | "orc.agent.reply"
+                                | "orc.tool.orc.ask"
+                                | "orc.tool.orc.ask.reply"
+                        ) =>
+                {
                     return Err(format!("tammad connection failed: {e}"))
                 }
                 // Dropped connection: reconnect once.
@@ -921,6 +1440,33 @@ mod tests {
     }
 
     #[test]
+    fn string_argument_builders_match_the_published_thread_wait_contract() {
+        let tool = tool("tamma_thread_wait").unwrap();
+        let schema = tool.input_schema();
+        for arg in [
+            req("thread_id", "Target thread."),
+            s(
+                "after_message_id",
+                "Wait for work from this message onward.",
+            ),
+        ] {
+            assert_eq!(schema["properties"][arg.name]["type"], "string");
+            assert_eq!(
+                schema["properties"][arg.name]["description"],
+                arg.description
+            );
+            assert_eq!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == arg.name),
+                arg.required
+            );
+        }
+    }
+
+    #[test]
     fn tool_plans_route_and_validate() {
         let wf = tool("tamma_workflow_status").unwrap();
         assert_eq!(
@@ -945,6 +1491,40 @@ mod tests {
     }
 
     #[test]
+    fn git_tools_need_an_agent_token_and_validate() {
+        assert!(!ToolPolicy::read_only().allows("tamma_git_commit"));
+        assert!(ToolPolicy::agent().allows("tamma_git_commit"));
+        assert!(ToolPolicy::agent().allows("tamma_git_push"));
+        let commit = tool("tamma_git_commit").unwrap();
+        assert_eq!(
+            commit
+                .plan(&json!({"message": "Fix the parser", "push": true}))
+                .unwrap(),
+            (
+                "orc.tool.git.commit",
+                json!({"message": "Fix the parser", "push": true})
+            )
+        );
+        assert!(
+            commit.plan(&json!({"push": true})).is_err(),
+            "message is required"
+        );
+        assert!(commit
+            .plan(&json!({"message": "m", "push": "yes"}))
+            .is_err());
+        assert!(commit.plan(&json!({"message": "m", "path": "x"})).is_err());
+        let schema = commit.input_schema();
+        assert_eq!(schema["properties"]["push"]["type"], "boolean");
+        let push = tool("tamma_git_push").unwrap();
+        assert_eq!(push.plan(&Value::Null).unwrap().0, "orc.tool.git.push");
+        assert!(push.plan(&json!({"force": true})).is_err());
+        // No tool answers an approval: that is the person's, in Tamma Desktop.
+        assert!(TOOLS
+            .iter()
+            .all(|t| !(t.route)(&Map::new()).starts_with("task.")));
+    }
+
+    #[test]
     fn spec_for_injection() {
         let spec = tamma_mcp_spec(
             Path::new("/opt/tamma/bin/tamma"),
@@ -962,6 +1542,101 @@ mod tests {
                 "--tools",
                 "tamma_thread_list"
             ]
+        );
+    }
+
+    #[test]
+    fn turn_credentials_never_fall_back_to_process_env() {
+        struct NoopPlane;
+        impl ControlPlane for NoopPlane {
+            fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+        }
+
+        let env_lookup = |key: &str| match key {
+            "TAMMA_TURN_ID" => Some("turn-env-only".into()),
+            "TAMMA_TURN_TOKEN" => Some("env-only-turn-cred".into()),
+            k if k == tamma_core::AGENT_SESSION_ENV => Some("1".into()),
+            _ => None,
+        };
+
+        // 1. Absent TAMMA_AGENT_CONFIG: env-only turn credentials are ignored.
+        let mut no_cfg =
+            McpServer::from_config_and_env(NoopPlane, ToolPolicy::agent(), None, env_lookup);
+        assert!(no_cfg.turn_id.is_none());
+        assert!(no_cfg.turn_token.is_none());
+        assert!(no_cfg.agent_session);
+        let listed = no_cfg
+            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"tamma_ask_orchestrator"));
+        assert!(!names.contains(&"tamma_ask_orchestrator_reply"));
+
+        // 2. Incomplete TAMMA_AGENT_CONFIG (has TAMMA_TURN_ID only): does not read TAMMA_TURN_TOKEN from env.
+        let partial = json!({
+            "mcpServers": {
+                "tamma": {
+                    "env": {
+                        "TAMMA_TURN_ID": "turn-cfg-partial",
+                        "TAMMA_AGENT_SESSION": "1",
+                    }
+                }
+            }
+        });
+        let partial_srv = McpServer::from_config_and_env(
+            NoopPlane,
+            ToolPolicy::agent(),
+            Some(&partial),
+            env_lookup,
+        );
+        assert_eq!(partial_srv.turn_id.as_deref(), Some("turn-cfg-partial"));
+        assert!(partial_srv.turn_token.is_none());
+
+        // 3. Complete TAMMA_AGENT_CONFIG loads both turn credentials and unlocks ask tools.
+        let full = json!({
+            "mcpServers": {
+                "tamma": {
+                    "env": {
+                        "TAMMA_TURN_ID": "turn-cfg-1",
+                        "TAMMA_TURN_TOKEN": "cfg-turn-cred",
+                        "TAMMA_AGENT_SESSION": "1",
+                    }
+                }
+            }
+        });
+        let mut full_srv =
+            McpServer::from_config_and_env(NoopPlane, ToolPolicy::agent(), Some(&full), |_| None);
+        assert_eq!(full_srv.turn_id.as_deref(), Some("turn-cfg-1"));
+        assert!(full_srv.turn_token.is_some());
+        let listed_full = full_srv
+            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let full_names: Vec<&str> = listed_full["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(full_names.contains(&"tamma_ask_orchestrator"));
+        assert!(full_names.contains(&"tamma_ask_orchestrator_reply"));
+        let reply = full_srv
+            .handle(json!({"id":2,"method":"tools/call","params":{
+                "name":"tamma_ask_orchestrator","arguments":{"question":"Proceed?"}
+            }}))
+            .unwrap();
+        assert!(reply["result"]["isError"] == false);
+        let debug = format!("{full_srv:?}");
+        assert!(debug.contains("initialized"));
+        assert!(
+            !debug.contains("cfg-turn-cred"),
+            "debug output included the fixture credential"
         );
     }
 }

@@ -101,6 +101,145 @@ function Assert-InstalledIcons([string]$folder) {
   return $appExe
 }
 
+# Evidence for an uninstall that fails: what runs from the install folder, and what holds its
+# exes. Tauri's uninstaller asks Restart Manager which processes use the app exe and stops
+# (exit 2) when one of them cannot be closed. So this asks Restart Manager the same question,
+# and also lists the volume's file system and Defender's state. Diagnostics only: never throws.
+$rmHelper = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TammaRestartManager {
+  [StructLayout(LayoutKind.Sequential)]
+  struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct RM_PROCESS_INFO {
+    public RM_UNIQUE_PROCESS Process;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+    public int ApplicationType;
+    public uint AppStatus;
+    public uint TSSessionId;
+    [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+  }
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+  [DllImport("rstrtmgr.dll")]
+  static extern int RmEndSession(uint session);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+  static extern int RmRegisterResources(uint session, uint nFiles, string[] files, uint nApps, IntPtr apps, uint nServices, string[] services);
+  [DllImport("rstrtmgr.dll")]
+  static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, out uint rebootReasons);
+
+  // One line per process Restart Manager says uses `file`, then its reboot reasons.
+  public static string[] Users(string file) {
+    var lines = new List<string>();
+    uint session;
+    int rc = RmStartSession(out session, 0, new StringBuilder(64));
+    if (rc != 0) { lines.Add("RmStartSession failed: " + rc); return lines.ToArray(); }
+    try {
+      rc = RmRegisterResources(session, 1, new[] { file }, 0, IntPtr.Zero, 0, null);
+      if (rc != 0) { lines.Add("RmRegisterResources failed: " + rc); return lines.ToArray(); }
+      uint needed, count = 0, reasons;
+      RM_PROCESS_INFO[] info = null;
+      rc = RmGetList(session, out needed, ref count, null, out reasons);
+      // ERROR_MORE_DATA: the list can grow between calls, so retry a few times.
+      for (int attempt = 0; rc == 234 && attempt < 5; attempt++) {
+        info = new RM_PROCESS_INFO[needed];
+        count = needed;
+        rc = RmGetList(session, out needed, ref count, info, out reasons);
+      }
+      if (rc != 0) { lines.Add("RmGetList failed: " + rc); return lines.ToArray(); }
+      for (int i = 0; i < count; i++) {
+        var p = info[i];
+        lines.Add(string.Format("pid {0} '{1}' service '{2}' type {3} status {4} session {5} restartable {6}",
+          p.Process.dwProcessId, p.strAppName, p.strServiceShortName, p.ApplicationType, p.AppStatus,
+          p.TSSessionId, p.bRestartable));
+      }
+      lines.Add(string.Format("{0} process(es); reboot reasons 0x{1:x}", count, reasons));
+    } finally { RmEndSession(session); }
+    return lines.ToArray();
+  }
+}
+'@
+# Compiling the helper must never break the test: without it, the Restart Manager lines are skipped.
+if (-not ('TammaRestartManager' -as [type])) {
+  try { Add-Type -TypeDefinition $rmHelper } catch { Write-Host "(could not compile the Restart Manager helper: $_)" }
+}
+function Get-ExeUsers([string]$file) {
+  if ('TammaRestartManager' -as [type]) { return [TammaRestartManager]::Users($file) }
+  return @('Restart Manager helper unavailable')
+}
+
+function Show-InstallDirUsers([string]$folder, [string]$when) {
+  try {
+    Write-Host "Install folder users ${when}:"
+    $prefix = $folder.TrimEnd('\') + '\'
+    $running = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+    Write-Host "  processes running from ${folder}: $($running.Count)"
+    foreach ($p in $running) {
+      Write-Host "    pid $($p.ProcessId) parent $($p.ParentProcessId) $($p.ExecutablePath) :: $($p.CommandLine)"
+    }
+    foreach ($exe in @(Get-ChildItem -LiteralPath $folder -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
+      Write-Host "  Restart Manager, users of $($exe.Name):"
+      foreach ($line in Get-ExeUsers $exe.FullName) {
+        Write-Host "    $line"
+        if ($line -match '^pid (\d+) ') {
+          $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($Matches[1])" -ErrorAction SilentlyContinue
+          if ($proc) { Write-Host "      parent $($proc.ParentProcessId) $($proc.ExecutablePath)" }
+        }
+      }
+    }
+  } catch {
+    Write-Host "  (could not list the install folder's users: $_)"
+  }
+}
+
+# After a failed uninstall: whoever held the app exe may let go within moments, so sample
+# Restart Manager every 100 ms for a few seconds and print each change, with the process name.
+function Watch-ExeUsers([string]$exe, [int]$seconds) {
+  try {
+    if (-not (Test-Path -LiteralPath $exe)) { return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $last = $null
+    while ($sw.Elapsed.TotalSeconds -lt $seconds) {
+      $now = @(Get-ExeUsers $exe | ForEach-Object {
+          if ($_ -match '^pid (\d+) ') {
+            $p = Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue
+            "$_ [$(if ($p) { "$($p.ProcessName), session $($p.SessionId)" } else { 'exited' })]"
+          } else { $_ } }) -join ' | '
+      if ($now -ne $last) {
+        Write-Host ('  +{0,5:n0} ms {1}: {2}' -f $sw.Elapsed.TotalMilliseconds, (Split-Path $exe -Leaf), $now)
+        $last = $now
+      }
+      Start-Sleep -Milliseconds 100
+    }
+  } catch {
+    Write-Host "  (could not watch $exe's users: $_)"
+  }
+}
+
+function Show-VolumeAndDefender([string]$folder) {
+  try {
+    $drive = (Split-Path -Qualifier $folder).TrimEnd(':')
+    $vol = Get-Volume -DriveLetter $drive
+    Write-Host "Volume ${drive}: file system $($vol.FileSystem), type $($vol.FileSystemType)"
+    $savedExit = $global:LASTEXITCODE
+    & fsutil devdrv query "${drive}:" 2>&1 | ForEach-Object { Write-Host "  $_" }
+    $global:LASTEXITCODE = $savedExit
+  } catch {
+    Write-Host "  (could not read the volume: $_)"
+  }
+  try {
+    $mp = Get-MpComputerStatus -ErrorAction Stop
+    Write-Host "Defender: antivirus $($mp.AntivirusEnabled), real-time $($mp.RealTimeProtectionEnabled), on-access $($mp.OnAccessProtectionEnabled), behavior $($mp.BehaviorMonitorEnabled)"
+  } catch {
+    Write-Host "  (could not read Defender's state: $_)"
+  }
+}
+
 $userFolders = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))
 $commonFolders = @([Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('CommonDesktopDirectory'))
 
@@ -143,9 +282,25 @@ Remove-Item -LiteralPath $startLnk  # our own test shortcut; the uninstaller rig
 Assert ((Get-LnkIcon $desktopLnk) -ieq "$appExe,0") 'the desktop shortcut still uses the app icon'
 
 # `_?=` runs the uninstaller in place so it finishes before Start-Process returns.
-Invoke-Program (Join-Path $installDir 'uninstall.exe') @('/S', "_?=$installDir")
-Assert (-not (Test-Path -LiteralPath $desktopLnk)) 'uninstall removed the desktop shortcut'
-Assert (-not (Test-Path -LiteralPath $appExe)) 'uninstall removed the app'
+Show-VolumeAndDefender $installDir
+Show-InstallDirUsers $installDir 'before uninstalling'
+try {
+  Invoke-Program (Join-Path $installDir 'uninstall.exe') @('/S', "_?=$installDir")
+} catch {
+  Watch-ExeUsers $appExe 5
+  Show-InstallDirUsers $installDir 'after the uninstaller failed'
+  throw
+}
+# Record what the uninstaller left before watching: a file held open with delete sharing is
+# delete-pending and vanishes when its holder lets go, which must still fail the test.
+$desktopLnkLeft = Test-Path -LiteralPath $desktopLnk
+$appExeLeft = Test-Path -LiteralPath $appExe
+if ($appExeLeft) {
+  Watch-ExeUsers $appExe 5
+  Show-InstallDirUsers $installDir 'after uninstalling (the app exe is still there)'
+}
+Assert (-not $desktopLnkLeft) 'uninstall removed the desktop shortcut'
+Assert (-not $appExeLeft) 'uninstall removed the app'
 Write-Host '::endgroup::'
 
 # ---- MSI: v0.1.24, then this build (a major upgrade) ----------------------------------------

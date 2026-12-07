@@ -19,23 +19,26 @@ pub(crate) enum StoreError {
 
 /// Reads a value; `None` when there is none.
 pub(crate) fn get(service: &str, account: &str) -> Result<Option<Zeroizing<String>>, StoreError> {
+    #[cfg(not(test))]
     tamma_core::os_keychain::forbid_in_tests(service);
     imp::get(service, account)
 }
 
 /// Saves (or overwrites) a value.
 pub(crate) fn set(service: &str, account: &str, value: &str) -> Result<(), StoreError> {
+    #[cfg(not(test))]
     tamma_core::os_keychain::forbid_in_tests(service);
     imp::set(service, account, value)
 }
 
 /// Deletes a value. A missing one is fine.
 pub(crate) fn delete(service: &str, account: &str) -> Result<(), StoreError> {
+    #[cfg(not(test))]
     tamma_core::os_keychain::forbid_in_tests(service);
     imp::delete(service, account)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(not(test), target_os = "macos"))]
 mod imp {
     use super::StoreError;
     use crate::keychain_acl as acl;
@@ -72,7 +75,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(test), not(target_os = "macos")))]
 mod imp {
     use super::StoreError;
     use zeroize::Zeroizing;
@@ -110,3 +113,13 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "os_store/tests/memory.rs"]
+pub(crate) mod memory;
+#[cfg(test)]
+use memory as imp;
+
+#[cfg(test)]
+#[path = "os_store/tests/consumers.rs"]
+mod consumers;

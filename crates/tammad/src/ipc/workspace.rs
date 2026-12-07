@@ -56,8 +56,33 @@ where
 /// Appends one bounded lifecycle event; failures are logged, never surfaced to the caller
 /// (the Git effect already happened and the registry is authoritative for it).
 pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&str, &str)]) {
+    if let Err(e) = try_record(store, event_type, payload, tags) {
+        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
+    }
+}
+
+/// [`record`], saying whether the store took the event. An event type the store does not know
+/// is skipped (`Ok`), as `record` skips it.
+pub(crate) fn try_record(
+    store: &Store,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
+    try_record_as(store, None, event_type, payload, tags)
+}
+
+/// [`try_record`] as `command`: the store keeps the command's receipt, and the same command
+/// appended again is not stored twice.
+pub(crate) fn try_record_as(
+    store: &Store,
+    command: Option<tamma_store::CommandIdentity>,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
     let Ok(ty) = EventType::parse(event_type) else {
-        return;
+        return Ok(());
     };
     let mut event = NewEvent::new(ty, payload);
     for (k, v) in tags {
@@ -69,9 +94,9 @@ pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&
             Err(e) => tracing::debug!(error = %e, "skipping invalid tag"),
         }
     }
-    if let Err(e) = store.append(AppendRequest::events(vec![event])) {
-        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
-    }
+    let mut request = AppendRequest::events(vec![event]);
+    request.command = command;
+    store.append(request).map(|_| ()).map_err(|e| e.to_string())
 }
 
 async fn record_async(
@@ -526,4 +551,20 @@ async fn restore(state: &Arc<ServerState>, p: RestoreParams) -> Result<Value, Rp
     )
     .await;
     Ok(json!({"restored": result?}))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_unrepresentable_native_reconciliation_path_returns_an_rpc_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut report = tamma_git::ReconcileReport::default();
+    report
+        .foreign_paths
+        .push(std::ffi::OsString::from_vec(vec![0xff]).into());
+    assert_eq!(
+        to_value(&report).unwrap_err().kind(),
+        Some(ErrorCode::Internal)
+    );
+    report.foreign_paths.clear();
+    assert_eq!(to_value(&report).unwrap()["foreign_paths"], json!([]));
 }

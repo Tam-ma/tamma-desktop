@@ -1,6 +1,7 @@
 //! The requirements stage in front of work: questions in the thread, answers, the document,
 //! the round cap, chat routing, cancel, restart at every waiting step, and what never leaves
 //! this computer. Runs against the local engine and a mock of the server workflow.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -25,6 +26,8 @@ use tamma_workflows::{Result, WorkflowError, WorkflowEvent, Workflows};
 struct Model {
     replies: Mutex<HashMap<String, VecDeque<Value>>>,
     turns: Mutex<Vec<RequirementsTurn>>,
+    /// Per turn, whether its private temp folder existed while the turn ran.
+    scratch_live: Mutex<Vec<bool>>,
 }
 
 impl Model {
@@ -73,7 +76,7 @@ impl Model {
                 json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices as CSV.", "remainingAmbiguities": [], "resolved": true})
             }
             "write" => json!({"issueId": "local", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+                {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
             ], "summary": "Invoice export for admins.", "outOfScope": ["Importing invoices"], "assumptions": []}),
             _ => json!({}),
         }
@@ -83,6 +86,12 @@ impl Model {
 impl RequirementsModel for Model {
     fn turn(&self, turn: &RequirementsTurn) -> std::result::Result<String, PortError> {
         self.turns.lock().unwrap().push(turn.clone());
+        self.scratch_live.lock().unwrap().push(
+            turn.approval_policy
+                .scratch_dir
+                .as_deref()
+                .is_some_and(std::path::Path::is_dir),
+        );
         let reply = self
             .replies
             .lock()
@@ -266,6 +275,7 @@ fn open(
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     h.seed_finished_tutorial();
     if let Some(b) = brain {
         wf.set_requirements_brain(b.clone());
@@ -742,7 +752,7 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
 fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
     let written = |assumptions: Value| {
         json!({"issueId": "local", "criteria": [
-            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."}],
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions})
     };
     // A clear request, but the writer assumes something: the person approves.
@@ -934,6 +944,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
     model.push("assess", vague());
     // The chat path: a work request to Tamma starts work behind the requirements stage.
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -1020,6 +1031,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
 
     // The held message, routed as a new request now, gets a normal Tamma turn.
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Noted.".into(),
         tool_calls: vec![],
         provider_instance_id: Some("scripted".into()),
@@ -1116,7 +1128,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     model.push(
         "write",
         json!({"issueId": "x", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works."}],
+        {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
         "summary": "KIWI-DOC summary.", "outOfScope": [], "assumptions": []}),
     );
     let request =
@@ -1128,7 +1140,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         .as_str()
         .unwrap()
         .contains("export_service.rs"));
-    // The answer comes through the thread's chat: its text stays out of every event.
+    // The submitted chat message keeps visible text while scrubbing contact information.
     let chat = wf
         .orc_project_chat_from(
             json!({"text": "MANGO-ANSWER from sam@example.com", "project_id": "proj"}),
@@ -1141,6 +1153,9 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     let submitted = events(&h, "ORC.MESSAGE.SUBMITTED");
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].payload["requirementsRunId"], run.as_str());
+    let visible = submitted[0].payload["text"].as_str().unwrap();
+    assert!(visible.contains("MANGO-ANSWER"));
+    assert!(!visible.contains("sam@example.com"));
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
 
@@ -1169,7 +1184,9 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     .enumerate()
     {
         assert!(!sent.contains(canary), "canary #{i} reached the server");
-        assert!(!events.contains(canary), "canary #{i} reached an event");
+        if canary != "MANGO-ANSWER" {
+            assert!(!events.contains(canary), "canary #{i} reached an event");
+        }
     }
     // Only opaque ids for the thread, project and request.
     assert!(
@@ -1205,20 +1222,474 @@ fn a_message_while_the_run_works_is_held_and_never_lost() {
     assert_eq!(h.chat.calls().len(), calls, "no Tamma turn, no second flow");
     let held = get(&wf, &run)["held_messages"].clone();
     let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
-    // Routing it as an answer while nothing waits fails and keeps it held.
+    // Routing it as an answer while nothing waits records it with the answers and resolves
+    // it: no card is left behind for a choice the person already made.
     let route = json!({"run_id": run, "message_id": message_id, "route": "answer"});
-    assert!(wf.requirements_route(route.clone(), "local:test").is_err());
-    assert_eq!(get(&wf, &run)["held_messages"].as_array().unwrap().len(), 1);
-    // Once the run waits again (the document, here), the held message is applied as a change.
+    let routed = wf.requirements_route(route.clone(), "local:test").unwrap();
+    assert_eq!(routed["route"], "answer", "{routed}");
+    let r = get(&wf, &run);
+    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["held_count"], 0, "{r}");
+    assert_eq!(events(&h, "REQUIREMENTS.ROUTE.RESOLVED").len(), 1);
+    // The run's next steps read it as the person's reply.
     brain.offline.store(false, Ordering::SeqCst);
     wf.requirements_resume(json!({})).unwrap();
     assert_eq!(get(&wf, &run)["stage"], "approve");
-    wf.requirements_route(route, "local:test").unwrap();
-    let r = get(&wf, &run);
-    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
     assert!(model
         .last_prompt("incorporate")
         .contains("Also keep the old CSV export."));
+    // Routing it again finds nothing held.
+    assert!(wf.requirements_route(route, "local:test").is_err());
+}
+
+#[test]
+fn a_held_message_can_be_dismissed_and_an_ended_run_then_leaves_the_list() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins");
+    wf.orc_project_chat_from(
+        json!({"text": "Also keep the old CSV export.", "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    let held = get(&wf, &run)["held_messages"].clone();
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+    // The run ends while the message is still held: it stays listed for the person.
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    let listed = |wf: &Workflows| {
+        wf.requirements_list(json!({"open_only": true})).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["run_id"] == run.as_str())
+    };
+    assert!(listed(&wf), "listed while a message is held");
+    // An agent never dismisses the person's message.
+    let dismiss = json!({"run_id": run, "message_id": message_id, "route": "dismiss"});
+    assert!(wf
+        .requirements_route(dismiss.clone(), "agent:local")
+        .is_err());
+    // The person dismisses it: resolved, and the ended run leaves the list.
+    let calls = h.chat.calls().len();
+    let r = wf
+        .requirements_route(dismiss.clone(), "local:test")
+        .unwrap();
+    assert_eq!(r["route"], "dismiss", "{r}");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+    assert!(get(&wf, &run)["held_messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!listed(&wf), "gone once the message was dismissed");
+    let resolved = events(&h, "REQUIREMENTS.ROUTE.RESOLVED");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].payload["route"], "dismiss");
+    assert_eq!(resolved[0].payload["messageId"], message_id.as_str());
+    assert!(
+        !resolved[0].payload.to_string().contains("CSV"),
+        "the message's text stays out of events"
+    );
+    // A second dismiss finds nothing held.
+    assert!(wf.requirements_route(dismiss, "local:test").is_err());
+}
+
+fn tamma_says(h: &Harness, text: &str, tool_calls: Vec<ToolCall>) {
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: text.into(),
+        tool_calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+}
+
+/// Tamma asks the person with its `chat.ask` tool (the structural signal routing reads).
+fn ask(question: &str) -> ToolCall {
+    ToolCall {
+        tool: "chat.ask".into(),
+        args: json!({"question": question}),
+    }
+}
+
+fn start_work() -> ToolCall {
+    ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.plan"}),
+    }
+}
+
+fn person_says(wf: &Workflows, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap()
+}
+
+fn held_of(wf: &Workflows, run: &str) -> Vec<Value> {
+    get(wf, run)["held_messages"].as_array().unwrap().clone()
+}
+
+/// Starts work from chat: Tamma says `text` after calling `tools` (ending with the start).
+fn start_from_chat(h: &Harness, wf: &Workflows, text: &str, mut tools: Vec<ToolCall>) -> String {
+    tools.push(start_work());
+    tamma_says(h, text, tools);
+    let r = person_says(wf, "Move a booking instead of cancelling and re-booking");
+    let work = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .unwrap()["result"]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
+}
+
+/// The benchmark (v0.1.43, roombook-move): Tamma asks to confirm the checks and starts the work;
+/// the requirements questionnaire opens; the person answers it on its card; while the run adds
+/// those answers, the person confirms the checks in chat. The confirmation is the reply to
+/// Tamma's question: Tamma gets it, nothing is held, and the run goes on with its own answers.
+#[test]
+fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let question = "Please confirm the checks: npm run test and npm run lint.";
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(question)],
+    );
+    // The orchestrator was told to ask this way, and the question shows in the chat as itself.
+    assert!(h.chat.calls()[0].prompt.contains("chat.ask"));
+    let asked: Vec<_> = events(&h, "ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e.payload["asks"] == true)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].payload["text"], question);
+    assert!(
+        events(&h, "ORC.TOOL.")
+            .iter()
+            .all(|e| e.payload["tool"] != "chat.ask"),
+        "an asked question is no action card"
+    );
+    assert_eq!(get(&wf, &run)["waiting_for_you"], true);
+    // The person answers the questionnaire on its card; the run is adding the answers.
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    tamma_says(&h, "Thanks, the workflow will run both.", vec![]);
+    let calls = h.chat.calls().len();
+    let confirmation = "Confirmed: use the project's own commands, npm run test and npm run lint.";
+    let r = person_says(&wf, confirmation);
+    assert!(r["requirements"].is_null(), "not held: {r}");
+    assert_eq!(h.chat.calls().len(), calls + 1, "a Tamma turn took it");
+    assert_eq!(h.chat.calls().last().unwrap().text, confirmation);
+    assert!(events(&h, "REQUIREMENTS.ROUTE.ASKED").is_empty());
+    assert!(held_of(&wf, &run).is_empty());
+
+    // The run goes on with the questionnaire's answers; nothing is left to route.
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["held_count"], 0, "{r}");
+    assert!(!model.last_prompt("incorporate").contains("npm run lint"));
+
+    // Tamma's question was answered: the next message goes by the run's rules again.
+    let r = person_says(&wf, "Looks good");
+    assert_eq!(r["requirements"]["route"], "approve", "{r}");
+}
+
+/// Review probe 1: a start turn that ends "let me know…" asks nothing. Without `chat.ask` the
+/// person's reply during the questionnaire is its answer, as before.
+#[test]
+fn a_reply_during_the_questionnaire_is_its_answer_when_tamma_asked_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "Started. Let me know if you want anything changed?",
+        vec![],
+    );
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    let calls = h.chat.calls().len();
+    let r = person_says(&wf, "Only admins, CSV is enough.");
+    assert_eq!(r["requirements"]["route"], "answer", "{r}");
+    // No Tamma turn on it (approving runs the work on, which may call the model itself).
+    assert!(h.chat.calls()[calls..]
+        .iter()
+        .all(|c| c.text != "Only admins, CSV is enough."));
+    assert!(model
+        .last_prompt("incorporate")
+        .contains("Only admins, CSV is enough."));
+    assert!(held_of(&wf, &run).is_empty());
+}
+
+/// Review probe 2: Tamma asked (with no question mark or trigger words), then the run opened
+/// its questions. A reply could answer either: it is never silently made the run's answer, the
+/// person says which, and either choice reaches its target, also after the run ended.
+#[test]
+fn a_message_that_could_answer_tamma_or_the_run_is_asked_about_and_reaches_either() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask(
+            "I need to know which test command the checks should run.",
+        )],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    let calls = h.chat.calls().len();
+    let asked = person_says(&wf, "npm test");
+    assert_eq!(asked["requirements"]["route"], "ask", "{asked}");
+    assert_eq!(
+        asked["reply"],
+        "Is this your reply to Tamma, or an answer to the requirements questions?"
+    );
+    assert_eq!(h.chat.calls().len(), calls, "held until the person says");
+    assert_eq!(
+        get(&wf, &run)["stage"],
+        "ask",
+        "not taken as the run's answer"
+    );
+    let held = held_of(&wf, &run);
+    assert_eq!(held[0]["tamma_asked"], true, "{held:?}");
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+
+    // The person answers the questionnaire on its card and approves: the run ends, and the
+    // saved message still offers itself as the reply to Tamma's open question.
+    answer_all(&wf, &run, "Admins");
+    respond(&wf, &run, "approve");
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["held_messages"][0]["tamma_asked"], true, "{r}");
+
+    // Sent to Tamma, it is a Tamma turn with the person's text.
+    tamma_says(&h, "Noted: npm test.", vec![]);
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    assert_eq!(h.chat.calls().len(), calls + 1);
+    assert_eq!(h.chat.calls().last().unwrap().text, "npm test");
+    // Routed already: a second try says so with a code Desktop words as "already handled".
+    let gone = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "dismiss"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(gone.data.unwrap()["code"], "WORKFLOW.HELD_MESSAGE_GONE");
+}
+
+/// A held reply keeps offering itself as Tamma's answer while a later message is held too; it
+/// stops once a later message of the person reached Tamma.
+#[test]
+fn a_saved_reply_to_tamma_stays_one_until_another_message_reaches_tamma() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Which test command should the checks run?")],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    person_says(&wf, "npm test");
+    person_says(&wf, "or pnpm test, whichever exists");
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|m| m["tamma_asked"] == true), "{held:?}");
+    // The second goes to Tamma: the first no longer answers an open question.
+    tamma_says(&h, "I'll use pnpm test.", vec![]);
+    wf.requirements_route(
+        json!({"run_id": run, "message_id": held[1]["message_id"], "route": "new_request"}),
+        "local:test",
+    )
+    .unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["tamma_asked"], false, "{held:?}");
+    // Tamma's question is answered: a reply in the thread is the run's answer again.
+    let r = person_says(&wf, "Only admins, CSV is enough.");
+    assert_eq!(r["requirements"]["route"], "answer", "{r}");
+}
+
+/// "Work on issue #N" while Tamma's question is open is held as a request, never as a reply.
+#[test]
+fn a_work_request_is_held_as_a_request_even_while_tamma_asks() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    tamma_says(&h, "", vec![ask("Which issue should come first?")]);
+    // Its wording asks too: a work request is still no reply to it.
+    tamma_says(&h, "Which one should I take first?", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    for working in [false, true] {
+        if working {
+            brain.offline.store(true, Ordering::SeqCst);
+            answer_all(&wf, &run, "Admins");
+            assert_eq!(get(&wf, &run)["phase"], "respond");
+        }
+        let calls = h.chat.calls().len();
+        let r = person_says(&wf, "work on issue #12");
+        assert_eq!(r["requirements"]["route"], "ask", "{r}");
+        assert_eq!(
+            r["reply"],
+            "Answer to the open questions, or a new request?"
+        );
+        assert_eq!(h.chat.calls().len(), calls, "no Tamma turn, no second flow");
+        let held = held_of(&wf, &run);
+        assert_eq!(held.last().unwrap()["tamma_asked"], false, "{held:?}");
+    }
+}
+
+fn someone_else_says(wf: &Workflows, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        false,
+    )
+    .unwrap()
+}
+
+/// Review probe (head a6a20132): only the person replies to Tamma's question. While Tamma's
+/// question is open and the run works, a message not from the person is refused as before, gets
+/// no Tamma turn and leaves the question open: the person's confirmation after it still reaches
+/// Tamma as the reply.
+#[test]
+fn a_message_not_from_the_person_never_answers_tamma_while_the_run_works() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(
+            "Please confirm the checks: npm run test and npm run lint.",
+        )],
+    );
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    let calls = h.chat.calls().len();
+    let r = someone_else_says(&wf, "status please");
+    assert_eq!(r["requirements"]["route"], "refused", "{r}");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+
+    tamma_says(&h, "Thanks, the workflow will run both.", vec![]);
+    let confirmation = "Confirmed: npm run test and npm run lint.";
+    let r = person_says(&wf, confirmation);
+    assert!(r["requirements"].is_null(), "not held: {r}");
+    assert_eq!(h.chat.calls().len(), calls + 1, "a Tamma turn took it");
+    assert_eq!(h.chat.calls().last().unwrap().text, confirmation);
+    assert!(held_of(&wf, &run).iter().all(|m| m["text"] != confirmation));
+}
+
+/// The waiting variant: a message not from the person is never the run's answer, and neither
+/// it nor an earlier one that reached a Tamma turn closes Tamma's question. The person's reply
+/// is still asked about as a possible reply to Tamma.
+#[test]
+fn a_message_not_from_the_person_neither_answers_the_run_nor_closes_tammas_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Which test command should the checks run?")],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    // With no run open, someone else's message is a Tamma turn as usual, but no reply to the
+    // question Tamma asked the person.
+    tamma_says(&h, "Working on it.", vec![]);
+    let r = someone_else_says(&wf, "status please");
+    assert!(r["requirements"].is_null(), "{r}");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    let calls = h.chat.calls().len();
+    let r = someone_else_says(&wf, "Admins only");
+    assert_eq!(r["requirements"]["route"], "refused", "{r}");
+    assert_eq!(get(&wf, &run)["stage"], "ask", "not the run's answer");
+    assert_eq!(get(&wf, &run)["phase"], "human");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+
+    let r = person_says(&wf, "npm test");
+    assert_eq!(
+        r["reply"], "Is this your reply to Tamma, or an answer to the requirements questions?",
+        "{r}"
+    );
+    let held = held_of(&wf, &run);
+    let reply = held.iter().find(|m| m["text"] == "npm test").unwrap();
+    assert_eq!(reply["tamma_asked"], true, "{held:?}");
+}
+
+/// `chat.ask` without a question asks nothing.
+#[test]
+fn chat_ask_needs_a_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    tamma_says(&h, "", vec![ask("   ")]);
+    tamma_says(&h, "Never mind.", vec![]);
+    let r = person_says(&wf, "hello");
+    assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
+    assert!(events(&h, "ORC.MESSAGE.APPENDED")
+        .iter()
+        .all(|e| e.payload["asks"] != true));
 }
 
 #[test]
@@ -1399,7 +1870,7 @@ fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated(
 /// The writer's reply for a document that leaves two points open.
 fn write_with_open_points() -> Value {
     json!({"issueId": "local", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
     ], "summary": "Invoice export for admins.", "outOfScope": [], "assumptions": [],
     "openPoints": ["Should archived invoices be exported?", "Which time zone do the dates use?"]})
 }
@@ -1502,7 +1973,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
         let prompt = plan.render_prompt();
         assert!(prompt.contains("The person's answer: UTC."), "{prompt}");
         assert!(
-            prompt.contains("Only the person settles an open point"),
+            prompt.contains("The person already answered the points listed as open"),
             "{prompt}"
         );
         let planned = h
@@ -1522,7 +1993,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
                         .starts_with("answers:open-points-")),
             "{planned}"
         );
-        // The plan reviewer is told a plan that settles an open point otherwise is blocking.
+        // Reviewers receive the same answers and know those points are settled.
         let review = h
             .agent
             .calls()
@@ -1532,7 +2003,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
         assert!(
             review
                 .render_prompt()
-                .contains("settles an open point any other way as a blocking issue"),
+                .contains("The person already answered the points listed as open"),
             "{}",
             review.render_prompt()
         );
@@ -1542,6 +2013,70 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
             assert!(!s.contains("time zone") && !s.contains("UTC."), "{s}");
         }
     }
+}
+
+/// Approved requirements that leave points open: each point is asked once, on the open points
+/// card, and nothing asks it again. (A benchmark run asked 5 questions, then 6 "Clarify
+/// requirements" from the ambiguity check restating the document's open points in new words,
+/// then the same points again on the open points card: the reworded answers never matched.)
+#[test]
+fn open_points_in_approved_requirements_are_asked_once() {
+    use tamma_workflows::documents::DocumentTypeKey;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    // An ambiguity check that restates the document's open points in its own words.
+    h.agent.push_body(
+        DocumentTypeKey::AmbiguityAssessment,
+        json!({"score": 0.4, "threshold": 0.5, "recommendation": "clarify", "ambiguities": [
+            {"id": "A-1", "kind": "scope", "impact": "medium",
+                "description": "It is not decided whether archived invoices are part of the export."},
+            {"id": "A-2", "kind": "requirement", "impact": "medium",
+                "description": "The time zone of the exported dates is not settled."}
+        ]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    let clarifications = |wf: &Workflows| -> Vec<Value> {
+        wf.task_inbox(json!({"workflow_id": work})).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "clarification")
+            .cloned()
+            .collect()
+    };
+    let cards = clarifications(&wf);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["title"], "Open points in the requirements");
+    assert_eq!(
+        cards[0]["subject"]["questions"].as_array().unwrap().len(),
+        2
+    );
+    let ambiguity_turns = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == DocumentTypeKey::AmbiguityAssessment)
+        .count();
+    assert_eq!(ambiguity_turns, 0, "the open points are not assessed again");
+
+    answer_open_points(&wf, &cards[0], "local:test").unwrap();
+    wf.drive(&work).unwrap();
+    // Planning ran on the answers; no card asked the same points again.
+    assert!(h
+        .agent
+        .calls()
+        .iter()
+        .any(|c| c.document_type == DocumentTypeKey::Plan));
+    let pending: Vec<Value> = clarifications(&wf)
+        .into_iter()
+        .filter(|t| t["status"] == "pending")
+        .collect();
+    assert!(pending.is_empty(), "{pending:?}");
 }
 
 /// A document whose assumptions say a point is still open ("open, must not be guessed") is
@@ -1622,7 +2157,7 @@ const DEFERRED: &str =
 
 fn write_with(assumptions: &[&str]) -> Value {
     json!({"issueId": "local", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "An admin can correct a rate."},
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can correct a rate.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
     ], "summary": "Rate correction.", "outOfScope": [], "assumptions": assumptions, "openPoints": []})
 }
 
@@ -1708,14 +2243,15 @@ fn a_follow_up_run_in_the_thread_inherits_the_earlier_run() {
         json!({"score": 0.7, "confidence": 0.8, "rationale": "Conflicts with the rate lock.", "escalate": true,
             "ambiguities": [{"id": "A2", "description": "Is a correction audited?", "severity": "high"}]}),
     );
-    let (_, first) = start(&wf, "Let admins correct exchange rates");
+    let (first_work, first) = start(&wf, "Let admins correct exchange rates");
     answer_all(&wf, &first, "EUR only");
     assert_eq!(
         get(&wf, &first)["status"],
-        "escalated",
-        "{}",
+        "active",
+        "Verdict::Escalate keeps the requirements run active instead of cancelling: {}",
         get(&wf, &first)
     );
+    assert_ne!(common::status(&wf, &first_work)["status"], "cancelled");
 
     // Run 2: one line.
     let (_, second) = start(&wf, "Just go ahead with it.");
@@ -1808,14 +2344,15 @@ fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
         json!({"score": 0.7, "confidence": 0.8, "rationale": "Rounding is still open.", "escalate": true,
             "ambiguities": [{"id": "A1", "description": "How are converted cents rounded?", "severity": "high"}]}),
     );
-    let (_, first) = start(&wf, TICKET);
+    let (first_work, first) = start(&wf, TICKET);
     answer_all(&wf, &first, "Follow the ticket.");
     assert_eq!(
         get(&wf, &first)["status"],
-        "escalated",
-        "{}",
+        "active",
+        "Verdict::Escalate keeps the requirements run active instead of cancelling: {}",
         get(&wf, &first)
     );
+    assert_ne!(common::status(&wf, &first_work)["status"], "cancelled");
 
     // Run 2: the one-line nudge. Its first draft drops the bugs and defers the open point.
     model.push(
@@ -1827,8 +2364,8 @@ fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
     model.push(
         "write",
         json!({"issueId": "local", "criteria": [
-            {"id": "AC-1", "form": "checklist", "statement": "The totals row counts each refund once."},
-            {"id": "AC-2", "form": "checklist", "statement": "The date filter includes the last day."},
+            {"id": "AC-1", "form": "checklist", "statement": "The totals row counts each refund once.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
+            {"id": "AC-2", "form": "checklist", "statement": "The date filter includes the last day.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
         ], "summary": "JPY and CHF entries.", "outOfScope": [], "assumptions": [],
             "openPoints": ["How are converted cents rounded?"]}),
     );
@@ -1950,7 +2487,7 @@ fn escalate_one(wf: &Workflows, model: &Model, principal: &str, origin: &str) ->
         principal,
     )
     .unwrap();
-    assert_eq!(get(wf, &run)["status"], "escalated", "{}", get(wf, &run));
+    assert_eq!(get(wf, &run)["status"], "active", "{}", get(wf, &run));
     run
 }
 
@@ -2112,4 +2649,528 @@ fn an_automated_answer_clears_the_earlier_answering_device() {
         .unwrap();
     assert_eq!(by.as_deref(), Some("automation"));
     assert_eq!(device, None);
+}
+
+#[test]
+fn free_form_open_point_reply_reaches_planner_and_reviewer_without_another_card() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    let (work, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    let task = open_points_task(&wf, &work);
+    let reply = "Export active invoices only. Express dates in UTC.";
+    common::respond(&wf, &task, "request_revision", json!({"feedback": reply}));
+    wf.drive(&work).unwrap();
+    assert_eq!(open_points_task(&wf, &work), Value::Null);
+    for kind in [K::Plan, K::Review] {
+        let turn = h
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.document_type == kind)
+            .unwrap();
+        let prompt = turn.render_prompt();
+        assert!(prompt.contains(reply), "{prompt}");
+        assert!(
+            prompt.contains("The person already answered the points listed as open"),
+            "{prompt}"
+        );
+    }
+}
+
+fn seed_requirements_wait(h: &Harness, id: &str, thread: &str) {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({
+        "wait_id": "wait-1",
+        "stage_id": "ask",
+        "kind": "question",
+        "question": "Who uses this?",
+        "questions": [{"id": "q1", "text": "Who uses this?"}],
+        "options": [{"id": "answer", "label": "Answer"}, {"id": "proceed", "label": "Proceed"}]
+    });
+    db.execute(
+        "INSERT INTO requirements_runs
+            (run_id, workflow_id, engine, remote_run_id, project_id, thread_id, wire_thread_id, origin,
+             status, phase, stage, waiting_for, wait, bookmark_token, max_rounds, started_at_ms, updated_at_ms)
+         VALUES (?1, 'desktop-requirements', 'brain', ?1, 'shop', ?2, ?2, 'chat',
+             'active', 'human', 'ask', 'human', ?3, 'saved-token', 2, 0, 0)",
+        rusqlite::params![id, thread, wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO requirements_data(run_id, request) VALUES (?1, 'Export invoices')",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn expired_remote_requirements_persists_local_engine_on_reopen() {
+    use tamma_workflows::requirements::LocalBackend;
+
+    #[derive(Debug)]
+    struct EmptyDirectory(LocalBackend);
+    impl RequirementsBackend for EmptyDirectory {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            id: &str,
+            ctx: &tamma_workflows::requirements::RunContext,
+            max: u32,
+            now: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.start(id, ctx, max, now)
+        }
+        fn next_step(
+            &self,
+            t: &str,
+            seq: u32,
+            s: &str,
+            r: &tamma_workflows::requirements::ReqReceipt,
+            n: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.next_step(t, seq, s, r, n)
+        }
+        fn cancel(
+            &self,
+            t: &str,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.cancel(t)
+        }
+        fn respond(
+            &self,
+            t: &str,
+            w: &str,
+            c: &str,
+            n: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.respond(t, w, c, n)
+        }
+        fn active(
+            &self,
+            _thread: Option<&str>,
+        ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>>
+        {
+            Ok(Some(vec![]))
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-expired", "expired");
+    wf.set_requirements_brain(Arc::new(EmptyDirectory(LocalBackend::default())));
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.requirements_resume(json!({"project_id": "shop"}))
+        .unwrap();
+    drop(wf);
+
+    let saved = h
+        .open()
+        .requirements_get(json!({"run_id": "req-expired"}))
+        .unwrap();
+    assert_eq!(saved["engine"], "local");
+    assert!(saved["wait"].is_null());
+    assert_eq!(saved["status"], "active");
+}
+
+#[test]
+fn requirements_list_filters_thread_before_applying_limit() {
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-a", "invoices");
+    seed_requirements_wait(&h, "req-b", "billing");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET updated_at_ms = 10 WHERE run_id = 'req-b'",
+        [],
+    )
+    .unwrap();
+    let page = wf
+        .requirements_list(json!({"project_id": "shop", "thread_id": "invoices", "limit": 1}))
+        .unwrap();
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["runs"][0]["run_id"], "req-a", "{page}");
+}
+
+#[test]
+fn requirements_respond_replay_preserves_status_phase_and_sets_replayed() {
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-one", "invoices");
+    wf.set_kicker(Arc::new(|_| {}));
+    let answer = json!({
+        "run_id": "req-one",
+        "wait_id": "wait-1",
+        "choice": "answer",
+        "note": "Admins only",
+        "command_id": "reply-1"
+    });
+    let first = wf
+        .requirements_respond(answer.clone(), "local:test")
+        .unwrap();
+    assert_eq!(first["phase"], "respond");
+    assert_eq!(first["status"], "active");
+    assert_eq!(first["waiting_for_you"], false);
+
+    let replay = h
+        .open()
+        .requirements_respond(answer.clone(), "local:test")
+        .unwrap();
+    for field in ["run_id", "status", "phase", "waiting_for_you"] {
+        assert_eq!(replay[field], first[field], "{field}: {replay}");
+    }
+    assert_eq!(replay["replayed"], true, "{replay}");
+
+    let mut conflicting = answer;
+    conflicting["note"] = json!("Different note");
+    assert!(h
+        .open()
+        .requirements_respond(conflicting, "local:test")
+        .is_err());
+}
+
+/// Each requirements turn also runs through the real provider port and hub; the scripted
+/// reply drives the run.
+#[derive(Debug)]
+struct ThroughHub {
+    scripted: Arc<Model>,
+    hub: tamma_workflows::ports::HubRequirements,
+}
+
+impl RequirementsModel for ThroughHub {
+    fn turn(&self, turn: &RequirementsTurn) -> std::result::Result<String, PortError> {
+        self.hub.turn(turn)?;
+        self.scripted.turn(turn)
+    }
+}
+
+#[test]
+fn requirements_turns_record_the_product_owner_who_does_them() {
+    let h = Harness::new();
+    let model = Model::new();
+    let (hub, provider_events) = scripted_hub(&h.base);
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(ThroughHub {
+        scripted: model.clone(),
+        hub: tamma_workflows::ports::HubRequirements::new(hub, turns),
+    });
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    set_dial(&wf, 100);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(model.stages(), ["assess", "write"]);
+    let recorded = recorded_roles(&provider_events);
+    let steps: Vec<&str> = recorded.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(steps, ["assess-1", "write-2"], "{recorded:?}");
+    assert!(
+        recorded.iter().all(|(r, _)| r == "product_owner"),
+        "not the planner routing role: {recorded:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// v0.1.48 gridcalc-sort (wf-01a24d4b-…): two level-1 reads in the requirements steps went to
+// the person with `reasonCode: dial`, while the global dial was 75 (POLICY.AUTONOMY.CHANGED
+// value 75; every other step of the run decided with `dial: 75`). Their audits say
+// `"dial": 0, "reason": "level 1 exceeds dial 0"`:
+// - seq 4392/4393, step assess-4 (score-ambiguity), role product_owner: Bash
+//   `grep -n<arg> <arg> <arg> | sort -u -t<arg> -k<arg> | head ; grep -n<arg> <arg> <arg> | head`
+//   (fs.read 1 in every part).
+// - seq 4728/4729, step write-5 (define-acceptance-criteria), role product_owner:
+//   `mcp__tamma__tamma_workflow_status` (data.read 1).
+// Owner rule: a known under-dial action is never delayed and never asks.
+// ---------------------------------------------------------------------------------------
+
+/// [`scripted_hub`], also handing back the scripted factory so a turn can ask for a tool.
+fn scripted_hub_and_factory(
+    dir: &std::path::Path,
+) -> (
+    Arc<tamma_providers::ProviderHub>,
+    Arc<tamma_providers::drivers::ScriptedFactory>,
+) {
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
+    let mut config = tamma_providers::HubConfig::new(dir.join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(tamma_providers::clock::SystemClock);
+    config.ambient =
+        tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    for role in ["planner", "implementer"] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": role, "scope": {"role": role},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    }
+    (hub, factory)
+}
+
+#[test]
+fn gridcalc_requirements_reads_under_the_dial_never_ask_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/grid.js"), "export function sortRows() {}\n").unwrap();
+    let model = Model::new();
+    let (hub, factory) = scripted_hub_and_factory(&h.base);
+    let account = factory.account("a");
+    // assess (score-ambiguity): the recorded grep pipe, values filled in.
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("Bash".into()),
+        approval_input: Some(json!({"command":
+            "grep -nE 'sort|order' src/grid.js README.md | sort -u -t: -k1,1 | head ; grep -nE 'cell' src/grid.js README.md | head"})),
+        ..Default::default()
+    });
+    // write (define-acceptance-criteria): the recorded Tamma MCP read.
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("mcp__tamma__tamma_workflow_status".into()),
+        approval_input: Some(json!({})),
+        ..Default::default()
+    });
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(ThroughHub {
+        scripted: model.clone(),
+        hub: tamma_workflows::ports::HubRequirements::new(hub, turns.clone()),
+    });
+    cfg.requirements.gate_work = true;
+    let wf = Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap());
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    set_dial(&wf, 75);
+
+    let started = {
+        let wf = wf.clone();
+        let repo = repo.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            wf.workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                    "repo_path": repo, "brief": "Sort the grid rows by any column",
+                    "input": {"original_request": "Sort the grid rows by any column"},
+                    "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+                "local:test",
+            )
+        })
+    };
+    // A read under the dial is decided by the rules at once. A card for the person shows up
+    // as a pending approval on the running turn: that is the defect.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut asked = None;
+    while !started.is_finished() && std::time::Instant::now() < deadline {
+        if let Some(t) = turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["pending_approvals"].as_u64().unwrap_or(0) > 0)
+        {
+            asked = Some(t.clone());
+            turns.cancel_all();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        asked.is_none(),
+        "a level-1 read in a requirements step at dial 75 went to the person: {}",
+        asked.unwrap_or_default()
+    );
+    let started = started.join().unwrap().unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(
+        account.decisions(),
+        [
+            tamma_providers::driver::ApprovalDecision::AllowOnce,
+            tamma_providers::driver::ApprovalDecision::AllowOnce
+        ],
+        "both reads run without the person"
+    );
+}
+
+/// A requirements run whose work row cannot be read (as the devruns driver allows) still runs
+/// its turns under the global dial, read-only: never the default dial 0. Its folder, found from
+/// the project, is the turn's project root, and the turn has its own private temp folder,
+/// removed when the turn ends, so the OS sandbox stays armed.
+#[test]
+fn a_requirements_turn_without_its_work_row_still_takes_the_global_dial() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let mut cfg = h.config();
+    cfg.ports.requirements = model.clone();
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    h.seed_finished_tutorial();
+    wf.set_kicker(Arc::new(|_| {}));
+    set_dial(&wf, 75);
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Sort the grid rows by any column", "wait": false,
+                "input": {"original_request": "Sort the grid rows by any column"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET work_workflow_id = NULL WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    wf.requirements_drive(&run).unwrap();
+    let turns = model.turns.lock().unwrap();
+    assert!(!turns.is_empty(), "no requirements turn ran");
+    let live = model.scratch_live.lock().unwrap();
+    for (turn, live) in turns.iter().zip(live.iter()) {
+        assert!(
+            live,
+            "{}: the turn's temp folder was gone while it ran",
+            turn.stage
+        );
+        assert_eq!(turn.approval_policy.dial, 75, "{}: {turn:?}", turn.stage);
+        assert!(!turn.approval_policy.worktree_edits, "{}", turn.stage);
+        assert_eq!(turn.cwd.as_deref(), Some(repo.as_path()), "{}", turn.stage);
+        assert_eq!(
+            turn.approval_policy.project_root.as_deref(),
+            Some(repo.as_path()),
+            "{}: the turn's folder is its project root",
+            turn.stage
+        );
+        let scratch = turn.approval_policy.scratch_dir.as_deref();
+        assert!(
+            scratch.is_some_and(|d| d.starts_with(&h.base)),
+            "{}: no private temp folder: {scratch:?}",
+            turn.stage
+        );
+        assert!(
+            !scratch.unwrap().exists(),
+            "{}: the turn's temp folder outlived the turn",
+            turn.stage
+        );
+        assert_turn_runs_no_project_commands(
+            &turn.stage,
+            &turn.approval_policy,
+            turn.cwd.as_deref(),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// PR #595 review (shepherd's call): a requirements turn runs in the person's main checkout,
+// not a managed worktree, so no project check is pinned at a base commit. Carrying the run's
+// confirmed commands there let a confirmed `npm test` (test.run 30, under dial 75) run on its
+// own in the live checkout, with whatever `test` script the checkout holds now. Scoping a
+// request never runs the project's build, test, or lint commands: confirmed or not, they ask.
+// ---------------------------------------------------------------------------------------
+
+/// The shell commands a requirements or completion-check turn must never run on its own: the
+/// run's confirmed test command, and one nobody confirmed.
+fn assert_turn_runs_no_project_commands(
+    stage: &str,
+    policy: &tamma_providers::approvals::ReadPolicy,
+    root: Option<&std::path::Path>,
+) {
+    let bash = |id: &str, command: &str| -> tamma_providers::driver::ApprovalRequest {
+        serde_json::from_value(json!({"request_id": id, "tool_name": "Bash",
+            "input": {"command": command}}))
+        .unwrap()
+    };
+    assert!(
+        !policy.allows(root, &bash("c1", "npm test")),
+        "{stage}: the confirmed `npm test` ran on its own in the person's checkout"
+    );
+    assert!(
+        !policy.allows(root, &bash("c2", "npm run build")),
+        "{stage}: an unconfirmed command ran on its own in the person's checkout"
+    );
+    assert!(
+        policy.commands.is_empty(),
+        "{stage}: the turn carries the run's confirmed commands: {:?}",
+        policy.commands
+    );
+}
+
+#[test]
+fn a_requirements_turn_never_runs_the_projects_commands_in_the_persons_checkout() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let mut cfg = h.config();
+    cfg.ports.requirements = model.clone();
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({"test_command": ["npm", "test"], "confirmed_commands": [["npm", "test"]]}))
+    }));
+    h.seed_finished_tutorial();
+    set_dial(&wf, 75);
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "repo_path": repo.to_string_lossy(), "brief": "Sort the grid rows by any column",
+                "input": {"original_request": "Sort the grid rows by any column"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    // The work run does hold the confirmed command: only the requirements turn drops it.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let confirmed: String = db
+        .query_row(
+            "SELECT json_extract(params, '$.confirmed_commands') FROM workflows WHERE workflow_id = ?1",
+            [&work],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed, r#"[["npm","test"]]"#);
+    let turns = model.turns.lock().unwrap();
+    assert!(!turns.is_empty(), "no requirements turn ran");
+    for turn in turns.iter() {
+        assert_eq!(turn.cwd.as_deref(), Some(repo.as_path()), "{}", turn.stage);
+        assert_eq!(turn.approval_policy.dial, 75, "{}", turn.stage);
+        assert_turn_runs_no_project_commands(
+            &turn.stage,
+            &turn.approval_policy,
+            turn.cwd.as_deref(),
+        );
+    }
 }

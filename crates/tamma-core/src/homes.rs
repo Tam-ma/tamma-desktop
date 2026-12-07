@@ -6,8 +6,8 @@
 //! 1. this computer's own home folder (`USERPROFILE` and `HOME`) is replaced wherever it
 //!    appears (inside a web address, after any prefix, even inside a longer word). The text is
 //!    read in layers: as written, then after each round of percent-decoding, backslash
-//!    unescaping (`\\` halved once per round; `\u` after an odd number of backslashes, `\/`, and
-//!    a shell's `\ `, `\'`, `\$`) and quote unescaping (POSIX `'\''` and `'"'"'`, PowerShell
+//!    unescaping (`\\` halved once per round; `\u` and `\x` after an odd number of backslashes,
+//!    `\/`, and a shell's `\ `, `\'`, `\$`) and quote unescaping (POSIX `'\''` and `'"'"'`, PowerShell
 //!    backticks), up to six rounds, so an escape inside an escape (`%2520`, JSON holding a
 //!    shell-escaped space) is read too. A second chain reads only JSON's backslash escapes, so a
 //!    Windows path needing a later round keeps its backslashes. Every reading is normalised the
@@ -65,8 +65,11 @@ const FILE_EXTENSIONS: &[&str] = &[
     "ico", "woff", "woff2", "pdf", "lock", "map",
 ];
 
+/// Compiles one of this module's patterns, all built from constant expressions. A broken pattern
+/// panics (and every home-scrubbing test with it) rather than falling back to one that matches
+/// nothing and silently leaves home folders unscrubbed.
 fn compile(pattern: &str) -> Regex {
-    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    Regex::new(pattern).expect("home folder patterns are valid")
 }
 
 /// The root of a home folder, up to where the user name starts:
@@ -483,22 +486,26 @@ fn percent_byte(r: &[(char, Range<usize>)], i: usize) -> Option<u8> {
 }
 
 /// A percent-encoded character at `i` (`%20`, `%c3%a9`, any hex case) and how many characters it
-/// takes.
+/// takes. An escaped byte that does not start a whole UTF-8 character (`%FF`, a cut sequence)
+/// is U+FFFD on its own, so one bad escape never leaves the escapes after it encoded.
 fn percent_char(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
     let lead = percent_byte(r, i)?;
-    let len = match lead {
-        0x00..=0x7f => 1,
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
-        _ => return None,
+    let whole = || {
+        let len = match lead {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return None,
+        };
+        let mut bytes = [lead, 0, 0, 0];
+        for (k, slot) in bytes.iter_mut().enumerate().take(len).skip(1) {
+            *slot = percent_byte(r, i + 3 * k)?;
+        }
+        let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
+        Some((c, 3 * len))
     };
-    let mut bytes = [lead, 0, 0, 0];
-    for (k, slot) in bytes.iter_mut().enumerate().take(len).skip(1) {
-        *slot = percent_byte(r, i + 3 * k)?;
-    }
-    let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
-    Some((c, 3 * len))
+    Some(whole().unwrap_or(('\u{FFFD}', 3)))
 }
 
 /// One percent-decoding layer, or `None` when there is nothing to decode.
@@ -543,6 +550,17 @@ fn json_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
     Some((char::from_u32(unit).unwrap_or('\u{FFFD}'), i + 5))
 }
 
+/// The character of a C-style byte escape whose `x` is at `i` (`\x2f`, as Python, C or a
+/// JavaScript string writes it), and the end of the escape.
+fn byte_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
+    if r.get(i)?.0 != 'x' {
+        return None;
+    }
+    // Two hex digits make at most 0xFF, a byte read as Latin-1.
+    let byte = (hex_at(r, i + 1)? << 4 | hex_at(r, i + 2)?) as u8;
+    Some((char::from(byte), i + 3))
+}
+
 /// The length of the run of backslashes at `i`.
 fn backslash_run(r: &[(char, Range<usize>)], i: usize) -> usize {
     r[i..].iter().take_while(|(c, _)| *c == '\\').count()
@@ -557,7 +575,8 @@ fn push_pairs(r: &[(char, Range<usize>)], i: usize, run: usize, out: &mut Readin
 
 /// One backslash-unescaping layer, halving each run of backslashes exactly once: `\\` is one
 /// backslash, and after an odd number of backslashes `\uXXXX` (any hex case, surrogate pairs) is
-/// its character and `\/` and `\"` are themselves (JSON). With `shell_punc`, an odd backslash
+/// its character, `\xHH` is its byte (C, Python), and `\/` and `\"` are themselves (JSON). With
+/// `shell_punc`, an odd backslash
 /// before any other character but a letter, a digit or a line break is that character too
 /// (`\ `, `\'`, `\$`, `\+`, as a shell, Python `repr()` or a JavaScript string writes it), and
 /// `shell_used` is set. An even run before `u` is escaped backslashes and a plain `u`
@@ -586,7 +605,7 @@ fn decode_backslashes(
         changed |= run >= 2;
         if run % 2 == 1 {
             let last = &r[j - 1].1;
-            if let Some((c, end)) = json_escape(r, j) {
+            if let Some((c, end)) = json_escape(r, j).or_else(|| byte_escape(r, j)) {
                 out.push((c, joined(last, &r[end - 1].1)));
                 changed = true;
                 i = end;
@@ -685,6 +704,22 @@ fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)])) 
     if decode_chain(&base, true, &mut visit) {
         decode_chain(&base, false, &mut visit);
     }
+}
+
+/// Calls `visit` with the text of every decoded reading of `text` (each one [`for_each_reading`]
+/// visits after the text as written), so a caller reads escapes with the same decoder.
+pub fn for_each_decoded(text: &str, mut visit: impl FnMut(&str)) {
+    // Every decoding layer starts at one of these characters, so text without them has no
+    // decoded reading; callers ask this of every word, so it returns before building one.
+    if !text.contains(['%', '\\', '\'', '`']) {
+        return;
+    }
+    let mut first = true;
+    for_each_reading(text, |reading| {
+        if !std::mem::take(&mut first) {
+            visit(&reading.iter().map(|(c, _)| *c).collect::<String>());
+        }
+    });
 }
 
 /// Applies percent, backslash (with or without `shell_punc`) and quote decoding to `base`, round
@@ -1052,6 +1087,26 @@ pub fn scrub_with_homes(text: &str, homes: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_decoded_reading_is_visited_with_byte_escapes_and_bad_escapes_read() {
+        let readings = |text: &str| {
+            let mut seen = Vec::new();
+            for_each_decoded(text, |t| seen.push(t.to_owned()));
+            seen
+        };
+        assert_eq!(readings("a%2Fb"), ["a/b"]);
+        assert!(readings("plain").is_empty());
+        // Quote layers alone: a POSIX `'"'"'` and a PowerShell backtick.
+        assert_eq!(readings(r#"it'"'"'s"#), ["it's"]);
+        assert_eq!(readings("a` b"), ["a b"]);
+        // Every escape form a remote reply's prose is read through.
+        for text in [r"a\u002fb", r"a\/b", r"a\x2fb", "a%252Fb"] {
+            assert!(readings(text).iter().any(|t| t == "a/b"), "{text}");
+        }
+        // A bad escape is U+FFFD on its own: the escapes after it are still read.
+        assert_eq!(readings("%FF%2Fb"), ["\u{FFFD}/b"]);
+    }
 
     /// Paths are assembled at runtime so the source never holds a real-looking home folder.
     fn users() -> String {

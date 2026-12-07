@@ -85,6 +85,13 @@ describe("devruns payloads", () => {
     expect(c.coding).toMatchObject({ testsWritten: 2, testsFailed: 2, redTestsSha256: sha("a"), testsPassed: false });
     expect(c.coding?.debugRuns).toEqual([{ runId: "dbg-2", status: "active", stage: "hypothesize" }]);
     expect(c.outcomeCode).toBe("action_denied");
+    // Why red was not accepted: a closed code, or nothing.
+    expect(c.coding?.redRefused).toBeNull();
+    const refused = (code: unknown) => normalizeRun({ ...coding, summary: { ...coding.summary, red_refused: code } })!.coding?.redRefused;
+    expect(refused("old_test_broke")).toBe("old_test_broke");
+    expect(refused("tests_already_pass")).toBe("tests_already_pass");
+    expect(refused("no_evidence")).toBe("no_evidence");
+    expect(refused("see /home/me/secret")).toBeNull();
   });
 
   it("reads hypotheses, experiments and the key documents", () => {

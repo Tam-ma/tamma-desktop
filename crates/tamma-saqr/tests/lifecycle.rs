@@ -1,7 +1,7 @@
 //! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
 //! offline envelopes with durable dedup → immediate revocation → restart persistence →
 //! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,7 +73,16 @@ struct Host {
 }
 
 fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
+    host_with(dir, clock, |_| {})
+}
+
+fn host_with(
+    dir: &std::path::Path,
+    clock: Arc<AtomicU64>,
+    tweak: impl FnOnce(&mut SaqrConfig),
+) -> Host {
     let mut cfg = SaqrConfig::new(dir);
+    tweak(&mut cfg);
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
@@ -548,6 +557,78 @@ fn host_key_substitution_fails_before_any_handshake() {
     assert_eq!(err, Some(codes::BUNDLE_INVALID));
 }
 
+/// The per-minute budgets of op 3 (session open) and op 6 (envelope ingest) are spent only by a
+/// paired device: its key opens a session, its secret seals an envelope. Garbage from anyone who
+/// can reach the gateway (on this computer, a command of an agent's turn) spends neither, so it
+/// can't keep a paired phone from connecting (review of #580, round 4).
+#[test]
+fn session_open_and_envelope_ingest_budgets_are_spent_only_by_a_paired_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.session_attempts_per_minute = 2;
+        cfg.envelope_attempts_per_minute = 3;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    for _ in 0..10 {
+        let bad = json!({"message": b64url(b"bad")});
+        assert_ne!(h.code("remote.session.open", bad), codes::RATE_LIMITED);
+        let bad = json!({"frame": b64url(b"bad")});
+        assert_ne!(h.code("remote.envelope.ingest", bad), codes::RATE_LIMITED);
+    }
+    let session = h.session(&phone).unwrap();
+    h.session(&phone).unwrap();
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::RATE_LIMITED)
+    );
+    let sealed = || {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..3 {
+        assert_ne!(sealed(), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(), codes::RATE_LIMITED);
+    // A minute later both budgets are back.
+    h.advance(61_000);
+    assert!(h.session(&phone).is_ok());
+}
+
+/// Review of #580 (round 5): the test above replaced `peer_same_user`'s
+/// `session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets`, which also proved that
+/// a minute later *both* budgets are back. The replacement checks only the session budget's
+/// return, so an envelope budget that never comes back passes it.
+#[test]
+fn rev580r5_the_envelope_budget_is_back_a_minute_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.envelope_attempts_per_minute = 2;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let session = h.session(&phone).unwrap();
+    let sealed = |session: &SessionClient| {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..2 {
+        assert_ne!(sealed(&session), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(&session), codes::RATE_LIMITED);
+    h.advance(61_000);
+    let session = h.session(&phone).unwrap();
+    assert_ne!(
+        sealed(&session),
+        codes::RATE_LIMITED,
+        "the envelope budget was not back a minute later"
+    );
+}
+
 #[test]
 fn invitation_expiry_single_use_concurrency_and_rate_limits() {
     let dir = tempfile::tempdir().unwrap();
@@ -766,6 +847,15 @@ fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
         a.session(&phone).err().map(|e| e.code),
         Some(codes::DEVICE_REPAIR_REQUIRED)
     );
+    let recovered = a
+        .call(
+            "backup.restore",
+            json!({"container":container,"passphrase":pass,"confirm":true,"restoreRegistry":true}),
+        )
+        .unwrap();
+    assert_eq!(recovered["devicesRestored"], 1);
+    assert_eq!(recovered["devicesRequiringRepair"], 0);
+    assert!(a.session(&phone).is_ok());
     let dir_c = tempfile::tempdir().unwrap();
     let c = host(dir_c.path());
     c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();
@@ -932,3 +1022,9 @@ fn a_device_cannot_pair_under_this_computers_own_id() {
     // Any other device still pairs.
     h.pair(&DeviceKeys::generate());
 }
+
+#[path = "lifecycle/event_updates.rs"]
+mod event_updates;
+
+#[path = "lifecycle/recovery_and_relay.rs"]
+mod recovery_and_relay;

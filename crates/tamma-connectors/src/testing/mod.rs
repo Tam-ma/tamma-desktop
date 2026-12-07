@@ -11,6 +11,7 @@
 
 mod github;
 mod jira;
+pub mod juice;
 mod linear;
 
 use std::collections::{HashMap, VecDeque};
@@ -54,6 +55,7 @@ impl State {
 #[derive(Debug, Default)]
 pub struct FakeProviders {
     state: Mutex<State>,
+    juice: juice::FakeJuice,
 }
 
 /// Advances a fake clock and returns its RFC 3339 timestamp.
@@ -107,6 +109,11 @@ impl FakeProviders {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The fake Juice every `tryjuice.ai` request is answered by.
+    pub fn juice(&self) -> &juice::FakeJuice {
+        &self.juice
     }
 
     /// Registers a credential for a fake user.
@@ -404,6 +411,10 @@ impl FakeProviders {
 
 impl HttpTransport for FakeProviders {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        // Juice has its own fake, with its own sign-in service and request log.
+        if split_url(&req.url).0.ends_with("tryjuice.ai") {
+            return self.juice.send(req);
+        }
         self.route(req)
     }
 }
@@ -441,16 +452,14 @@ impl HttpTransport for Scripted {
             .unwrap_or_else(|p| p.into_inner())
             .push(req.clone());
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        match q
+        let hit = q
             .iter()
             .position(|(m, u, _)| *m == req.method && req.url.contains(u.as_str()))
-        {
-            Some(i) => Ok(q
-                .remove(i)
-                .map(|(_, _, r)| r)
-                .unwrap_or_else(|| err_resp(404, "Not Found"))),
-            None => Ok(err_resp(404, "Not Found")),
-        }
+            .and_then(|i| q.remove(i));
+        Ok(match hit {
+            Some((_, _, r)) => r,
+            None => err_resp(404, "Not Found"),
+        })
     }
 }
 
@@ -490,3 +499,7 @@ pub(crate) fn assert_redacted_failure(
     assert!(message.contains("[redacted]"));
     assert!(!message.contains("fixture-opaque"));
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/testing_recovery.rs"]
+mod testing_recovery;

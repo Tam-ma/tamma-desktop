@@ -297,7 +297,9 @@ button:not(:disabled),
   z-index: 5;
 }
 [data-pane-resizer][data-direction="horizontal"]::after {
-  inset: 0 -3px;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inset-inline-end: -4px;
 }
 [data-pane-resizer][data-direction="vertical"]::after {
   inset: -3px 0;

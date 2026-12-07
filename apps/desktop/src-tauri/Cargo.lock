@@ -501,6 +501,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -2500,6 +2502,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2585,6 +2597,17 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4390,6 +4413,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "secret-service"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5070,14 +5102,15 @@ dependencies = [
 
 [[package]]
 name = "tamma-agy-usage"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "rusqlite",
+ "sha2 0.10.9",
 ]
 
 [[package]]
 name = "tamma-brain-client"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5099,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-computer-use"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5107,13 +5140,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tamma-core",
+ "tamma-sandbox",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "tamma-connectors"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5133,30 +5168,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-context"
+version = "0.1.54"
+dependencies = [
+ "crc32fast",
+ "hex",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tamma-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "tamma-core"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "dunce",
  "hex",
  "nix 0.28.0",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "thiserror 2.0.21",
  "time",
  "unicode-normalization",
+ "url",
  "uuid",
  "windows-permissions",
+ "winreg 0.56.0",
 ]
 
 [[package]]
 name = "tamma-decide"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
+ "hmac",
  "indexmap 2.14.2",
  "rand 0.9.5",
  "regex",
@@ -5166,6 +5224,7 @@ dependencies = [
  "shlex",
  "tamma-connectors",
  "tamma-core",
+ "tamma-git",
  "tamma-sensitive-paths",
  "thiserror 2.0.21",
  "time",
@@ -5176,7 +5235,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-desktop"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "command-group",
  "dunce",
@@ -5196,6 +5255,7 @@ dependencies = [
  "tamma-core",
  "tamma-decide",
  "tamma-providers",
+ "tamma-store",
  "tamma-workflows",
  "tammad",
  "tauri",
@@ -5213,22 +5273,26 @@ dependencies = [
 
 [[package]]
 name = "tamma-git"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
+ "flate2",
  "hex",
  "nix 0.28.0",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.9",
  "tamma-core",
  "tamma-sensitive-paths",
  "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "tamma-lawh"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5248,12 +5312,13 @@ dependencies = [
 
 [[package]]
 name = "tamma-providers"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hex",
  "junction",
+ "libc",
  "nix 0.28.0",
  "regex",
  "reqwest 0.12.28",
@@ -5265,6 +5330,10 @@ dependencies = [
  "tamma-agy-usage",
  "tamma-core",
  "tamma-decide",
+ "tamma-git",
+ "tamma-sandbox",
+ "tamma-sensitive-paths",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -5272,11 +5341,12 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "tamma-pty"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "nix 0.28.0",
@@ -5290,8 +5360,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-sandbox"
+version = "0.1.54"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "landlock",
+ "libc",
+ "nix 0.28.0",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tamma-core",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "tamma-saqr"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -5305,6 +5393,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tamma-core",
  "tracing",
  "uuid",
  "x25519-dalek",
@@ -5313,11 +5402,11 @@ dependencies = [
 
 [[package]]
 name = "tamma-sensitive-paths"
-version = "0.1.33"
+version = "0.1.54"
 
 [[package]]
 name = "tamma-store"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "hex",
  "rusqlite",
@@ -5333,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-threads"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5360,22 +5449,29 @@ dependencies = [
 
 [[package]]
 name = "tamma-workflows"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "hex",
  "nix 0.28.0",
+ "proc-macro2",
+ "quote",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.9",
  "shlex",
+ "syn 2.0.119",
  "tamma-computer-use",
+ "tamma-connectors",
  "tamma-core",
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
  "tamma-store",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "toml 0.9.12+spec-1.1.0",
@@ -5385,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "tammad"
-version = "0.1.33"
+version = "0.1.54"
 dependencies = [
  "bytes",
  "core-foundation 0.10.1",
@@ -5396,7 +5492,9 @@ dependencies = [
  "keyring",
  "libc",
  "mdns-sd",
+ "nix 0.28.0",
  "notify",
+ "rustix",
  "security-framework",
  "security-framework-sys",
  "serde",
@@ -5405,17 +5503,20 @@ dependencies = [
  "tamma-brain-client",
  "tamma-computer-use",
  "tamma-connectors",
+ "tamma-context",
  "tamma-core",
  "tamma-decide",
  "tamma-git",
  "tamma-lawh",
  "tamma-providers",
  "tamma-pty",
+ "tamma-sandbox",
  "tamma-saqr",
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -7606,6 +7707,34 @@ dependencies = [
  "rustix",
  "socket2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

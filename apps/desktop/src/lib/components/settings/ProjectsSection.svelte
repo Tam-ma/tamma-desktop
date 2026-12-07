@@ -4,6 +4,7 @@
   separate pages); without it both render.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { thisComputer } from "../../shell/add-project-target.svelte";
   import { addProjectError } from "../../shell/new-project.svelte";
   import { openExternal } from "../../shell/open-external";
@@ -15,15 +16,20 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
+  import { secretHookLine, type SecretHookStatus } from "../../stores/secret-hook";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
   let editing = $state<string|null>(null);
   let name = $state("");
   let error = $state("");
+  let missingTool = $state<SystemToolId | null>(null);
   let warning = $state("");
   async function change(op: import("../../ipc/daemon-ops").DaemonOp) {
     error = "";
+    missingTool = null;
     try {
       await daemon.call(op);
       editing = null;
@@ -34,6 +40,7 @@
     const { notice } = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
+    missingTool = notice?.level === "error" ? (notice.missingTool ?? null) : null;
   }
 
   const worktrees = $derived(show !== "projects" && daemon.connection.phase === "connected"
@@ -104,6 +111,61 @@
       input.checked = jev[projectId] === true;
     }
   }
+  // The pre-commit secret check: one global switch, and each project's own. The daemon answers
+  // states and reason codes only. Adding a project installs it in the background, so a project
+  // without a state yet is read again shortly.
+  let hooks = $state<SecretHookStatus | null>(null);
+  let hooksError = $state("");
+  let hooksBusy = $state(false);
+  let hooksGeneration = 0;
+  let hooksRetry: ReturnType<typeof setTimeout> | undefined;
+  const hookProjects = $derived(projects.filter((p) => p.registered)
+    .map((p) => `${p.id}\0${p.git}`).join("\n"));
+  async function loadHooks(retries = 5) {
+    const generation = ++hooksGeneration;
+    clearTimeout(hooksRetry);
+    try {
+      const next = await daemon.secretHookStatus();
+      if (generation !== hooksGeneration) return;
+      hooks = next;
+      hooksError = "";
+      const pending = projects.some((p) => {
+        const state = next.projects[p.id]?.state;
+        return p.registered && (!state || (p.git === true && state === "no-git"));
+      });
+      if (pending && retries > 0) hooksRetry = setTimeout(() => void loadHooks(retries - 1), 1000);
+    } catch (e) {
+      if (generation === hooksGeneration) hooksError = message(e);
+    }
+  }
+  $effect(() => {
+    if (show === "worktrees" || daemon.connection.phase !== "connected") return;
+    void hookProjects;
+    untrack(() => void loadHooks());
+    return () => clearTimeout(hooksRetry);
+  });
+  async function changeHooks(run: () => Promise<SecretHookStatus>) {
+    error = "";
+    const generation = ++hooksGeneration;
+    hooksBusy = true;
+    try {
+      const next = await run();
+      if (generation === hooksGeneration) hooks = next;
+    } catch (e) {
+      error = message(e);
+    } finally {
+      hooksBusy = false;
+    }
+  }
+  async function setGlobalHook(input: HTMLInputElement) {
+    await changeHooks(() => daemon.setSecretHook(input.checked));
+    // Show what is in effect, also when the change was refused.
+    input.checked = hooks?.enabled ?? true;
+  }
+  async function setProjectHook(projectId: string, input: HTMLInputElement) {
+    await changeHooks(() => daemon.setProjectSecretHook(projectId, input.checked));
+    input.checked = hooks?.projects[projectId]?.enabled ?? hooks?.enabled ?? true;
+  }
   // Git per project: read from the folder for a project Tamma hasn't said about yet, so
   // "Make this a Git repo" shows only for a project without Git.
   $effect(() => {
@@ -118,6 +180,7 @@
   async function makeGitRepo(projectId: string, projectName: string) {
     if (gitBusy[projectId]) return;
     error = "";
+    missingTool = null;
     warning = "";
     gitBusy[projectId] = true;
     try {
@@ -125,6 +188,7 @@
       warning = identity ?? i18n.t("project.git.init.done", { name: projectName });
     } catch (e) {
       error = addProjectError(e);
+      missingTool = missingToolFromError(e);
     } finally {
       delete gitBusy[projectId];
     }
@@ -152,13 +216,19 @@
     try { await daemon.checkRepository(projectId, "chat-request"); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
 
-  async function chooseModel(projectId: string, key: string) {
+  async function chooseModel(projectId: string, select: HTMLSelectElement) {
     error = "";
+    const key = select.value;
     const choice = choices.find((c) => keyOf(c) === key);
     try {
       await daemon.setProjectTammaModel(projectId, choice ? {instance_id: choice.instance_id, model: choice.model} : null);
       chosen[projectId] = key;
-    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      // The daemon kept the previous model; `chosen` did not change, so Svelte will not
+      // rewrite the select on its own; put the confirmed choice back.
+      select.value = chosen[projectId] ?? "";
+    }
   }
 </script>
 
@@ -168,14 +238,27 @@
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
     <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()} data-testid="projects-add">{i18n.t("project.add")}</button>
     <ProjectsRootSetting />
+    <div class="flex flex-col gap-1 text-[13px]" data-testid="secret-hook-global">
+      <label class="flex items-center gap-2">
+        <input type="checkbox" role="switch" checked={hooks?.enabled ?? true} aria-checked={hooks?.enabled ?? true}
+          disabled={!daemon.isLive || hooksBusy || hooks === null} aria-busy={hooks === null && !hooksError}
+          aria-describedby="secret-hook-global-hint"
+          onchange={(e) => void setGlobalHook(e.currentTarget)}
+          data-testid="secret-hook-global-switch" />
+        <span class="font-medium">{i18n.t("secretHook.global")}</span>
+      </label>
+      <p id="secret-hook-global-hint" class="text-xs text-faint">{i18n.t("secretHook.globalHint")}</p>
+      {#if hooksError}<p role="alert" class="text-xs text-danger" data-testid="secret-hook-error">{i18n.t("secretHook.loadFailed", { reason: hooksError })}</p>{/if}
+    </div>
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
+    {#if missingTool}<ToolInstallHelp tool={missingTool} compact />{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
       {#each projects as project (project.id)}
         <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
           {#if editing === project.id}
             <form class="flex gap-2" onsubmit={(e) => {e.preventDefault(); void change({op:"project_rename",project_id:project.id,name});}}>
-              <input class="field" aria-label="Project name" maxlength="200" bind:value={name} data-testid="project-rename-input-{project.id}"/>
+              <input {...plainText} class="field" aria-label="Project name" maxlength="200" bind:value={name} data-testid="project-rename-input-{project.id}"/>
               <button class="btn" disabled={!name.trim()} data-testid="project-rename-save-{project.id}">Save</button>
               <button type="button" onclick={() => editing=null} data-testid="project-rename-cancel-{project.id}">Cancel</button>
             </form>
@@ -183,7 +266,7 @@
             <span class="min-w-0 flex-1 truncate font-medium">{project.name}</span>
             {#if project.registered && choices.length}
               <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
-                value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget.value)}>
+                value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget)}>
                 <option value="">Same as {i18n.t("roles.chat")} in Agents → Roles</option>
                 {#each choices as c (c.key)}
                   <option value={keyOf(c)}>{c.accountLabel} · {c.model || "Default model"}</option>
@@ -205,6 +288,7 @@
           {#if project.registered}
             {@const h = daemon.state.repoHygiene[project.id]}
             {@const meta = h ? HYGIENE[h.outcome] : undefined}
+            {@const cp = daemon.state.commitPush[project.id]}
             <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="project-jev-reasoning-row-{project.id}">
               <label class="flex items-center gap-2">
                 <input type="checkbox" role="switch" checked={jev[project.id] === true} aria-checked={jev[project.id] === true}
@@ -223,6 +307,27 @@
                   onclick={() => void loadJev(project.id)} data-testid="project-jev-reasoning-retry-{project.id}">{i18n.t("project.jevReasoningRetryShort")}</button>
               {/if}
             </div>
+            {#if project.git !== false}
+              {@const hook = hooks?.projects[project.id]}
+              {@const hookLine = secretHookLine(hook)}
+              {@const hookOn = hook?.enabled ?? hooks?.enabled ?? true}
+              <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="secret-hook-row-{project.id}" data-state={hook?.state ?? "none"}>
+                <label class="flex items-center gap-2">
+                  <input type="checkbox" role="switch" checked={hookOn} aria-checked={hookOn}
+                    disabled={!daemon.isLive || hooksBusy || hooks === null}
+                    aria-label={i18n.t("secretHook.projectLabel", { name: project.name })}
+                    onchange={(e) => void setProjectHook(project.id, e.currentTarget)}
+                    data-testid="secret-hook-{project.id}" />
+                  <span class="text-muted">{i18n.t("secretHook.project")}</span>
+                </label>
+                {#if hookLine}<span class={hookLine.warn ? "text-warn" : "text-faint"} data-testid="secret-hook-state-{project.id}">{i18n.t(hookLine.key)}</span>{/if}
+                {#if hook && hook.project !== null}
+                  <button type="button" class="text-xs" disabled={!daemon.isLive || hooksBusy}
+                    onclick={() => void changeHooks(() => daemon.setProjectSecretHook(project.id, null))}
+                    data-testid="secret-hook-follow-{project.id}">{i18n.t("secretHook.followGlobal")}</button>
+                {/if}
+              </div>
+            {/if}
             <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
               <span class="text-muted">{i18n.t("hygiene.title")}</span>
               {#if meta}<span class="chip !h-5 text-2xs {meta.cls}" data-testid="repo-hygiene-chip">{i18n.t(meta.key)}</span>{/if}
@@ -244,6 +349,20 @@
             </div>
             {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
             {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}
+            {#if cp && (cp.outcome === "blocked-secret" || cp.outcome === "waiting-approval")}
+              {@const blocked = cp.outcome === "blocked-secret"}
+              <div class="flex basis-full items-center gap-2 text-xs" data-testid="commit-push-{project.id}" data-outcome={cp.outcome}>
+                <span class="text-muted">{i18n.t("commitPush.title")}</span>
+                <span class="chip !h-5 text-2xs {blocked ? 'text-danger' : 'text-warn'}" data-testid="commit-push-chip">{i18n.t(blocked ? "commitPush.blocked" : "commitPush.waiting")}</span>
+                {#if blocked}
+                  <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("commitPush.blockedLine")}</span>
+                  <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)} data-testid="commit-push-check-{project.id}">{i18n.t("commitPush.check")}</button>
+                {:else}
+                  <span class="min-w-0 flex-1 truncate text-muted">{cp.push && cp.files === 0 ? i18n.t("commitPush.waitingPushLine") : i18n.t("commitPush.waitingLine", { files: cp.files })}</span>
+                {/if}
+              </div>
+              {#if blocked}<p class="basis-full text-xs text-muted" data-testid="commit-push-warning">{i18n.t("commitPush.blockedHelp")}</p>{/if}
+            {/if}
           {/if}
         </li>
       {:else}<li class="px-4 py-3 text-muted">No registered projects.</li>{/each}
@@ -299,6 +418,12 @@
           <div class="card px-4 py-3 text-[13px] text-muted">{i18n.t("worktrees.empty")}</div>
         {/each}
       </div>
-    {:catch}<p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>{/await}
+    {:catch worktreeErr}
+      {@const wtMissing = missingToolFromError(worktreeErr)}
+      <div class="flex flex-col gap-2">
+        <p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>
+        {#if wtMissing}<ToolInstallHelp tool={wtMissing} compact />{/if}
+      </div>
+    {/await}
   {/if}
 </section>

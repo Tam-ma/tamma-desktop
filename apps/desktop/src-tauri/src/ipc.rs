@@ -100,10 +100,31 @@ pub enum ShellEvent {
     },
 }
 
+#[cfg(not(test))]
+pub(crate) use tokio::task::spawn_blocking;
+
+// A private subprocess can make a worker fail before it calls any external tool.
+#[cfg(test)]
+pub(crate) fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            std::env::var_os("TAMMA_TEST_WORKER_FAILURE").is_none(),
+            "fixture worker failure"
+        );
+        work()
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandError {
     pub code: String,
     pub message: String,
+}
+
+pub(crate) fn settings_directory(path: tauri::Result<PathBuf>) -> Result<PathBuf, CommandError> {
+    path.map_err(|_| CommandError::new("SETTINGS.PATH", "Cannot find settings"))
 }
 
 impl CommandError {
@@ -409,6 +430,9 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
     match choice {
         Some(QuitChoice::Background) => {
             link.quit_dismissed();
+            let _ = app
+                .state::<BridgeState>()
+                .apply(&app, LifecycleEvent::WindowCloseRequested);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.hide();
             }
@@ -421,8 +445,17 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
         Some(QuitChoice::Quit) | None => {}
     }
     if let Some(count) = link.quit(choice.is_some()).await {
-        show_main_window(&app);
-        emit(&app, &ShellEvent::QuitPrompt { count });
+        // Raising or recreating the window uses native UI calls. A stuck WebView must
+        // leave the quit task free for a second request to stop the service and exit.
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if link.quit_prompt_open() {
+                show_main_window(&handle);
+                if link.quit_prompt_open() {
+                    emit(&handle, &ShellEvent::QuitPrompt { count });
+                }
+            }
+        });
     } else {
         exit_app(&app);
     }
@@ -492,18 +525,15 @@ pub fn set_close_behavior<R: Runtime>(
         .close_behavior
         .lock()
         .map_err(|_| CommandError::new("SHELL.STATE_POISONED", "close behaviour unavailable"))?;
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|_| CommandError::new("SETTINGS.PATH", "Cannot find settings"))?;
+    let dir = settings_directory(app.path().app_config_dir())?;
     std::fs::create_dir_all(&dir)
         .and_then(|()| {
             std::fs::write(
                 dir.join("background-on-close"),
-                if behavior == CloseBehavior::Background {
-                    "on"
-                } else {
-                    "off"
+                match behavior {
+                    CloseBehavior::Background => "on",
+                    CloseBehavior::Quit => "off",
+                    CloseBehavior::Platform => "platform",
                 },
             )
         })
@@ -536,11 +566,15 @@ struct MainWindowFocus<'a, R: Runtime> {
     window: tauri::WebviewWindow<R>,
 }
 
+fn focus_error(error: tauri::Error) -> String {
+    error.to_string()
+}
+
 impl<R: Runtime> FocusTarget for MainWindowFocus<'_, R> {
     fn activate_app(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            self.app.show().map_err(|e| e.to_string())?;
+            self.app.show().map_err(focus_error)?;
         }
         #[cfg(not(target_os = "macos"))]
         let _ = self.app;
@@ -548,25 +582,25 @@ impl<R: Runtime> FocusTarget for MainWindowFocus<'_, R> {
     }
 
     fn unminimize(&self) -> Result<(), String> {
-        self.window.unminimize().map_err(|e| e.to_string())
+        self.window.unminimize().map_err(focus_error)
     }
 
     fn show(&self) -> Result<(), String> {
-        self.window.show().map_err(|e| e.to_string())
+        self.window.show().map_err(focus_error)
     }
 
     fn set_focus(&self) -> Result<(), String> {
-        self.window.set_focus().map_err(|e| e.to_string())
+        self.window.set_focus().map_err(focus_error)
     }
 
     fn is_focused(&self) -> Result<bool, String> {
-        self.window.is_focused().map_err(|e| e.to_string())
+        self.window.is_focused().map_err(focus_error)
     }
 
     fn request_user_attention(&self, attention: tauri::UserAttentionType) -> Result<(), String> {
         self.window
             .request_user_attention(Some(attention))
-            .map_err(|e| e.to_string())
+            .map_err(focus_error)
     }
 }
 
@@ -632,6 +666,51 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quit_prompt_background_updates_shell_info() {
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonLink::default()))
+            .manage(BridgeState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<BridgeState>();
+        for event in [LifecycleEvent::BeginConnect, LifecycleEvent::DaemonAttached] {
+            state.apply(app.handle(), event).unwrap();
+        }
+        assert_eq!(shell_info(state).lifecycle, LifecycleState::Ready);
+
+        tauri::async_runtime::block_on(quit_ui(app.handle().clone(), Some(QuitChoice::Background)));
+
+        assert_eq!(
+            shell_info(app.state::<BridgeState>()).lifecycle,
+            LifecycleState::Background
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn platform_setting_replaces_a_saved_quit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().to_owned()),
+        );
+        let app = tauri::test::mock_builder()
+            .manage(BridgeState::default())
+            .build(context)
+            .unwrap();
+        let reloaded = BridgeState::default();
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Quit).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Quit);
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Platform).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Platform);
+    }
 
     #[test]
     fn only_one_forced_exit_timer_starts() {
@@ -825,6 +904,7 @@ mod tests {
         set_focus_ok: bool,
         focused_after: bool,
         attention_calls: Mutex<Vec<tauri::UserAttentionType>>,
+        window_gone: bool,
     }
 
     impl MockFocusTarget {
@@ -834,6 +914,7 @@ mod tests {
                 set_focus_ok,
                 focused_after,
                 attention_calls: Mutex::new(Vec::new()),
+                window_gone: false,
             }
         }
     }
@@ -861,6 +942,9 @@ mod tests {
         }
         fn is_focused(&self) -> Result<bool, String> {
             self.calls.lock().unwrap().push("is_focused");
+            if self.window_gone {
+                return Err(focus_error(tauri::Error::FailedToReceiveMessage));
+            }
             Ok(self.focused_after)
         }
         fn request_user_attention(
@@ -869,6 +953,9 @@ mod tests {
         ) -> Result<(), String> {
             self.calls.lock().unwrap().push("request_user_attention");
             self.attention_calls.lock().unwrap().push(attention);
+            if self.window_gone {
+                return Err(focus_error(tauri::Error::FailedToReceiveMessage));
+            }
             Ok(())
         }
     }
@@ -923,6 +1010,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_closed_during_focus_cannot_request_attention() {
+        let mut target = MockFocusTarget::new(true, false);
+        target.window_gone = true;
+        assert_eq!(
+            bring_to_front(&target),
+            FocusResult {
+                focused: false,
+                attention_requested: false
+            }
+        );
+        assert_eq!(
+            target.attention_calls.lock().unwrap().as_slice(),
+            &[tauri::UserAttentionType::Informational]
+        );
+    }
+
+    #[test]
     fn bring_to_front_requests_attention_when_set_focus_errors() {
         let mock = MockFocusTarget::new(false, false);
         let res = bring_to_front(&mock);
@@ -944,4 +1048,48 @@ mod tests {
             ]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn new_drops_prune_expired_grants_and_preserve_recent_single_use_grants() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = BridgeState::default();
+    let initial = state.remember_drop(&[directory.path().to_owned(), directory.path().to_owned()]);
+    state
+        .dropped_folders
+        .lock()
+        .unwrap()
+        .get_mut(&initial[0])
+        .unwrap()
+        .0 = Instant::now() - Duration::from_secs(301);
+    let fresh = state.remember_drop(&[directory.path().to_owned()]);
+    assert!(state.take_dropped_folder(&initial[0]).is_none());
+    for token in [&initial[1], &fresh[0]] {
+        assert_eq!(
+            state.take_dropped_folder(token).as_deref(),
+            Some(directory.path())
+        );
+        assert!(state.take_dropped_folder(token).is_none());
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn a_poisoned_preference_lock_reports_an_error_instead_of_writing_settings() {
+    use tauri::Manager;
+    let app = tauri::test::mock_app();
+    app.manage(BridgeState::default());
+    let state = app.state::<BridgeState>();
+    std::thread::scope(|scope| {
+        assert!(scope
+            .spawn(|| {
+                let _guard = state.close_behavior.lock().unwrap();
+                panic!("interrupted write")
+            })
+            .join()
+            .is_err());
+    });
+    let error = set_close_behavior(app.handle().clone(), state, CloseBehavior::Quit).unwrap_err();
+    assert_eq!(error.code, "SHELL.STATE_POISONED");
 }

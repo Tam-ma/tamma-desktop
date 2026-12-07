@@ -1,6 +1,8 @@
 <script lang="ts">
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { decidedRowLabel } from "../../lawh/decided";
+  import { escalationSummary } from "../../lawh/escalation";
   import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
   import MarkdownText from "../primitives/MarkdownText.svelte";
@@ -9,8 +11,7 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
-  import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
+  import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
@@ -19,12 +20,18 @@
   import PeerMessageRow from "./PeerMessageRow.svelte";
   import QuotaSwitchOffer from "./QuotaSwitchOffer.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
+  import StartProposalCard from "./StartProposalCard.svelte";
 
   let { item }: { item: OrcItem } = $props();
 
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
   const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
+  /** Tool approvals the run's turns wait on you for (they win over "coding"). */
+  // Approvals wait on you only while the run is live (a stale entry after it ended counts for nothing).
+  const liveApprovals = $derived(
+    liveRun && (liveRun.status === "running" || liveRun.status === "waiting") ? runApprovalCount(liveRun, daemon.approvals) : 0,
+  );
   type LimitsWait = NonNullable<WorkflowRunState["waitingForLimits"]>;
   /** The accounts a run waits on that still exist and can run (removed or off accounts drop). */
   const waitAccounts = (w: LimitsWait) =>
@@ -37,19 +44,13 @@
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
-    if (item.kind !== "activity" || busy) return;
+    if (item.kind !== "activity" || !item.runId || busy) return;
     busy = true;
     try {
-      if (item.proposalId) {
-        // The first run asks who does each kind of work instead of silently using one account.
-        if (await rolesPrompt.ensure(item.projectId)) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
-      }
-      else if (item.runId) {
-        const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
-        actionText = [formatStatusLabel(run.status), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
-      }
+      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown};
+      actionText = [formatStatusLabel(run.status), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
     } catch (cause) {
-      if (!rolesPrompt.handle(cause, item.kind === "activity" ? item.projectId : undefined)) actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
+      actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
     }
     finally { busy = false; }
   }
@@ -59,21 +60,31 @@
   <div class="thread-col py-1"><ReviewThread workflowId={item.workflowId} kind={item.reviewKind} version={item.version} /></div>
 {:else if item.kind === "completion"}
   <div class="thread-col py-1.5"><RunCompletionCard completion={item} /></div>
+{:else if item.kind === "activity" && item.proposalId}
+  <!-- A start waiting on you is a card, not a passing note. -->
+  <div class="thread-col py-1.5"><StartProposalCard {item} proposalId={item.proposalId} /></div>
 {:else if item.kind === "activity"}
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}
-    {#if item.details.length}<p class="whitespace-pre-wrap">{item.details.join("\n")}</p>{/if}
+    {#if item.details.length}<p class="whitespace-pre-wrap" data-testid="orc-proposal-details">{item.details.join("\n")}</p>{/if}
     {#if liveRun}
       <div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="activity-run-stages">
         <span
-          class="chip !h-5 text-2xs {liveRun.status === 'escalated' ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
+          class="chip !h-5 text-2xs {liveRun.status === 'escalated' || liveApprovals > 0 ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
           data-testid="activity-run-state"
           data-status={liveRun.status}
+          data-waiting-on={liveApprovals > 0
+            ? "person"
+            : liveRun.status === "waiting" && liveRun.codingWait
+              ? "coding"
+              : liveRun.status === "waiting" && liveRun.codingStalled
+                ? "stalled"
+                : undefined}
         >
-          {liveRun.status === "escalated" ? i18n.t("decision.needsYou") : liveRun.status}
+          {runChipText(liveRun, liveApprovals)}
         </span>
         {#each liveStages as st (st.stageId)}
-          <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>
+          <span class="chip !h-5 text-2xs">{st.title} · {formatStatusLabel(st.status)}</span>
         {/each}
       </div>
       {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
@@ -90,7 +101,7 @@
         </p>
       {/if}
     {/if}
-    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction} data-testid="orc-row-action">{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
+    {#if item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction} data-testid="orc-row-action">{i18n.t("activity.viewRequest")}</button>{/if}
     {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
   </div>
 {:else if item.kind === "divider"}
@@ -115,7 +126,7 @@
       <p class="text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
       {#if item.quota}<QuotaSwitchOffer offer={item.quota} />{/if}
     {:else if item.failure}
-      <p class="text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
+      <p class="text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}
       <MarkdownText text={item.text} streaming={item.streaming} />
     {/if}
@@ -129,16 +140,22 @@
   <div class="thread-col"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
+  {@const decided = decision ? decidedRowLabel(decision) : null}
   <div class="thread-col py-1.5">
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
       <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
       <div class="min-w-0 flex-1">
-        {plainDecisionTitle(item.title, decision)}
+        {plainDecisionTitle(decision?.escalation ? decision.title : item.title, decision)}
+        {#if decision?.escalation}
+          {@const summary = escalationSummary(decision.summary, decision.escalation)}
+          {#if summary}<p class="mt-1 line-clamp-3 whitespace-pre-wrap text-xs text-muted">{summary}</p>{/if}
+        {/if}
         {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
           <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
         {/if}
       </div>
-      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }} data-testid="orc-row-review"><Icon name="vote" size={13} />Review and decide</button>
+      {#if decided}<span class="chip shrink-0 border-ok/40 bg-ok/10 text-ok" data-testid="orc-row-decided"><Icon name="lock" size={11} />{decided}</span>{/if}
+      <button type="button" class="btn btn-sm shrink-0" onclick={() => ui.openDecision(item.decisionId)} data-testid="orc-row-review"><Icon name={decided ? "arrowRight" : "vote"} size={13} />{decided ? i18n.t("decision.openDecided") : i18n.t("decision.reviewAndDecide")}</button>
     </div>
   </div>
 {/if}

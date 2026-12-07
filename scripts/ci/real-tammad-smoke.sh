@@ -57,7 +57,7 @@ fi
 if ! (
   cd "$repo/apps/desktop/src-tauri"
   TAMMA_DESKTOP_LIVE_HOME="$home" TAMMA_DESKTOP_LIVE_SHUTDOWN=1 \
-    cargo test --lib -- --ignored --exact daemon_link::tests::real_tammad_smoke
+    cargo test --locked --lib -- --ignored --exact daemon_link::tests::real_tammad_smoke
 ); then
   echo "the smoke test failed"
   exit 1

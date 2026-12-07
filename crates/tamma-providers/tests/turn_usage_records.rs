@@ -1,15 +1,24 @@
 //! Every completed turn appends one `COST.TURN.RECORDED` record: Tamma's own turns included,
-//! with the model that actually ran, unknown counts kept as "not reported", and the price-table
-//! version and unit prices stored with the cost.
+//! priced by the reported model (else the resolved one, its source saying which), unknown
+//! counts kept as "not reported", and the price-table version and unit prices stored with the
+//! cost.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::{TokenUsage, TurnOutcome, UsageReported};
+use tamma_providers::cost::{format_usd, Micros};
+use tamma_providers::driver::{
+    ErrorKind, FnSink, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnExecutionContext,
+    TurnOutcome, UsageReported,
+};
+use tamma_providers::drivers::harness::claude_result_from_value;
 use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::env_secrets::MemoryEnvSecrets;
 use tamma_providers::events::TURN_USAGE_RECORDED;
+use tamma_providers::hub::{CredentialSpec, TurnSpec};
+use tamma_providers::ids::Billing;
 use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter, TurnUsageRecord};
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -29,62 +38,75 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         usage_reported: reported,
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     }
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     hub: Arc<ProviderHub>,
     factory: Arc<ScriptedFactory>,
     events: Arc<Mutex<Vec<ProviderEvent>>>,
+    /// The last [`Fixture::finish`] turn's result.
+    last_result: Mutex<Option<Value>>,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_billing(Billing::Subscription)
+    }
+
+    fn with_billing(billing: Billing) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink: EventSink = {
-            let events = events.clone();
-            Arc::new(move |e: ProviderEvent| events.lock().unwrap().push(e))
-        };
         let factory = ScriptedFactory::new();
-        let hub = Arc::new(
-            ProviderHub::open(
-                HubConfig {
-                    providers_dir: dir.path().join("providers"),
-                    factory: factory.clone(),
-                    clock: Arc::new(SystemClock),
-                    ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-                    default_mcp_servers: Vec::new(),
-                    env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
-                    sign_in_keychain: std::sync::Arc::new(
-                        tamma_providers::sign_ins::NoKeychainItems,
-                    ),
-                },
-                sink,
-                tamma_core::agent_pids::AgentPidRegistry::new(),
-            )
-            .unwrap(),
-        );
+        let hub = Self::open(dir.path(), &factory, &events);
         hub.register(spec(json!({
             "instance_id": "claude-work", "driver": "claude", "account": "work",
-            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
+            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"], "billing": billing
         })))
         .unwrap();
-        // The person ranked this account, with its default model, for every kind of work.
+        // API accounts require an explicit model in their ranking.
+        let model = if billing == Billing::Api {
+            "claude-haiku-4-5"
+        } else {
+            ""
+        };
         let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
             .iter()
             .map(
-                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": ""}]}),
+                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": model}]}),
             )
             .collect();
         hub.set_roles(spec(json!({"roles": roles}))).unwrap();
         Fixture {
-            _dir: dir,
+            dir,
             hub,
             factory,
             events,
+            last_result: Mutex::default(),
         }
+    }
+
+    fn open(
+        dir: &std::path::Path,
+        factory: &Arc<ScriptedFactory>,
+        events: &Arc<Mutex<Vec<ProviderEvent>>>,
+    ) -> Arc<ProviderHub> {
+        let events = events.clone();
+        let sink: EventSink = Arc::new(move |e| events.lock().unwrap().push(e));
+        let mut config = HubConfig::new(dir.join("providers"));
+        config.factory = factory.clone();
+        config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+        config.env_secrets = Arc::new(MemoryEnvSecrets::default());
+        Arc::new(
+            ProviderHub::open(
+                config,
+                sink,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        )
     }
 
     fn records(&self) -> Vec<TurnUsageRecord> {
@@ -105,6 +127,309 @@ impl Fixture {
             })))
             .unwrap()
     }
+
+    fn claude_cost_turn(
+        &self,
+        workflow: &str,
+        session: &str,
+        resumed: Option<&str>,
+        total: Option<Micros>,
+    ) -> Option<String> {
+        let mut result = outcome(
+            Some("claude-haiku-4-5"),
+            TokenUsage {
+                input_tokens: 10_000,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        );
+        result.native_thread_id = Some(session.into());
+        result.reported_cost_micros = total;
+        let account = self.factory.account("claude-work");
+        account.next_turn(result);
+        let turn = self.hub.run_turn(Self::claude_turn_spec(workflow)).unwrap();
+        assert_eq!(turn["status"], "completed", "{turn}");
+        assert_eq!(
+            account
+                .requests()
+                .last()
+                .unwrap()
+                .native_thread_id
+                .as_deref(),
+            resumed
+        );
+        self.records().pop().unwrap().provider_reported_cost_usd
+    }
+
+    fn claude_turn_spec(workflow: &str) -> TurnSpec {
+        spec(json!({
+            "workflow_id": workflow, "role": "orc", "input": "go",
+            "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
+            "estimated_input_tokens": 10_000, "max_output_tokens": 100
+        }))
+    }
+
+    fn watermarks(&self) -> Value {
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(self.dir.path().join("providers/state.json")).unwrap(),
+        )
+        .unwrap();
+        saved["claude_cost_totals"].clone()
+    }
+
+    fn set_claude_price(&self) {
+        self.hub
+            .budget_set(spec(json!({"prices": {"version": "test", "models": {
+                "claude-haiku-4-5": {"input_per_mtok": 1_000_000, "output_per_mtok": 0}
+            }}})))
+            .unwrap();
+    }
+}
+
+#[test]
+fn claude_resumes_record_deltas_and_preserve_the_watermark_across_restart() {
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let first = fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    // Reopen the saved state in isolation from the original hub's catalog refresh.
+    let restored = tempfile::tempdir().unwrap();
+    std::fs::create_dir(restored.path().join("providers")).unwrap();
+    std::fs::copy(
+        fx.dir.path().join("providers/state.json"),
+        restored.path().join("providers/state.json"),
+    )
+    .unwrap();
+    fx.hub = Fixture::open(restored.path(), &fx.factory, &fx.events);
+    let second = fx.claude_cost_turn("wf", "s1", Some("s1"), Some(800_000));
+    let third = fx.claude_cost_turn("wf", "s1", Some("s1"), Some(1_250_000));
+    assert_eq!(
+        [first, second, third],
+        [500_000, 300_000, 450_000].map(|v| Some(format_usd(v)))
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 1_250_000);
+    // A turn that continued its session says so; the first one, a new session, does not.
+    let resumed: Vec<bool> = fx.records().iter().map(|r| r.trace.resumed).collect();
+    assert_eq!(resumed, [false, true, true]);
+}
+
+#[test]
+fn claude_resumes_use_estimates_when_a_delta_is_unavailable() {
+    let fx = Fixture::with_billing(Billing::Api);
+    // An older session can be resumed even when it has no cost watermark.
+    assert_eq!(fx.claude_cost_turn("wf", "s1", None, None), None);
+    fx.set_claude_price();
+    for total in [800_000, 200_000] {
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(total)),
+            None
+        );
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(total + 50_000)),
+            Some(format_usd(50_000))
+        );
+    }
+    // After an unreported turn, the next cumulative total spans multiple turns.
+    assert_eq!(fx.claude_cost_turn("wf", "s1", Some("s1"), None), None);
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s1", Some("s1"), Some(400_000)),
+        None
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 40_000);
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 100_000);
+}
+
+#[test]
+fn a_new_claude_session_on_the_same_account_records_its_full_cost() {
+    let fx = Fixture::with_billing(Billing::Api);
+    assert_eq!(
+        fx.claude_cost_turn("first", "s1", None, Some(500_000)),
+        Some(format_usd(500_000))
+    );
+    assert_eq!(
+        fx.claude_cost_turn("second", "s2", None, Some(200_000)),
+        Some(format_usd(200_000))
+    );
+    assert_eq!(
+        fx.claude_cost_turn("first", "s1", Some("s1"), Some(700_000)),
+        Some(format_usd(200_000))
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 900_000);
+}
+
+#[test]
+fn interrupted_claude_resumes_use_an_estimate_and_keep_only_the_uncertain_hold() {
+    for (kind, message, uncertain) in [
+        (ErrorKind::Unknown, "Claude reported an error", false),
+        (ErrorKind::Cancelled, "turn cancelled by the operator", true),
+        (ErrorKind::Unavailable, "turn timed out", true),
+    ] {
+        let fx = Fixture::with_billing(Billing::Api);
+        fx.set_claude_price();
+        fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+
+        let mut error = ProviderError::new(kind, message);
+        error.outcome_uncertain = uncertain;
+        let account = fx.factory.account("claude-work");
+        account.fail_next_turn(error);
+        let control = TurnControl::new();
+        let cancel = control.clone();
+        let state_path = fx.dir.path().join("providers/state.json");
+        let exec = TurnExecutionContext::new(Arc::new(FnSink(move |event| {
+            if matches!(event, TurnEvent::TurnFailed(_)) {
+                // The state on disk already lacks the baseline while the hold is still live.
+                let saved: Value =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                assert!(saved["claude_cost_totals"]["claude-work"].is_null());
+                assert_eq!(saved["cost"]["reservations"].as_object().unwrap().len(), 1);
+                if kind == ErrorKind::Cancelled {
+                    cancel.cancel();
+                }
+            }
+        })))
+        .with_control(control);
+        let mut turn = Fixture::claude_turn_spec("wf");
+        turn.strict_pin = true;
+        let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["error"]["kind"], json!(kind));
+        assert_eq!(
+            account
+                .requests()
+                .last()
+                .unwrap()
+                .native_thread_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert!(fx.watermarks()["claude-work"].is_null());
+
+        let failed = fx.hub.budget_status(None).unwrap();
+        let holds = failed["reservations"].as_array().unwrap();
+        assert_eq!(holds.len(), usize::from(uncertain));
+        if uncertain {
+            assert_eq!(holds[0]["state"], "uncertain");
+            assert_eq!(holds[0]["amount_micros"], 10_000);
+        }
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
+            None
+        );
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(950_000)),
+            Some(format_usd(50_000))
+        );
+        let settled = fx.hub.budget_status(None).unwrap();
+        assert_eq!(settled["reservations"], failed["reservations"]);
+        assert_eq!(settled["totals"]["estimated_usd"]["micros"], 10_000);
+        assert_eq!(settled["totals"]["actual_usd"]["micros"], 550_000);
+    }
+}
+
+#[test]
+fn claude_resume_with_empty_result_session_keeps_the_requested_watermark() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    let mut result = claude_result_from_value(
+        &json!({"session_id": "", "result": "done", "total_cost_usd": 0.8}),
+    )
+    .unwrap();
+    assert_eq!(result.native_thread_id, None);
+    // A driver that bypasses the JSON parser still cannot record an empty thread ID.
+    result.native_thread_id = Some(String::new());
+    fx.factory.account("claude-work").next_turn(result);
+    let turn = fx.hub.run_turn(Fixture::claude_turn_spec("wf")).unwrap();
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(
+        fx.records().pop().unwrap().provider_reported_cost_usd,
+        Some(format_usd(300_000))
+    );
+    assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 800_000}));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
+        Some(format_usd(100_000))
+    );
+}
+
+#[test]
+fn claude_watermarks_skip_review_and_ephemeral_turns_and_clear_on_auth_changes() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    for (workflow, role, ephemeral) in [("review", "reviewer", false), ("check", "orc", true)] {
+        let result = claude_result_from_value(&json!({
+            "session_id": workflow, "result": "done", "total_cost_usd": 0.1
+        }))
+        .unwrap();
+        fx.factory.account("claude-work").next_turn(result);
+        let mut turn = Fixture::claude_turn_spec(workflow);
+        turn.role = Some(role.into());
+        turn.ephemeral = ephemeral;
+        assert_eq!(fx.hub.run_turn(turn).unwrap()["status"], "completed");
+        assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 500_000}));
+    }
+    fx.hub
+        .set_credential(
+            "claude-work",
+            None,
+            CredentialSpec::Inline {
+                value: "test-credential".into(),
+            },
+        )
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s2", None, Some(300_000));
+    fx.hub
+        .set_env(spec(json!({
+            "instance_id": "claude-work", "name": "ANTHROPIC_API_KEY",
+            "value": "test-environment-key", "secret": true
+        })))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s3", None, Some(300_000));
+    fx.hub
+        .remove_env(spec(
+            json!({"instance_id": "claude-work", "name": "ANTHROPIC_API_KEY"}),
+        ))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s4", None, Some(300_000));
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    fx.hub
+        .update(spec(
+            json!({"instance_id": "claude-work", "account_home": {"custom": home_path}}),
+        ))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s5", None, Some(300_000));
+    fx.hub.sign_out("claude-work").unwrap();
+    assert!(fx.watermarks().is_null());
+}
+
+#[test]
+fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s2", Some("s1"), Some(100_000)),
+        None
+    );
+    assert_eq!(fx.watermarks()["claude-work"], json!({"s2": 100_000}));
+
+    for n in 0..256 {
+        let session = format!("thread-{n:03}");
+        fx.claude_cost_turn(&session, &session, None, Some(100_000));
+    }
+    let watermarks = fx.watermarks();
+    let account = watermarks["claude-work"].as_object().unwrap();
+    assert_eq!(account.len(), 256);
+    assert!(!account.contains_key("s2"));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s2", Some("s2"), Some(200_000)),
+        None
+    );
+    assert_eq!(fx.watermarks()["claude-work"]["s2"], 200_000);
 }
 
 #[test]
@@ -124,6 +449,7 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     ));
     let r = fx.run("orc", Some("run-1"));
     assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["model_reported"], "claude-sonnet-4-5-20250929", "{r}");
     let recs = fx.records();
     assert_eq!(recs.len(), 1, "one record per completed turn");
     let rec = &recs[0];
@@ -150,6 +476,269 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
         .map(|e| e.payload.clone())
         .unwrap();
     assert_eq!(completed["actualModel"], "claude-sonnet-4-5-20250929");
+    // Nothing asked for a model, so none is named as requested.
+    assert!(rec.trace.requested_model.is_none(), "{rec:?}");
+
+    // A turn that asked for one model and ran another records both.
+    fx.factory.account("claude-work").next_turn(outcome(
+        Some("claude-sonnet-4-5-20250929"),
+        TokenUsage {
+            input_tokens: 10,
+            ..TokenUsage::default()
+        },
+        Some(UsageReported::all()),
+    ));
+    let pinned = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "role": "orc", "input": "go",
+            "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"}
+        })))
+        .unwrap();
+    assert_eq!(pinned["status"], "completed", "{pinned}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "claude-sonnet-4-5-20250929");
+    assert_eq!(
+        rec.trace.requested_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn a_turn_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{CollectingSink, PersonWaitClock, TurnExecutionContext};
+    let fx = Fixture::new();
+    let clock = Arc::new(PersonWaitClock::default());
+    let during = clock.clone();
+    fx.factory.account("claude-work").next_turn_from(move |_| {
+        let wait = during.begin();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        wait.answered();
+        outcome(
+            Some("claude-haiku-4-5"),
+            TokenUsage {
+                input_tokens: 10,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        )
+    });
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
+}
+
+/// A failed attempt that spent tokens records them, and the time it waited on a person, like
+/// a finished one: its duration includes the wait.
+#[test]
+fn a_failed_attempt_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{
+        ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, PersonWaitClock,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    /// Answers each tool call after a person took 30 ms.
+    struct SlowPerson(Arc<PersonWaitClock>);
+    impl ApprovalHandler for SlowPerson {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            let wait = self.0.begin();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        }
+    }
+
+    let fx = Fixture::new();
+    fx.factory
+        .account("claude-work")
+        .next_interactive_turn(InteractiveTurn {
+            approval_tool: Some("Bash".into()),
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 12,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::Unknown),
+            ..Default::default()
+        });
+    let clock = Arc::new(PersonWaitClock::default());
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_approvals(Arc::new(SlowPerson(clock.clone())))
+        .with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait-failed", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let rec = fx.records().pop().expect("the spent tokens are recorded");
+    assert_eq!(json!(rec.tokens)["input"], 12, "{rec:?}");
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
+}
+
+impl Fixture {
+    /// Runs one implementer turn whose tool reports `reported` (or nothing), asking for
+    /// `requested` (or nothing), and returns its record and its `FINISH` payload.
+    fn finish(&self, requested: Option<&str>, reported: Option<&str>) -> (TurnUsageRecord, Value) {
+        self.finish_on("claude-work", requested, reported)
+    }
+
+    fn finish_on(
+        &self,
+        instance: &str,
+        requested: Option<&str>,
+        reported: Option<&str>,
+    ) -> (TurnUsageRecord, Value) {
+        self.factory
+            .account(instance)
+            .next_turn(outcome(reported, TokenUsage::default(), None));
+        let mut turn = json!({"workflow_id": "wf-model", "role": "implementer", "input": "go"});
+        if instance != "claude-work" || requested.is_some() {
+            turn["model"] = json!({"instance_id": instance, "model": requested.unwrap_or("")});
+        }
+        let r = self.hub.run_turn(spec(turn)).unwrap();
+        assert_eq!(r["status"], "completed", "{r}");
+        *self.last_result.lock().unwrap() = Some(r);
+        let finish = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.event_type == tamma_providers::events::TURN_COMPLETED)
+            .map(|e| e.payload.clone())
+            .unwrap();
+        (self.records().pop().unwrap(), finish)
+    }
+}
+
+/// `actualModel` is present only when the tool reported the model, and is then exactly that.
+/// Otherwise the record's model is the resolved one (absent for a placeholder).
+fn assert_actual_only_when_reported(rec: &TurnUsageRecord, finish: &Value, source: &str) {
+    assert_eq!(json_source(rec), source, "{finish}");
+    assert_eq!(finish["modelSource"], source, "{finish}");
+    match source {
+        "reported" => assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}"),
+        "unresolved" => {
+            assert!(finish.get("actualModel").is_none(), "{finish}");
+            assert!(finish.get("resolvedModel").is_none(), "{finish}");
+            assert_eq!(finish["resolvedModelSource"], "unresolved", "{finish}");
+        }
+        _ => {
+            assert!(finish.get("actualModel").is_none(), "{finish}");
+            assert_eq!(finish["resolvedModel"], rec.model.as_str(), "{finish}");
+            assert_eq!(finish["resolvedModelSource"], source, "{finish}");
+        }
+    }
+}
+
+#[test]
+fn finish_actual_model_is_the_reported_model() {
+    let fx = Fixture::new();
+    let (rec, finish) = fx.finish(Some("claude-haiku-4-5"), Some("claude-opus-4-1"));
+    assert_actual_only_when_reported(&rec, &finish, "reported");
+    assert_eq!(finish["actualModel"], "claude-opus-4-1");
+    assert_eq!(finish["model"], "claude-haiku-4-5");
+}
+
+/// The tool reports a different model than Tamma asked it for: each stored field holds its
+/// own kind, and the result the workflows read does too.
+#[test]
+fn a_reported_model_other_than_the_resolved_one_keeps_each_kind_apart() {
+    let fx = Fixture::new();
+    let (rec, finish) = fx.finish(Some("claude-haiku-4-5"), Some("claude-opus-4-1"));
+    assert_eq!(finish["model"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["requestedModel"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["resolvedModel"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["resolvedModelSource"], "selected", "{finish}");
+    assert_eq!(finish["actualModel"], "claude-opus-4-1", "{finish}");
+    assert_eq!(finish["modelSource"], "reported", "{finish}");
+    // The usage record is priced on the model that ran.
+    assert_eq!(rec.model, "claude-opus-4-1");
+    let result = fx.last_result.lock().unwrap().clone().unwrap();
+    assert_eq!(result["model_requested"], "claude-haiku-4-5", "{result}");
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
+    assert_eq!(result["model_reported"], "claude-opus-4-1", "{result}");
+    assert!(result.get("model_used").is_none(), "{result}");
+}
+
+/// Nothing reported: the result the workflows read has no reported model, never the resolved
+/// one in its place.
+#[test]
+fn an_unreported_turn_result_has_no_reported_model() {
+    let fx = Fixture::new();
+    let _ = fx.finish(Some("claude-haiku-4-5"), None);
+    let result = fx.last_result.lock().unwrap().clone().unwrap();
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
+    assert!(result["model_reported"].is_null(), "{result}");
+}
+
+#[test]
+fn finish_has_no_actual_model_when_only_the_selection_is_known() {
+    let fx = Fixture::new();
+    let (rec, finish) = fx.finish(Some("claude-haiku-4-5"), None);
+    assert_actual_only_when_reported(&rec, &finish, "selected");
+    assert_eq!(finish["resolvedModel"], "claude-haiku-4-5");
+}
+
+#[test]
+fn finish_has_no_actual_model_when_only_the_account_default_is_known() {
+    let fx = Fixture::new();
+    fx.hub
+        .update(spec(
+            json!({"instance_id": "claude-work", "default_model": "claude-sonnet-4-5"}),
+        ))
+        .unwrap();
+    let (rec, finish) = fx.finish(None, None);
+    assert_actual_only_when_reported(&rec, &finish, "account_default");
+    assert_eq!(finish["resolvedModel"], "claude-sonnet-4-5");
+}
+
+#[test]
+fn finish_has_no_actual_model_when_only_the_catalog_is_known() {
+    let fx = Fixture::new();
+    let (rec, finish) = fx.finish(None, None);
+    assert_actual_only_when_reported(&rec, &finish, "catalog");
+}
+
+#[test]
+fn finish_has_no_actual_model_when_the_model_is_a_placeholder() {
+    let fx = Fixture::new();
+    // Cursor has no built-in model list, so with nothing discovered the record names a
+    // placeholder.
+    fx.hub
+        .register(spec(json!({
+            "instance_id": "cursor-work", "driver": "cursor", "account": "work",
+            "billing": Billing::Subscription
+        })))
+        .unwrap();
+    let (rec, finish) = fx.finish_on("cursor-work", None, None);
+    assert_actual_only_when_reported(&rec, &finish, "unresolved");
+    assert!(rec.model.ends_with("-default"), "{finish}");
+}
+
+#[test]
+fn finish_never_copies_the_requested_model_into_the_actual_model() {
+    let fx = Fixture::new();
+    for reported in [None, Some(""), Some("   ")] {
+        let (_, finish) = fx.finish(Some("claude-sonnet-4-5"), reported);
+        assert_eq!(finish["model"], "claude-sonnet-4-5", "{finish}");
+        assert!(finish.get("actualModel").is_none(), "{finish}");
+    }
 }
 
 fn json_source(rec: &TurnUsageRecord) -> Value {
@@ -167,7 +756,22 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     fx.factory
         .account("claude-work")
         .next_turn(outcome(None, TokenUsage::default(), None));
-    fx.run("implementer", None);
+    let result = fx.run("implementer", None);
+    // The tool reported no model: the result and the role event name the resolved model and
+    // no reported one.
+    assert_eq!(result["model_resolved"], "sonnet", "{result}");
+    assert!(result["model_reported"].is_null(), "{result}");
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["resolvedModel"], "sonnet", "{resolved}");
+    assert!(resolved["actualModel"].is_null(), "{resolved}");
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
     // The account lists several Sonnet generations, so the alias names no single model: it is
@@ -226,4 +830,224 @@ fn per_role_totals_sum_to_the_run_total() {
         s.total.equivalent_cost_micros
     );
     assert!(s.total.equivalent_cost_micros > 0);
+}
+
+/// A hub for one Claude account registered with `config`, every work role ranked on it, and
+/// `path` as its PATH.
+fn cli_hub(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    config: Value,
+) -> (Arc<ProviderHub>, Arc<ScriptedFactory>) {
+    let factory = ScriptedFactory::new();
+    let mut hub_config = HubConfig::new(dir.join("providers"));
+    hub_config.factory = factory.clone();
+    hub_config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), path.display().to_string())]);
+    hub_config.env_secrets = Arc::new(MemoryEnvSecrets::default());
+    let hub = Arc::new(
+        ProviderHub::open(
+            hub_config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "claude-cli", "driver": "claude", "account": "cli",
+        "models": ["claude-haiku-4-5"], "billing": Billing::Api, "config": config,
+    })))
+    .unwrap();
+    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "claude-cli", "model": "claude-haiku-4-5"}]}))
+        .collect();
+    hub.set_roles(spec(json!({"roles": roles}))).unwrap();
+    (hub, factory)
+}
+
+/// Runs one turn on `claude-cli` and returns the CLI its dispatch recorded.
+fn cli_of_turn(hub: &ProviderHub, factory: &ScriptedFactory) -> tamma_providers::detect::TurnCli {
+    let slot = tamma_providers::driver::CliSlot::default();
+    let exec =
+        TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {}))).with_cli_slot(slot.clone());
+    let mut turn = Fixture::claude_turn_spec("wf-cli");
+    turn.model = Some(spec(
+        json!({"instance_id": "claude-cli", "model": "claude-haiku-4-5"}),
+    ));
+    factory.account("claude-cli").next_turn(outcome(
+        Some("claude-haiku-4-5"),
+        TokenUsage::default(),
+        None,
+    ));
+    let done = hub.run_turn_streaming(turn, &exec).unwrap();
+    assert_eq!(done["status"], "completed", "{done}");
+    let cli = slot.lock().unwrap().clone();
+    cli.expect("the CLI is recorded")
+}
+
+/// Each dispatch tells the turn which CLI it runs: the account's chosen program and where it
+/// is. Its version is read in the background, never by the turn: a later turn records it.
+#[cfg(unix)]
+#[test]
+fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let bin = bin_dir.path().join("claude");
+    tamma_core::spawn_retry::write_executable(
+        &bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.1.337 (Claude Code)\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bin_dir.path(), json!({"binary": bin}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut versions = Vec::new();
+    loop {
+        let tamma_providers::detect::TurnCli::Program {
+            name,
+            version,
+            path,
+        } = cli_of_turn(&hub, &factory)
+        else {
+            panic!("a program");
+        };
+        assert_eq!((name.as_str(), path.as_ref()), ("claude", Some(&bin)));
+        versions.push(version.clone());
+        if version == "2.1.337" || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        versions.first().map(String::as_str),
+        Some("unknown"),
+        "{versions:?}"
+    );
+    assert_eq!(
+        versions.last().map(String::as_str),
+        Some("2.1.337"),
+        "{versions:?}"
+    );
+}
+
+/// On the Agent SDK, Tamma passes the SDK the `claude` it finds (the hub pins the program it
+/// resolves into the turn's `binary`, which the bridge hands the SDK as its executable), so
+/// that program is the one recorded. Only when Tamma finds none does the SDK run its own
+/// bundled CLI: the turn says so, and never names a `claude` that didn't run.
+#[cfg(unix)]
+#[test]
+fn rev586_agent_sdk_turn_without_binary_does_not_record_the_path_claude() {
+    let bin_dir = tempfile::tempdir().unwrap();
+    let claude = bin_dir.path().join("claude");
+    tamma_core::spawn_retry::write_executable(&claude, "#!/bin/sh\necho \"9.9.9 (Claude Code)\"\n")
+        .unwrap();
+    let bridge_dir = tempfile::tempdir().unwrap();
+    let bridge = bridge_dir.path().join("bridge.js");
+    std::fs::write(&bridge, "").unwrap();
+    let config = json!({"transport": "agent_sdk", "bridge_command": bridge});
+
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bin_dir.path(), config.clone());
+    let tamma_providers::detect::TurnCli::Program { path, .. } = cli_of_turn(&hub, &factory) else {
+        panic!("Tamma passes the SDK the claude it found");
+    };
+    assert_eq!(path, Some(claude));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = cli_hub(dir.path(), bridge_dir.path(), config);
+    assert_eq!(
+        cli_of_turn(&hub, &factory),
+        tamma_providers::detect::TurnCli::Bundled
+    );
+}
+
+/// A step's turn is recorded under the role that does the step, with its stage, step, sub-thread
+/// and live turn, and the ranking that chose its account; a plain turn adds none of those.
+/// (In the v0.1.44 benchmark every requirements and coding-design turn was recorded as
+/// `planner` / `architect`.)
+#[test]
+fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
+    let fx = Fixture::new();
+    let mut step: TurnSpec = spec(json!({
+        "workflow_id": "wf-steps", "role": "planner", "task": "requirements: assess",
+        "input": "go", "project_id": "p1", "run_id": "wf-steps"
+    }));
+    step.stage_id = Some("requirements".into());
+    step.place.step_id = Some("assess-1".into());
+    step.place.step_role = Some("product_owner".into());
+    step.place.sub_thread_id = Some("wf-steps:requirements".into());
+    step.place.live_turn_id = Some("live-1".into());
+    assert_eq!(fx.hub.run_turn(step).unwrap()["status"], "completed");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.role, "product_owner");
+    let t = &rec.trace;
+    assert_eq!(t.routing_role.as_deref(), Some("planner"));
+    assert_eq!(t.work_role.as_deref(), Some("architect"));
+    assert_eq!(t.stage_id.as_deref(), Some("requirements"));
+    assert_eq!(t.step_id.as_deref(), Some("assess-1"));
+    assert_eq!(t.sub_thread_id.as_deref(), Some("wf-steps:requirements"));
+    assert_eq!(t.live_turn_id.as_deref(), Some("live-1"));
+    assert!(!t.resumed && t.rank_position.is_none() && t.fallback_reason.is_none());
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["role"], "product_owner");
+    assert_eq!(resolved["routingRole"], "planner");
+    assert_eq!(resolved["workRole"], "architect");
+
+    // A plain turn: the record's JSON gains only its work role.
+    fx.run("orc", Some("run-1"));
+    let plain = serde_json::to_value(fx.records().pop().unwrap()).unwrap();
+    assert_eq!(plain["work_role"], "chat");
+    for key in [
+        "live_turn_id",
+        "sub_thread_id",
+        "stage_id",
+        "step_id",
+        "routing_role",
+        "requested_model",
+        "resumed",
+        "rank_position",
+        "fallback_reason",
+        "person_wait_ms",
+    ] {
+        assert!(plain.get(key).is_none(), "{key} left out: {plain}");
+    }
+    // An earlier record, stored before these fields existed, still reads.
+    let mut old = plain.clone();
+    old.as_object_mut().unwrap().remove("work_role");
+    let read: TurnUsageRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(read.trace, Default::default());
+}
+
+#[test]
+fn a_turn_run_through_the_registry_records_its_live_turn_and_sub_thread() {
+    let fx = Fixture::new();
+    let live: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+    let sink = live.clone();
+    let turns = tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(move |e| {
+        sink.lock().unwrap().push(e)
+    }));
+    let mut step: TurnSpec = spec(json!({"workflow_id": "wf-live", "role": "orc", "input": "go"}));
+    step.stage_id = Some("research".into());
+    let r = turns
+        .run_owned(&fx.hub, step, Some("wf-live:research"), None)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.trace.sub_thread_id.as_deref(), Some("wf-live:research"));
+    let live_id = rec.trace.live_turn_id.clone().expect("the live turn id");
+    // The same id the registry's own events (and #532's act events) carry as `turnId`.
+    let ids: Vec<String> = live
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.payload["turnId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ids.contains(&live_id), "{live_id} in {ids:?}");
 }

@@ -5,6 +5,7 @@
 //!    `Purpose::DesktopPeer` AEAD envelope + verified peer receipt (and email-only session refusal).
 //! 3. Real no-ack / bad-receipt WebSocket tests proving `SaqrPeerTransport` never fabricates
 //!    `acked_at` and keeps unacknowledged messages `queued_offline`.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -282,6 +283,19 @@ async fn peer_send_asks_for_desktop_approval_and_completes_round_trip_with_metad
     assert_eq!(status["state"], "replied", "{status}");
     assert_eq!(status["reply"], "Schema v2 is ready.");
 
+    let wake = desktop
+        .call(
+            "orc.peer.wake",
+            json!({
+                "project_id": proj_beta, "message_id": "daemon-pm-1"
+            }),
+        )
+        .await
+        .unwrap();
+    let cached = &wake["replies"][0];
+    assert_eq!(cached["replayed"], true);
+    assert_eq!(cached["reply"], status["reply"]);
+
     // Verify metadata-only events in the DCB event store contain no message body text.
     let replayed = desktop
         .call(
@@ -365,6 +379,38 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     //    Daemon B approves with SAS -> Daemon A calls `device.peer.complete` with SAS!
     let start_b = client_b.call("device.pair.start", json!({})).await.unwrap();
     let pair_uri = start_b["uri"].as_str().unwrap().to_owned();
+    // A closed gateway and an unreadable identity both leave this invitation usable.
+    for (replies, expected) in [
+        (vec![None], tamma_saqr::codes::ROUTE_UNAVAILABLE),
+        (vec![Some(vec![1, b'{'])], tamma_saqr::codes::BUNDLE_INVALID),
+        (
+            vec![
+                Some([vec![1], serde_json::to_vec(&start_b["bundle"]).unwrap()].concat()),
+                None,
+            ],
+            tamma_saqr::codes::ROUTE_UNAVAILABLE,
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}/saqr", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (n, reply) in replies.into_iter().enumerate() {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                let request = ws.next().await.unwrap().unwrap().into_data();
+                assert_eq!(usize::from(request[0]), n + 1);
+                if let Some(frame) = reply {
+                    ws.send(Message::binary(frame)).await.unwrap();
+                }
+            }
+        });
+        let err = client_a
+            .call("device.peer.connect", json!({"uri":pair_uri, "route":url}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.rpc().unwrap().data.as_ref().unwrap()["code"], expected);
+        tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+    }
     let challenge = client_a
         .call("device.peer.connect", json!({"uri": pair_uri}))
         .await
@@ -373,6 +419,13 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let sas_a = challenge["sas"].as_str().unwrap().to_owned();
     assert_eq!(sas_a.len(), 4);
 
+    let second = client_b.call("device.pair.start", json!({})).await.unwrap();
+    let other_challenge = client_a
+        .call("device.peer.connect", json!({"uri":second["uri"]}))
+        .await
+        .unwrap();
+    assert_ne!(other_challenge["pairingId"], pairing_id);
+    // A second handshake leaves the first one available for its person's confirmation.
     // Initiating side MUST explicitly confirm the matching SAS before completing.
     for bad_params in [
         json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),

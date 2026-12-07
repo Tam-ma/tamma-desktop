@@ -4,7 +4,7 @@
 //! an attacker or a runaway agent would try: spoofed sender fields on every write path,
 //! forged / revoked / superseded credentials, exact hop and rate boundaries, text and wait
 //! clamps, and concurrent senders and waiters.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -645,5 +645,183 @@ fn a_waiter_wakes_when_the_thread_is_cancelled() {
     assert_eq!(out["timed_out"], false, "the wait ended, not the timeout");
     assert_eq!(out["work_state"], "cancelled");
     h.end(&target, join);
+    assert!(h.fx.rejected().is_empty());
+}
+
+#[test]
+fn agent_history_reads_enforce_strict_project_scoping_and_scrub_secrets() {
+    let h = Harness::new();
+    let secret = ["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].concat();
+    let fake_home = format!("/{}/alice", "Users");
+    let same_target = h.root("p");
+    ok(
+        &h.t,
+        "thread.queue",
+        json!({
+            "thread_id": same_target,
+            "text": format!(
+                "Same project note with leaked {secret} token at {fake_home}/private/repo and /etc/secret.conf in src/lib.rs \u{202E}\x07ok"
+            ),
+        }),
+    );
+    let other_target = h.root("other-project");
+    ok(
+        &h.t,
+        "thread.queue",
+        json!({
+            "thread_id": other_target,
+            "text": "TOP_SECRET_OTHER_PROJECT_MESSAGE",
+        }),
+    );
+    let (agent_a, token, join) = h.agent();
+
+    // Cross-project thread.messages, thread.get, and thread.tree are rejected with SCOPE_MISMATCH
+    // and never leak cross-project content.
+    for method in ["thread.messages", "thread.get", "thread.tree"] {
+        let e =
+            h.t.call(
+                method,
+                "local:test",
+                json!({"thread_id": other_target, "agent_token": token}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            e.code,
+            tamma_core::ErrorCode::InvalidRequest,
+            "{method}: expected InvalidRequest"
+        );
+        assert_eq!(
+            e.stable_code(),
+            Some(tamma_threads::error::codes::SCOPE),
+            "{method}: expected SCOPE_MISMATCH"
+        );
+        assert!(!e.message.contains("TOP_SECRET_OTHER_PROJECT_MESSAGE"));
+    }
+
+    // Cross-project thread.list is rejected when another project_id is requested, and forced to
+    // the caller's project when project_id is omitted.
+    let list_cross =
+        h.t.call(
+            "thread.list",
+            "local:test",
+            json!({"project_id": "other-project", "agent_token": token}),
+        )
+        .unwrap_err();
+    assert_eq!(list_cross.code, tamma_core::ErrorCode::InvalidRequest);
+    assert_eq!(
+        list_cross.stable_code(),
+        Some(tamma_threads::error::codes::SCOPE)
+    );
+    let list_scoped = ok(&h.t, "thread.list", json!({"agent_token": token}));
+    let threads = list_scoped["threads"].as_array().unwrap();
+    assert!(!threads.is_empty());
+    assert!(
+        threads.iter().all(|t| t["project_id"] == "p"),
+        "agent list must only return own project threads: {list_scoped}"
+    );
+    assert!(
+        !list_scoped.to_string().contains(&other_target),
+        "other project thread leaked: {list_scoped}"
+    );
+
+    // Same-project reads succeed and scrub secrets, home paths, and BiDi/control characters.
+    let same_msgs = ok(
+        &h.t,
+        "thread.messages",
+        json!({"thread_id": same_target, "agent_token": token}),
+    );
+    let body = same_msgs["messages"][0]["body"].as_str().unwrap();
+    assert!(!body.contains(&secret), "secret was not scrubbed");
+    assert!(body.contains("[REDACTED]"), "redaction marker missing");
+    assert!(!body.contains(&fake_home), "home path was not scrubbed");
+    assert!(
+        !body.contains("/etc/secret.conf"),
+        "local absolute path was not scrubbed"
+    );
+    assert!(
+        body.contains("src/lib.rs"),
+        "relative repo path must remain intact"
+    );
+    assert!(
+        !body.contains('\u{202E}'),
+        "BiDi override char was not stripped"
+    );
+    assert!(!body.contains('\x07'), "control char was not stripped");
+    let same_get = ok(
+        &h.t,
+        "thread.get",
+        json!({"thread_id": same_target, "agent_token": token}),
+    );
+    assert_eq!(same_get["thread"]["project_id"], "p");
+    let same_tree = ok(
+        &h.t,
+        "thread.tree",
+        json!({"thread_id": same_target, "agent_token": token}),
+    );
+    assert_eq!(same_tree["root"]["thread_id"], same_target);
+
+    // Non-agent (user/daemon) reads without agent_token still work across projects.
+    let user_other = ok(&h.t, "thread.messages", json!({"thread_id": other_target}));
+    assert!(user_other["messages"][0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("TOP_SECRET_OTHER_PROJECT_MESSAGE"));
+
+    // Direct thread_history port: same project works, cross-project rejected, secret/path/BiDi scrubbed.
+    let hist =
+        h.t.thread_history("p", None, Some(&same_target), false, None, 50)
+            .unwrap();
+    assert_eq!(hist["found"], true);
+    assert_eq!(hist["thread"]["thread_id"], same_target);
+    let hist_str = hist.to_string();
+    assert!(
+        !hist_str.contains(&secret),
+        "secret leaked in thread_history"
+    );
+    assert!(
+        !hist_str.contains(&fake_home),
+        "home path leaked in thread_history"
+    );
+    assert!(
+        !hist_str.contains("/etc/secret.conf"),
+        "local absolute path leaked in thread_history"
+    );
+    assert!(
+        hist_str.contains("src/lib.rs"),
+        "relative repo path missing in thread_history"
+    );
+    assert!(
+        !hist_str.contains('\u{202E}'),
+        "BiDi char leaked in thread_history"
+    );
+    let hist_cross =
+        h.t.thread_history("p", None, Some(&other_target), false, None, 50)
+            .unwrap_err();
+    assert_eq!(
+        hist_cross.stable_code(),
+        Some(tamma_threads::error::codes::SCOPE)
+    );
+
+    // Root thread with no predecessor returns found: false cleanly.
+    let no_pred =
+        h.t.thread_history("p", Some(&agent_a), None, true, None, 50)
+            .unwrap();
+    assert_eq!(no_pred["found"], false);
+    assert_eq!(no_pred["messages"], json!([]));
+
+    // Invalid token is rejected on history reads.
+    let bad =
+        h.t.call(
+            "thread.messages",
+            "local:test",
+            json!({"thread_id": same_target, "agent_token": "tamma_agent_bad"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        bad.stable_code(),
+        Some(tamma_threads::error::codes::AGENT_TOKEN_INVALID)
+    );
+
+    h.end(&agent_a, join);
     assert!(h.fx.rejected().is_empty());
 }

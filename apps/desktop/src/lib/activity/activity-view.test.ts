@@ -95,6 +95,7 @@ describe("Activity view", () => {
     });
     render(ActivityView);
     const decision = await screen.findByRole("button", { name: /Tamma decided: Accept plan/ });
+    expect(screen.getByRole("combobox", { name: "Filter by request" })).toHaveTextContent("Request r1");
     expect(document.body.textContent).not.toContain(marker);
     await fireEvent.click(decision);
     expect(screen.getByTestId("activity-details")).toHaveTextContent("within your automation level 85");
@@ -122,7 +123,7 @@ describe("Activity view", () => {
       throw new Error("unexpected read");
     });
     render(ActivityView);
-    await screen.findByText("Run started");
+    await screen.findByText("Work started");
     daemon.state.lastSeq = "2";
     flushSync();
     await screen.findByText("Tamma replied");
@@ -191,18 +192,20 @@ describe("Activity view", () => {
       if (op.op === "activity_replay") return { steps: [raw("1", "Run started"), raw("2", "Tamma replied", { category: "message" })], truncated: false };
       if (op.op === "activity_replay_state") {
         expect(op.project_id).toBe("p1");
-        return { seq: op.seq, run: { id: "r1", status: "Running", stage: op.seq === "1" ? "Plan" : "Implementation" } };
+        return { seq: op.seq, run: { id: "r1", status: op.seq === "1" ? "Failed" : "Stopped", stage: op.seq === "1" ? "Plan" : "Implementation" } };
       }
       throw new Error("unexpected read");
     });
     render(ActivityReplay, { props: { projectId: "p1", runId: "r1", onClose: () => {} } });
-    await screen.findByText("Run started");
+    await screen.findByText("Work started");
     expect(screen.getByTestId("replay-position")).toHaveTextContent("Step 1 of 2");
+    expect(screen.getByText("Needs attention", { selector: "span.font-medium" }).parentElement).toHaveTextContent("Needs attention · Plan");
     expect(screen.getByText("Read-only replay. Nothing here can change files or run actions.")).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "Next step" }));
     await screen.findByText("Tamma replied");
     await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "activity_replay_state", project_id: "p1", run_id: "r1", seq: "2" }));
     expect(screen.getByTestId("replay-position")).toHaveTextContent("Step 2 of 2");
+    expect((await screen.findByText("Cancelled", { selector: "span.font-medium" })).parentElement).toHaveTextContent("Cancelled · Implementation");
     expect(call.mock.calls.every(([op]) => ["activity_replay", "activity_replay_state"].includes(op.op))).toBe(true);
   });
 });

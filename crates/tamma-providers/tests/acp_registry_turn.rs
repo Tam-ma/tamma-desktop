@@ -1,4 +1,5 @@
 //! Exercise the local executable through registration, lookup, routing and ACP stdio.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
@@ -11,7 +12,8 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
     let bin = tmp.path().join("kimi");
     std::fs::write(&bin, include_str!("fixtures/fake_acp.py")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut cfg = HubConfig::new(tmp.path().join("providers"));
+    // Tamma's folder beside the programs, not around them: a program in it is never run.
+    let mut cfg = HubConfig::new(tmp.path().join("tamma").join("providers"));
     let mut env = vec![(
         "PATH".into(),
         format!("{}:/usr/bin:/bin", tmp.path().display()),
@@ -245,6 +247,12 @@ fn quota_probe_marks_acp_agent_without_quota_method_unsupported() {
     let snap = hub.quota_snapshot(Some("kimi-work")).unwrap();
     assert_eq!(snap["accounts"][0]["probe_supported"], false);
     assert_eq!(snap["accounts"][0]["unavailable"]["reason"], "unsupported");
+    let limits = hub.limits_view_for(Some("project"));
+    let account = &limits["accounts"][0];
+    assert_eq!(account["accountId"], "kimi-work");
+    assert_eq!(account["driver"], "acpRegistry:kimi-code");
+    assert_eq!(account["inFallbackList"], false);
+    assert_eq!(account["state"], "unknown");
 }
 
 #[test]
@@ -271,3 +279,6 @@ fn acp_model_discovery_uses_local_bundled_recipe_and_preserves_account_default()
     assert_eq!(updated["default_model"], "kimi-k2");
     assert_eq!(updated["custom_models"], json!(["kimi", "kimi-k2"]));
 }
+
+#[path = "acp_registry_turn/terminal_methods.rs"]
+mod terminal_methods;

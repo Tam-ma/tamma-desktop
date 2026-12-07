@@ -1,6 +1,7 @@
 //! Wave 13C: direct HTTP streaming API adapters against real loopback HTTP servers (no external
 //! network), and mock-peer protocol tests for the OpenCode, Pi, Cursor CLI and Gemini CLI
 //! adapters (in-process peers; no harness binaries required, so these run on every OS).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -21,6 +22,7 @@ use tamma_providers::drivers::{
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::tool_actions::ToolSet;
 
 /// A fake bound credential; it must never appear in any error, event or debug output.
 const CANARY: &str = "canary-bound-value-7f3a9c";
@@ -804,6 +806,10 @@ fn missing_credential_fails_before_any_network_effect() {
         sink.events().last(),
         Some(TurnEvent::TurnFailed(_))
     ));
+    let blocking = http_driver(HttpApi::Anthropic)
+        .run_turn(&ctx, &req("m", "x"))
+        .unwrap_err();
+    assert_eq!(blocking.kind, e.kind);
     let h = http_driver(HttpApi::Anthropic).health(&ctx);
     assert_eq!(h.status, HealthStatus::Degraded);
     let (_t2, bound) = mk_ctx("openrouter", json!({}), Some(CANARY));
@@ -1114,6 +1120,18 @@ fn tools(sink: &CollectingSink) -> ToolLog {
     (started, done)
 }
 
+/// Every started call names the harness's tool set, the one its approval requests carry.
+fn assert_tool_set(sink: &CollectingSink, want: Option<ToolSet>) {
+    let mut seen = 0;
+    for e in sink.events() {
+        if let TurnEvent::ToolCallStarted { tool_set, .. } = e {
+            assert_eq!(tool_set, want);
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "no tool call started");
+}
+
 const HOSTILE: &str = "--dangerously-skip-permissions rm -rf";
 
 // --- OpenCode --------------------------------------------------------------------------------
@@ -1183,12 +1201,13 @@ fn opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread() {
     assert_eq!(out.usage.cache_write_input_tokens, 2);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::OpenCode));
     assert_eq!(started, vec![("call_1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("call_1".to_owned(), false)]);
 }
 
 #[test]
-fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
+fn opencode_serve_bridge_replies_once_and_asks_for_each_request() {
     let tmp_bridge = std::env::temp_dir().join("tamma-opencode-bridge");
     let calls = Arc::new(AtomicUsize::new(0));
     let connector = MockConnector::new(|p| {
@@ -1207,7 +1226,7 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
         let reply = p.recv();
         assert_eq!(
             reply["reply"], "once",
-            "session grant never widens OpenCode's rules"
+            "Tamma never widens OpenCode's rules"
         );
         p.emit(json!({"type": "permission.asked", "properties": {"id": "per_3", "sessionID": "ses_9", "permission": "edit"}}));
         let reply = p.recv();
@@ -1227,7 +1246,7 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
         move |r: &ApprovalRequest| {
             counter.fetch_add(1, Ordering::SeqCst);
             if r.tool_name == "bash" {
-                ApprovalDecision::AllowSession
+                ApprovalDecision::AllowOnce
             } else {
                 ApprovalDecision::deny("no edits")
             }
@@ -1239,11 +1258,8 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
     assert_eq!(connector.launch().program, tmp_bridge.to_string_lossy());
     assert_eq!(out.output, "ok");
     assert_eq!(out.native_thread_id.as_deref(), Some("ses_9"));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "the second bash ask used the session rule"
-    );
+    // Every request reaches Tamma's gate: `ls`, `pwd`, then the edit.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let asked = sink
         .events()
         .iter()
@@ -1268,6 +1284,95 @@ fn opencode_errors_are_classified() {
         sink.events().last(),
         Some(TurnEvent::TurnFailed(_))
     ));
+}
+
+/// OpenCode's missing-model error has no message: only its name and the provider and model.
+#[test]
+fn r9_opencode_provider_model_not_found_is_a_model_error() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type":"error","sessionID":"ses_1","error":{"name":"ProviderModelNotFoundError","data":{"providerID":"openai","modelID":"gpt-9","suggestions":[]}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_sink, exec) = collecting();
+    let e = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ModelUnavailable, "{e:?}");
+}
+
+/// The missing-model error is one by its name, whatever ids it carries and whatever they say.
+#[test]
+fn r10_opencode_provider_model_not_found_is_a_model_error_by_its_name() {
+    let name = "ProviderModelNotFoundError";
+    for (data, message) in [
+        (json!({}), name.to_owned()),
+        (Value::Null, name.to_owned()),
+        (json!({"providerID": "openai"}), format!("{name}: openai")),
+        (json!({"modelID": "gpt-9"}), format!("{name}: gpt-9")),
+        (
+            json!({"providerID": 1, "modelID": ["gpt-9"]}),
+            name.to_owned(),
+        ),
+        (
+            json!({"providerID": "openai", "modelID": "gpt-9-quota"}),
+            format!("{name}: openai/gpt-9-quota"),
+        ),
+        (
+            json!({"providerID": "openai", "modelID": "gpt-9\nusage limit"}),
+            format!("{name}: openai/gpt-9usage limit"),
+        ),
+    ] {
+        let mut error = json!({"name": "ProviderModelNotFoundError"});
+        if !data.is_null() {
+            error["data"] = data.clone();
+        }
+        let connector = MockConnector::new(move |p| {
+            p.wait_eof();
+            p.emit(json!({"type": "error", "sessionID": "ses_1", "error": error.clone()}));
+        });
+        let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+        let (_sink, exec) = collecting();
+        let e = harness(ExtraHarness::OpenCode, connector)
+            .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ModelUnavailable, "{data}: {e:?}");
+        assert_eq!(e.message, message, "{data}");
+    }
+}
+
+/// Each finished step reports the turn's running total, so a turn that fails after its steps
+/// still has their tokens to record.
+#[test]
+fn opencode_reports_each_steps_running_total_before_a_failure() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 5, "output": 1}}}),
+        );
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 4, "output": 2}}}),
+        );
+        p.emit(json!({"type": "error", "sessionID": "ses_1", "error": {"name": "APIError", "data": {"message": "Rate limit exceeded (429)"}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    let totals: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(5, 1), (9, 3)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (9, 3));
 }
 
 // --- Pi --------------------------------------------------------------------------------------
@@ -1342,6 +1447,7 @@ fn pi_rpc_streams_tools_approvals_steering_and_reports_the_session_file() {
     assert_eq!(out.usage.cache_write_input_tokens, 4);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::Pi));
     assert_eq!(started, vec![("tc1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("tc1".to_owned(), false)]);
     let approval = sink.events().into_iter().find_map(|e| match e {
@@ -1484,6 +1590,7 @@ fn cursor_stream_json_parses_deltas_tools_and_resume() {
     assert_eq!(out.usage.input_tokens, 50);
     assert_eq!(out.usage.cached_input_tokens, 20);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(
         started,
         vec![
@@ -1571,6 +1678,7 @@ fn gemini_stream_json_parses_deltas_tools_usage_and_resume() {
     assert_eq!(out.usage.cached_input_tokens, 25);
     assert_eq!(out.usage.output_tokens, 30);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(started.len(), 2);
     assert_eq!(
         done,
@@ -1666,20 +1774,21 @@ fn unanswerable_transports_deny_approvals_fail_closed() {
 }
 
 #[test]
-fn pi_session_grants_never_cover_free_text_dialogs() {
+fn pi_asks_tamma_for_every_dialog() {
     let connector = MockConnector::new(|p| {
         let _prompt = p.recv();
         let ask = |id: &str, title: &str| {
             p.emit(json!({"type": "extension_ui_request", "id": id, "method": "confirm", "title": title}));
             p.recv()
         };
-        // Two unrelated free-text dialogs: a session grant on the first must not cover the second.
+        // Free-text dialogs and named tools alike: each one is answered by Tamma's gate.
         assert_eq!(ask("u1", "Proceed with deployment?")["confirmed"], true);
         assert_eq!(
             ask("u2", "Delete the production database?")["confirmed"],
             false
         );
-        // Named tools: the second `bash` ask reuses the session grant.
+        assert_eq!(ask("r1", "Allow read?")["confirmed"], true);
+        assert_eq!(ask("r2", "Allow read?")["confirmed"], true);
         assert_eq!(ask("b1", "Allow bash?")["confirmed"], true);
         assert_eq!(ask("b2", "Allow bash?")["confirmed"], true);
         p.emit(json!({"type": "agent_end"}));
@@ -1695,14 +1804,17 @@ fn pi_session_grants_never_cover_free_text_dialogs() {
             log.lock().unwrap().push(r.request_id.clone());
             match r.request_id.as_str() {
                 "u2" => ApprovalDecision::deny("not that"),
-                _ => ApprovalDecision::AllowSession,
+                _ => ApprovalDecision::AllowOnce,
             }
         }),
     ));
     harness(ExtraHarness::Pi, connector)
         .run_turn_streaming(&ctx, &req("m", "x"), &exec)
         .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "b1"]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["u1", "u2", "r1", "r2", "b1", "b2"]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1817,4 +1929,63 @@ fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
         }
         assert!(connector.launches.lock().unwrap().is_empty(), "{h:?}");
     }
+}
+
+#[cfg(unix)]
+#[path = "http_and_extra_harnesses/local_catalog_tests.rs"]
+mod local_catalog_tests;
+
+#[path = "http_and_extra_harnesses/completed_responses.rs"]
+mod completed_responses;
+
+#[path = "http_and_extra_harnesses/driver_matrix.rs"]
+mod driver_matrix;
+
+#[test]
+fn invalid_credentials_and_openrouter_labels_are_refused_before_dispatch() {
+    for name in ["anthropicApi", "openaiApi", "openrouter"] {
+        let (_dir, ctx) = mk_ctx(
+            name,
+            json!({"base_url":"http://127.0.0.1:1"}),
+            Some("fixture\nline"),
+        );
+        let driver = OfficialDriverFactory.driver(&ctx.instance);
+        let e = driver.run_turn(&ctx, &req("fixture", "test")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AuthExpired);
+        assert!(e.message.contains("valid header value"));
+        assert!(!e.message.contains("fixture"));
+        assert_eq!(
+            driver.auth_status(&ctx).state,
+            tamma_providers::setup::AuthState::Required
+        );
+    }
+    for name in ["referer", "title"] {
+        let (_dir, ctx) = mk_ctx(
+            "openrouter",
+            json!({"base_url":"http://127.0.0.1:1",name:"two\nlines"}),
+            Some(CANARY),
+        );
+        let err = OfficialDriverFactory
+            .driver(&ctx.instance)
+            .run_turn(&ctx, &req("fixture", "test"))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(err.message.contains(&format!("config.{name}")));
+    }
+}
+
+#[test]
+fn probe_timeouts_have_a_retryable_error_for_the_consumer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (_dir, ctx) = mk_ctx("lmstudio", json!({"base_url":base}), None);
+    let driver = HttpApiDriver::new(HttpApi::LmStudio).with_limits(HttpLimits {
+        probe_timeout: Duration::from_millis(100),
+        ..quick_limits()
+    });
+    // The socket is listening but the fixture never sends a response.
+    let err = driver.discover_models(&ctx).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(err.kind.is_transient());
+    assert!(err.message.contains("did not answer in time"));
 }

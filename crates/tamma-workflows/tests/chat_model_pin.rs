@@ -1,5 +1,6 @@
 //! `HubChat` runs one chat reply on the model the message box pinned, and opens the reply with
 //! the hub's sentence when that account could not answer and another one did.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -68,6 +69,7 @@ fn request(pin: Option<ModelPin>) -> ChatRequest {
         run_id: None,
         model: pin,
         options: None,
+        strict_pin: false,
     }
 }
 
@@ -107,8 +109,35 @@ fn a_reply_that_fell_back_opens_with_the_reason() {
     assert_eq!(reply.provider_instance_id.as_deref(), Some("first"));
     assert_eq!(
         reply.text,
-        "Your chosen account Tool (second) is out of quota; used Tool (first) m instead.\n\n[first:m] done: hello"
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) m instead.\n\n[first:m] done: hello"
     );
+}
+
+/// A strict pin (a team member's settle vote) is answered by its own account or not at all:
+/// the same failure that falls back above fails the turn.
+#[test]
+fn a_strict_pin_never_falls_back_to_another_account() {
+    let (factory, chat) = chat();
+    factory
+        .account("second")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(i64::MAX / 2),
+        ));
+    let mut req = request(Some(ModelPin {
+        instance_id: "second".into(),
+        model: "m".into(),
+    }));
+    req.strict_pin = true;
+    assert!(chat.reply(&req).is_err());
+    assert_eq!(factory.account("first").counters().turns, 0);
+    // Strict and available: it runs there, and the reply says which account and model.
+    let (_, chat) = self::chat();
+    let reply = chat.reply(&req).unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+    assert_eq!(reply.models.resolved.as_deref(), Some("m"));
+    assert_eq!(reply.models.reported, None);
 }
 
 #[test]
@@ -170,7 +199,7 @@ fn a_fallback_reply_names_the_options_it_dropped() {
     assert_eq!(reply.provider_instance_id.as_deref(), Some("first"));
     assert_eq!(
         reply.text,
-        "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there.\n\n[first:sonnet] done: hello"
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) sonnet instead; Fast mode isn't available there.\n\n[first:sonnet] done: hello"
     );
 }
 

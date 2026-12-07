@@ -3,7 +3,7 @@
 // revision-bound comments, PTY scrollback + lease, thread tree actions,
 // config provenance/validation, routing dry run and the legacy importer.
 import { describe, expect, it } from "vitest";
-import { normalizeImport, normalizeImportStatus, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, diagnosticsByLine, reauthProgress } from "../config/layers";
+import { normalizeImport, normalizeImportStatus, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, reauthProgress } from "../config/layers";
 import { decodeB64, encodeB64 } from "../ipc/daemon-ops";
 import { demoSnapshot } from "../../test/fixtures/demo-data";
 import { DEMO_TOML, DemoOps } from "../../test/fixtures/demo-ops";
@@ -298,7 +298,7 @@ describe("D9-4 thread tree & config", () => {
     expect(normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML.replace("autonomy = 75", "autonomy = 0") })).valid).toBe(true);
     const bad = normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML.replace("autonomy = 75", "autonomy = 101") }));
     expect(bad.valid).toBe(false);
-    expect(diagnosticsByLine(bad.diagnostics).get(2)?.[0]?.message).toMatch(/autonomy/);
+    expect(bad.diagnostics.find((d) => d.line === 2)?.message).toMatch(/autonomy/);
     const p = normalizeProvenance(ops().handle({ op: "config_provenance", path: "autonomy" }));
     expect(p.found).toBe(true);
     expect(p.chain.length).toBeGreaterThan(0);

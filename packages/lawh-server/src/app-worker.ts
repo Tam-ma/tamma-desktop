@@ -18,7 +18,7 @@
 import { MAX_TTL_MS, signVersionUrl } from "@tamma/lawh-viewer";
 
 import { contentNotFound, fail, json, readJson } from "./http.js";
-import { ID, ulid } from "./ids.js";
+import { ID, newId, ulid } from "./ids.js";
 import { contentKey } from "./keys.js";
 import { INTERNAL, LiveDO, liveObjectName } from "./live-do.js";
 import { checkManifest, type IncomingFile } from "./manifest.js";
@@ -73,6 +73,131 @@ function decodeBase64(s: string): Uint8Array | null {
 export async function provisionTenant(env: LawhEnv, tenantId: string, owner: string): Promise<Response> {
   if (!ID.test(tenantId)) return fail("BAD_REQUEST");
   return tenantCall(env, tenantId, { op: "provision", owner });
+}
+
+async function reconcileAbortedPublish(
+  env: LawhEnv,
+  tenantId: string,
+  publishId: string,
+  written: readonly string[],
+): Promise<string[]> {
+  if (written.length === 0) return [];
+  try {
+    const res = await tenantCall(env, tenantId, { op: "abort_publish", publishId, keys: written });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { keys?: unknown };
+    if (!Array.isArray(data.keys)) return [];
+    const allowed = new Set(written);
+    return data.keys.filter((k): k is string => typeof k === "string" && allowed.has(k));
+  } catch {
+    // Still unable to confirm commit state or fence publishId: preserve blobs rather than risk deleting committed data.
+    return [];
+  }
+}
+
+async function deleteUncommittedBlobs(
+  env: LawhEnv,
+  tenantId: string,
+  bucket: ScopedBucket,
+  keys: readonly string[],
+  unwrittenKeys: readonly string[] = [],
+): Promise<void> {
+  if (keys.length === 0 && unwrittenKeys.length === 0) return;
+  const results = await Promise.allSettled(keys.map((key) => bucket.delete(key)));
+  const succeeded: string[] = [...unwrittenKeys];
+  const failed: string[] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    if (results[i]?.status === "fulfilled") succeeded.push(keys[i]!);
+    else failed.push(keys[i]!);
+  }
+  if (succeeded.length > 0) {
+    try {
+      await tenantCall(env, tenantId, { op: "ack_blob_deletes", keys: succeeded });
+    } catch {
+      // Best-effort ack: R2 delete is idempotent, so a later sweep can safely re-delete and ack.
+    }
+  }
+  if (failed.length > 0) {
+    try {
+      await tenantCall(env, tenantId, { op: "enqueue_blob_deletes", keys: failed });
+    } catch {
+      // Best-effort enqueue: pre-registered keys remain durable in pending_blob_deletes.
+    }
+  }
+}
+
+/** Retries deleting any confirmed-uncommitted staged blobs whose earlier R2 delete failed. */
+export async function drainPendingBlobDeletes(
+  env: LawhEnv,
+  tenantId: string,
+): Promise<{ deleted: string[]; failed: string[] }> {
+  if (!ID.test(tenantId)) return { deleted: [], failed: [] };
+  const bucket = new ScopedBucket(env.BLOBS, tenantId);
+  const deleted: string[] = [];
+  const failed: string[] = [];
+  const attempted = new Set<string>();
+  const BATCH_LIMIT = 100;
+  const MAX_BATCHES = 10;
+
+  let cursor: { attempts: number; r2Key: string } | null = null;
+  try {
+    for (let round = 0; round < MAX_BATCHES; round += 1) {
+      const res = await tenantCall(env, tenantId, {
+        op: "pending_blob_deletes",
+        limit: BATCH_LIMIT,
+        ...(cursor === null ? {} : { afterAttempts: cursor.attempts, afterKey: cursor.r2Key }),
+      });
+      if (!res.ok) break;
+      const data = (await res.json()) as { keys?: unknown; items?: unknown };
+      const items: { key: string; attempts: number }[] = Array.isArray(data.items)
+        ? data.items.filter(
+            (item): item is { key: string; attempts: number } =>
+              typeof item === "object" &&
+              item !== null &&
+              typeof (item as Record<string, unknown>)["key"] === "string" &&
+              typeof (item as Record<string, unknown>)["attempts"] === "number",
+          )
+        : Array.isArray(data.keys)
+          ? data.keys
+              .filter((k): k is string => typeof k === "string")
+              .map((key) => ({ key, attempts: 0 }))
+          : [];
+      if (items.length === 0) break;
+      const last = items[items.length - 1]!;
+      cursor = { attempts: last.attempts, r2Key: last.key };
+
+      const todo = items.map((item) => item.key).filter((k) => !attempted.has(k));
+      if (todo.length === 0) {
+        if (items.length < BATCH_LIMIT) break;
+        continue;
+      }
+      for (const k of todo) attempted.add(k);
+
+      const results = await Promise.allSettled(todo.map((key) => bucket.delete(key)));
+      const succeeded: string[] = [];
+      for (let i = 0; i < todo.length; i += 1) {
+        const key = todo[i]!;
+        if (results[i]?.status === "fulfilled") succeeded.push(key);
+        else failed.push(key);
+      }
+      if (succeeded.length > 0) {
+        const ack = await tenantCall(env, tenantId, { op: "ack_blob_deletes", keys: succeeded });
+        deleted.push(...succeeded);
+        if (!ack.ok) break;
+      }
+      if (items.length < BATCH_LIMIT) break;
+    }
+  } finally {
+    for (let i = 0; i < failed.length; i += BATCH_LIMIT) {
+      try {
+        await tenantCall(env, tenantId, { op: "nack_blob_deletes", keys: failed.slice(i, i + BATCH_LIMIT) });
+      } catch {
+        // Best-effort retry rotation: never mask drain results.
+        break;
+      }
+    }
+  }
+  return { deleted, failed };
 }
 
 export async function handleApp(request: Request, env: LawhEnv, options: AppOptions): Promise<Response> {
@@ -130,24 +255,66 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
         if (typeof rec["path"] !== "string" || !bytes) return fail("BAD_REQUEST");
         incoming.push({ path: rec["path"], bytes });
       }
-      // Authorize before touching R2 so an outsider cannot fill a tenant's bucket.
-      const probe = await tenantCall(env, tenantId, { op: "can_publish", account });
-      if (!probe.ok) return fail("NOT_FOUND");
       const checked = await checkManifest(incoming);
       if (!checked.ok) return fail(checked.code, { reason: checked.reason });
+      const publishId = newId("pb", options.now);
+      const staged = checked.files.map((f) => ({
+        ...f,
+        r2Key: blobKey(tenantId, f.sha256, ulid(options.now)),
+      }));
+      const plannedKeys = staged.map((f) => f.r2Key);
+      // Authorize and durably pre-register staged keys before touching R2 so an outsider cannot
+      // fill a tenant's bucket and aborted/failed uploads are never orphaned even if the DO drops.
+      const probe = await tenantCall(env, tenantId, { op: "can_publish", account, publishId, stagedKeys: plannedKeys });
+      if (!probe.ok) return fail("NOT_FOUND");
+      const probeBody = (await probe.json()) as { hasPendingBlobDeletes?: unknown };
+      if (probeBody.hasPendingBlobDeletes === true) {
+        try {
+          await drainPendingBlobDeletes(env, tenantId);
+        } catch {
+          // Best-effort sweep: never fail a publish because an earlier cleanup retry failed.
+        }
+      }
       const bucket = new ScopedBucket(env.BLOBS, tenantId);
       const written: string[] = [];
       const files = [];
-      for (const f of checked.files) {
-        const key = blobKey(tenantId, f.sha256, ulid(options.now));
-        await bucket.put(key, f.bytes.slice().buffer);
-        written.push(key);
-        files.push({ path: f.path, r2Key: key, mime: f.mime, size: f.bytes.byteLength, sha256: f.sha256 });
+      try {
+        for (const f of staged) {
+          written.push(f.r2Key);
+          await bucket.put(f.r2Key, f.bytes.slice().buffer);
+          files.push({ path: f.path, r2Key: f.r2Key, mime: f.mime, size: f.bytes.byteLength, sha256: f.sha256 });
+        }
+      } catch (error) {
+        // Staging failed before TenantDO.publish was called: fence publishId and clean up written blobs.
+        const unwritten = plannedKeys.slice(written.length);
+        await reconcileAbortedPublish(env, tenantId, publishId, written);
+        await deleteUncommittedBlobs(env, tenantId, bucket, written, unwritten);
+        throw error;
       }
-      const r = await tenantCall(env, tenantId, { op: "publish", account, project, page, files, decisions: body["decisions"] ?? [], expectedBaseVersion: body["expectedBaseVersion"] });
+      let r: Response;
+      try {
+        r = await tenantCall(env, tenantId, {
+          op: "publish",
+          publishId,
+          account,
+          project,
+          page,
+          files,
+          decisions: body["decisions"] ?? [],
+          expectedBaseVersion: body["expectedBaseVersion"],
+        });
+      } catch (error) {
+        // Ambiguous outcome: TenantDO may have rolled back, committed before the reply was lost,
+        // or still be processing the request. Durably fence publishId before deleting anything.
+        const uncommitted = await reconcileAbortedPublish(env, tenantId, publishId, written);
+        await deleteUncommittedBlobs(env, tenantId, bucket, uncommitted);
+        throw error;
+      }
       if (!r.ok) {
-        // Compensate: a failed commit leaves no orphaned objects behind.
-        for (const k of written) await bucket.delete(k);
+        // 4xx responses are confirmed rejections (TenantDO already fenced publishId for manager+ errors);
+        // 5xx responses may be ambiguous runtime/proxy errors and must fence before deleting.
+        const uncommitted = r.status >= 500 ? await reconcileAbortedPublish(env, tenantId, publishId, written) : written;
+        await deleteUncommittedBlobs(env, tenantId, bucket, uncommitted);
         return r;
       }
       const out = (await r.json()) as { pageId: string; projectId: string; version: number };

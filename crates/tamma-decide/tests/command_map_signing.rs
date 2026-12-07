@@ -1,6 +1,7 @@
 //! Tests for the generic Ed25519 signed envelope (`signed_envelope`), command-map signing,
 //! key rotation, rollback protection, fail-closed empty map, and release-build production-key
 //! guarantees.
+#![allow(clippy::disallowed_types)]
 
 use std::path::Path;
 
@@ -471,4 +472,104 @@ fn release_builds_have_no_test_keys_and_no_default_test_fixtures() {
             }
         }
     }
+}
+
+#[test]
+fn damaged_envelopes_identify_the_unreadable_field() {
+    let signing = test_signing_key(14);
+    let keys = [trusted_from("sample", &signing)];
+    let policy = EnvelopePolicy {
+        domain: COMMAND_MAP_DOMAIN,
+        expected_kind: COMMAND_MAP_KIND,
+        expected_schema_version: 1,
+        max_envelope_bytes: 4096,
+        max_payload_bytes: 256,
+        trusted_keys: &keys,
+        min_accepted_version: 1,
+    };
+    let bytes = sign_envelope_for_tests(
+        &signing,
+        policy.domain,
+        policy.expected_kind,
+        "sample",
+        1,
+        1,
+        "2026-01-01T00:00:00Z",
+        b"sample",
+    )
+    .expect("fixture");
+    assert!(matches!(
+        verify_signed_envelope(b"{", &policy),
+        Err(EnvelopeError::MalformedJson(_))
+    ));
+    for (field, encoded) in [
+        ("signature_b64", "%"),
+        ("payload_b64", "%"),
+        ("signature_b64", "AA"),
+    ] {
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).expect("fixture json");
+        wire[field] = serde_json::json!(encoded);
+        let wire = serde_json::to_vec(&wire).expect("fixture bytes");
+        let err = verify_signed_envelope(&wire, &policy).expect_err("damaged field");
+        match err {
+            EnvelopeError::InvalidBase64 { field: label } => {
+                assert_eq!(label, field);
+                assert_eq!(encoded, "%");
+            }
+            EnvelopeError::InvalidSignatureLength { actual } => {
+                assert_eq!(actual, 1);
+                assert_eq!(encoded, "AA");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(
+        verify_signed_envelope(&bytes, &policy)
+            .expect("original envelope")
+            .payload_bytes,
+        b"sample"
+    );
+}
+
+#[test]
+fn invalid_verification_key_reports_the_configured_key_id() {
+    let signing = test_signing_key(31);
+    let id = "fixture";
+    let keys = [TrustedKey {
+        key_id: id,
+        public_key: [2; 32],
+    }];
+    let policy = EnvelopePolicy {
+        domain: COMMAND_MAP_DOMAIN,
+        expected_kind: COMMAND_MAP_KIND,
+        expected_schema_version: 1,
+        max_envelope_bytes: 4096,
+        max_payload_bytes: 256,
+        trusted_keys: &keys,
+        min_accepted_version: 1,
+    };
+    let envelope = sign_envelope_for_tests(
+        &signing,
+        policy.domain,
+        policy.expected_kind,
+        id,
+        1,
+        1,
+        "2026-01-01T00:00:00Z",
+        b"sample",
+    )
+    .expect("signed fixture");
+    let error = verify_signed_envelope(&envelope, &policy).expect_err("invalid configured key");
+    assert!(matches!(error, EnvelopeError::InvalidPublicKey {key_id} if key_id == id));
+}
+
+#[test]
+fn a_command_map_with_a_non_list_forms_field_reports_the_json_type_error() {
+    let error =
+        CommandMap::from_json_for_tests(br#"{"schema_version":1,"forms":false}"#, shipped_matrix())
+            .unwrap_err();
+    let CommandMapError::MalformedPayload(reason) = error else {
+        panic!("expected a malformed payload, got {error}")
+    };
+    assert!(reason.contains("sequence"), "{reason}");
 }

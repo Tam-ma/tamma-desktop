@@ -305,7 +305,8 @@ pub fn published_service_pid(
 /// One `ps -o <field>` value for `pid`.
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
-    let out = std::process::Command::new("ps")
+    let out = tamma_core::process::Cmd::new("ps")
+        .foldable()
         .args(["-p", &pid.to_string(), "-o", field])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -830,4 +831,16 @@ mod tests {
         assert!(!home.path().join("daemon.pid").exists());
         daemon.wait().await;
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn termination_delivers_the_requested_signal_to_the_owned_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    send_signal(child.id(), libc::SIGTERM);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }

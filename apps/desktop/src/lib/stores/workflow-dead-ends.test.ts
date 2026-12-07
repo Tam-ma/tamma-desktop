@@ -1,10 +1,11 @@
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StoredEvent } from "../ipc/types";
 import { tammaAi } from "../brain/brain.svelte";
 import { i18n } from "../i18n/i18n.svelte";
 import { DemoTransport } from "../../test/fixtures/demo-transport";
 import OrcRow from "../components/canvas/OrcRow.svelte";
+import DecisionCard from "../components/lawh/DecisionCard.svelte";
 import { resumeEscalatedRun } from "../workflows/resume";
 import { daemon } from "./daemon.svelte";
 import { applyStoredEvents, PROJECTED_TYPES } from "./projection";
@@ -188,13 +189,82 @@ describe("WORKFLOW.RUN.* and WORKFLOW.STAGE.* projection", () => {
       },
     });
     const stagesEl = screen.getByTestId("activity-run-stages");
-    expect(stagesEl).toHaveTextContent("Needs you");
-    expect(stagesEl).toHaveTextContent("Research · done");
-    expect(stagesEl).toHaveTextContent("Plan · waiting");
+    expect(stagesEl).toHaveTextContent("Needs your decision");
+    expect(stagesEl).toHaveTextContent("Research · Done");
+    expect(stagesEl).toHaveTextContent("Plan · Waiting");
   });
 });
 
 describe("Escalated workflow resume path (local and Tamma AI)", () => {
+  it("shows why a plan needs a decision and loads open review issues from the task inbox", async () => {
+    const title = "Escalated: Plan (ReviewUndecidable)";
+    const summary = "Stage plan stopped with ReviewUndecidable; request a revision or reject.";
+    const evidence = { valid_reviews: 0, reviewers: 2 };
+    const effects: Effect[] = [];
+    applyStoredEvents(daemon.state, [ev("LAWH.DECISION.PUBLISHED", {
+      decisionId: "task-plan",
+      projectId: "p1",
+      workflowId: "wf-plan",
+      source: "task",
+      taskKind: "escalation",
+      title,
+      summary,
+      subject: { kind: "lifecycle", evidence },
+      options: [{ id: "request_revision", label: "Request revision" }, { id: "reject", label: "Reject" }],
+    })], false, effects);
+    expect(effects).toContainEqual({ type: "tasks.refreshEscalations", workflowIds: ["wf-plan"] });
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({
+      tasks: [{
+        task_id: "task-plan",
+        kind: "escalation",
+        title,
+        summary,
+        reason: "ReviewUndecidable",
+        subject: { kind: "lifecycle", evidence: { ...evidence, open_disagreement: "Reviewers disagree on the source of exchange rates." } },
+      }],
+    });
+    await daemon.refreshTasks({ state: "pending", workflowId: "wf-plan" });
+    expect(request).toHaveBeenCalledWith("daemon_call", expect.objectContaining({
+      op: expect.objectContaining({ op: "task_inbox", workflow_id: "wf-plan" }),
+    }));
+    const { container } = render(DecisionCard, { props: { decision: daemon.state.decisions[0]! } });
+    expect(screen.getByRole("heading", { name: "Plan needs your decision" })).toBeInTheDocument();
+    expect(screen.getByTestId("decision-escalation-summary")).toHaveTextContent("Usable reviews received — 0 of 2");
+    expect(screen.getByTestId("decision-escalation-issues")).toHaveTextContent("Reviewers disagree on the source of exchange rates.");
+    expect(container).not.toHaveTextContent("ReviewUndecidable");
+  });
+
+  it("submits a person's reply to an escalated stage through task.respond", async () => {
+    applyStoredEvents(daemon.state, [ev("LAWH.DECISION.PUBLISHED", {
+      decisionId: "task-answer",
+      projectId: "p1",
+      workflowId: "wf-plan",
+      source: "task",
+      taskKind: "escalation",
+      revision: 2,
+      title: "Plan needs your answer",
+      summary: "Stage plan asks: Which source gives the exchange rates? Answer it to run the stage again, or reject.",
+      subject: { kind: "lifecycle", evidence: { question: "Which source gives the exchange rates?" } },
+      options: [{ id: "request_revision", label: "Request revision" }, { id: "reject", label: "Reject" }],
+    })], false, []);
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({ task: null });
+    render(DecisionCard, { props: { decision: daemon.state.decisions[0]! } });
+    expect(screen.getByTestId("decision-escalation-summary")).toHaveTextContent("Which source gives the exchange rates?");
+    await fireEvent.click(screen.getByRole("button", { name: "Reply and continue" }));
+    const submit = screen.getByRole("button", { name: "Send reply" });
+    expect(submit).toBeDisabled();
+    await fireEvent.input(screen.getByRole("textbox", { name: "Your reply" }), { target: { value: "Use the central bank feed." } });
+    await fireEvent.click(submit);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("daemon_call", expect.objectContaining({
+      op: expect.objectContaining({
+        op: "task_respond",
+        task_id: "task-answer",
+        response: "request_revision",
+        feedback: "Use the central bank feed.",
+      }),
+    })));
+  });
+
   it("resumes local escalated workflows via the single resumeEscalatedRun function", async () => {
     await daemon.start(new DemoTransport({ replyDelayMs: 0 }));
     daemon.state.decisions = [
@@ -226,7 +296,7 @@ describe("Escalated workflow resume path (local and Tamma AI)", () => {
     expect(res.settled).toBe(true);
   });
 
-  it("shows Needs you state and plain unavailable notice for Tamma AI escalated runs without server calls", async () => {
+  it("shows decision guidance for Tamma AI requests without server calls", async () => {
     await daemon.start(new DemoTransport({ replyDelayMs: 0 }));
     const spy = vi.spyOn(daemon, "request");
 
@@ -234,7 +304,7 @@ describe("Escalated workflow resume path (local and Tamma AI)", () => {
     const res = await resumeEscalatedRun({ kind: "tamma_ai", runId: "run-esc-9" });
     expect(res.supported).toBe(false);
     expect(res.state).toBe("unsupported");
-    expect(res.reason).toContain("not available yet");
+    expect(res.reason).toContain("This request needs your input.");
     expect(spy).not.toHaveBeenCalled();
 
     seq = 0;
@@ -268,7 +338,7 @@ describe("Escalated workflow resume path (local and Tamma AI)", () => {
           kind: "activity",
           id: "act-cloud-1",
           at: Date.now(),
-          label: "Tamma AI run started",
+          label: "Tamma AI started work",
           projectId: "proj-1",
           proposalId: null,
           details: [],
@@ -276,7 +346,7 @@ describe("Escalated workflow resume path (local and Tamma AI)", () => {
         },
       },
     });
-    expect(screen.getByTestId("activity-run-state")).toHaveTextContent("Needs you");
-    expect(screen.getByTestId("tamma-ai-escalated-notice")).toHaveTextContent("not available yet");
+    expect(screen.getByTestId("activity-run-state")).toHaveTextContent("Needs your decision");
+    expect(screen.getByTestId("tamma-ai-escalated-notice")).toHaveTextContent("This request needs your input.");
   });
 });

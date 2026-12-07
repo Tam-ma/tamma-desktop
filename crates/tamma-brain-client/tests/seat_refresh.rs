@@ -2,6 +2,7 @@
 //! before expiry, backs off on `5xx`, stops on `invalid_grant`, never runs for a borrowed seat
 //! or without a refresh value, and never presents a refresh value that a request's lazy
 //! refresh already presented.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashSet;
@@ -514,4 +515,47 @@ async fn a_seat_saved_during_a_refresh_wins_and_is_not_reported_refreshable() {
     assert_eq!(v["seat_refreshable"], false);
     assert!(v["seat_expires_at_ms"].is_null());
     assert_eq!(refreshes(&r.auth), 1);
+}
+
+#[tokio::test]
+async fn background_refresh_waits_for_workflow_consent_then_wakes() {
+    let ledger = SeatLedger::default();
+    let brain = MockBrain::start_with_ledger(ledger.clone(), "SENTINEL-seat-refresh-consent")
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(
+        ledger,
+        MockAuthOptions {
+            // Immediately due for refresh (< 60 s).
+            seat_lifetime_ms: 30_000,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = Arc::new(BrainService::open(cfg(dir.path(), &auth, false), Arc::new(Pass)).unwrap());
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(brain.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.start_seat_refresher();
+
+    let first_expiry = sign_in(&svc, &auth).await;
+    auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        refreshes(&auth),
+        0,
+        "background refresh must not run before workflow consent is accepted"
+    );
+
+    svc.accept_workflow_consent().unwrap();
+    eventually("background refresh wakes once consent is accepted", || {
+        refreshes(&auth) == 1 && expiry(&svc) > first_expiry
+    })
+    .await;
+    svc.shutdown(Duration::from_secs(3)).await;
 }

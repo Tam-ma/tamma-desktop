@@ -101,12 +101,20 @@ impl RepoLocks {
 
     /// Blocks until the repository is free, then holds it.
     pub fn lock(&self, repo: &RepoIdentity) -> RepoGuard {
-        let key = repo.common_dir.clone();
-        let mut held = self
+        let held = self
             .inner
             .held
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.lock_with_table(repo, held)
+    }
+
+    fn lock_with_table(
+        &self,
+        repo: &RepoIdentity,
+        mut held: std::sync::MutexGuard<'_, HashSet<PathBuf>>,
+    ) -> RepoGuard {
+        let key = repo.common_dir.clone();
         while held.contains(&key) {
             held = self
                 .inner
@@ -150,4 +158,59 @@ impl Drop for RepoGuard {
         drop(held);
         self.inner.released.notify_all();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_lock_table_still_excludes_concurrent_mutations() {
+    use std::panic::catch_unwind;
+    let dir = tempfile::tempdir().expect("repository folder");
+    let repo = RepoIdentity {
+        common_dir: dir.path().join(".git"),
+        repo_id: "fixture".into(),
+        toplevel: dir.path().into(),
+    };
+    let locks = RepoLocks::new();
+    assert!(catch_unwind(|| {
+        let _held = locks.inner.held.lock().expect("initial lock");
+        panic!("interrupted lock owner");
+    })
+    .is_err());
+    let guard = locks.lock(&repo);
+    assert!(locks.try_lock(&repo).is_none());
+    drop(guard);
+    assert!(locks.try_lock(&repo).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn a_waiter_on_an_interrupted_table_acquires_only_after_release() {
+    let tmp = tempfile::tempdir().expect("fixture");
+    let repo = RepoIdentity {
+        repo_id: "sample".into(),
+        common_dir: tmp.path().into(),
+        toplevel: tmp.path().into(),
+    };
+    let locks = RepoLocks::new();
+    let owner = locks.lock(&repo);
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = locks.inner.held.lock().expect("lock");
+        panic!("interrupt");
+    });
+    std::thread::scope(|scope| {
+        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
+        let locks = &locks;
+        let repo = &repo;
+        let worker = scope.spawn(move || {
+            let table = locks.inner.held.lock().unwrap_or_else(|e| e.into_inner());
+            ready.send(()).expect("waiter ready");
+            locks.lock_with_table(repo, table)
+        });
+        waiting.recv().expect("table acquired");
+        drop(owner);
+        let next = worker.join().expect("waiter");
+        assert!(locks.try_lock(repo).is_none());
+        drop(next);
+        assert!(locks.try_lock(repo).is_some());
+    });
 }

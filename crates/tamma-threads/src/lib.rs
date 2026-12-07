@@ -12,6 +12,7 @@
 //!
 //! Every mutation commits with its DCB events through a transactional outbox that drains to
 //! `tamma-store` ([`events::store_sink`]).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod catalog;
 pub mod config;
@@ -30,6 +31,7 @@ pub mod tree;
 pub use error::{Result, ThreadsError};
 pub use events::{null_sink, store_sink, EventSink, ThreadEvent};
 pub use import::TrustedKey;
+pub use messaging::{AgentCheckout, AgentSessionInfo};
 pub use projects::WorktreeThreadLink;
 pub use providers::{HubProviders, NoProviders, ProviderPort, TurnRequest, TurnResult};
 pub use service::{

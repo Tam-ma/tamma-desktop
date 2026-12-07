@@ -7,6 +7,7 @@
 //! - governance action `agent-action:peer.message` asks (at default dial, and ALWAYS for other
 //!   computers even at dial 100);
 //! - secret rejection and metadata-only events on both sides.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -231,6 +232,7 @@ fn same_computer_round_trip_and_idle_project_costs_nothing() {
 
     // Waking proj-web runs exactly one model turn under proj-web and delivers the reply back.
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "We are shipping API v2 on Friday.".into(),
         tool_calls: vec![],
         provider_instance_id: Some("claude-web".into()),
@@ -910,6 +912,7 @@ fn inbound_peer_messages_are_not_answered_until_the_tutorial_is_finished() {
     .unwrap();
     for _ in 0..2 {
         h.chat.push(ChatReply {
+            models: Default::default(),
             text: "main".into(),
             tool_calls: vec![],
             provider_instance_id: None,

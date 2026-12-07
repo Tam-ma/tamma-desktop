@@ -15,12 +15,14 @@
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
+//! | `provider.sandbox.local_server` / `.set` | Whether agent commands may run local servers and reach them (action `net.listen.local`, on by default, never asked), and what the sandbox gives them; set is the off switch (Desktop session only) |
 //! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
 //! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
 //! | `provider.account.agy.version` / `agy.hint` / `agy.update` | The installed `agy` version at once (with the newest one listed, when a recent reading is kept); the newest one listed, read when needed; `agy update` on the person's request (update: Desktop session only) |
+//! | `provider.cli.install.plan` / `provider.cli.install` | A provider's official install command for its CLI, then running it in a terminal, governed as action `provider.cli.install` (install: Desktop session only; see `cli_install.rs`) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -109,6 +111,37 @@ fn require_ranking(
     }
 }
 
+/// Who the provider turns' records are appended as: the receipts of their commands.
+const APPROVALS_PRINCIPAL: &str = "tammad.approvals";
+
+/// The provider turns' store append for their writer: the store's own answer, so a failed
+/// append is retried and reported. A record with a receipt is appended as that command, so a
+/// record the journal replays after the store already took it is stored once.
+pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer::StoreAppend {
+    Arc::new(
+        move |r: &tamma_providers::turns::store_writer::StoreRecord| {
+            let tags: Vec<(&str, &str)> = r
+                .tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let command = r.receipt.map(|command_id| tamma_store::CommandIdentity {
+                principal: tamma_core::PrincipalId::new(APPROVALS_PRINCIPAL)
+                    .expect("APPROVALS_PRINCIPAL is a valid principal ID"),
+                command_id,
+                digest: tamma_core::RequestDigest::compute("approval.record", &r.to_value()),
+            });
+            super::workspace::try_record_as(
+                &store,
+                command,
+                &r.event_type,
+                r.payload.clone(),
+                &tags,
+            )
+        },
+    )
+}
+
 /// Appends hub events to the store (failures are logged; the hub state is authoritative).
 pub(crate) fn event_sink(store: Store) -> EventSink {
     Arc::new(move |e: ProviderEvent| {
@@ -130,6 +163,12 @@ struct ListParams {
 struct SignInsParams {
     #[serde(default)]
     inherited: Vec<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalServerSetParams {
+    enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,13 +285,10 @@ struct EventsParams {
     wait_ms: Option<u64>,
 }
 
-fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HubError> {
-    serde_json::to_value(v).map_err(|e| HubError::internal(e.to_string()))
-}
-
 fn call(
     state: &ServerState,
     hub: &Arc<ProviderHub>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -305,21 +341,38 @@ fn call(
         "provider.turn.cancel" => turns.cancel(&params::<TurnIdParams>(raw)?.turn_id),
         "provider.turn.approval.respond" => {
             let p: ApprovalRespondParams = params(raw)?;
-            turns
-                .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
-                .and_then(|v| {
-                    let decision = v["decision"].as_str().unwrap_or("recorded");
-                    let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(reason) => format!("Tool approval: {decision} — {reason}"),
-                        None => format!("Tool approval: {decision}"),
-                    };
-                    record(
-                        &p.turn_id,
-                        &format!("{}:{}", p.turn_id, p.request_id),
-                        &note,
-                    )?;
-                    Ok(v)
-                })
+            let input_id = format!("{}:{}", p.turn_id, p.request_id);
+            // The completion input is written while the approval is still pending, so a
+            // failed write leaves the approval to be answered again instead of consuming it.
+            let record_answer = |decision: &tamma_providers::driver::ApprovalDecision| {
+                let decision = approval_decision_name(decision);
+                let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(reason) => format!("Tool approval: {decision} — {reason}"),
+                    None => format!("Tool approval: {decision}"),
+                };
+                record(&p.turn_id, &input_id, &note)
+            };
+            let retract_answer = || {
+                if let (Some(w), Some(id)) = (&state.workflows, turns.workflow_owner(&p.turn_id)) {
+                    if let Err(e) = w.retract_turn_input(&id, &input_id) {
+                        tracing::warn!(
+                            workflow_id = %id,
+                            input_id = %input_id,
+                            error = %e.message,
+                            "an undelivered tool approval stays in the completion inputs"
+                        );
+                    }
+                }
+            };
+            turns.respond_recorded(
+                &p.turn_id,
+                &p.request_id,
+                p.decision,
+                p.reason.as_deref(),
+                principal,
+                &record_answer,
+                &retract_answer,
+            )
         }
         "provider.turn.events" => {
             let p: EventsParams = params(raw)?;
@@ -348,6 +401,20 @@ fn call(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             Ok(crate::tool_path::refresh(force))
+        }
+        "provider.cli.install.plan" => {
+            let gate = install_gate(state);
+            return super::cli_install::plan(hub, gate, params(raw)?);
+        }
+        "provider.cli.install" => {
+            let gate = install_gate(state);
+            return super::cli_install::start(
+                hub,
+                &super::cli_install::PtyRunner(&state.pty),
+                gate,
+                tamma_providers::cli_install::running_elevated(),
+                params(raw)?,
+            );
         }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
@@ -430,6 +497,11 @@ fn call(
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
         "provider.routing.switching.set" => hub.set_switching(params::<SwitchingSetSpec>(raw)?),
+        "provider.sandbox.local_server" => Ok(hub.local_test_server()),
+        // Desktop only (see `governance::required_action`).
+        "provider.sandbox.local_server.set" => {
+            hub.set_local_test_server(params::<LocalServerSetParams>(raw)?.enabled)
+        }
         "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
         "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),
@@ -444,7 +516,7 @@ fn call(
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
             hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
-                .and_then(|h| to_value(&h))
+                .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {
             hub.budget_status(params::<BudgetStatusParams>(raw)?.scope.as_deref())
@@ -554,8 +626,21 @@ fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'sta
     })
 }
 
+/// How the dial decides `provider.cli.install` now (always ask without the workflow service).
+fn install_gate(state: &ServerState) -> super::cli_install::Gate {
+    state
+        .workflows
+        .as_ref()
+        .and_then(|w| w.effective_autonomy_policy().ok())
+        .map_or_else(super::cli_install::Gate::ask_always, |p| {
+            super::cli_install::Gate::from_policy(&p)
+        })
+}
+
+/// `principal` is who called: an "always" approval answer is remembered as theirs.
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -579,10 +664,11 @@ pub(crate) async fn dispatch(
     let hub = hub_of(state)?;
     let permit = probe_permit(method)?;
     let method = method.to_owned();
+    let principal = principal.to_owned();
     let state = state.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        call(&state, &hub, &method, raw)
+        call(&state, &hub, &principal, &method, raw)
     })
     .await
     {
@@ -634,5 +720,38 @@ mod quota_probe_tests {
         assert!(probe_permit("provider.quota.snapshot").unwrap().is_none());
         drop(permits);
         assert!(probe_permit("provider.quota.probe").unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+#[path = "providers/tests/diagnostics.rs"]
+mod diagnostics_tests;
+
+#[cfg(test)]
+#[path = "providers/tests/waiting_work.rs"]
+mod waiting_work_tests;
+
+/// The name a completion input records for a tool approval: the decision's serde tag.
+fn approval_decision_name(decision: &tamma_providers::driver::ApprovalDecision) -> &'static str {
+    use tamma_providers::driver::ApprovalDecision;
+    match decision {
+        ApprovalDecision::AllowOnce => "allow_once",
+        ApprovalDecision::Deny { .. } => "deny",
+    }
+}
+
+#[cfg(test)]
+mod approval_decision_name_tests {
+    use tamma_providers::driver::ApprovalDecision;
+
+    #[test]
+    fn every_decision_records_its_serde_tag() {
+        for d in [ApprovalDecision::AllowOnce, ApprovalDecision::deny("no")] {
+            let tag = serde_json::to_value(&d).unwrap()["decision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(super::approval_decision_name(&d), tag);
+        }
     }
 }

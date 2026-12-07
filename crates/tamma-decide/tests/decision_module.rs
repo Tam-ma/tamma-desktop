@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{
@@ -358,7 +359,7 @@ fn tighten_only_overrides_looser_and_invalid_decider_choices() {
     let escalate_tool = ScriptedDecider::new(
         DeciderKind::LocalModel,
         DeciderOutcome::Escalate {
-            reason: DecisionReason::new(ReasonCode::DeciderEscalated),
+            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
         },
     );
     let d = DecisionModule::new(90, escalate_tool, sink.clone()).decide(&req);
@@ -1239,7 +1240,9 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     };
 
     let m = shipped_matrix();
-    let canary_cmd = "sudo apt-get install -y CANARY_PKG_7781";
+    // Not under `sudo`: an elevated call is shell.run.elevated (101) since #587, which Jev never
+    // sees as one it may run.
+    let canary_cmd = "apt-get install -y CANARY_PKG_7781";
     let canary_root = "/private/CANARY_WORKSPACE_7781";
     let ctx = MatchContext::for_run(canary_root)
         .with_fact("env", "qa")
@@ -1253,7 +1256,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     );
     assert_eq!(cls.action_id, "system.package.install");
     assert_eq!(cls.level, 90);
-    assert!(cls.elevated);
+    assert!(!cls.elevated);
 
     let abs = AbstractContext::from_classification(&cls);
     assert_eq!(abs.action_id, "system.package.install");
@@ -1265,7 +1268,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     assert_eq!(abs.affects, ActionAffects::User);
     assert_eq!(abs.cost, ActionCost::None);
     assert_eq!(abs.matched_by, MatchedBy::Rule);
-    assert!(abs.traits.contains(&ActionTrait::Elevated));
+    assert!(!abs.traits.contains(&ActionTrait::Elevated));
 
     let wire = Arc::new(Scripted::new());
     wire.on(
@@ -1326,7 +1329,6 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
     assert!(body.contains("\"undo\":\"easy\""));
     assert!(body.contains("\"affects\":\"user\""));
     assert!(body.contains("\"cost\":\"none\""));
-    assert!(body.contains("\"elevated\""));
     assert!(body.contains("\"matched_by\":\"rule\""));
     assert!(body.contains("\"facts_unknown\":0"));
     assert!(!body.contains("CANARY_PKG_7781"));
@@ -1405,4 +1407,15 @@ fn none_fits_never_loosens_a_deny_baseline() {
     assert_eq!(d.outcome, DecisionOutcome::Refuse);
     assert!(!d.escalate);
     assert_eq!(d.choice, Some(ChoiceId::deny()));
+}
+
+#[test]
+fn a_refused_action_without_a_recorded_reason_still_returns_a_noninteractive_refusal() {
+    let mut action = ActionRef::single("fs.read", "Read", 10);
+    action.primary.refused = true;
+    let req = sample_request(DecisionKind::ToolApproval, action);
+    let decision = DecisionModule::with_rules(100).decide(&req);
+    assert_eq!(decision.outcome, DecisionOutcome::Refuse);
+    assert_eq!(decision.reason.code(), ReasonCode::NonInteractiveRefused);
+    assert_eq!(decision.level, 10);
 }

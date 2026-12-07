@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 fn main() {
     if let Ok(target) = std::env::var("TARGET") {
         println!("cargo:rustc-env=TAMMA_TARGET_TRIPLE={target}");
@@ -41,6 +42,7 @@ fn main() {
             "cli_install",
             "detect_provider",
             "detect_providers",
+            "detect_system_tools",
             "label_window_buttons",
         ]),
     ))

@@ -1,16 +1,19 @@
-//! Dedicated headless Chromium / Chrome backend over local loopback CDP.
+//! Dedicated headless Chromium / Chrome backend, driven over CDP on the browser's debugging
+//! pipe (`--remote-debugging-pipe`): the browser opens no debugging port, so nothing else on this
+//! computer, the agent's sandboxed commands included, can connect to it.
 //!
 //! Always launches with `--headless=new` and an ephemeral profile directory (never a visible
 //! window, never a hidden visible browser tab, never the user's persistent profile). Child
 //! browser processes are placed in their own process group and terminated as a whole group
 //! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -25,6 +28,7 @@ use crate::error::{CuError, Result};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_REQUEST_METHODS: usize = 1024;
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
@@ -112,10 +116,11 @@ pub fn find_chromium_binary() -> Option<PathBuf> {
 
 /// Builds the strictly headless, sandboxed Chromium launch arguments.
 ///
-/// Exposed for unit verification that `--headless=new`, loopback-only debugging, an isolated
-/// ephemeral `--user-data-dir`, and no `--no-sandbox` are always present by default.
+/// Exposed for unit verification that `--headless=new`, debugging over a pipe only Tamma holds
+/// (never a port), an isolated ephemeral `--user-data-dir`, and no `--no-sandbox` are always
+/// present by default.
 pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
         "--no-first-run".to_owned(),
@@ -132,12 +137,16 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
         "--metrics-recording-only".to_owned(),
         "--mute-audio".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
-        "--remote-debugging-port=0".to_owned(),
-        "--remote-debugging-address=127.0.0.1".to_owned(),
+        "--remote-debugging-pipe".to_owned(),
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--window-size={},{}", viewport.width, viewport.height),
-        "about:blank".to_owned(),
-    ]
+    ];
+    // Chrome on Windows logs nowhere unless asked; its log on stderr explains a failed start.
+    if cfg!(windows) {
+        args.push("--enable-logging=stderr".to_owned());
+    }
+    args.push("about:blank".to_owned());
+    args
 }
 
 /// Returns true when Chromium's captured stderr indicates a sandbox initialization failure
@@ -160,60 +169,124 @@ pub fn is_sandbox_launch_failure(stderr: &str) -> bool {
     mentions_sandbox && mentions_perm
 }
 
+/// Runs the browser with its debugging pipe on descriptors 3 (commands in) and 4 (messages out),
+/// where `--remote-debugging-pipe` expects it: the shell moves its piped stdin and stdout there,
+/// points stdin and stdout at `/dev/null`, and replaces itself with the browser (same process and
+/// group).
+#[cfg(unix)]
+const PIPE_EXEC: &str = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
+
+#[cfg(unix)]
+type ChromeChild = std::process::Child;
+#[cfg(windows)]
+type ChromeChild = tamma_sandbox::windows::PipedChild;
+
+/// The browser's standard error, read for its startup diagnostics.
+type ChromeStderr = Box<dyn std::io::Read + Send>;
+
+#[cfg(unix)]
+fn spawn_browser(
+    bin: &Path,
+    args: &[String],
+) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    // `sh` starts whether or not the browser is there; its `exec` would fail only later.
+    let meta = std::fs::metadata(bin)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not an executable file",
+        ));
+    }
+    let (browser_reads, to_browser) = std::io::pipe()?;
+    let (from_browser, browser_writes) = std::io::pipe()?;
+    let (stderr, browser_stderr) = std::io::pipe()?;
+    let mut cmd = Cmd::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(PIPE_EXEC)
+        .arg(bin)
+        .args(args)
+        .records_as(&bin.to_string_lossy(), args)
+        .stdin(browser_reads)
+        .stdout(browser_writes)
+        .stderr(browser_stderr)
+        .process_group(0);
+    let child = cmd.spawn()?;
+    // The browser's ends, so its exit closes the pipes here.
+    drop(cmd);
+    Ok((
+        child,
+        CdpClient::over_pipe(from_browser, to_browser),
+        Box::new(stderr),
+    ))
+}
+
+/// Windows names the pipe ends by handle value: `--remote-debugging-io-pipes=<read>,<write>`.
+#[cfg(windows)]
+fn spawn_browser(
+    bin: &Path,
+    args: &[String],
+) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+    let (child, ends) = Cmd::new(bin).args(args).spawn_std(|_| {
+        tamma_sandbox::windows::spawn_with_pipes(bin, args, |read, write| {
+            format!("--remote-debugging-io-pipes={read},{write}")
+        })
+    })?;
+    Ok((
+        child,
+        CdpClient::over_pipe(ends.from_child, ends.to_child),
+        Box::new(ends.stderr),
+    ))
+}
+
 /// RAII guard for a Chromium process spawned in its own process group.
 ///
 /// Guarantees that the browser AND every helper/renderer/GPU subprocess it spawned are
 /// terminated and reaped on every error path, on normal close, and on drop.
 #[derive(Debug)]
 struct ChromeProcessGuard {
-    child: Child,
+    child: ChromeChild,
     pid: u32,
     stderr_buf: Arc<Mutex<String>>,
+    // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
+    // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
+    request_methods: RequestMethodTracker,
 }
 
 impl ChromeProcessGuard {
-    fn spawn(bin: &Path, args: &[String]) -> Result<Self> {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().map_err(|e| {
+    /// Starts the browser and returns it with the CDP client on its debugging pipe.
+    fn spawn(bin: &Path, args: &[String]) -> Result<(Self, CdpClient)> {
+        let (child, cdp, mut stderr) = spawn_browser(bin, args).map_err(|e| {
             CuError::unavailable(format!("failed to launch headless browser: {e}"))
                 .with_data(json!({"browser_launch_failed": true, "sandbox_failed": false}))
         })?;
         let pid = child.id();
         let stderr_buf = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
-            let buf_clone = stderr_buf.clone();
-            std::thread::spawn(move || {
-                const MAX_STDERR_BYTES: usize = 16 * 1024;
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match stderr.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut guard = lock(&buf_clone);
-                            if guard.len() < MAX_STDERR_BYTES {
-                                let room = MAX_STDERR_BYTES - guard.len();
-                                let text = String::from_utf8_lossy(&chunk[..n.min(room)]);
-                                guard.push_str(&text);
-                            }
+        let buf_clone = stderr_buf.clone();
+        std::thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 16 * 1024;
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = lock(&buf_clone);
+                        if guard.len() < MAX_STDERR_BYTES {
+                            let room = MAX_STDERR_BYTES - guard.len();
+                            let text = String::from_utf8_lossy(&chunk[..n.min(room)]);
+                            guard.push_str(&text);
                         }
                     }
                 }
-            });
-        }
-        Ok(ChromeProcessGuard {
+            }
+        });
+        let guard = ChromeProcessGuard {
             child,
             pid,
             stderr_buf,
-        })
+            request_methods: RequestMethodTracker::default(),
+        };
+        Ok((guard, cdp))
     }
 
     fn stderr_text(&self) -> String {
@@ -253,11 +326,11 @@ impl ChromeProcessGuard {
         #[cfg(windows)]
         {
             let pid_s = self.pid.to_string();
-            let _ = Command::new("taskkill")
+            let _ = Cmd::new("taskkill")
                 .args(["/PID", pid_s.as_str(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .output();
         }
         let _ = self.child.kill();
@@ -271,24 +344,102 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
-#[derive(Debug)]
-struct HeadlessTab {
-    process: ChromeProcessGuard,
-    cdp: CdpClient,
-    session_id: String,
-    target_id: String,
-    url: String,
-    document_seq: u64,
-    viewport: Viewport,
-    console: Vec<ConsoleEntry>,
-    network: Vec<NetworkEntry>,
-    in_flight: HashSet<String>,
+#[derive(Debug, Default)]
+struct RequestMethodTracker {
+    next_seq: u64,
+    methods: HashMap<String, (u64, String)>,
+    order: VecDeque<(u64, String)>,
 }
 
-impl HeadlessTab {
+impl RequestMethodTracker {
+    fn record(&mut self, request_id: &str, method: &str) {
+        let method = method.trim();
+        if method.is_empty() {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.methods
+            .insert(request_id.to_owned(), (seq, method.to_owned()));
+        self.order.push_back((seq, request_id.to_owned()));
+        while self.methods.len() > MAX_PENDING_REQUEST_METHODS {
+            let Some((oldest_seq, oldest_id)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .methods
+                .get(&oldest_id)
+                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+            {
+                self.methods.remove(&oldest_id);
+            }
+        }
+        self.compact_order_if_needed();
+    }
+
+    fn get(&self, request_id: &str) -> Option<&str> {
+        self.methods
+            .get(request_id)
+            .map(|(_, method)| method.as_str())
+    }
+
+    fn remove(&mut self, request_id: &str) -> Option<String> {
+        let removed = self.methods.remove(request_id).map(|(_, method)| method);
+        if self.methods.is_empty() {
+            self.order.clear();
+        } else {
+            self.compact_order_if_needed();
+        }
+        removed
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > MAX_PENDING_REQUEST_METHODS * 2 {
+            self.order.retain(|(seq, id)| {
+                self.methods
+                    .get(id)
+                    .is_some_and(|(current_seq, _)| current_seq == seq)
+            });
+        }
+    }
+}
+
+struct TabSessionRef<'a> {
+    session_id: &'a str,
+    url: &'a mut String,
+    document_seq: &'a mut u64,
+    console: &'a mut Vec<ConsoleEntry>,
+    network: &'a mut Vec<NetworkEntry>,
+    in_flight: &'a mut HashSet<String>,
+    request_methods: &'a mut RequestMethodTracker,
+}
+
+impl TabSessionRef<'_> {
+    fn push_response(&mut self, req_id: Option<&str>, rtype: Option<&str>, resp: &Value) {
+        let url = resp["url"].as_str().unwrap_or_default().to_owned();
+        let status = resp["status"].as_u64().unwrap_or(0) as u16;
+        let resource_type = rtype
+            .filter(|s| !s.is_empty())
+            .unwrap_or("other")
+            .to_ascii_lowercase();
+        let method = req_id
+            .and_then(|id| self.request_methods.get(id))
+            .unwrap_or("GET")
+            .to_owned();
+        if !url.is_empty() {
+            self.network.push(NetworkEntry {
+                method,
+                url,
+                status,
+                resource_type,
+                request_headers: Vec::new(),
+            });
+        }
+    }
+
     fn ingest(&mut self, events: Vec<CdpEvent>) {
         for ev in events {
-            if ev.session_id.as_deref() != Some(self.session_id.as_str()) {
+            if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
             }
             match ev.method.as_str() {
@@ -362,47 +513,50 @@ impl HeadlessTab {
                     }
                 }
                 "Network.requestWillBeSent" => {
-                    let rtype = ev.params["type"].as_str().unwrap_or_default();
-                    if !matches!(rtype, "WebSocket" | "EventSource") {
-                        if let Some(req_id) = ev.params["requestId"].as_str() {
+                    let rtype = ev.params["type"].as_str();
+                    let req_id = ev.params["requestId"].as_str();
+                    if let Some(redirect) =
+                        ev.params.get("redirectResponse").filter(|v| v.is_object())
+                    {
+                        self.push_response(req_id, rtype, redirect);
+                    }
+                    if let Some(req_id) = req_id {
+                        if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
+                        }
+                        if let Some(method) = ev.params["request"]["method"].as_str() {
+                            self.request_methods.record(req_id, method);
                         }
                     }
                 }
                 "Network.loadingFinished" => {
                     if let Some(req_id) = ev.params["requestId"].as_str() {
                         self.in_flight.remove(req_id);
+                        self.request_methods.remove(req_id);
                     }
                 }
                 "Network.responseReceived" => {
-                    let resp = &ev.params["response"];
-                    let url = resp["url"].as_str().unwrap_or_default().to_owned();
-                    let status = resp["status"].as_u64().unwrap_or(0) as u16;
-                    let resource_type = ev.params["type"]
-                        .as_str()
-                        .unwrap_or("other")
-                        .to_ascii_lowercase();
-                    if !url.is_empty() {
-                        self.network.push(NetworkEntry {
-                            method: "GET".to_owned(),
-                            url,
-                            status,
-                            resource_type,
-                            request_headers: Vec::new(),
-                        });
-                    }
+                    self.push_response(
+                        ev.params["requestId"].as_str(),
+                        ev.params["type"].as_str(),
+                        &ev.params["response"],
+                    );
                 }
                 "Network.loadingFailed" => {
-                    if let Some(req_id) = ev.params["requestId"].as_str() {
-                        self.in_flight.remove(req_id);
-                    }
+                    let method = ev.params["requestId"]
+                        .as_str()
+                        .and_then(|req_id| {
+                            self.in_flight.remove(req_id);
+                            self.request_methods.remove(req_id)
+                        })
+                        .unwrap_or_else(|| "GET".to_owned());
                     let err = ev.params["errorText"].as_str().unwrap_or("load failed");
                     let rtype = ev.params["type"]
                         .as_str()
                         .unwrap_or("other")
                         .to_ascii_lowercase();
                     self.network.push(NetworkEntry {
-                        method: "GET".to_owned(),
+                        method,
                         url: format!("failed:{err}"),
                         status: 0,
                         resource_type: rtype,
@@ -411,15 +565,44 @@ impl HeadlessTab {
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
-                        if u != self.url {
-                            self.url = u.to_owned();
-                            self.document_seq += 1;
+                        if u != *self.url {
+                            *self.url = u.to_owned();
+                            *self.document_seq += 1;
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct HeadlessTab {
+    process: ChromeProcessGuard,
+    cdp: CdpClient,
+    session_id: String,
+    target_id: String,
+    url: String,
+    document_seq: u64,
+    viewport: Viewport,
+    console: Vec<ConsoleEntry>,
+    network: Vec<NetworkEntry>,
+    in_flight: HashSet<String>,
+}
+
+impl HeadlessTab {
+    fn ingest(&mut self, events: Vec<CdpEvent>) {
+        TabSessionRef {
+            session_id: &self.session_id,
+            url: &mut self.url,
+            document_seq: &mut self.document_seq,
+            console: &mut self.console,
+            network: &mut self.network,
+            in_flight: &mut self.in_flight,
+            request_methods: &mut self.process.request_methods,
+        }
+        .ingest(events);
     }
 
     fn drain_cdp(&mut self) {
@@ -546,41 +729,37 @@ enum StartupFailure {
     TimedOut { stderr: String },
 }
 
+/// The end of the browser's stderr, scrubbed, for a startup error.
+fn stderr_tail(stderr: &str) -> String {
+    const TAIL_CHARS: usize = 2000;
+    let scrubbed = crate::redact::scrub_text(stderr.trim());
+    let skip = scrubbed.chars().count().saturating_sub(TAIL_CHARS);
+    scrubbed.chars().skip(skip).collect()
+}
+
 impl StartupFailure {
     fn into_error(self) -> CuError {
-        match self {
-            StartupFailure::Exited { status, stderr } => {
-                let sandbox_failed = is_sandbox_launch_failure(&stderr);
+        let (error, stderr) = match self {
+            StartupFailure::Exited { status, stderr } => (
                 CuError::unavailable(format!(
                     "headless browser exited before opening CDP ({status})"
-                ))
-                .with_data(json!({
-                    "browser_launch_failed": true,
-                    "sandbox_failed": sandbox_failed,
-                }))
-            }
-            StartupFailure::TimedOut { stderr } => {
-                let sandbox_failed = is_sandbox_launch_failure(&stderr);
-                let stderr_tail = crate::redact::scrub_text(stderr.trim());
-                let stderr_tail: String = stderr_tail
-                    .chars()
-                    .rev()
-                    .take(400)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                let mut data = json!({
-                    "browser_launch_failed": true,
-                    "sandbox_failed": sandbox_failed,
-                });
-                if !stderr_tail.is_empty() {
-                    data["stderr_tail"] = Value::String(stderr_tail);
-                }
-                CuError::unavailable("timed out waiting for headless browser DevToolsActivePort")
-                    .with_data(data)
-            }
+                )),
+                stderr,
+            ),
+            StartupFailure::TimedOut { stderr } => (
+                CuError::unavailable("timed out waiting for the headless browser's DevTools pipe"),
+                stderr,
+            ),
+        };
+        let mut data = json!({
+            "browser_launch_failed": true,
+            "sandbox_failed": is_sandbox_launch_failure(&stderr),
+        });
+        let tail = stderr_tail(&stderr);
+        if !tail.is_empty() {
+            data["stderr_tail"] = Value::String(tail);
         }
+        error.with_data(data)
     }
 }
 
@@ -590,9 +769,9 @@ fn spawn_and_wait_cdp(
     viewport: Viewport,
 ) -> Result<(ChromeProcessGuard, CdpClient)> {
     let args = headless_launch_args(profile_dir, viewport);
-    let mut guard = ChromeProcessGuard::spawn(bin, &args)?;
-    match wait_and_connect_cdp(profile_dir, &mut guard) {
-        Ok(cdp) => Ok((guard, cdp)),
+    let (mut guard, mut cdp) = ChromeProcessGuard::spawn(bin, &args)?;
+    match wait_until_cdp_answers(&mut guard, &mut cdp, STARTUP_TIMEOUT) {
+        Ok(()) => Ok((guard, cdp)),
         Err(first_failure) => {
             drop(guard);
             #[cfg(target_os = "linux")]
@@ -608,14 +787,14 @@ fn spawn_and_wait_cdp(
                         StartupFailure::Exited { stderr, .. } if is_sandbox_launch_failure(stderr)
                     );
                 if should_retry_no_sandbox {
-                    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
                     let mut fallback_args = headless_launch_args(profile_dir, viewport);
                     if let Some(last) = fallback_args.pop() {
                         fallback_args.push("--no-sandbox".to_owned());
                         fallback_args.push(last);
                     }
-                    let mut retry_guard = ChromeProcessGuard::spawn(bin, &fallback_args)?;
-                    let cdp = wait_and_connect_cdp(profile_dir, &mut retry_guard)
+                    let (mut retry_guard, mut cdp) =
+                        ChromeProcessGuard::spawn(bin, &fallback_args)?;
+                    wait_until_cdp_answers(&mut retry_guard, &mut cdp, STARTUP_TIMEOUT)
                         .map_err(StartupFailure::into_error)?;
                     return Ok((retry_guard, cdp));
                 }
@@ -625,31 +804,22 @@ fn spawn_and_wait_cdp(
     }
 }
 
-fn wait_and_connect_cdp(
-    profile_dir: &Path,
+/// Waits for the browser's first answer on its debugging pipe: it reads commands once DevTools
+/// is up, and its end of the pipe closes if it exits first.
+fn wait_until_cdp_answers(
     process: &mut ChromeProcessGuard,
-) -> std::result::Result<CdpClient, StartupFailure> {
-    let port_file = profile_dir.join("DevToolsActivePort");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    cdp: &mut CdpClient,
+    timeout: Duration,
+) -> std::result::Result<(), StartupFailure> {
+    if cdp
+        .send_with_timeout(None, "Browser.getVersion", json!({}), timeout)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // A browser whose pipe closed exits within moments; one that is still running timed out.
+    let deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        if let Ok(raw) = std::fs::read_to_string(&port_file) {
-            let mut lines = raw.lines();
-            if let (Some(port_s), Some(ws_path)) = (lines.next(), lines.next()) {
-                if let Ok(port) = port_s.trim().parse::<u16>() {
-                    let path = ws_path.trim();
-                    if port >= 1024 && path.starts_with('/') {
-                        let ws_url = format!("ws://127.0.0.1:{port}{path}");
-                        let remaining = deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_secs(5))
-                            .max(Duration::from_millis(250));
-                        if let Ok(cdp) = CdpClient::connect(&ws_url, remaining) {
-                            return Ok(cdp);
-                        }
-                    }
-                }
-            }
-        }
         if let Ok(Some(status)) = process.try_wait() {
             // Brief grace for the stderr reader thread to flush Chromium's exit diagnostic.
             std::thread::sleep(Duration::from_millis(40));
@@ -663,7 +833,7 @@ fn wait_and_connect_cdp(
                 stderr: process.stderr_text(),
             });
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -761,6 +931,24 @@ const SNAPSHOT_JS: &str = r##"(() => {
   return nodes;
 })()"##;
 
+fn attach_new_target(cdp: &mut CdpClient) -> Result<(String, String)> {
+    let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
+    let target_id = created["targetId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
+        .to_owned();
+    let attached = cdp.send(
+        None,
+        "Target.attachToTarget",
+        json!({"targetId": target_id, "flatten": true}),
+    )?;
+    let session_id = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
+        .to_owned();
+    Ok((target_id, session_id))
+}
+
 impl BrowserBackend for HeadlessChromiumBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::HeadlessChromium
@@ -824,20 +1012,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
         // `process` is a Drop guard: any `?` below terminates the whole Chromium process group.
         let (process, mut cdp) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
 
-        let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
-        let target_id = created["targetId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
-            .to_owned();
-        let attached = cdp.send(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-        )?;
-        let session_id = attached["sessionId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
-            .to_owned();
+        let (target_id, session_id) = attach_new_target(&mut cdp)?;
         cdp.send(Some(&session_id), "Page.enable", json!({}))?;
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
@@ -891,11 +1066,24 @@ impl BrowserBackend for HeadlessChromiumBackend {
         })
     }
 
+    fn add_origin_header(&self, tab: &str, secret: &OriginSecret) -> Result<()> {
+        self.with_tab(tab, |t| {
+            let session_id = t.session_id.clone();
+            t.cdp
+                .add_origin_header(&session_id, &secret.origin, &secret.header, &secret.value)
+        })
+    }
+
     fn navigate(&self, tab: &str, url: &str) -> Result<DocumentInfo> {
         self.with_tab(tab, |t| {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
+            // Do not clear `t.process.request_methods`: an in-flight request (e.g. a POST
+            // spanning a same-document `#fragment` navigation) still needs its original method
+            // when `Network.responseReceived` / `Network.loadingFailed` arrives afterwards.
+            // Entries are retired on `Network.loadingFinished`, `Network.loadingFailed`, and
+            // bounded FIFO eviction.
             let nav = t
                 .cdp
                 .send(Some(&t.session_id), "Page.navigate", json!({"url": url}))?;
@@ -962,8 +1150,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn click(&self, tab: &str, node: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
+        let node_json = Value::from(node).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -996,10 +1183,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn type_text(&self, tab: &str, node: &str, text: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let text_json =
-            serde_json::to_string(text).map_err(|_| CuError::invalid("invalid input text"))?;
+        let node_json = Value::from(node).to_string();
+        let text_json = Value::from(text).to_string();
         // Step 1: focus & select existing text so CDP Input.insertText replaces it natively
         // (working transparently with React/Vue/Svelte controlled inputs and native inputs).
         let prep_script = format!(
@@ -1118,10 +1303,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let value_json =
-            serde_json::to_string(value).map_err(|_| CuError::invalid("invalid select value"))?;
+        let node_json = Value::from(node).to_string();
+        let value_json = Value::from(value).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -1259,11 +1442,12 @@ impl BrowserBackend for HeadlessChromiumBackend {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn launch_args_are_strictly_headless_loopback_ephemeral_and_sandboxed() {
+    fn launch_args_are_strictly_headless_pipe_only_ephemeral_and_sandboxed() {
         let profile = Path::new("/tmp/tamma-ephemeral-test");
         let args = headless_launch_args(profile, DEFAULT_VIEWPORT);
         assert!(
@@ -1271,13 +1455,13 @@ mod tests {
             "must launch with --headless=new (no visible window): {args:?}"
         );
         assert!(
-            args.iter()
-                .any(|a| a == "--remote-debugging-address=127.0.0.1"),
-            "must bind CDP to loopback only"
+            args.iter().any(|a| a == "--remote-debugging-pipe"),
+            "must speak CDP over the pipe Tamma holds: {args:?}"
         );
         assert!(
-            args.iter().any(|a| a == "--remote-debugging-port=0"),
-            "must use ephemeral port"
+            !args.iter().any(|a| a.starts_with("--remote-debugging-port")
+                || a.starts_with("--remote-debugging-address")),
+            "must never open a debugging port: {args:?}"
         );
         assert!(
             args.iter()
@@ -1302,6 +1486,243 @@ mod tests {
     }
 
     #[test]
+    fn network_log_preserves_request_method_across_responses_redirects_and_failures() {
+        let mut url = "about:blank".to_owned();
+        let mut document_seq = 0;
+        let mut console = Vec::new();
+        let mut network = Vec::new();
+        let mut in_flight = HashSet::new();
+        let mut request_methods = RequestMethodTracker::default();
+
+        let event = |method: &str, params: Value| CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: method.to_owned(),
+            params,
+        };
+
+        TabSessionRef {
+            session_id: "session",
+            url: &mut url,
+            document_seq: &mut document_seq,
+            console: &mut console,
+            network: &mut network,
+            in_flight: &mut in_flight,
+            request_methods: &mut request_methods,
+        }
+        .ingest(vec![
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "form", "type": "Fetch", "request": {"method": "POST", "url": "https://fixture.invalid/form"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "form", "type": "Fetch", "response": {"url": "https://fixture.invalid/form", "status": 201}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "form"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "patch", "type": "XHR", "request": {"method": "PATCH", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "patch", "type": "XHR", "response": {"url": "https://fixture.invalid/item", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "patch"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "redir", "type": "Document", "request": {"method": "POST", "url": "https://fixture.invalid/submit"}}),
+            ),
+            event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "redir",
+                    "type": "Document",
+                    "request": {"method": "GET", "url": "https://fixture.invalid/done"},
+                    "redirectResponse": {"url": "https://fixture.invalid/submit", "status": 303}
+                }),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "redir", "type": "Document", "response": {"url": "https://fixture.invalid/done", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "redir"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "del", "type": "Fetch", "request": {"method": "DELETE", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.loadingFailed",
+                json!({"requestId": "del", "type": "Fetch", "errorText": "net::ERR_FAILED"}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"type": "Document", "response": {"url": "https://fixture.invalid/unknown", "status": 200}}),
+            ),
+        ]);
+
+        let summary: Vec<(&str, &str, u16)> = network
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("POST", "https://fixture.invalid/form", 201),
+                ("PATCH", "https://fixture.invalid/item", 200),
+                ("POST", "https://fixture.invalid/submit", 303),
+                ("GET", "https://fixture.invalid/done", 200),
+                ("DELETE", "failed:net::ERR_FAILED", 0),
+                ("GET", "https://fixture.invalid/unknown", 200),
+            ]
+        );
+        assert!(in_flight.is_empty());
+        assert!(request_methods.methods.is_empty());
+        assert!(request_methods.order.is_empty());
+    }
+
+    #[test]
+    fn in_flight_post_preserves_method_across_fragment_navigation() {
+        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
+        let server = std::thread::spawn(move || {
+            while let Some(req) = peer.command() {
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                match method {
+                    "Page.navigate" => {
+                        // Same-document `#fragment` navigation omits `loaderId`.
+                        peer.send(&json!({"id": id, "result": {}}));
+                        // In-flight POST started before `navigate` finishes afterwards.
+                        peer.send(&json!({
+                            "method": "Network.responseReceived",
+                            "sessionId": "session",
+                            "params": {
+                                "requestId": "inflight-save",
+                                "type": "Fetch",
+                                "response": {"url": "https://fixture.invalid/api/save", "status": 200}
+                            }
+                        }));
+                        peer.send(&json!({
+                            "method": "Network.loadingFinished",
+                            "sessionId": "session",
+                            "params": {"requestId": "inflight-save"}
+                        }));
+                    }
+                    "Runtime.evaluate" => {
+                        peer.send(&json!({
+                            "id": id,
+                            "result": {"result": {"value": "https://fixture.invalid/app#saved"}}
+                        }));
+                    }
+                    "Browser.close" => {
+                        peer.send(&json!({"id": id, "result": {}}));
+                        break;
+                    }
+                    _ => peer.send(&json!({"id": id, "result": {}})),
+                }
+            }
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let backend = HeadlessChromiumBackend::with_binary(None);
+        // Construct `HeadlessTab` with its exact 10 fields (matching protocol test fixtures).
+        let mut tab = HeadlessTab {
+            process,
+            cdp,
+            session_id: "session".to_owned(),
+            target_id: "target".to_owned(),
+            url: "https://fixture.invalid/app".to_owned(),
+            document_seq: 1,
+            viewport: DEFAULT_VIEWPORT,
+            console: Vec::new(),
+            network: Vec::new(),
+            in_flight: HashSet::new(),
+        };
+        tab.ingest(vec![CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: "Network.requestWillBeSent".to_owned(),
+            params: json!({
+                "requestId": "inflight-save",
+                "type": "Fetch",
+                "request": {"method": "POST", "url": "https://fixture.invalid/api/save"}
+            }),
+        }]);
+        lock(&backend.state).tabs.insert("tab".to_owned(), tab);
+
+        let doc = backend
+            .navigate("tab", "https://fixture.invalid/app#saved")
+            .unwrap();
+        assert_eq!(doc.url, "https://fixture.invalid/app#saved");
+
+        let log = backend.network("tab").unwrap();
+        let summary: Vec<(&str, &str, u16)> = log
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("POST", "https://fixture.invalid/api/save", 200)]
+        );
+        backend
+            .with_tab("tab", |t| {
+                assert!(t.process.request_methods.methods.is_empty());
+                assert!(t.process.request_methods.order.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        backend.close_tab("tab");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_method_tracker_skips_stale_evictions_and_compacts_queue() {
+        let mut tracker = RequestMethodTracker::default();
+        tracker.record("ignored", "   ");
+        assert_eq!(tracker.get("ignored"), None);
+
+        // Fill tracker to exact capacity with `"live"` as the oldest entry at the front of `order`.
+        tracker.record("live", "POST");
+        for i in 0..(MAX_PENDING_REQUEST_METHODS - 1) {
+            tracker.record(&format!("req-{i}"), "GET");
+        }
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+
+        // Overwrite `"live"` at capacity: its old sequence stays at the front of `order` as a stale
+        // entry while its new sequence sits at the back.
+        tracker.record("live", "PUT");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS + 1);
+
+        // Inserting one more distinct ID triggers eviction: the stale front entry for `"live"` must
+        // be skipped so `"live"` survives and `"req-0"` (the true oldest live ID) is evicted.
+        tracker.record("evictor", "DELETE");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("PUT"));
+        assert_eq!(tracker.get("req-0"), None);
+        assert_eq!(tracker.get("req-1"), Some("GET"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+
+        // Churn `"live"` up to the compaction threshold (`MAX_PENDING_REQUEST_METHODS * 2`) and
+        // then one step past it so queue compaction genuinely runs and strips all stale entries.
+        let before_threshold = MAX_PENDING_REQUEST_METHODS * 2 - tracker.order.len();
+        for i in 0..before_threshold {
+            let method = if i % 2 == 0 { "PATCH" } else { "PUT" };
+            tracker.record("live", method);
+        }
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS * 2);
+
+        tracker.record("live", "POST");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("POST"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+        assert_eq!(tracker.remove("live").as_deref(), Some("POST"));
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS - 1);
+    }
+
+    #[test]
     fn sandbox_launch_failure_matcher_discriminates_sandbox_errors() {
         assert!(is_sandbox_launch_failure(
             "[0101/000000.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!"
@@ -1322,3 +1743,9 @@ mod tests {
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
     }
 }
+
+#[cfg(test)]
+mod protocol_tests;
+
+#[cfg(test)]
+mod process_tests;

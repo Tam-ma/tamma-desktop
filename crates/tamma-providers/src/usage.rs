@@ -520,7 +520,15 @@ pub struct UsageState {
     /// When the person last pressed Try again for this account (at most once a minute).
     #[serde(default)]
     pub last_manual_try_ms: Option<i64>,
+    /// Models this account said it cannot serve ("model is unavailable", HTTP 404), each until
+    /// when it is set aside ([`MODEL_UNAVAILABLE_FOR_MS`] after the failure). Routing passes
+    /// over that entry until then, so a retry never lands on the same account and model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable_models: BTreeMap<String, i64>,
 }
+
+/// How long a model an account said it cannot serve is set aside on that account.
+pub const MODEL_UNAVAILABLE_FOR_MS: i64 = 60 * 60 * 1000;
 
 impl UsageState {
     pub fn new(credential_generation: u64) -> Self {
@@ -940,6 +948,21 @@ impl UsageState {
 
     pub fn circuit_open_until(&self, now_ms: i64) -> Option<i64> {
         self.transient.cooldown_until_ms.filter(|u| *u > now_ms)
+    }
+
+    /// Until when `model` is set aside on this account because it said it cannot serve it.
+    pub fn model_unavailable(&self, model: &str, now_ms: i64) -> Option<i64> {
+        self.unavailable_models
+            .get(model)
+            .copied()
+            .filter(|until| *until > now_ms)
+    }
+
+    /// Records that this account cannot serve `model` now; marks that ended are dropped.
+    pub fn record_model_unavailable(&mut self, model: &str, now_ms: i64) {
+        self.unavailable_models.retain(|_, until| *until > now_ms);
+        self.unavailable_models
+            .insert(model.to_owned(), now_ms + MODEL_UNAVAILABLE_FOR_MS);
     }
 
     /// Drops observed windows whose reset passed and keeps at most [`MAX_PASSIVE`] (the ones

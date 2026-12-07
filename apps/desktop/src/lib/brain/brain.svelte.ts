@@ -15,7 +15,7 @@ import { daemon } from "../stores/daemon.svelte";
 import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
 import { deriveAccount, linkFailureFor, signInToast, type AccountState, type LinkFailure } from "./account-state";
-import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, normalizeBrainWaits, type BrainEngine, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus, type BrainWait } from "./tamma-ai";
+import { guidanceFor, normalizeBrainLogin, normalizeBrainStatus, normalizeBrainWaits, type BrainEngine, type BrainGuidance, type BrainLogin, type BrainStatus, type BrainWait } from "./tamma-ai";
 
 /** Label sent with a sign-in started from the Desktop. */
 const DESKTOP_LABEL = "Tamma Desktop";
@@ -26,17 +26,10 @@ export interface BrainFailure {
   guidance: BrainGuidance;
 }
 
-export interface StartRunOptions {
-  summary?: string;
-  labels?: string[];
-  language?: string;
-}
-
 class TammaAiStore {
   status = $state<BrainStatus | null>(null);
   failure = $state<BrainFailure | null>(null);
   busy = $state(false);
-  lastRun = $state<BrainRun | null>(null);
   /** The current (or last finished) browser sign-in. */
   login = $state<BrainLogin | null>(null);
   /** Questions and approvals paused runs wait on (read from tammad; never stored). */
@@ -167,48 +160,6 @@ class TammaAiStore {
     await this.act({ op: "brain_device_revoke" });
   }
 
-  /** Starts a server-side playbook (never a workflow definition) and loads its status. */
-  async startRun(workflowId: string, title: string, opts: StartRunOptions = {}): Promise<BrainRun | null> {
-    const summary = opts.summary?.trim();
-    const labels = opts.labels?.map((l) => l.trim()).filter((l) => l.length > 0);
-    const op: DaemonOp = {
-      op: "brain_run_start",
-      workflow_id: workflowId.trim(),
-      title: title.trim(),
-      ...(summary ? { summary } : {}),
-      ...(labels && labels.length > 0 ? { labels } : {}),
-    };
-    const started = (await this.act(op)) as { run_id?: unknown } | null;
-    const runId = typeof started?.run_id === "string" ? started.run_id : null;
-    if (!runId) return null;
-    return this.refreshRun(runId);
-  }
-
-  /** Reads confirmed run metadata (`brain_run_status`) from tammad. */
-  async refreshRun(runId?: string): Promise<BrainRun | null> {
-    const id = runId ?? this.lastRun?.runId;
-    if (!id) return null;
-    try {
-      const run = normalizeBrainRun(await this.call({ op: "brain_run_status", run_id: id }));
-      this.lastRun = run;
-      const code = run.errorCode;
-      if (code) this.failure = { code, message: code, guidance: guidanceFor(code) };
-      return run;
-    } catch (e) {
-      this.fail(e);
-      return null;
-    }
-  }
-
-  /** Cancels a running remote workflow (`brain_run_cancel`) and refreshes its status. */
-  async cancelRun(runId?: string): Promise<boolean> {
-    const id = runId ?? this.lastRun?.runId;
-    if (!id) return false;
-    const out = (await this.act({ op: "brain_run_cancel", run_id: id })) as { cancelled?: unknown } | null;
-    await this.refreshRun(id);
-    return out?.cancelled === true;
-  }
-
   /** Reads every open question or approval of paused runs (`brain_run_pending`). */
   async loadWaits(): Promise<BrainWait[]> {
     try {
@@ -234,7 +185,6 @@ class TammaAiStore {
         ...(text ? { answer: text } : {}),
       });
       this.waits = this.waits.filter((w) => w.runId !== wait.runId || w.waitId !== wait.waitId);
-      if (this.lastRun) void this.refreshRun(this.lastRun.runId);
       return true;
     } catch (e) {
       this.fail(e);
@@ -247,7 +197,6 @@ class TammaAiStore {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
-      if (stopped) return;
       if (this.status?.enabled) await this.loadWaits();
       else this.waits = [];
       if (!stopped) timer = setTimeout(() => void tick(), this.waitPollMs);
@@ -342,7 +291,6 @@ class TammaAiStore {
     await this.act({ op: "brain_logout" });
     this.linkFailure = null;
     this.login = null;
-    this.lastRun = null;
   }
 
   /**
@@ -356,7 +304,6 @@ class TammaAiStore {
     this.status = null;
     this.failure = null;
     this.busy = false;
-    this.lastRun = null;
     this.login = null;
     if (!opts.keepLinkFailure) this.linkFailure = null;
     this.waits = [];

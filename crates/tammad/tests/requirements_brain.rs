@@ -3,6 +3,7 @@
 //! approved work starts `desktop-issue-cycle` with the same run context, a restart while
 //! Tamma waits picks the run up from the server, cancel ends it there too, and the request,
 //! the answers and the document never reach the server.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -57,7 +58,7 @@ impl RequirementsModel for Model {
             "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
                 "remainingAmbiguities": [], "resolved": true}),
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export."}],
+                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "KIWI-DOC export.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())
@@ -269,6 +270,7 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     sign_in(&mut c, &home).await;
 
     chat.push(ChatReply {
+        models: Default::default(),
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,

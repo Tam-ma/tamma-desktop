@@ -41,7 +41,11 @@ export class TokenBucket {
 export class BucketRegistry {
   private readonly buckets = new Map<string, TokenBucket>();
 
-  constructor(private readonly maxEntries: number) {}
+  constructor(private readonly maxEntries: number) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError("maxEntries must be a positive integer");
+    }
+  }
 
   get(key: string, spec: BucketSpec, now: number): TokenBucket {
     let bucket = this.buckets.get(key);

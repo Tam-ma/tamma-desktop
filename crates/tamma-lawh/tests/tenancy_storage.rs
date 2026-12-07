@@ -1,5 +1,6 @@
 //! D10-1: workspace authority, tenant-local data, blob/key isolation, atomic publish and
 //! recovery.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -529,4 +530,209 @@ fn scoped_routes_and_arabic_search() {
         "lawh.read",
         json!({"workspace": a, "project": "open", "page": "visible"}),
     );
+}
+
+#[test]
+fn invalid_file_uploads_leave_the_declared_file_available_to_stage() {
+    let h = H::new();
+    let body = page("fixture", &[]);
+    let start=h.call("alice","lawh.publish_start",json!({"page":"staged","title":"Fixture","files":[{"path":"index.html","size":body.len(),"sha256":sha_hex(body.as_bytes())}]}));
+    let id = &start["uploadId"];
+    for (mut params, message) in [
+        (json!({"content":"a"}), "upload needs path"),
+        (
+            json!({"path":"index.html","content_base64":"!!"}),
+            "not valid base64",
+        ),
+        (
+            json!({"path":"undeclared.html","content":"a"}),
+            "not declared",
+        ),
+        (
+            json!({"path":"index.html","content":"a","content_base64":"YQ=="}),
+            "exactly one",
+        ),
+    ] {
+        params["upload_id"] = id.clone();
+        let err = h.err("alice", "lawh.publish_upload", params);
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains(message), "{err}");
+    }
+    h.call(
+        "alice",
+        "lawh.publish_upload",
+        json!({"upload_id":id,"path":"index.html","content":body}),
+    );
+    let committed = h.call("alice", "lawh.publish_commit", json!({"upload_id":id}));
+    assert_eq!(committed["version"], 1);
+}
+
+#[test]
+fn incomplete_upload_and_catalog_filters_are_observed_after_publish() {
+    let h = H::new();
+    let ws = h.personal("alice");
+    let html = page("test", &[]);
+    let sha = sha_hex(html.as_bytes());
+    let request = json!({"workspace":ws,"project":"default","page":"sample","title":"sample","tags":["fixture"],"files":[{"path":"index.html","size":html.len(),"sha256":sha}]});
+    let id = h.call("alice", "lawh.publish_start", request)["uploadId"].clone();
+    let err = h.err(
+        "alice",
+        "lawh.publish_commit",
+        json!({"workspace":ws,"upload_id":id}),
+    );
+    assert_eq!(err.code, "LAWH.UPLOAD.INCOMPLETE");
+    assert_eq!(err.data.unwrap()["firstPending"], "index.html");
+    h.call(
+        "alice",
+        "lawh.publish_upload",
+        json!({"workspace":ws,"upload_id":id,"path":"index.html","content":html}),
+    );
+    let db = rusqlite::Connection::open(h.lawh.config().dir.join("lawh.sqlite")).unwrap();
+    let saved: String = db
+        .query_row(
+            "SELECT object_id FROM upload_files WHERE upload_id=?1",
+            [id.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE upload_files SET object_id=NULL WHERE upload_id=?1",
+        [id.as_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        h.err(
+            "alice",
+            "lawh.publish_commit",
+            json!({"workspace":ws,"upload_id":id})
+        )
+        .message,
+        "staged file without object"
+    );
+    db.execute(
+        "UPDATE upload_files SET object_id=?1 WHERE upload_id=?2",
+        [saved.as_str(), id.as_str().unwrap()],
+    )
+    .unwrap();
+    let out = h.call(
+        "alice",
+        "lawh.publish_commit",
+        json!({"workspace":ws,"upload_id":id}),
+    );
+    let list = |tag: &str| {
+        h.call(
+            "alice",
+            "lawh.search",
+            json!({"workspace":ws,"project":"default","tag":tag,"q":"sample"}),
+        )
+    };
+    assert_eq!(list("fixture")["results"][0]["pageId"], out["pageId"]);
+    assert_eq!(list("absent")["results"], json!([]));
+    for token in ["v1.x.1.1.a", "v1.1.x.1.a", "v1.1.1.x.a"] {
+        let err = h
+            .lawh
+            .read_content(
+                &ws,
+                out["projectId"].as_str().unwrap(),
+                out["pageId"].as_str().unwrap(),
+                1,
+                "index.html",
+                token,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+}
+
+#[test]
+fn grants_from_a_group_and_an_account_compose_with_membership() {
+    let h = H::new();
+    let ws = h.team("alice", "grants");
+    h.member("alice", &ws, "bob", "viewer");
+    let project = h.project("alice", &ws, "shared", json!({}));
+    let db = rusqlite::Connection::open(h.lawh.config().dir.join("lawh.sqlite")).unwrap();
+    db.execute("INSERT INTO groups VALUES(?1,'editors','Editors')", [&ws])
+        .unwrap();
+    db.execute(
+        "INSERT INTO group_members VALUES(?1,'editors','bob')",
+        [&ws],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO project_grants VALUES(?1,?2,'group','editors','manager')",
+        [&ws, &project],
+    )
+    .unwrap();
+    h.call(
+        "alice",
+        "lawh.project_grant",
+        json!({"workspace":ws,"project":project,"account":"bob","level":"commenter"}),
+    );
+    let body = page("group publish", &[]);
+    let published = h.publish("bob", &ws, "shared", "joined", &body, json!([]));
+    assert_eq!(published["version"], 1);
+    assert_eq!(
+        h.err(
+            "alice",
+            "lawh.project_create",
+            json!({"workspace":ws,"slug":"shared"})
+        )
+        .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        h.err("alice", "lawh.project_create", json!({"workspace":ws}))
+            .kind,
+        ErrorKind::Invalid
+    );
+    let invalid = h.err(
+        "alice",
+        "lawh.read",
+        json!({"workspace":ws,"project":"shared","page":"joined","path":""}),
+    );
+    assert_eq!(invalid.kind, ErrorKind::NotFound);
+    assert_eq!(
+        h.err("alice", "unknown", json!({})).kind,
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn reading_an_older_blob_after_epoch_rotation_and_collecting_it_after_unlink() {
+    let h = H::new();
+    let ws = h.personal("alice");
+    let body = page("old", &[]);
+    h.publish("alice", &ws, "default", "old", &body, json!([]));
+    let db = rusqlite::Connection::open(h.lawh.config().dir.join("lawh.sqlite")).unwrap();
+    db.execute(
+        "UPDATE tenants SET sign_epoch=sign_epoch+1 WHERE tenant_id=?1",
+        [&ws],
+    )
+    .unwrap();
+    let read = h.call("alice", "lawh.read", json!({"workspace":ws,"page":"old"}));
+    assert_eq!(read["content"], body);
+    db.execute(
+        "UPDATE pages SET current_version=99 WHERE tenant_id=?1",
+        [&ws],
+    )
+    .unwrap();
+    let threads = h.call(
+        "alice",
+        "lawh.comments",
+        json!({"workspace":ws,"page":"old"}),
+    );
+    assert_eq!(threads["sections"], json!([]));
+    db.execute("DELETE FROM manifests WHERE tenant_id=?1", [&ws])
+        .unwrap();
+    db.execute("DELETE FROM upload_files WHERE tenant_id=?1", [&ws])
+        .unwrap();
+    h.lawh.gc(&ws).unwrap();
+    let left: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM blobs WHERE tenant_id=?1",
+            [&ws],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }

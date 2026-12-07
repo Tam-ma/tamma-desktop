@@ -10,11 +10,18 @@ pub const JSONRPC: &str = "2.0";
 #[derive(Debug, Clone, Deserialize)]
 pub struct Request {
     pub jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
     pub params: Option<Value>,
+}
+
+// A present null identifies a request. Only an omitted id marks a notification.
+fn deserialize_present_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl Request {

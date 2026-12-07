@@ -8,8 +8,8 @@
 
 use crate::matrix::{
     ActionMatrix, ArgKind, CommandFormSpec, CommandMap, CommandMapSpec, DoubleDashPolicy,
-    FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec,
-    COMMAND_MAP_SCHEMA_VERSION,
+    FormExamples, FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec,
+    PositionalsSpec, COMMAND_MAP_SCHEMA_VERSION,
 };
 
 fn s(vals: &[&str]) -> Vec<String> {
@@ -78,6 +78,7 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         action_id: action_id.to_owned(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: Vec::new(),
@@ -86,6 +87,9 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         double_dash: DoubleDashPolicy::Optional,
         positionals: PositionalsSpec::default(),
         guards: Vec::new(),
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: FormExamples::default(),
     }
 }
 
@@ -1095,15 +1099,8 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
     // --- Git branches (git.branch.create = 20, git.branch.delete.local = 35) ---
     {
         let mut f = base_form("git.switch.create", "git", &["switch"], "git.branch.create");
-        f.required_any_option = s(&["-c", "-C", "--create", "--force-create"]);
-        f.options = vec![flag(&[
-            "-c",
-            "-C",
-            "--create",
-            "--force-create",
-            "-q",
-            "--quiet",
-        ])];
+        f.required_any_option = s(&["-c", "--create"]);
+        f.options = vec![flag(&["-c", "--create", "-q", "--quiet"])];
         f.double_dash = DoubleDashPolicy::Forbidden;
         f.positionals.pre_dd = vec![slot(
             ArgKind::BranchName,

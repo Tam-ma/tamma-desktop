@@ -1,7 +1,8 @@
 /**
  * Upload validation shared with the Rust runtime's rules: at most 500 files, 25 MB per file,
  * 100 MB per version, NFC relative paths, a reserved `_lawh/` prefix, a MIME allowlist,
- * `index.html` required, case-insensitive duplicates refused and a secret scanner (422).
+ * A case-insensitive `index.html` entry is required. Case-insensitive duplicates are
+ * refused and the secret scanner rejects credential-shaped content (422).
  */
 
 export const MAX_FILES = 500;

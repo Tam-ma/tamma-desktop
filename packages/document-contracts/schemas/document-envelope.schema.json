@@ -757,6 +757,10 @@
               "items": {
                 "additionalProperties": false,
                 "properties": {
+                  "constraint": {
+                    "const": true,
+                    "type": "boolean"
+                  },
                   "criterion": {
                     "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
                     "type": "string"
@@ -1184,6 +1188,7 @@
                     "enum": [
                       "correctness",
                       "security",
+                      "safety",
                       "performance",
                       "maintainability",
                       "style",

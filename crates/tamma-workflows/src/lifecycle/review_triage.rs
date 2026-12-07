@@ -12,17 +12,6 @@ use tamma_decide::{
 
 const MAX_ISSUES: usize = 16;
 
-fn reviewer_kind_of(review: &Value) -> ReviewerKind {
-    let raw = review["reviewer_kind"]
-        .as_str()
-        .or_else(|| review["author_kind"].as_str())
-        .or_else(|| review["reviewer"]["kind"].as_str());
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("human" | "user" | "person") => ReviewerKind::Human,
-        _ => ReviewerKind::Agent,
-    }
-}
-
 fn issue_file_kind(issue: &Value) -> Option<FileKind> {
     let from_location = (issue["location"]["kind"].as_str() == Some("file"))
         .then(|| issue["location"]["ref"].as_str())
@@ -73,22 +62,6 @@ fn issue_text(issue: &Value) -> String {
     text
 }
 
-fn collect_file_kinds(value: &Value, out: &mut BTreeSet<FileKind>) {
-    if let Some(files) = value.as_array() {
-        for entry in files {
-            if let Some(path) = entry
-                .as_str()
-                .or_else(|| entry["path"].as_str())
-                .or_else(|| entry["file"].as_str())
-            {
-                if !path.trim().is_empty() {
-                    out.insert(FileKind::classify_path(path));
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn needs_round(
     engine: &dyn DecisionEngine,
     operation: impl FnOnce() -> Option<uuid::Uuid>,
@@ -113,9 +86,10 @@ pub(crate) fn needs_round(
     }
     let mut point = DecisionPoint::new("P5");
     point.map_action = Some(review_action);
+    // Both callers pass a body validated against the closed Review contract, which has no
+    // file list and no reviewer kind: touched file kinds come from the issues' locations, and
+    // the reviewer is always an agent.
     let mut file_kinds_touched = BTreeSet::new();
-    collect_file_kinds(&review["files"], &mut file_kinds_touched);
-    collect_file_kinds(&review["subject"]["files"], &mut file_kinds_touched);
     let mut issue_tags = Vec::with_capacity(issues.len());
     let mut blocking_count: u16 = 0;
     let mut should_fix_count: u16 = 0;
@@ -164,7 +138,7 @@ pub(crate) fn needs_round(
     );
     let state = DecisionState::ReviewTriage(ReviewTriageState {
         verdict: ReviewVerdict::classify(review["verdict"].as_str()),
-        reviewer_kind: reviewer_kind_of(review),
+        reviewer_kind: ReviewerKind::Agent,
         total_issues: issue_tags.len().min(usize::from(u16::MAX)) as u16,
         blocking_count,
         should_fix_count,

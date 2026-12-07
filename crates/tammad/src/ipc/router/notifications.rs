@@ -215,4 +215,69 @@ mod tests {
             "An agent is waiting for approval."
         );
     }
+    #[derive(Debug)]
+    struct Answering(Option<Answer>);
+    impl DecisionEngine for Answering {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Act;
+        }
+        fn evaluate(
+            &self,
+            point: &DecisionPoint,
+            state: &DecisionState,
+        ) -> tamma_decide::Evaluation {
+            let mut result = RulesEngine.evaluate(point, state);
+            let answers = self
+                .0
+                .clone()
+                .map(|a| ("notify_now".into(), a))
+                .into_iter()
+                .collect();
+            if let Some(candidate) = point.map_action.unwrap()(point, &answers) {
+                if let Some(Answer::Noul { noul }) = self.0.as_ref() {
+                    assert_eq!(candidate.probability, noul.max(1.0 - noul));
+                }
+                result.chosen_action = candidate.action;
+            } else {
+                result.chosen_action = "baseline".into();
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn a_notification_answer_reaches_the_action_for_the_committed_event_class() {
+        use NotificationClass::{Approval, Failure, Finished};
+        let id = uuid::Uuid::now_v7();
+        for (noul, class, action) in [
+            (0.25, Finished, "quiet"),
+            (0.25, Failure, "baseline"),
+            (0.25, Approval, "baseline"),
+            (0.5, Finished, "notify"),
+            (0.75, Failure, "notify"),
+        ] {
+            assert_eq!(
+                evaluate(
+                    &Answering(Some(Answer::Noul { noul })),
+                    id,
+                    class,
+                    "fixture"
+                ),
+                action
+            );
+        }
+        for answer in [
+            None,
+            Some(Answer::Choice {
+                choice: "quiet".into(),
+                confidence: 1.0,
+                probabilities: Default::default(),
+            }),
+        ] {
+            assert_eq!(
+                evaluate(&Answering(answer), id, Finished, "fixture"),
+                "baseline"
+            );
+        }
+    }
 }

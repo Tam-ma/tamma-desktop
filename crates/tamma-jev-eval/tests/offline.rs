@@ -1,4 +1,5 @@
 //! Offline tests: a scripted Jev only. CI never calls the live API.
+#![allow(clippy::disallowed_types)]
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +21,23 @@ use tamma_jev_eval::{
 fn approval(baseline: &str) -> Value {
     json!({"kind": "approval", "tool_kind": "shell", "operation": "git_push",
            "baseline": baseline, "autonomy_level": 50})
+}
+
+#[test]
+fn records_file_has_no_line_when_the_point_filter_matches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.jsonl");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"))
+        .args(["run", "--points", "unmatched", "--records"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(std::fs::read(path).unwrap().is_empty());
 }
 
 fn p4(id: &str, expected: &str) -> Case {
@@ -516,6 +534,9 @@ fn max_cost_stops_the_run() {
     assert_eq!(out.calls, 3);
     assert_eq!(fake.calls(), 3);
     assert_eq!(out.stopped.as_deref(), Some("max_cost"));
+    assert_eq!(format!("{fake:?}"), "FakeJev { calls: 3 }");
+    let report = metrics::report(&cases, &out, cfg.shuffles);
+    assert!(metrics::summary(&report).contains("stopped: max_cost"));
 }
 
 #[test]
@@ -1636,6 +1657,11 @@ fn replies_are_checked_with_productions_checker() {
     let both = json!({"severity_0": choice, "severity_1": choice});
     let reply = live(both.clone(), tamma_decide::MODEL).expect("valid");
     assert_eq!(reply.extra.len(), 1);
+    let asked = p5.asked(ContextMode::Abstract).expect("P5 questions");
+    assert_eq!(
+        serde_json::to_value(reply.raw_answers(&asked)).unwrap(),
+        both
+    );
     assert_eq!(
         live(both.clone(), "jev-0.9.0").expect_err("model"),
         "model_mismatch"

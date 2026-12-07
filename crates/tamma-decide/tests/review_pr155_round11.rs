@@ -16,6 +16,7 @@
 //! - M11: `git fetch`, `git pull`, and `git ls-remote` reuse `is_verified_configured_git_remote`
 //!   (non-configured / inside local / URL / `ext::` -> 85; outside local path -> 101).
 //! - LOW: `git push origin tamma/x/../../main` rejects `..` in refspecs -> 85.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -188,8 +189,9 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
             "git restore --source=evil l && echo pwn >> l/.zshrc",
             "git reset --hard evil && echo pwn >> l/.zshrc",
             "git worktree add wt evil && echo pwn >> wt/l/.zshrc",
-            "mkdir -p dir1 && touch dir1/file",
-            "rm -rf target && cargo test",
+            // dial-75: `mkdir -p dir1 && touch dir1/file` and `rm -rf target && cargo test`
+            // move nothing and make no link, so later paths resolve as written; they are
+            // checked part by part in `dial75_corpus` instead of floored here.
             // Trailing run broken by extra command or unverified push -> >= 85
             "git add -A && git commit -m x && git push origin tamma/x && echo done",
             "git add -A && git commit -m x && git push unconfigured tamma/x",
@@ -203,16 +205,16 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
         &c,
         "H17 git add/commit/push deferred with S1 flag off -> 85",
         &[
-            ("git add -A && git commit -m x", "shell.run", 85),
+            ("git add -A && git commit -m x", "git.commit.shell", 101),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
             (
                 "git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
         ],
     );
@@ -275,11 +277,11 @@ fn h19_git_push_floors_at_85_when_index_tracks_secret_or_fails_closed() {
         &c,
         "H19 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
         ],
     );
@@ -333,7 +335,7 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
         "M9 clean multi-byte v4 index parses safely without panic",
         &[
             ("git diff --cached", "git.read", 1),
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
         ],
     );
 
