@@ -52,9 +52,11 @@ pub enum AskReason {
     ReadOnlyStep,
     /// The call changes a provisioned dependency tree.
     ProtectedDependency,
-    /// The command's git reaches outside the checkout or the run's own revisions, or a
-    /// backslash names a path the shell and Windows read differently.
+    /// A backslash names a path the shell and Windows read differently.
     ShellOutsideCheckout,
+    /// The command's git reaches past the run: a commit other than `HEAD` or the run's own,
+    /// a folder outside the checkout, or a program git's config here would start.
+    GitOutsideRun,
     /// A shell other than a POSIX one, which is never split into parts.
     NonPosixShell,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
@@ -83,6 +85,7 @@ impl AskReason {
             Self::ReadOnlyStep => "read_only_step",
             Self::ProtectedDependency => "protected_dependency",
             Self::ShellOutsideCheckout => "shell_outside_checkout",
+            Self::GitOutsideRun => "git_outside_run",
             Self::NonPosixShell => "non_posix_shell",
             Self::ActionMissing => "action_missing",
             Self::ExtraPermissions => "extra_permissions",
@@ -967,7 +970,7 @@ impl ReadPolicy {
             }
             (None, "Bash" | "shell") => {
                 let command = req.input["command"].as_str().unwrap_or("");
-                let (mut cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
+                let (mut cls, shell_guard) = match (&canonical_root, &validated_cwd) {
                     (Some(r), Some(cwd)) => self.shell_decision(
                         r,
                         root.unwrap_or(r),
@@ -976,7 +979,7 @@ impl ReadPolicy {
                         posix_shell(req),
                         self.effective_sandbox_verified(req),
                     ),
-                    _ => (self.classify_shell(&match_ctx, command), false),
+                    _ => (self.classify_shell(&match_ctx, command), None),
                 };
                 // Never allow a mutating shell command to overwrite provisioned dependency trees
                 // (e.g. `node_modules/.bin/*`) at level 25; escalate to `deps.change` (85) + ask.
@@ -1012,7 +1015,7 @@ impl ReadPolicy {
                 let guard_failed = canonical_root.is_none()
                     || validated_cwd.is_none()
                     || !posix_shell(req)
-                    || foreign_revision
+                    || shell_guard.is_some()
                     || mutates_protected_dep;
                 let read_only_step = !self.worktree_edits && !shell_reads_only(&cls);
                 let out_of_scope = guard_failed || read_only_step;
@@ -1024,8 +1027,8 @@ impl ReadPolicy {
                         AskReason::OutsideCheckout
                     } else if !posix_shell(req) {
                         AskReason::NonPosixShell
-                    } else if foreign_revision {
-                        AskReason::ShellOutsideCheckout
+                    } else if let Some(reason) = shell_guard {
+                        reason
                     } else if mutates_protected_dep {
                         AskReason::ProtectedDependency
                     } else {
@@ -1671,7 +1674,7 @@ impl ReadPolicy {
         {
             return None;
         }
-        let (cls, foreign_revision) = self.shell_decision(
+        let (cls, shell_guard) = self.shell_decision(
             root,
             raw_root,
             cwd,
@@ -1679,7 +1682,7 @@ impl ReadPolicy {
             true,
             self.effective_sandbox_verified(req),
         );
-        (!foreign_revision).then(|| (cls, command.to_owned()))
+        shell_guard.is_none().then(|| (cls, command.to_owned()))
     }
 
     /// The local file-read actions of a plain shell read ([`plain_shell_reads`]), when the
@@ -2265,10 +2268,11 @@ impl ReadPolicy {
     ///
     /// - A plain read #315's check allows (main's read scope: the worktree, the run's evidence
     ///   folder, its own commits), with programs the map knows, is `fs.read`.
-    /// - The `bool` is true when the command is out of scope: a `git diff`, `log` or `show`
-    ///   naming a commit #315's check does not allow; git that would start a program its
-    ///   config names; a word with an unquoted `\` before a letter or digit, which Git Bash
-    ///   and Windows read as different paths.
+    /// - The reason is set when the command is out of scope: [`AskReason::GitOutsideRun`] for
+    ///   a `git diff`, `log` or `show` naming a commit #315's check does not allow, or git
+    ///   that would start a program its config names or reach a folder outside the run;
+    ///   [`AskReason::ShellOutsideCheckout`] for a word with an unquoted `\` before a letter
+    ///   or digit, which Git Bash and Windows read as different paths.
     fn shell_decision(
         &self,
         root: &Path,
@@ -2277,14 +2281,15 @@ impl ReadPolicy {
         command: &str,
         posix: bool,
         sandbox_verified: bool,
-    ) -> (Classification, bool) {
+    ) -> (Classification, Option<AskReason>) {
         let roots = self.readable_roots(root);
         let ctx = self.shell_context(root, raw_root, cwd, command, &roots, sandbox_verified);
         let cls = self.classify_shell(&ctx, command);
-        let out = ambiguous_backslash(&without_data_heredocs(command))
-            || self.git_out_of_scope(root, cwd, command, &roots);
-        if out {
-            return (cls, true);
+        if ambiguous_backslash(&without_data_heredocs(command)) {
+            return (cls, Some(AskReason::ShellOutsideCheckout));
+        }
+        if self.git_out_of_scope(root, cwd, command, &roots) {
+            return (cls, Some(AskReason::GitOutsideRun));
         }
         // Inspect both sides of any patch-showing `git show`/`git diff`/`git log` (including
         // deleted or historical files no longer in `.git/index`) so a commit deletion patch can
@@ -2301,10 +2306,10 @@ impl ReadPolicy {
                 },
             );
             secret.parts = cls.parts;
-            return (secret, false);
+            return (secret, None);
         }
         if patch_secret == GitPatchSecretCheck::Unverifiable {
-            return (cls, false);
+            return (cls, None);
         }
         // #315's read check never lowers what the matcher decided (secrets, a recursive walk
         // over one, a dirty index). It only admits what #315 allows and the matcher cannot
@@ -2314,7 +2319,7 @@ impl ReadPolicy {
         if cls.action_missing()
             || !self.legacy_reads(root, cwd, command, posix, &roots, &self.revisions)
         {
-            return (cls, false);
+            return (cls, None);
         }
         let read = classify_call(
             shipped_matrix(),
@@ -2347,7 +2352,7 @@ impl ReadPolicy {
             placed && (outside_read || git_read)
         };
         if cls.part_decisions.is_empty() || !cls.part_decisions.iter().all(&mut lowerable) {
-            return (cls, false);
+            return (cls, None);
         }
         let mut lowered = read;
         lowered.parts = cls.parts;
@@ -2363,7 +2368,7 @@ impl ReadPolicy {
                 p
             })
             .collect();
-        (lowered, false)
+        (lowered, None)
     }
 
     /// #315's git rules on the v2 path. Each git part is out of scope when git's config here
@@ -4884,10 +4889,11 @@ impl<'a> Readable<'a> {
 
     /// `git show`, `git diff` or `git log` that reads only the run's commits: a few read-only
     /// display options, then the run's commits (for `log`, exactly one range of them), then
-    /// paths inside the root after `--`. When git here would start an external diff or text
-    /// conversion program, the options that turn those off are needed too; with none
-    /// configured there is nothing for them to turn off. Any other option, commit spelling or
-    /// path is out.
+    /// paths inside the root after `--`. `git show` may instead name one file of one of the
+    /// run's commits as `<commit>:<path>` (see [`git_object_path`]), with no paths after it.
+    /// When git here would start an external diff or text conversion program, the options
+    /// that turn those off are needed too; with none configured there is nothing for them to
+    /// turn off. Any other option, commit spelling or path is out.
     fn git_read(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
         let (before, paths) = match args.iter().position(|a| *a == "--") {
             Some(at) => (&args[..at], &args[at + 1..]),
@@ -4897,6 +4903,7 @@ impl<'a> Readable<'a> {
         let mut no_conv = false;
         let mut commits = 0;
         let mut ranges = 0;
+        let mut objects = 0;
         for a in before {
             match *a {
                 "--no-ext-diff" => no_ext = true,
@@ -4908,12 +4915,20 @@ impl<'a> Readable<'a> {
                 "--cached" | "--staged" if sub == "diff" => {}
                 a if self.commit(a, cwd) => commits += 1,
                 a if self.range(a, cwd) => ranges += 1,
+                a if sub == "show"
+                    && a.split_once(':').is_some_and(|(rev, path)| {
+                        self.commit(rev, cwd) && git_object_path(root, cwd, path)
+                    }) =>
+                {
+                    commits += 1;
+                    objects += 1;
+                }
                 _ => return false,
             }
         }
         let commits_ok = match sub {
             "log" => ranges == 1 && commits == 0,
-            "show" => ranges == 0 && commits <= 1,
+            "show" => ranges == 0 && commits <= 1 && (objects == 0 || paths.is_empty()),
             _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
         };
         let programs = self.git_programs(cwd);
@@ -4924,6 +4939,66 @@ impl<'a> Readable<'a> {
                 .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
             && !programs.other
     }
+}
+
+/// The `<path>` of a `git show <commit>:<path>`: one file of the commit, inside the checkout.
+/// Git reads it from the commit, not the folder, so a file the worktree no longer has is
+/// fine. Plain, it is relative to the repository's top folder, which must be `root`; as
+/// `./<path>` it is relative to `cwd`. Only plain names: no `..`, no root or drive, no `:`
+/// (another object spec), no option or index spelling, no `.git`. Nothing the folder has on
+/// the way may be a symlink, and no secret file (`.env`, keys, ...) is read out of history.
+fn git_object_path(root: &Path, cwd: &Path, path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with(['-', '/', '\\'])
+        || path.contains([':', '\\', '\0'])
+        || is_sensitive_path(Path::new(path))
+    {
+        return false;
+    }
+    let base = if path == "." || path.starts_with("./") {
+        cwd
+    } else if root.join(".git").exists() {
+        root
+    } else {
+        return false;
+    };
+    let Ok(base) = tamma_core::paths::canonicalize(base) else {
+        return false;
+    };
+    if !base.starts_with(root) {
+        return false;
+    }
+    let mut current = base;
+    let mut missing = false;
+    for part in Path::new(path).components() {
+        let name = match part {
+            Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return false,
+        };
+        if name
+            .to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".git")
+        {
+            return false;
+        }
+        current.push(name);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta)
+                if !meta.is_symlink()
+                    && tamma_core::paths::canonicalize(&current).is_ok_and(|p| p == current) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+            _ => return false,
+        }
+    }
+    let Ok(relative) = current.strip_prefix(root) else {
+        return false;
+    };
+    !relative.as_os_str().is_empty() && !is_sensitive_path(relative)
 }
 
 /// `HEAD` followed only by `~N` / `^N` steps (`HEAD`, `HEAD~`, `HEAD~3`, `HEAD^2~1`).
@@ -5882,6 +5957,73 @@ mod tests {
         assert!(!read(&[flags[0], base.as_str()]));
         assert!(!read(&[flags[1], base.as_str()]));
         assert!(read(&[flags[0], flags[1], base.as_str()]));
+    }
+
+    /// v0.1.51 `gridcalc-sort` seq 2524: `git show <base7>:SPEC.md` names one file of one of
+    /// the run's commits. The object spec is read by itself, not only through the command map:
+    /// a commit that is not the run's, an index or search spec, a path that leaves the
+    /// checkout, a symlink, `.git`, or a secret file is out.
+    #[cfg(unix)]
+    #[test]
+    fn git_show_reads_one_file_of_the_runs_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("SPEC.md"), "a\n").unwrap();
+        std::fs::write(root.join("src/engine.js"), "a\n").unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let base = git_commit_clean(&root);
+        let short = &base[..7];
+        let revisions = vec![base.clone()];
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = |cwd: &Path, args: &[&str]| {
+            Readable::new(&roots, &revisions).git_read("show", args, &root, cwd)
+        };
+        for spec in [
+            format!("{short}:SPEC.md"),
+            format!("{base}:SPEC.md"),
+            format!("{short}:./SPEC.md"),
+            format!("{short}:src/engine.js"),
+            format!("{short}:src/gone.js"),
+            "HEAD:SPEC.md".to_owned(),
+            "HEAD~1:SPEC.md".to_owned(),
+        ] {
+            assert!(read(&root, &[&spec]), "{spec}");
+        }
+        assert!(read(&root.join("src"), &[&format!("{short}:./engine.js")]));
+        assert!(read(
+            &root.join("src"),
+            &[&format!("{short}:src/engine.js")]
+        ));
+        for spec in [
+            format!("{short}:.env"),
+            format!("{short}:./.env"),
+            format!("{short}:src/.env.local"),
+            format!("{short}:id_rsa"),
+            format!("{short}:../x"),
+            format!("{short}:src/../../x"),
+            format!("{short}:/etc/passwd"),
+            format!("{short}:link"),
+            format!("{short}:link/passwd"),
+            format!("{short}:.git/config"),
+            format!("{short}:-x"),
+            format!("{short}:a:b"),
+            format!("{short}:"),
+            ":0:SPEC.md".to_owned(),
+            ":/secret".to_owned(),
+            ":SPEC.md".to_owned(),
+            "main:SPEC.md".to_owned(),
+            "HEAD@{1}:SPEC.md".to_owned(),
+            "0000000:SPEC.md".to_owned(),
+        ] {
+            assert!(!read(&root, &[&spec]), "{spec}");
+        }
+        // One object, and no paths after it.
+        let spec = format!("{short}:SPEC.md");
+        assert!(!read(&root, &[&spec, &spec]));
+        assert!(!read(&root, &[&spec, "--", "SPEC.md"]));
+        // Only `git show` reads an object spec this way.
+        assert!(!Readable::new(&roots, &revisions).git_read("diff", &[&spec], &root, &root));
     }
 
     /// Repo-hygiene PR 5: a shell commit is its own operation, in every form git reaches it.
@@ -9813,6 +9955,13 @@ mod ask_reasons {
                 AskReason::ShellOutsideCheckout,
             ),
             (
+                "git outside the run",
+                policy(75, true),
+                r,
+                bash("git show 0123456789abcdef0123456789abcdef01234567"),
+                AskReason::GitOutsideRun,
+            ),
+            (
                 "action missing",
                 policy(75, true),
                 r,
@@ -10288,6 +10437,7 @@ mod ask_reasons {
             AskReason::ReadOnlyStep,
             AskReason::ProtectedDependency,
             AskReason::ShellOutsideCheckout,
+            AskReason::GitOutsideRun,
             AskReason::NonPosixShell,
             AskReason::ActionMissing,
             AskReason::ExtraPermissions,
