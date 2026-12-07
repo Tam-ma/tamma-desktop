@@ -2460,6 +2460,12 @@ fn a_glob_whose_fixed_folder_leads_out_or_is_a_file_is_not_cleared_for_writes() 
         assert!(glob_write_probes(f.root.path(), glob).is_none(), "{glob}");
         assert_ne!(read(glob), JudgeOutcome::Allowed, "{glob}");
     }
+    // A fixed folder that does not exist, there or in the project, is never cleared: its read
+    // asks.
+    let missing = format!("{}/missing/*", out.display());
+    for glob in [missing.as_str(), "sub/link/missing/**", "nothere/*"] {
+        assert_ne!(read(glob), JudgeOutcome::Allowed, "{glob}");
+    }
     assert_eq!(
         glob_write_probes(f.root.path(), "sub/opencode.json/*"),
         Some(vec!["sub/opencode.json".to_owned()])

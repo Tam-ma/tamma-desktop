@@ -242,9 +242,11 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
   name the list gives only as a host (`opencode.json`), and every file and folder under a
   glob's fixed folder at any depth, since a folder the glob matches can be written into (`*`
-  matches `sub`, which holds `sub/opencode.json`). A glob reaching more than 1,000, or with a link
-  out of the project anywhere under its folder (the walk stops there, so what lies after it is
-  never checked), is refused, and one whose folder does not exist yet asks, as the rules cannot
+  matches `sub`, which holds `sub/opencode.json`); a glob whose fixed path is a file
+  (`sub/opencode.json/*`) is classed as a write to that file. A glob reaching more than 1,000,
+  whose fixed folder lies out of the project (a read root, or a link to one), or with a link out
+  of the project anywhere under its folder (the walk stops there, so what lies after it is never
+  checked), is refused, and one whose folder does not exist yet asks, as the rules cannot
   resolve it. A host is classed
   as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when
   the action writes or deletes remotely, so a metadata, local or LAN address asks. A port the

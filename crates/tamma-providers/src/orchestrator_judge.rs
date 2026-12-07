@@ -1245,10 +1245,10 @@ const MAX_GLOB_WRITE_PROBES: usize = 1_000;
 
 /// The writes a glob path stands for: since a folder the glob matches can be written into at
 /// any depth, one to each file under its fixed folder and to a file in each folder there, the
-/// fixed folder included ([`write_probe`]). A fixed folder that does not exist yet adds none:
-/// the rules cannot resolve the glob's folder, so its read asks. `None` when the glob is
-/// refused, holds a link out of the project anywhere under it, or reaches more than
-/// [`MAX_GLOB_WRITE_PROBES`].
+/// fixed folder included ([`write_probe`]). A fixed path that is a file stands for a write to
+/// it. A fixed folder that does not exist yet adds none: the rules cannot resolve the glob's
+/// folder, so its read asks. `None` when the glob is refused, its fixed folder or anything
+/// under it leads out of the project, or it reaches more than [`MAX_GLOB_WRITE_PROBES`].
 fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
     let glob = Glob::of(path);
     let walk = glob_walk(root, &root.join(&glob.fixed), MAX_GLOB_DEPTH, true).ok()?;
@@ -1273,7 +1273,8 @@ fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
 }
 
 /// What `dir` holds within `depth` levels: the first link that leads out of `root` (followed
-/// through links that stay inside), and everything reached inside it. `Err` when a link leads
+/// through links that stay inside, and `dir` itself when it lies outside), and everything
+/// reached inside it (`dir` too, as a file when it is one). `Err` when a link leads
 /// nowhere, a folder cannot be read, the search passes [`MAX_GLOB_ENTRIES`], or a `recursive`
 /// glob (`**`) reaches a folder with something in it deeper than `depth`: the glob is refused.
 fn glob_walk(root: &Path, dir: &Path, depth: usize, recursive: bool) -> Result<GlobWalk, ()> {
@@ -1288,12 +1289,21 @@ fn glob_walk(root: &Path, dir: &Path, depth: usize, recursive: bool) -> Result<G
             // A fixed folder that does not exist holds no link.
             continue;
         };
-        if !real.is_dir() || !seen.insert(real.clone()) {
+        // Only the fixed folder can lead out here: the entries below are checked as they are
+        // read.
+        let Ok(rel) = real.strip_prefix(&root) else {
+            walk.link_out = Some(real);
+            return Ok(walk);
+        };
+        if !seen.insert(real.clone()) {
             continue;
         }
-        if let Ok(rel) = real.strip_prefix(&root) {
-            walk.inside.push((rel.to_path_buf(), true));
+        if !real.is_dir() {
+            // A fixed file is the write the glob stands for.
+            walk.inside.push((rel.to_path_buf(), false));
+            continue;
         }
+        walk.inside.push((rel.to_path_buf(), true));
         if depth == 0 {
             if recursive && std::fs::read_dir(&real).map_err(|_| ())?.next().is_some() {
                 return Err(());
@@ -1311,13 +1321,12 @@ fn glob_walk(root: &Path, dir: &Path, depth: usize, recursive: bool) -> Result<G
                 walk.link_out = Some(target);
                 return Ok(walk);
             }
-            if !target.is_dir() {
+            if target.is_dir() {
+                todo.push((target, depth - 1));
+            } else if let Ok(rel) = target.strip_prefix(&root) {
                 // A link inside is the file it leads to: the write lands there.
-                if let Ok(rel) = target.strip_prefix(&root) {
-                    walk.inside.push((rel.to_path_buf(), false));
-                }
+                walk.inside.push((rel.to_path_buf(), false));
             }
-            todo.push((target, depth - 1));
         }
     }
     Ok(walk)
