@@ -11,6 +11,7 @@
 //! | D10-3 decisions, agreement, comments | [`decisions`], [`comments`] |
 //! | D10-4 typed publishers, gate bindings | [`publishers`], [`gates`] |
 //! | D10-5 agent pairing, live hints, cursors, external Lawh | [`agents`], [`live`], [`cursor`], [`external`] |
+//! | Hosted mirror (offline queue, scanner-first send, exactly-once inbound) | [`hosted`] |
 //! | D10-6 isolation / event contract suites | `tests/` |
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
@@ -26,6 +27,7 @@ pub mod error;
 pub mod events;
 pub mod external;
 pub mod gates;
+pub mod hosted;
 pub mod ids;
 pub mod live;
 pub mod paths;
@@ -39,4 +41,5 @@ pub use authz::{Actor, Ctx, Role, Tenant};
 pub use error::{ErrorKind, LawhError, Result};
 pub use events::{null_sink, EventSink, LawhEvent, EVENT_TYPES};
 pub use gates::{GateResume, GateResumer};
+pub use hosted::{ApplyReport, HostedLink, HostedOp, SendOutcome};
 pub use service::{system_clock, Clock, Faults, Lawh, LawhConfig, FAULT_POINTS, METHODS};

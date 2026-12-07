@@ -422,6 +422,58 @@ CREATE TABLE IF NOT EXISTS gate_outbox (
     UNIQUE (tenant_id, binding_id),
     FOREIGN KEY (tenant_id, binding_id) REFERENCES gate_bindings(tenant_id, binding_id)
 );
+
+-- Hosted Lawh mirror (see `hosted.rs`): one link per mirrored workspace, the offline queue,
+-- what the hosted copy already holds, and every hosted feed event applied (exactly once).
+CREATE TABLE IF NOT EXISTS hosted_links (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(tenant_id),
+    principal TEXT NOT NULL,
+    remote_tenant TEXT NOT NULL,
+    remote_account TEXT NOT NULL,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    linked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hosted_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key TEXT NOT NULL UNIQUE,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('publish', 'answer', 'comment')),
+    page_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'blocked', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hosted_outbox_pending ON hosted_outbox(tenant_id, state, id);
+
+CREATE TABLE IF NOT EXISTS hosted_pages (
+    tenant_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    remote_version INTEGER NOT NULL,
+    local_version INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, page_id)
+);
+
+CREATE TABLE IF NOT EXISTS hosted_decisions (
+    tenant_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    decision_key TEXT NOT NULL,
+    remote_seq INTEGER NOT NULL DEFAULT 0,
+    pushed_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, page_id, decision_key)
+);
+
+CREATE TABLE IF NOT EXISTS hosted_inbound (
+    tenant_id TEXT NOT NULL,
+    remote_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, remote_seq)
+);
 "#;
 
 /// Opens (or creates) the catalog in WAL mode and applies the schema.
