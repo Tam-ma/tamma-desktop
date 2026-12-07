@@ -695,10 +695,9 @@ impl LiveTurn {
         );
         body.insert("outputBytes".into(), json!(output_bytes));
         body.insert("exitCode".into(), json!(exit_code));
-        body.insert(
-            "sandboxed".into(),
-            json!(self.sandbox.is_verified() && !sandbox_off),
-        );
+        // Tamma strips `dangerouslyDisableSandbox` before execution (`honored: false`), so the
+        // command ran sandboxed whenever the turn's sandbox is verified.
+        body.insert("sandboxed".into(), json!(self.sandbox.is_verified()));
         body.insert("observed".into(), json!(observe));
         let gate_of_call = (action_id.as_str(), level, decision, by);
         let mut caused = if observe == Some(true) {
