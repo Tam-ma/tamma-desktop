@@ -43,7 +43,7 @@
 //! could not read). Every part this pass emits is classified by the matcher, which takes the
 //! highest level among the parts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Most words a loop may expand to before the pass gives up.
@@ -226,7 +226,31 @@ fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Opt
 }
 
 fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Result<Flat, Why> {
-    let mut st = State {
+    // A listing (`$(ls …)`, `$(git ls-files …)`) is known only when no part of the script
+    // may change what it lists, before it or beside it (a pipeline, a background job): a part
+    // read after it that may is found only then, and the script is read again without
+    // listings.
+    match flatten_pass(toks, scratch, cwd, false) {
+        (_, true) => flatten_pass(toks, scratch, cwd, true).0,
+        (first, false) => first,
+    }
+}
+
+/// One reading of a script, and whether a part after a known listing may change what it
+/// lists (then the reading is not used).
+fn flatten_pass(
+    toks: &[Tok],
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    listings_off: bool,
+) -> (Result<Flat, Why>, bool) {
+    let mut st = new_state(scratch, cwd, listings_off);
+    let r = st.read_all(toks);
+    (r, st.listing_invalidated)
+}
+
+fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> State {
+    State {
         vars: BTreeMap::new(),
         tmp_overridden: false,
         ifs_changed: false,
@@ -246,37 +270,50 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         split_words: false,
         git_changed: false,
         programs_changed: inherited_programs_changed(),
+        fs_changed: false,
+        listings_off,
+        listing_used: false,
+        listing_invalidated: false,
+        defined_fns: BTreeSet::new(),
         listing_slot: ListingSlot::None,
         fns: BTreeMap::new(),
         calling: Vec::new(),
         dry: false,
         why: None,
         dynamic: None,
-    };
-    let mut parts = Vec::new();
-    if st.seq(toks, 0, &mut parts).is_none() {
-        return Err(st
-            .why
-            .unwrap_or(Why::Unsupported("a shape the reader does not model")));
     }
-    // An expansion that evaluates a value not known here as arithmetic is found while a word
-    // is expanded, which reads on: the whole command is decided by it.
-    if let Some(what) = st.dynamic {
-        return Err(Why::Dynamic(what));
+}
+
+impl State {
+    /// Reads a whole script into its parts.
+    fn read_all(&mut self, toks: &[Tok]) -> Result<Flat, Why> {
+        let st = self;
+        let mut parts = Vec::new();
+        if st.seq(toks, 0, &mut parts).is_none() {
+            return Err(st
+                .why
+                .take()
+                .unwrap_or(Why::Unsupported("a shape the reader does not model")));
+        }
+        // An expansion that evaluates a value not known here as arithmetic is found while a word
+        // is expanded, which reads on: the whole command is decided by it.
+        if let Some(what) = st.dynamic {
+            return Err(Why::Dynamic(what));
+        }
+        if parts.is_empty() {
+            // A script of comments, blank lines or empty groups runs nothing: `:` says so.
+            parts.push(Part {
+                sep: ";",
+                text: ":".to_owned(),
+                line_breaks: false,
+                semis: None,
+            });
+        }
+        if parts.len() > MAX_PARTS {
+            return Err(Why::Limit("more than 256 commands"));
+        }
+        Ok(Flat { parts })
     }
-    if parts.is_empty() {
-        // A script of comments, blank lines or empty groups runs nothing: `:` says so.
-        parts.push(Part {
-            sep: ";",
-            text: ":".to_owned(),
-            line_breaks: false,
-            semis: None,
-        });
-    }
-    if parts.len() > MAX_PARTS {
-        return Err(Why::Limit("more than 256 commands"));
-    }
-    Ok(Flat { parts })
 }
 
 /// Whether a standalone `NAME=value` (not exported) or `read NAME` target can only matter through
@@ -1949,24 +1986,104 @@ fn whole_substitution(word: &str) -> bool {
 }
 
 /// Whether a part may make a program name find something else: an alias or `shopt` (which
-/// turns aliases on), `hash`, `enable`, or a sourced file (which may define a function this
-/// pass doesn't see). A `PATH`, `BASH_ENV` or `ENV` set is [`State::overrides`]'s; an `eval`'s
-/// text is read here as its own parts.
+/// turns aliases on), `hash`, `enable`, a sourced file or an `eval` (either may define a
+/// function this pass doesn't see), behind any assignments and `builtin`, `command`, `time`
+/// or `!` with their options. A program not known here may be any of them. A `PATH`,
+/// `BASH_ENV` or `ENV` set is [`State::overrides`]'s.
 fn may_redefine_programs(text: &str) -> bool {
-    let mut words = text
-        .split(' ')
-        .map(|w| w.trim_matches(['\'', '"']))
-        .skip_while(|w| w.contains('=') && !w.starts_with('='));
-    let mut program = words.next();
-    while program.is_some_and(|w| matches!(w, "builtin" | "command" | "time" | "!")) {
-        program = words.next();
+    match program_of(text) {
+        Program::None => false,
+        Program::Unknown => true,
+        Program::Named(p, _) => matches!(
+            p.as_str(),
+            "alias" | "unalias" | "shopt" | "hash" | "enable" | "source" | "." | "eval"
+        ),
     }
-    program.is_some_and(|p| {
-        matches!(
-            p,
-            "alias" | "unalias" | "shopt" | "hash" | "enable" | "source" | "."
-        )
-    })
+}
+
+/// The program a part runs, read from its text as the shell reads it.
+enum Program {
+    /// Only assignments.
+    None,
+    /// A program word not known here, or text this can't read.
+    Unknown,
+    /// The program and the words after it, each literal or `None`.
+    Named(String, Vec<Option<String>>),
+}
+
+fn program_of(text: &str) -> Program {
+    let Some(toks) = lex(text) else {
+        return Program::Unknown;
+    };
+    let mut words = toks
+        .iter()
+        .map_while(|t| match t {
+            Tok::Word(w) => Some(w.as_str()),
+            _ => None,
+        })
+        .skip_while(|w| w.split_once('=').is_some_and(|(n, _)| is_name(n)))
+        .peekable();
+    loop {
+        let Some(w) = words.next() else {
+            return Program::None;
+        };
+        let Some(p) = literal(w) else {
+            return Program::Unknown;
+        };
+        // A wrapper that runs a builtin, and its options.
+        if matches!(p.as_str(), "builtin" | "command" | "time" | "!") {
+            while words
+                .peek()
+                .is_some_and(|w| literal(w).is_none_or(|l| l.starts_with('-')))
+            {
+                if words.next().and_then(literal).is_none() {
+                    return Program::Unknown;
+                }
+            }
+            continue;
+        }
+        return Program::Named(p, words.map(literal).collect());
+    }
+}
+
+/// Whether a part may change files: anything but a program known only to read (and print)
+/// with no redirection that writes. `git` reads with one of [`GIT_READS`]; `sort` without
+/// `-o`; `uniq` with one name at most.
+fn may_change_fs(text: &str) -> bool {
+    let quiet = ["2>&1", ">&2", ">/dev/null", "> /dev/null"]
+        .iter()
+        .fold(text.to_owned(), |t, r| t.replace(r, ""));
+    if quiet.contains('>') {
+        return true;
+    }
+    let (p, args) = match program_of(text) {
+        Program::None => return false,
+        Program::Unknown => return true,
+        Program::Named(p, args) => (p, args),
+    };
+    match p.as_str() {
+        "cd" | "pwd" | "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "cat" | "ls"
+        | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "stat" | "du" | "basename"
+        | "dirname" | "realpath" | "readlink" | "shasum" | "sha1sum" | "sha256sum" | "md5sum"
+        | "cksum" | "which" | "type" => false,
+        "sort" => args.iter().any(|a| {
+            a.as_deref().is_none_or(|a| {
+                a.starts_with("--o")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
+            })
+        }),
+        "uniq" => {
+            args.iter()
+                .filter(|a| a.as_deref().is_none_or(|a| !a.starts_with('-')))
+                .count()
+                > 1
+        }
+        "git" => !args
+            .first()
+            .and_then(|a| a.as_deref())
+            .is_some_and(|a| GIT_READS.contains(&a)),
+        _ => true,
+    }
 }
 
 /// Whether the environment this process passes on (which the agent's shell inherits) may
@@ -2336,6 +2453,21 @@ struct State {
     /// a function or startup file bash imports from the environment. From then on no
     /// substitution's output is known here.
     programs_changed: bool,
+    /// Set once a part may have changed files ([`may_change_fs`]): from then on `$(ls …)`
+    /// is not known here.
+    fs_changed: bool,
+    /// Set on the second reading of a script where a part after a known listing may change
+    /// what it lists: no listing is known.
+    listings_off: bool,
+    /// Set once a listing stood for a substitution: a part after it that may change files,
+    /// git or a program stops this reading ([`LISTING_INVALIDATED`]).
+    listing_used: bool,
+    /// Set when a part after a known listing may change what it listed: this reading is not
+    /// used ([`flatten_checked`]).
+    listing_invalidated: bool,
+    /// Every function name the script defines, kept whatever later unbinds it: setting a
+    /// variable of the same name (`read grep`) leaves the function defined.
+    defined_fns: BTreeSet<String>,
     /// Where the word being expanded sits ([`ListingSlot`]): only there may a listing of
     /// tracked files stand for a substitution.
     listing_slot: ListingSlot,
@@ -2369,8 +2501,16 @@ impl State {
         if may_change_git(&text) {
             self.git_changed = true;
         }
-        if may_redefine_programs(&text) {
+        let programs = may_redefine_programs(&text);
+        if programs {
             self.programs_changed = true;
+        }
+        let files = may_change_fs(&text);
+        if files {
+            self.fs_changed = true;
+        }
+        if self.listing_used && (files || programs || may_change_git(&text)) {
+            self.listing_invalidated = true;
         }
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
@@ -2421,7 +2561,10 @@ impl State {
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
             n if n.starts_with("GIT_") => self.git_changed = true,
-            "PATH" | "BASH_ENV" | "ENV" => self.programs_changed = true,
+            // zsh ties `path` to `PATH` and `fpath` to `FPATH`, reads its startup files from
+            // `ZDOTDIR`, and defines functions, aliases and command paths through its tables.
+            "PATH" | "BASH_ENV" | "ENV" | "path" | "fpath" | "FPATH" | "ZDOTDIR" | "functions"
+            | "aliases" | "galiases" | "saliases" | "commands" => self.programs_changed = true,
             _ => {}
         }
     }
@@ -2500,7 +2643,7 @@ impl State {
         if self.programs_changed
             || words
                 .iter()
-                .any(|w| literal(w).is_some_and(|l| self.fns.contains_key(&l)))
+                .any(|w| literal(w).is_some_and(|l| self.defined_fns.contains(&l)))
         {
             return None;
         }
@@ -2509,8 +2652,17 @@ impl State {
                 self.temp_path()
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
-            Some("ls") => self.listed_files(&toks),
-            Some("git") => self.tracked_listing(&toks),
+            Some("ls" | "git") if self.listings_off => None,
+            Some("ls") => {
+                let listed = self.listed_files(&toks);
+                self.listing_used |= listed.is_some();
+                listed
+            }
+            Some("git") => {
+                let listed = self.tracked_listing(&toks);
+                self.listing_used |= listed.is_some();
+                listed
+            }
             Some("cat") if words.len() == 1 && toks.len() == 2 => match toks[1] {
                 Tok::Heredoc { quoted, body, .. } => {
                     let plain = *quoted || !body.contains(['$', '`', '\\']);
@@ -2525,6 +2677,11 @@ impl State {
     /// What `ls NAME… [| sort]` prints when every NAME is a plain word naming a regular file
     /// (not a folder, whose entries it would list, nor a link): the names themselves.
     fn listed_files(&self, toks: &[&Tok]) -> Option<String> {
+        // What `ls` prints is what is there when it runs: not known once a part may have
+        // changed files, and taken only where a listing is (see `tracked_listing`).
+        if self.fs_changed || self.listing_slot == ListingSlot::None {
+            return None;
+        }
         let (ls, sort) = match toks.iter().position(|t| matches!(t, Tok::Op(_))) {
             None => (toks, false),
             Some(at) => {
@@ -3066,6 +3223,12 @@ impl State {
         let certain = ran
             && self.cond == 0
             && !matches!(toks.get(cmd_end), Some(Tok::Op("&&" | "||" | "|" | "&")));
+        match literal(name) {
+            Some(n) => {
+                self.defined_fns.insert(n);
+            }
+            None => self.programs_changed = true,
+        }
         self.fns.insert(name.clone(), (body.clone(), certain));
         self.cond += 1;
         let mut r = self.seq(&body, depth + 1, parts);
@@ -5785,8 +5948,16 @@ mod tests {
         assert_eq!(g("cat $(ls a.js)"), "ls a.js ; cat a.js");
         // A `-` inside a name, and a name in a folder.
         assert_eq!(g("cat $(ls d/c-1.js)"), "ls d/c-1.js ; cat d/c-1.js");
-        // Joined to the text around it, as the shell splits it.
-        assert_eq!(g("cat x$(ls a.js b.js)y"), "ls a.js b.js ; cat xa.js b.jsy");
+        // Joined to the text around it, or quoted, it is not a listing: only the whole last
+        // word of a command is.
+        for c in [
+            "cat x$(ls a.js b.js)y",
+            "cat \"$(ls a.js b.js)\"",
+            "cat $(ls a.js) b.js",
+        ] {
+            let joined = g(c);
+            assert!(joined.contains("$tamma_unread_value"), "{c}: {joined}");
+        }
         // An assignment is not split, and a raw split mark in the word is not a split.
         let v = g("v=$(ls a.js b.js); cat $v");
         assert!(v.ends_with("cat $v"), "{v}");
@@ -5807,11 +5978,6 @@ mod tests {
             let joined = g(c);
             assert!(joined.ends_with("cat $tamma_unread_value"), "{c}: {joined}");
         }
-        // Quoted, the output is one word.
-        assert_eq!(
-            g("cat \"$(ls a.js b.js)\""),
-            "ls a.js b.js ; cat 'a.js b.js'"
-        );
         for c in [
             "cat $(ls d)",
             "cat $(ls l)",

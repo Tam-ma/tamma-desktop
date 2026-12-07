@@ -13,9 +13,11 @@ use std::path::{Component, Path, PathBuf};
 const MAX_INDEX_BYTES: u64 = 32 << 20;
 /// The largest config file read.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
-/// The most names, and bytes of names, one listing gives.
-const MAX_NAMES: usize = 1 << 14;
-const MAX_LISTING_BYTES: usize = 256 * 1024;
+/// The most names, and bytes of names, one listing gives: within what one decision reads of a
+/// command (16 KiB of text, 2048 paths), so a longer listing is a value not known here (a
+/// read not placed) rather than a command too big to read.
+const MAX_NAMES: usize = 2048;
+const MAX_LISTING_BYTES: usize = 16 * 1024;
 
 /// The `GIT_…` environment variables git reads only to ask for a password, name an author,
 /// open an editor or a pager, or take a lock: none changes what `git ls-files` prints. Any
@@ -58,7 +60,13 @@ pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
     if git_env_set() {
         return None;
     }
-    if !cwd.is_absolute() {
+    // A folder spelled with `.` or `..` (`cd lnk/..`) is where the shell is, which a link on
+    // the way makes another folder than the spelling names.
+    if !cwd.is_absolute()
+        || cwd
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
         return None;
     }
     let (root, gitdir) = discover(cwd)?;
@@ -475,6 +483,10 @@ mod tests {
         // A folder on the way to the command's folder, below the top, is a link.
         std::os::unix::fs::symlink(repo.join("src"), repo.join("src-link")).unwrap();
         assert_eq!(tracked_files(&repo.join("src-link")), None);
+        // A folder spelled with `..` (`cd lnk/..`): the shell's folder is where the link's
+        // parent is, not where the spelling points.
+        assert_eq!(tracked_files(&repo.join("src").join("..")), None);
+        assert_eq!(tracked_files(&repo.join("src/../src")), None);
         // The top itself reached through a link.
         std::os::unix::fs::symlink(&repo, top.join("repo-link")).unwrap();
         assert_eq!(tracked_files(&top.join("repo-link")), None);

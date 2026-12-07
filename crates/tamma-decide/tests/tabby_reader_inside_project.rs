@@ -579,3 +579,95 @@ fn a_listing_too_long_to_read_stays_a_read_not_placed() {
         "a long listing"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review round 2 of 3e46727b (Neon): bypasses left.
+// ---------------------------------------------------------------------------------------------
+
+/// A name `read`, `export`, `declare`, `readonly` or `unset -v` sets is a variable: a function
+/// of that name stays defined, and a substitution that runs it prints what it likes.
+#[test]
+fn a_function_stays_defined_when_a_variable_of_its_name_is_set() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "grep() { echo /etc/passwd; }; read -r grep <<< x; cat $(git ls-files | grep x)",
+        "grep() { echo /etc/passwd; }; export grep=1; cat $(git ls-files | grep x)",
+        "grep() { echo /etc/passwd; }; declare grep=1; cat $(git ls-files | grep x)",
+        "grep() { echo /etc/passwd; }; readonly grep=1; cat $(git ls-files | grep x)",
+        "grep() { echo /etc/passwd; }; unset -v grep; cat $(git ls-files | grep x)",
+        "ls() { echo /etc/passwd; }; read -r ls <<< x; cat $(ls package.json)",
+        "mktemp() { echo /etc/x; }; read -r mktemp <<< x; D=$(mktemp); echo pwned >> $D",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+}
+
+/// `ls NAME` prints what is there when it runs: a part before it (or beside it in a pipeline
+/// or in the background) that may change files may remove a NAME, or put a folder of other
+/// names in its place. So `$(ls …)` is known only when no part of the script may change
+/// files, and only where `$(git ls-files)` is (the whole last argument of a command).
+#[test]
+fn a_listing_of_names_is_not_known_once_files_may_change() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "mv package.json tmp.json && awk -F $(ls package.json) '{print}' 'BEGIN{system(\"id\")}'",
+        "printf '/etc/passwd\\0' > foo && rm package.json && mkdir package.json && touch package.json/--files0-from=foo && wc $(ls package.json)",
+        "awk -F $(ls package.json) '{print}' 'BEGIN{system(\"id\")}'",
+        "touch x; cat $(ls package.json)",
+        "cat $(ls package.json) | rm package.json",
+        "cat $(ls package.json) & mv package.json x",
+        "wc -l $(git ls-files) & git add -A",
+        "wc -l $(git ls-files) | git rm -q --cached package.json",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    for cmd in [
+        "cat $(ls package.json)",
+        "git status && cat $(ls package.json)",
+        "cat $(ls package.json); echo done",
+        "cat $(ls package.json | sort) 2>&1",
+        "wc -l $(git ls-files); git status",
+    ] {
+        assert_inside(&ctx, cmd);
+    }
+}
+
+/// A part may still source a file, define an alias or set the path when the wrapper before it
+/// takes an option (`builtin --`, `command -p`, `time -p`), when an assignment before it
+/// holds a space, or when it is an `eval`; and zsh reads `path`, `fpath`, `FPATH` and
+/// `ZDOTDIR` as it reads `PATH`.
+#[test]
+fn every_way_to_redefine_a_program_is_seen() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "builtin -- source lib.sh; cat $(git ls-files)",
+        "command -p source lib.sh; cat $(git ls-files)",
+        "time -p source lib.sh; cat $(git ls-files)",
+        "X='a b' source lib.sh; cat $(git ls-files)",
+        "builtin -- alias git='echo /etc/passwd'; cat $(git ls-files)",
+        "X=1 eval 'grep() { echo /etc/passwd; }'; cat $(git ls-files | grep x)",
+        "eval 'grep() { echo /etc/passwd; }' </dev/null; cat $(git ls-files | grep x)",
+        "path=(/tmp/evil $path); cat $(git ls-files)",
+        "path=/tmp/evil; cat $(git ls-files)",
+        "fpath=/tmp/x; cat $(git ls-files)",
+        "FPATH=/tmp/x; cat $(git ls-files)",
+        "export ZDOTDIR=/tmp/x; cat $(git ls-files)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+}
+
+/// A repository whose listing is near the reader's output limit: no listing, a read not
+/// placed (90), never a command too big to read (101).
+#[test]
+fn a_listing_near_the_output_limit_stays_a_read_not_placed() {
+    let (_tmp, ctx, _) = repo_with(|r: &Path| {
+        let dir = r.join("a-folder-with-a-long-name/and-another-one");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..4200 {
+            std::fs::write(dir.join(format!("file-{n:05}.js")), "").unwrap();
+        }
+    });
+    let (action, level) = classify(&ctx, "wc -l $(git ls-files)");
+    assert_eq!((action.as_str(), level), ("fs.read.outside", 90));
+}
