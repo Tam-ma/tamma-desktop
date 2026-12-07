@@ -74,7 +74,10 @@ fn silent_browser() -> (PathBuf, Vec<String>) {
 fn a_browser_that_runs_but_never_answers_times_out_with_its_stderr() {
     let (bin, args) = silent_browser();
     let (mut guard, mut cdp) = ChromeProcessGuard::spawn(&bin, &args).unwrap();
-    let failure = wait_until_cdp_answers(&mut guard, &mut cdp, Duration::from_millis(1500));
+    // PowerShell can take seconds to start on a busy Windows runner: wait long enough for its
+    // mark (it still sleeps 30 s, so it never answers).
+    let wait = Duration::from_millis(if cfg!(windows) { 10_000 } else { 1500 });
+    let failure = wait_until_cdp_answers(&mut guard, &mut cdp, wait);
     match failure {
         Err(StartupFailure::TimedOut { stderr }) => {
             assert!(stderr.contains("silent-mark"), "{stderr}");

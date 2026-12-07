@@ -324,6 +324,13 @@ fn env_for(platform: Platform, bin: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// Whether this computer's folders can be put in `platform`'s `PATH`. macOS and Linux split
+/// `PATH` at `:`, so a Windows folder (`C:\\…`) can't be one of its entries: there, the rows
+/// that look `npm` up as macOS or Linux would run on those systems are checked on them only.
+fn host_can_spell(platform: Platform) -> bool {
+    !cfg!(windows) || platform == Platform::Windows
+}
+
 fn driver(r: &Recipe) -> DriverKind {
     DriverKind::parse(r.driver).unwrap()
 }
@@ -341,6 +348,9 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
         assert_eq!((r.docs, r.terms), (e.docs, e.terms), "{what}");
         assert_eq!(r.terms_on_install, e.terms_on_install, "{what}");
 
+        if !host_can_spell(e.platform) {
+            continue;
+        }
         let env = env_for(e.platform, bin.path());
         let bash = bin.path().join("bash");
         let launch = r.launch_with(&env, &bash).unwrap();
@@ -409,7 +419,7 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
 #[test]
 fn no_command_accepts_terms_answers_yes_or_elevates() {
     let bin = npm_folder();
-    for r in RECIPES {
+    for r in RECIPES.iter().filter(|r| host_can_spell(r.platform)) {
         let launch = r
             .launch_with(&env_for(r.platform, bin.path()), &bin.path().join("bash"))
             .unwrap();
@@ -624,6 +634,24 @@ fn node_versions_compare_by_major_then_minor() {
 
 #[test]
 fn pi_needs_node_22_19_and_says_what_it_found() {
+    if host_can_spell(Platform::Linux) {
+        pi_on_linux_needs_node_22_19();
+    }
+    // Without npm, that is what is missing, and Node isn't read. On macOS and Linux npm is also
+    // looked for in fixed folders (`/usr/local/bin`, Homebrew) that an empty `PATH` can't hide;
+    // Windows resolution reads only this environment, so nothing on the test computer leaks in.
+    let empty = tempfile::tempdir().unwrap();
+    let none = env_for(Platform::Windows, empty.path());
+    let pi_windows = recipe(&DriverKind::Pi, Platform::Windows).unwrap();
+    assert_eq!(
+        pi_windows.node_shortfall(&none, |_| panic!("not read")),
+        None
+    );
+    let plan = InstallPlan::new(pi_windows, pi_windows.launch(&none), false, None);
+    assert_eq!(plan.missing, Some(Missing::Npm));
+}
+
+fn pi_on_linux_needs_node_22_19() {
     let bin = npm_folder();
     program(bin.path(), "node");
     let env = env_for(Platform::Linux, bin.path());
@@ -662,18 +690,6 @@ fn pi_needs_node_22_19_and_says_what_it_found() {
     // Gemini names no minimum, so its Node isn't checked.
     let gemini = recipe(&DriverKind::Gemini, Platform::Linux).unwrap();
     assert_eq!(gemini.node_shortfall(&env, |_| panic!("not read")), None);
-    // Without npm, that is what is missing, and Node isn't read. On macOS and Linux npm is also
-    // looked for in fixed folders (`/usr/local/bin`, Homebrew) that an empty `PATH` can't hide;
-    // Windows resolution reads only this environment, so nothing on the test computer leaks in.
-    let empty = tempfile::tempdir().unwrap();
-    let none = env_for(Platform::Windows, empty.path());
-    let pi_windows = recipe(&DriverKind::Pi, Platform::Windows).unwrap();
-    assert_eq!(
-        pi_windows.node_shortfall(&none, |_| panic!("not read")),
-        None
-    );
-    let plan = InstallPlan::new(pi_windows, pi_windows.launch(&none), false, None);
-    assert_eq!(plan.missing, Some(Missing::Npm));
 }
 
 /// `PATH` with `first` before `second`, in the platform's separator.
@@ -704,7 +720,10 @@ fn on_macos_and_linux_the_node_checked_is_the_first_on_path_as_npm_runs_it() {
     let npm_dir = npm_folder();
     let on_path = program(first.path(), "node");
     program(npm_dir.path(), "node");
-    for platform in [Platform::Macos, Platform::Linux] {
+    for platform in [Platform::Macos, Platform::Linux]
+        .into_iter()
+        .filter(|p| host_can_spell(*p))
+    {
         let mut env = env_for(platform, npm_dir.path());
         env[0].1 = path_of(platform, first.path(), npm_dir.path());
         assert_eq!(
@@ -747,9 +766,11 @@ fn without_bash_a_curl_bash_line_is_unavailable_and_says_why() {
     }
     // Only the curl | bash lines need it: npm installs are unaffected.
     let gemini = recipe(&DriverKind::Gemini, Platform::Linux).unwrap();
-    assert!(gemini
-        .launch_with(&env_for(Platform::Linux, bin.path()), &gone)
-        .is_ok());
+    if host_can_spell(Platform::Linux) {
+        assert!(gemini
+            .launch_with(&env_for(Platform::Linux, bin.path()), &gone)
+            .is_ok());
+    }
     // On this computer the shell is /bin/bash itself.
     assert_eq!(BASH, "/bin/bash");
 }

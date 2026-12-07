@@ -2017,7 +2017,15 @@ example   small-model  16K      4K       no        no";
             .map(|k| (k.to_owned(), k.to_owned()));
         for windows in [true, false] {
             let dirs = extra_search_dirs(&relative, windows);
-            assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
+            // Each from the root: the macOS and Linux folders (`/usr/local/bin`) start at `/`,
+            // which has no drive (so is not "absolute") when this test runs on Windows.
+            assert!(
+                dirs.iter().all(|d| d.is_absolute() || d.has_root()),
+                "{dirs:?}"
+            );
+            for (k, _) in &relative {
+                assert!(!dirs.iter().any(|d| d.starts_with(k)), "{k}: {dirs:?}");
+            }
         }
         assert_eq!(driver_binary_candidates(&DriverKind::Antigravity)[0], "agy");
     }

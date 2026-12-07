@@ -59,9 +59,11 @@ fn layout() -> Layout {
 
 /// `(action_id, level)` of the whole command at the run's sandbox state (verified).
 fn classify(l: &Layout, line: &str) -> (String, u8) {
+    // Unquoted in the line, so written with `/`: bash reads a `\` there as an escape, and a
+    // Windows path spelled `C:\…` has two readings (one of them outside the run).
     let cmd = line
-        .replace("{SCRATCH}", &l.scratch.to_string_lossy())
-        .replace("{WT}", &l.wt.to_string_lossy())
+        .replace("{SCRATCH}", &l.scratch.to_string_lossy().replace('\\', "/"))
+        .replace("{WT}", &l.wt.to_string_lossy().replace('\\', "/"))
         .replace("\\n", "\n");
     let ctx = MatchContext::for_run(&l.wt)
         .with_cwd(&l.wt)

@@ -343,13 +343,13 @@ fn a_busy_judge_or_a_withheld_call_goes_to_the_person() {
     // A hidden direction character in what runs: the model is not shown it.
     let attached = crate::orchestrator_judge::Attached::new(judge.clone(), Duration::from_secs(5));
     let hidden = tempfile::tempdir().unwrap();
-    ask_of(
-        &bash_in("hidden", "ls '\u{202e}x'", hidden.path()),
-        &|ask| {
-            let record = triage::run(Some(&attached), ask, "p", &|| false);
-            assert_eq!(record.outcome, JudgeOutcome::Withheld, "{record:?}");
-        },
-    );
+    // By its long name: a short (8.3) one, as the temporary folder may have on Windows, is
+    // a path Tamma can't place, which asks before the triage is reached.
+    let hidden_path = tamma_core::paths::canonicalize(hidden.path()).unwrap();
+    ask_of(&bash_in("hidden", "ls '\u{202e}x'", &hidden_path), &|ask| {
+        let record = triage::run(Some(&attached), ask, "p", &|| false);
+        assert_eq!(record.outcome, JudgeOutcome::Withheld, "{record:?}");
+    });
     assert_eq!(judge.calls(), 0);
     // And the reply it would read: only a checked deny refuses.
     assert_eq!(triage::read_reply(DENY).outcome, JudgeOutcome::Denied);

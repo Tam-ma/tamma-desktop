@@ -53,7 +53,7 @@ struct Fx {
 impl Fx {
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = root.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);

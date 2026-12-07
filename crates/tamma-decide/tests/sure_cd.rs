@@ -30,7 +30,9 @@ fn git(dir: &Path, args: &[&str]) {
 impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let root = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("repo");
         std::fs::create_dir_all(root.join("build")).unwrap();
         std::fs::write(root.join("README.md"), "x\n").unwrap();
         std::fs::write(root.join("build/README.md"), "x\n").unwrap();

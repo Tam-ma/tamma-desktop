@@ -458,14 +458,17 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
     let run = Run::new();
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
-    let out = run.scratch_path().join("out.txt");
+    // Unquoted in the lines below, so written with `/`: bash reads a `\` there as an escape.
+    let out = run
+        .scratch_path()
+        .join("out.txt")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     for (i, command) in [
         WRITE_THEN_READ.to_owned(),
-        format!(
-            "npm run test > {o} 2>&1; echo done; grep x {o}",
-            o = out.display()
-        ),
-        format!("cat $(ls src) > {o}", o = out.display()),
+        format!("npm run test > {o} 2>&1; echo done; grep x {o}", o = out),
+        format!("cat $(ls src) > {o}", o = out),
     ]
     .into_iter()
     .enumerate()

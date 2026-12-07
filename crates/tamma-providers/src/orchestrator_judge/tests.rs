@@ -96,17 +96,32 @@ fn list(parts: &[&[Named<'_>]]) -> String {
 
 /// A project folder holding `src/a.txt`, in an editing step at dial 75.
 struct Fixture {
-    root: tempfile::TempDir,
+    root: Root,
     policy: ReadPolicy,
+}
+
+/// A temporary run folder by its canonical spelling, as Tamma's run folders are: the
+/// system's temporary folder may be spelled with an 8.3 short name (`RUNNER~1` on Windows),
+/// which Tamma never places.
+struct Root {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl Root {
+    fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("src")).unwrap();
-        std::fs::write(root.path().join("src/a.txt"), "a").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/a.txt"), "a").unwrap();
         Self {
-            root,
+            root: Root { _dir: dir, path },
             policy: policy(),
         }
     }
@@ -900,10 +915,15 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
     let req = bash("cat $(ls src)");
     assert_eq!(f.map(&req, &glob("src")).outcome, JudgeOutcome::Unmapped);
     assert_eq!(f.map(&req, &glob("../**")).outcome, JudgeOutcome::Unmapped);
-    // Every entry of a folder outside the project is a link out of it: refused.
+    // Every entry of a folder outside the project is a link out of it: refused. On Windows a
+    // folder from the root with no drive has no one place: the person answers.
     assert_eq!(
         f.map(&req, &glob("/etc/**")).outcome,
-        JudgeOutcome::Unmapped
+        if cfg!(windows) {
+            JudgeOutcome::Escalated
+        } else {
+            JudgeOutcome::Unmapped
+        }
     );
     // An inner command that is not a plain read inside the project: the model is not asked.
     for command in [

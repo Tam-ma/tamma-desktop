@@ -2980,7 +2980,9 @@ fn path_rule_matches(
         // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
         // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`.
         let home_prefixes: &[&str] = if cfg!(windows) {
-            &["/users/*/", "/home/*/", "?:/users/*/"]
+            // Any drive (text is folded here, so its letter is lowercase). The glob has no
+            // `?`: a `?:` prefix matched no drive at all.
+            &["/users/*/", "/home/*/", "[a-z]:/users/*/"]
         } else {
             &["/Users/*/", "/home/*/"]
         };
@@ -20098,6 +20100,22 @@ mod tests {
             std::os::unix::fs::symlink(target, &hook).unwrap();
             assert!(git_hooks_present(&ctx));
         }
+    }
+
+    /// The any-drive home prefix matches a drive path: the glob has ranges but no `?`.
+    #[test]
+    fn the_any_drive_home_prefix_matches_every_drive() {
+        for drive in ["c", "d", "z"] {
+            let path = format!("{drive}:/users/dev/private/file.txt");
+            assert!(
+                path_glob_match("[a-z]:/users/*/private/**", &path),
+                "{path}"
+            );
+        }
+        assert!(!path_glob_match(
+            "[a-z]:/users/*/private/**",
+            "c:/program files/private/x"
+        ));
     }
 
     #[cfg(windows)]

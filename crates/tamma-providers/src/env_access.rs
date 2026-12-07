@@ -1743,7 +1743,11 @@ mod tests {
             ),
             req("Write", json!({"file_path": file, "content": "fn b() {}"})),
             req("Grep", json!({"pattern": "fn", "path": "src"})),
-            req("Bash", json!({ "command": format!("cat {file}") })),
+            // Unquoted, so written with `/`: bash reads a `\` there as an escape.
+            req(
+                "Bash",
+                json!({ "command": format!("cat {}", file.replace('\\', "/")) }),
+            ),
             req("Bash", json!({"command": "cat src/a.rs"})),
             req("Bash", json!({"command": "grep -rn fn ."})),
         ];

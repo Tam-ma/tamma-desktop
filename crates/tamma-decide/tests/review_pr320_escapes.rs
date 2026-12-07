@@ -20,7 +20,7 @@ struct Run {
 impl Run {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let wt = base.join("run/worktree");
         let home = base.join("home");
         for d in ["src", "lib", "test", "scripts"] {
@@ -490,7 +490,7 @@ fn git_init_only_in_a_fresh_run_folder() {
         &["git init", "git init sub", "git init --template=/opt/t"],
     );
     let tmp = tempfile::tempdir().unwrap();
-    let fresh = std::fs::canonicalize(tmp.path()).unwrap();
+    let fresh = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let ctx = MatchContext::for_run(&fresh).with_cwd(&fresh);
     let cls = run.bash_in(&ctx, "git init");
     assert_eq!((cls.action_id.as_str(), cls.level), ("git.init", 25));

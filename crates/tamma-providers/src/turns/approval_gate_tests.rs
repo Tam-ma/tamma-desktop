@@ -147,7 +147,8 @@ impl PinnedRun {
 
     /// g46's recorded command: the project's tests and lint, in the run folder.
     fn checks_request(&self, id: &str) -> ApprovalRequest {
-        let r = self.root.display();
+        // Unquoted in the line, so written with `/`: bash reads a `\` there as an escape.
+        let r = self.root.display().to_string().replace('\\', "/");
         ApprovalRequest {
             request_id: id.into(),
             tool_name: "Bash".into(),

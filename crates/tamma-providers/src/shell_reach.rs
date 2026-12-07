@@ -1452,7 +1452,9 @@ impl Walk<'_> {
                         None
                     }
                 }
-            } else if c == '%' && self.windows {
+            // cmd's `%NAME%`. A POSIX shell (Git Bash: `escapes`) leaves `%` as it is, so
+            // `date +%Y-%m-%dT%H` names no variable there.
+            } else if c == '%' && self.windows && !self.escapes {
                 let rest: String = chars[i + 1..].iter().collect();
                 match rest.find('%') {
                     Some(end) if is_name(&rest[..end]) => {
@@ -2833,6 +2835,14 @@ mod tests {
 
     /// The escapes from the Windows re-check, on every platform: each asks or is refused, under
     /// every reading.
+    /// Git Bash leaves `%` as it is: `date +%Y-%m-%dT%H` names no variable there, so it reads
+    /// as it does elsewhere. cmd's reading still takes `%dT%` for a variable it can't know.
+    #[test]
+    fn a_percent_is_a_variable_only_in_cmds_reading() {
+        let line = "date -u +%Y-%m-%dT%H:%M:%SZ >/dev/null";
+        assert_eq!(windows_reads(line, WIN_WT), [Reach::Clear, Reach::Ask]);
+    }
+
     #[test]
     fn windows_recheck_escapes_never_pass() {
         // 1: a joined line that completes `$(`, `$'`, `${`, `<<` or `~user`.

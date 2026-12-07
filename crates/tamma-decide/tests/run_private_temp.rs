@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let state_root = base.join("state");
         let wt = state_root.join("worktrees/wt-1");
         let scratch = state_root.join("worktrees/scratch/wt-1");
@@ -274,7 +274,7 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
     let other = f.state_root.join("worktrees/scratch/wt-2");
     std::fs::create_dir_all(&other).unwrap();
     let other = other.display();
-    let shared = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let shared = tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap();
     let shared = shared.display();
     for mounted in [false, true] {
         let ctx = f.ctx(true, mounted);
@@ -536,7 +536,15 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
             "Read {path}"
         );
         let (id, level) = classify_edit(&sandboxed, path);
-        assert_eq!((id.as_str(), level), ("fs.write.env", 85), "Edit {path}");
+        // Windows has no private `/tmp` mount, and a rooted path with no drive (`/tmp/.env`)
+        // has no one place there (Git Bash and Windows put it in different folders), so the
+        // edit is outside the run: refused, stricter than the env write it is elsewhere.
+        let want = if cfg!(windows) && path.starts_with('/') {
+            ("fs.write.outside", 101)
+        } else {
+            ("fs.write.env", 85)
+        };
+        assert_eq!((id.as_str(), level), want, "Edit {path}");
     }
 
     // Explicit sensitive glob patterns (`.env*`, `**/.env*`, `*.pem`) MUST keep level 101 even

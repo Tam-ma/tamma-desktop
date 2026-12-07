@@ -76,6 +76,12 @@ fn make_run(tag: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     (project_dir, project, wt, evidence)
 }
 
+/// `path` as a command line spells it: with `/`, which bash reads the same quoted or not (an
+/// unquoted `\\` is an escape, so `C:\\…` has a second reading Tamma cannot place).
+fn sh(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 fn bash(command: String) -> ApprovalRequest {
     ApprovalRequest {
         request_id: "tabby-item4".into(),
@@ -104,7 +110,7 @@ fn read_chain_listing_run_evidence_with_node_version_is_never_labelled_governanc
     };
     let cmd = format!(
         "cat -n src/money.js src/split.js ; grep -n -i rate src/groups.js | head -30 ; ls {} 2>&1 | head ; node --version",
-        evidence.display()
+        sh(&evidence)
     );
     let req = bash(cmd);
     let decision_req = policy.classify_decision("default", "wf-tabby-item4-ev", Some(&wt), &req);
@@ -140,10 +146,7 @@ fn grep_reading_tamma_state_root_is_never_labelled_governance_change() {
         sandbox_verified: true,
         ..Default::default()
     };
-    let cmd = format!(
-        "grep -rn currency {} 2>/dev/null | head",
-        evidence.display()
-    );
+    let cmd = format!("grep -rn currency {} 2>/dev/null | head", sh(&evidence));
     let req = bash(cmd);
     let decision_req = policy.classify_decision("default", "wf-tabby-item4-grep", Some(&wt), &req);
 
@@ -174,7 +177,7 @@ fn writing_tamma_state_root_stays_refused_at_level_101() {
         sandbox_verified: true,
         ..Default::default()
     };
-    let cmd = format!("rm {}", STATE.join("tamma.db").display());
+    let cmd = format!("rm {}", sh(&STATE.join("tamma.db")));
     let req = bash(cmd);
     let decision_req = policy.classify_decision("default", "wf-tabby-item4-write", Some(&wt), &req);
     let outcome = DecisionModule::with_rules(75).decide(&decision_req);
@@ -272,7 +275,7 @@ fn seq_1855_read_chain_with_node_version_proceeds_when_evidence_is_a_read_root()
     let policy = policy(&project, vec![project.clone(), evidence.clone()]);
     let cmd = format!(
         "cat -n src/money.js src/split.js ; grep -n -i rate src/groups.js | head -30 ; ls {} 2>&1 | head ; node --version",
-        evidence.display()
+        sh(&evidence)
     );
     let (decision_req, outcome) = decide(&policy, &wt, &bash(cmd));
     assert!(
@@ -290,12 +293,9 @@ fn seq_1667_grep_of_evidence_outside_read_roots_is_refused_as_a_read() {
     let (_proj_dir, project, wt, evidence) = make_run("tabby-item4-1667");
     let policy = policy(&project, vec![project.clone()]);
     for cmd in [
-        format!(
-            "grep -rn currency {} 2>/dev/null | head",
-            evidence.display()
-        ),
-        format!("cat {}", STATE.join("tamma.db").display()),
-        format!("ls {}", STATE.display()),
+        format!("grep -rn currency {} 2>/dev/null | head", sh(&evidence)),
+        format!("cat {}", sh(&STATE.join("tamma.db"))),
+        format!("ls {}", sh(&STATE)),
     ] {
         let (decision_req, outcome) = decide(&policy, &wt, &bash(cmd.clone()));
         assert_refused_as(&cmd, &decision_req, &outcome, "fs.read.outside");
@@ -313,8 +313,8 @@ fn seq_1667_grep_of_evidence_outside_read_roots_is_refused_as_a_read() {
 fn mixed_chains_touching_state_stay_refused_as_governance_change() {
     let (_proj_dir, project, wt, evidence) = make_run("tabby-item4-mixed");
     let policy = policy(&project, vec![project.clone(), evidence.clone()]);
-    let e = evidence.display();
-    let s = STATE.display();
+    let e = sh(&evidence);
+    let s = sh(&STATE);
     for cmd in [
         format!("ls {e} && rm {e}/x"),
         format!("ls {e} && echo pwn > {e}/x"),
@@ -346,8 +346,8 @@ fn mixed_chains_touching_state_stay_refused_as_governance_change() {
 fn read_tools_on_state_root_are_refused_as_reads_and_write_tools_as_governance_change() {
     let (_proj_dir, project, wt, _evidence) = make_run("tabby-item4-tools");
     let policy = policy(&project, vec![project.clone()]);
-    let db = STATE.join("tamma.db").display().to_string();
-    let s = STATE.display().to_string();
+    let db = sh(&STATE.join("tamma.db"));
+    let s = sh(&STATE);
     let reads = [
         tool("Read", json!({ "file_path": db })),
         tool("Glob", json!({ "pattern": "*.db", "path": s })),
@@ -378,8 +378,8 @@ fn read_tools_on_state_root_are_refused_as_reads_and_write_tools_as_governance_c
 fn writes_runs_and_copies_raised_to_read_labels_stay_governance_change() {
     let (_proj_dir, project, wt, evidence) = make_run("tabby-item4-raised");
     let policy = policy(&project, vec![project.clone(), evidence.clone()]);
-    let s = STATE.display();
-    let e = evidence.display();
+    let s = sh(&STATE);
+    let e = sh(&evidence);
     let mut wrong = Vec::new();
     for cmd in [
         // A secret file named beside the state root.
@@ -436,7 +436,7 @@ fn writes_runs_and_copies_raised_to_read_labels_stay_governance_change() {
 fn plain_reads_of_state_root_by_the_read_grammar_are_refused_as_reads() {
     let (_proj_dir, project, wt, _evidence) = make_run("tabby-item4-grammar");
     let policy = policy(&project, vec![project.clone()]);
-    let s = STATE.display();
+    let s = sh(&STATE);
     for cmd in [
         format!("cat -n {s}/tamma.db"),
         format!("ls -la {s}"),

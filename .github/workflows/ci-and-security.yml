@@ -469,7 +469,9 @@ jobs:
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    # A full run takes about an hour (6,600 tests, ~15 min of it the build); a cold cache and
+    # tests that hang until nextest ends them (4 min each) need the room.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash

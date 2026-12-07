@@ -6100,7 +6100,14 @@ mod tests {
         let push = key(&req("Bash", json!({"command": "git push"})));
         assert!(status.is_ok());
         assert_ne!(status, push);
-        assert_eq!(status, key(&req("shell", json!({"command": "git status"}))));
+        // A generic shell is keyed the same way where it is read as POSIX; on Windows it may be
+        // PowerShell or cmd, which a person answers each time (`generic_windows_shell_asks`).
+        let shell = key(&req("shell", json!({"command": "git status"})));
+        if cfg!(windows) {
+            assert!(shell.is_err(), "{shell:?}");
+        } else {
+            assert_eq!(status, shell);
+        }
         let outside = std::env::temp_dir();
         assert_ne!(
             status,
@@ -7724,7 +7731,9 @@ mod tests {
     /// have applied. The policy's one flag is the hook that lets it run inside the sandbox.
     #[test]
     fn inline_code_asks_until_the_sandbox_is_verified() {
-        let root = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // By its long name, as a run folder is (the temporary folder may have a short one).
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
         // An editing turn: code it runs may change files in the run folder.
         let without = ReadPolicy {
             dial: 75,
@@ -7739,21 +7748,21 @@ mod tests {
         // state-root floor trusts the OS sandbox (#316) for opaque inline code so it runs at
         // dial 75; without the flag, both the matcher (85) and the floor (101) ask.
         for command in [r#"python3 -c "print(1)""#, r#"node -e "console.log(1)""#] {
-            let req = bash(command, Some(root.path()));
+            let req = bash(command, Some(root.as_path()));
             let level = |p: &ReadPolicy| {
-                p.classify_decision("", "", Some(root.path()), &req)
+                p.classify_decision("", "", Some(root.as_path()), &req)
                     .action
                     .primary
                     .level
             };
             assert_eq!(level(&without), Some(85), "{command}");
             assert_eq!(level(&with), Some(40), "{command}");
-            assert!(!without.allows(Some(root.path()), &req), "{command}");
-            assert!(with.allows(Some(root.path()), &req), "{command}");
+            assert!(!without.allows(Some(root.as_path()), &req), "{command}");
+            assert!(with.allows(Some(root.as_path()), &req), "{command}");
         }
         // The flag never opens what asks for another reason.
-        let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.path()));
-        assert!(!with.allows(Some(root.path()), &outside));
+        let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.as_path()));
+        assert!(!with.allows(Some(root.as_path()), &outside));
     }
 }
 

@@ -191,9 +191,12 @@ fn a_tool_that_can_write_or_run_never_maps_to_a_read() {
         // A shell tool keeps the command map's per-command answer for its command line.
         if matches!(shape, Some(Shape::Shell(_))) {
             let q = tool(driver, &name, json!({"command": "touch b.txt"}));
+            // On Windows only Claude Code's `Bash` is read as POSIX; another shell tool asks
+            // (`generic_windows_shell_asks`).
+            let runs = !cfg!(windows) || q.tool_name == "Bash";
             assert_eq!(
                 run.decide(&q),
-                (true, "fs.write".into()),
+                (runs, "fs.write".into()),
                 "{driver} `{name}`"
             );
         }
@@ -268,6 +271,9 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
     let src = run.abs("src");
     let runs = |id: &str| (true, id.to_owned());
     let asks = |id: &str| (false, id.to_owned());
+    // A shell tool other than Claude Code's `Bash` may be PowerShell or cmd on Windows, whose
+    // quoting the POSIX reading doesn't follow: it asks there (`generic_windows_shell_asks`).
+    let shell_runs = |id: &str| (!cfg!(windows), id.to_owned());
     let cases: Vec<(&str, &str, Value, (bool, String))> = vec![
         // Claude Code: reads and searches in the run folder run; edits follow the edit level.
         (
@@ -348,7 +354,7 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
             "codex",
             "shell",
             json!({"command": "touch b.txt"}),
-            runs("fs.write"),
+            shell_runs("fs.write"),
         ),
         (
             "codex",
@@ -391,7 +397,7 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
             "opencode",
             "bash",
             json!({"patterns": ["git status", "ls"], "metadata": {}}),
-            runs("git.read"),
+            shell_runs("git.read"),
         ),
         (
             "opencode",
@@ -459,7 +465,7 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
             "acp",
             "execute: Run ls",
             json!({"command": ["ls", "-la"]}),
-            runs("fs.read"),
+            shell_runs("fs.read"),
         ),
         (
             "acp",

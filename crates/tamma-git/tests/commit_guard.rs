@@ -65,7 +65,7 @@ struct Fx {
 impl Fx {
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = base.join("repo");
         init(&repo);
         write(&repo, "README.md", "hello\n");
@@ -266,7 +266,9 @@ fn hook_setup_does_not_walk_symlinked_hook_directories() {
 #[test]
 fn before_the_first_commit_everything_staged_is_checked() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = std::fs::canonicalize(tmp.path()).unwrap().join("fresh");
+    let repo = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("fresh");
     init(&repo);
     write(&repo, "main.rs", "fn main() {}\n");
     write(&repo, "id_ed25519", "x");
