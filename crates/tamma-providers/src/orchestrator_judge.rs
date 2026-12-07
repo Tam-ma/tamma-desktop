@@ -843,9 +843,14 @@ const COMMAND_PREFIXES: &[&str] = &[
 /// Interpreters that come with a version in their name (`python3.12`, `lua5.4`, `node22`).
 const VERSIONED_RUNNERS: &[&str] = &["python", "ruby", "php", "lua", "perl", "node", "pypy"];
 
-/// Whether `name` is a runner: one of [`RUNNERS`], or a versioned interpreter.
+/// Whether `name` is a runner: one of [`RUNNERS`], or a versioned interpreter, matched without
+/// case, as a case-insensitive disk finds the program (`Python3` runs `python3` on macOS).
 fn is_runner(name: &str) -> bool {
-    RUNNERS.contains(&name)
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    RUNNERS
+        .iter()
+        .any(|runner| runner.eq_ignore_ascii_case(name))
         || VERSIONED_RUNNERS.iter().any(|base| {
             name.strip_prefix(base).is_some_and(|version| {
                 !version.is_empty()
@@ -1242,11 +1247,13 @@ const MAX_GLOB_WRITE_PROBES: usize = 1_000;
 /// any depth, one to each file under its fixed folder and to a file in each folder there, the
 /// fixed folder included ([`write_probe`]). A fixed folder that does not exist yet adds none:
 /// the rules cannot resolve the glob's folder, so its read asks. `None` when the glob is
-/// refused, or reaches more than [`MAX_GLOB_WRITE_PROBES`].
+/// refused, holds a link out of the project anywhere under it, or reaches more than
+/// [`MAX_GLOB_WRITE_PROBES`].
 fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
     let glob = Glob::of(path);
     let walk = glob_walk(root, &root.join(&glob.fixed), MAX_GLOB_DEPTH, true).ok()?;
-    if walk.inside.len() > MAX_GLOB_WRITE_PROBES {
+    // A link out stops the walk, so what lies after it was never reached.
+    if walk.link_out.is_some() || walk.inside.len() > MAX_GLOB_WRITE_PROBES {
         return None;
     }
     Some(

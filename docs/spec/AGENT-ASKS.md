@@ -223,7 +223,8 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
   any text and is never bounded. A redirection anywhere in the command (`<f $(ls)`, which may
   stand before the program), `coproc`, `time` (`time -p`) and a versioned interpreter
-  (`python3.12`, `lua5.4`, `node22`) count as running the output too. A glob is classed as the rules class a `Glob` call on its fixed
+  (`python3.12`, `lua5.4`, `node22`) count as running the output too. A program's name is
+  matched without case, as a case-insensitive disk finds it (`Python3`, `/usr/bin/SH`). A glob is classed as the rules class a `Glob` call on its fixed
   folder (`src`), which scans it for secrets and links out, and by what the links under it lead
   to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the project
   (`src/linkfile` to `/etc/hosts`) is classed where it leads, so the glob is not a project read.
@@ -241,8 +242,10 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
   name the list gives only as a host (`opencode.json`), and every file and folder under a
   glob's fixed folder at any depth, since a folder the glob matches can be written into (`*`
-  matches `sub`, which holds `sub/opencode.json`). A glob reaching more than 1,000 is refused,
-  and one whose folder does not exist yet asks, as the rules cannot resolve it. A host is classed
+  matches `sub`, which holds `sub/opencode.json`). A glob reaching more than 1,000, or with a link
+  out of the project anywhere under its folder (the walk stops there, so what lies after it is
+  never checked), is refused, and one whose folder does not exist yet asks, as the rules cannot
+  resolve it. A host is classed
   as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when
   the action writes or deletes remotely, so a metadata, local or LAN address asks. A port the
   call names is the host's, with a path, query or fragment after it or not

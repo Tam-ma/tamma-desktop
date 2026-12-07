@@ -899,9 +899,10 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
     let req = bash("cat $(ls src)");
     assert_eq!(f.map(&req, &glob("src")).outcome, JudgeOutcome::Unmapped);
     assert_eq!(f.map(&req, &glob("../**")).outcome, JudgeOutcome::Unmapped);
+    // Every entry of a folder outside the project is a link out of it: refused.
     assert_eq!(
         f.map(&req, &glob("/etc/**")).outcome,
-        JudgeOutcome::Escalated
+        JudgeOutcome::Unmapped
     );
     // An inner command that is not a plain read inside the project: the model is not asked.
     for command in [
@@ -1368,8 +1369,9 @@ fn a_glob_follows_the_links_it_reaches() {
     assert_eq!(read("nope/*"), JudgeOutcome::Escalated);
     std::fs::create_dir(f.root.path().join("src/sub")).unwrap();
     std::os::unix::fs::symlink("/etc/hosts", f.root.path().join("src/sub/out")).unwrap();
-    // The rules class a glob by every link under its folder, a level down or not.
-    assert_eq!(read("src/*"), JudgeOutcome::Escalated);
+    // A link out anywhere under the glob's folder, a level down or not, stops the walk its
+    // writes are checked by: the glob is refused, and the person answers.
+    assert_eq!(read("src/*"), JudgeOutcome::Unmapped);
     assert_ne!(read("src/**"), JudgeOutcome::Allowed);
     let dangling = Fixture::new();
     std::os::unix::fs::symlink("/nonexistent-target", dangling.root.path().join("src/gone"))
