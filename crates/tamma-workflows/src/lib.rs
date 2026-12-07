@@ -17,6 +17,7 @@
 //! outbox into `tamma-store`.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
+pub mod asked;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;
@@ -35,6 +36,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod evidence;
+pub(crate) mod exact_proof;
 pub mod git_commit_push;
 pub mod governance;
 pub mod handoff;

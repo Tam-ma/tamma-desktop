@@ -21,6 +21,7 @@ const CHECK_LABELS: Record<string, MessageKey> = {
   tests_kept: "notDone.check.testsKept",
   test_count: "notDone.check.testCount",
   acceptance: "notDone.check.acceptance",
+  exact_strings: "notDone.check.exactStrings",
   run_command: "notDone.check.runCommand",
   decision_gate: "notDone.check.decisionGate",
   base_current: "notDone.check.baseCurrent",

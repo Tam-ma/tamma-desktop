@@ -797,7 +797,7 @@
                     ? i18n.t("decision.escalation.reply")
                   : questions.length && o.id === "request_revision"
                     ? i18n.t("decision.clarifyReply")
-                    : o.label}
+                    : optionLabel(decision, o)}
               </button>
             {/each}
           </div>

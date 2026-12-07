@@ -64,6 +64,10 @@ const timing = {
     { kind: "gate", subject: "merge", phase: "merge", answered_by: "orchestrator", asked_at_ms: 0, wait_ms: 4_000 },
     { kind: "card", subject: "test_command", phase: "implement", answered_by: "person", asked_at_ms: 0, wait_ms: 80_000 },
   ],
+  mutations: [
+    { recorded_at_ms: 0, origin: "ASK-28", occurrence: 1, point: "first", caught: true, failed_tests: 1, ms: 4_000 },
+    { recorded_at_ms: 0, origin: "ASK-28", occurrence: 1, point: "inner", caught: false, failed_tests: 0, ms: 65_000 },
+  ],
   notes: [
     { code: "no_tool_events", detail: "no ACT.TOOL events" },
     { code: "future_code", detail: "a note this build does not know" },
@@ -186,6 +190,18 @@ describe("how the time went", () => {
     expect(answers.querySelector('[data-answer="rules"]')!.textContent).toContain("Acceptance check");
     expect(answers.querySelector('[data-answer="orchestrator"]')!.textContent).toContain("Tamma");
     expect(answers.querySelector('[data-answer="person"]')!.textContent).toContain("You");
+
+    // Each run with one asked exact string changed, and what it cost.
+    const mutations = screen.getByTestId("run-timing-mutations");
+    const caught = mutations.querySelector('[data-caught="true"]')!;
+    expect(caught.textContent).toContain("ASK-28");
+    expect(caught.textContent).toContain("first character");
+    expect(caught.textContent).toContain("yes");
+    expect(caught.textContent).toContain("4s");
+    const uncaught = mutations.querySelector('[data-caught="false"]')!;
+    expect(uncaught.textContent).toContain("inner character");
+    expect(uncaught.textContent).toContain("no");
+    expect(uncaught.textContent).toContain("1m 05s");
 
     const notes = screen.getByTestId("run-timing-notes");
     expect(notes.textContent).toContain("tool time is counted in agent time");

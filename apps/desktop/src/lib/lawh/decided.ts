@@ -7,6 +7,11 @@ import type { DecisionOption, LawhDecision } from "../ipc/types";
  * is locked, the card names the same choice the person pressed, never the wire option's label.
  */
 export function optionLabel(decision: LawhDecision, option: DecisionOption): string {
+  // Dropping part of the person's request: "Keep it" or "Drop it", in their language.
+  if (decision.taskKind === "asked_drop") {
+    if (option.id === "accept") return i18n.t("decision.askedDrop.keep");
+    if (option.id === "reject") return i18n.t("decision.askedDrop.drop");
+  }
   if (option.id === "request_revision") {
     if (decision.escalation?.question) return i18n.t("decision.escalation.reply");
     if (decision.taskKind === "clarification" && decision.questions?.length) return i18n.t("decision.clarifyReply");
