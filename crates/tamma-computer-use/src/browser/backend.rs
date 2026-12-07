@@ -253,6 +253,25 @@ fn unsupported<T>(backend: BackendKind, op: PreviewOp) -> Result<T> {
 }
 
 /// A browser backend. Optional operations default to an honest `UNSUPPORTED`.
+/// A header only one origin's requests carry, added by the backend where the page can't read it:
+/// the screen check's preview server and its per-session token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OriginSecret {
+    /// `http://host:port`.
+    pub origin: String,
+    pub header: String,
+    pub value: String,
+}
+
+impl Debug for OriginSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginSecret")
+            .field("origin", &self.origin)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait BrowserBackend: Send + Sync + Debug {
     fn kind(&self) -> BackendKind;
     fn capabilities(&self) -> BackendCapabilities;
@@ -281,6 +300,14 @@ pub trait BrowserBackend: Send + Sync + Debug {
     /// Captures a PNG screenshot with raw image bytes for artifact persistence.
     fn capture_screenshot_png(&self, _tab: &str) -> Result<ScreenshotCapture> {
         unsupported(self.kind(), PreviewOp::Screenshot)
+    }
+    /// From now on every request `tab` sends to `secret.origin` carries its header, out of the
+    /// page's sight. Only the headless browser can.
+    fn add_origin_header(&self, _tab: &str, _secret: &OriginSecret) -> Result<()> {
+        Err(CuError::unsupported(format!(
+            "{} can't add a header to one origin's requests",
+            self.kind().as_str()
+        )))
     }
     /// Evaluates a JavaScript expression in the page and returns its JSON value (headless audits).
     fn evaluate_json(&self, _tab: &str, _script: &str) -> Result<serde_json::Value> {

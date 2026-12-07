@@ -14,14 +14,16 @@
 //! - M3: conservative fact-inference audit (`git branch -d --force` / `-df` stays 55; runtime-fact-gated
 //!   rules stay at 85 without runtime facts and hit their rule levels when trusted facts are supplied).
 //! - LOW: per-root walk memoization keeps 250x repeated `rg` / `rg -L` fast.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call_with_map, measure_reads, shipped_matrix, CommandMap, MatchContext, ShippedLevels,
+    ToolCall,
 };
 
 fn fixture_map() -> &'static CommandMap {
@@ -173,7 +175,8 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
         &c,
         "H7 benign cd stays low",
         &[
-            ("cd crates && cargo test", "test.run", 30),
+            // In the run folder itself only (#320, fourth review H5).
+            ("cd crates && cd .. && cargo test", "test.run", 30),
             ("cd src && ls", "fs.read", 1),
         ],
     );
@@ -239,9 +242,13 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table(
         "H9 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "shell.run", 85),
-            ("git push -u origin HEAD:tamma/x", "shell.run", 85),
-            ("git push origin HEAD:refs/heads/tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
+            ("git push -u origin HEAD:tamma/x", "git.push.shell", 101),
+            (
+                "git push origin HEAD:refs/heads/tamma/x",
+                "git.push.shell",
+                101,
+            ),
         ],
     );
 
@@ -293,7 +300,8 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
                 101,
             ),
             ("git push origin :tamma/x", "git.branch.delete.remote", 101),
-            ("git push origin tamma/x:main", "git.push.default", 97),
+            // `git.push.default` (97) matches; a shell push asks above it (repo-hygiene PR 5).
+            ("git push origin tamma/x:main", "git.push.shell", 101),
             (
                 "git push --no-verify origin tamma/x",
                 "checks.skip.local",
@@ -314,7 +322,7 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table_with(
         &c_owned,
         "H9 git push deferred from initial map -> 85",
-        &[("git push origin HEAD", "shell.run", 85)],
+        &[("git push origin HEAD", "git.push.shell", 101)],
     );
     floor_with(
         &c_owned,
@@ -473,7 +481,7 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
             ("zip -r out.zip clean", "shell.run", 85),
             ("cp -r clean cp_clean", "fs.write", 25),
             ("git show HEAD~1 --stat", "git.read", 1),
-            ("git stash", "git.stash", 25),
+            ("git stash list", "git.stash", 25),
         ],
     );
     // Round 11 (M10): content-printing `git show` and `git stash show -p` always floor at 85.
@@ -522,31 +530,32 @@ fn low_walk_memoization_keeps_repeated_rg_fast() {
     for i in 0..601 {
         std::fs::create_dir_all(wide.join(format!("d{i:03}"))).unwrap();
     }
+    // The walks get all the time they want, so the levels below never fall to a walk deadline
+    // on a slow runner.
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(Duration::from_secs(600));
 
-    let budget_secs = if cfg!(debug_assertions) { 3.0 } else { 0.5 };
-    let repeated_rg = vec!["rg foo wide"; 250].join(";");
-    let t0 = Instant::now();
-    let (_, lv1) = bash_with(&c, &repeated_rg);
-    let dt1 = t0.elapsed();
-    assert_eq!(lv1, 1);
-    assert!(
-        dt1.as_secs_f64() < budget_secs,
-        "250x `rg foo wide` took {:.3}s, expected < {budget_secs}s with walk memoization",
-        dt1.as_secs_f64()
-    );
+    // Memoization means the same `rg` repeated in one command walks the tree once: count the
+    // directories listed rather than time them, which a loaded runner cannot change.
+    for (one, want) in [("rg foo wide", 1), ("rg -L foo wide", 90)] {
+        let ((_, lv_once), walk_once) = measure_reads(|| bash_with(&c, one));
+        assert_eq!(lv_once, want, "`{one}`");
+        assert!(
+            walk_once.dirs_listed > 601,
+            "`{one}` listed {} directories; it must walk `wide` and its 601 subdirectories",
+            walk_once.dirs_listed
+        );
 
-    let repeated_rg_l = vec!["rg -L foo wide"; 250].join(";");
-    let t1 = Instant::now();
-    let (_, lv2) = bash_with(&c, &repeated_rg_l);
-    let dt2 = t1.elapsed();
-    assert_eq!(lv2, 90);
-    assert!(
-        dt2.as_secs_f64() < budget_secs,
-        "250x `rg -L foo wide` took {:.3}s, expected < {budget_secs}s with walk memoization",
-        dt2.as_secs_f64()
-    );
+        let repeated = vec![one; 250].join(";");
+        let ((_, lv), walk) = measure_reads(|| bash_with(&c, &repeated));
+        assert_eq!(lv, want, "250x `{one}`");
+        assert_eq!(
+            walk.dirs_listed, walk_once.dirs_listed,
+            "250x `{one}` listed {} directories, once listed {}: the walk is not memoized",
+            walk.dirs_listed, walk_once.dirs_listed
+        );
+    }
 }

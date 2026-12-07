@@ -19,6 +19,7 @@
 //! - M8: `git log -p`, `git show <rev>`, `git diff <rev> <rev>` -> 85 when repo `.git/index` tracks
 //!   a shared-list file, and stay 1 when the index is clean.
 //! - LOW: `*` wildcard refspecs -> 85; `rg --hidden foo ~` -> 101; `git grep` stays 85.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -187,18 +188,42 @@ fn s1_write_then_read_or_run_and_exceptions() {
             "git add . && git diff --staged",
             // H15 chain
             "cp -r src c10 && cat c10/sub/hl/.zshrc",
-            // General write-then-test/build
-            "echo x > src/a.rs && cargo test",
         ],
     );
-
-    // Round 11 (H17): write-only chains after a state change now floor at 85 (exception removed).
-    floor_with(
-        &c,
-        "R11 H17 write-only chains after state change -> >= 85",
-        85,
-        &["mkdir -p a && touch a/b", "echo x > a && echo y > b"],
+    // dial-75 C: a write in the folder then the confirmed test is what Edit then the test
+    // would be, so the chain is the test (no part relocates a file or makes a link).
+    assert_eq!(
+        classify_call_with_map(
+            shipped_matrix(),
+            &c,
+            &ToolCall::Bash {
+                command: "echo x > src/a.rs && cargo test".into()
+            },
+            fixture_map(),
+            &ShippedLevels
+        )
+        .action_id,
+        "test.run"
     );
+
+    // Round 11 (H17) floored write-only chains at 85. dial-75 C: writes in the folder that move
+    // nothing and make no link leave later paths as written, so each part is its own write.
+    for cmd in ["mkdir -p a && touch a/b", "echo x > a && echo y > b"] {
+        let cls = classify_call_with_map(
+            shipped_matrix(),
+            &c,
+            &ToolCall::Bash {
+                command: cmd.into(),
+            },
+            fixture_map(),
+            &ShippedLevels,
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("fs.write", 25),
+            "{cmd}"
+        );
+    }
 
     // S1 allowed exceptions stay at their own levels!
     table_with(
@@ -206,10 +231,15 @@ fn s1_write_then_read_or_run_and_exceptions() {
         "S1 allowed exceptions (git add/commit deferred with S1 flag off -> 85)",
         &[
             // Initial map omits git add / commit and keeps S1 chain exception off -> 85
-            ("git add src/a.rs && git commit -m msg", "shell.run", 85),
-            ("git add -A && git commit -m msg", "shell.run", 85),
+            (
+                "git add src/a.rs && git commit -m msg",
+                "git.commit.shell",
+                101,
+            ),
+            ("git add -A && git commit -m msg", "git.commit.shell", 101),
             // `cd` before any state change
-            ("cd crates && cargo test", "test.run", 30),
+            // In the run folder itself only (#320, fourth review H5).
+            ("cd crates && cd .. && cargo test", "test.run", 30),
             ("cd clean && ls", "fs.read", 1),
         ],
     );
@@ -258,7 +288,7 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
     table_with(
         &c,
         "H11 git push deferred from initial map -> 85",
-        &[("git push origin HEAD:tamma/x", "shell.run", 85)],
+        &[("git push origin HEAD:tamma/x", "git.push.shell", 101)],
     );
 
     // H11: unconfigured plain name or local path (`evil` -> `./evil.git`, `e`, `src`, unconfigured `nope`) -> >= 85;
@@ -499,8 +529,10 @@ fn m4_m5_m7_m8_medium_fixes() {
         &c,
         "R15 pure && cd-and-back stays low",
         &[
+            // A confirmed command counts only in the run folder itself (#320, fourth review
+            // H5): the `cd` is still followed, back to the root.
             (
-                "cd crates && cargo test && cd .. && git status",
+                "cd crates && cd .. && cargo test && git status",
                 "test.run",
                 30,
             ),

@@ -1,4 +1,5 @@
 //! Live round-trips against a real `tammad` (in-process or spawned by the CLI itself).
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -97,6 +98,24 @@ async fn inbox_decisions_and_conflicts() {
     assert_eq!(code(&out), 9);
     assert_eq!(
         stdout_json(&out)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
+
+    let reject = tamma_async(
+        home.path(),
+        &[
+            "inbox",
+            "reject",
+            "ap-1",
+            "--feedback",
+            "fixture feedback",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code(&reject), 9);
+    assert_eq!(
+        stdout_json(&reject)["error"]["daemonCode"],
         "GOVERNANCE.USER_SESSION_REQUIRED"
     );
 
@@ -698,5 +717,211 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
     assert!(cost_human.contains("estimated"), "{cost_human}");
     assert!(cost_human.contains("imputed"), "{cost_human}");
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
+    use tamma_cli::{
+        model::{read_dial, set_dial, Dial},
+        session::wait_for_daemon,
+    };
+    let home = Home::new();
+    assert!(wait_for_daemon(&home.root, Duration::ZERO).await.is_err());
+    let daemon = home.start().await;
+    let mut reader = wait_for_daemon(&home.root, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        read_dial(&mut reader.client, None).await.unwrap().value,
+        Dial::default_value().value
+    );
+    let mut writer = client(&daemon).await;
+    set_dial(&mut writer, 55, None).await.unwrap();
+    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
+    assert!(set_dial(&mut writer, 101, None).await.is_err());
+    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
+    daemon.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_the_terminal_handoff_lets_the_next_holder_acquire_it() {
+    use tamma_cli::{commands::Ctx, handoff::PtyLease};
+    let repo = tempfile::tempdir().unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(repo.path())
+        .args(["init", "-b", "main"])
+        .run()
+        .unwrap();
+    git.cmd(repo.path())
+        .checkpoint_identity()
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ])
+        .run()
+        .unwrap();
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut owner = client(&daemon).await;
+    let wt = owner
+        .call(
+            "worktree.create",
+            json!({"repo_path":repo.path(),"workflow_id":"fixture","base_ref":"main"}),
+        )
+        .await
+        .unwrap();
+    let term = owner
+        .call(
+            "pty.spawn",
+            json!({"worktree_id":wt["worktree"]["worktree_id"],"argv":["/bin/sh"]}),
+        )
+        .await
+        .unwrap();
+    let id = term["terminal"]["terminal_id"].as_str().unwrap();
+    let ctx = Ctx {
+        root: home.root.clone(),
+        bootstrap: false,
+    };
+    let lease = PtyLease::acquire(&ctx, id).await.unwrap();
+    let before = lease.grant["fence"].as_u64().unwrap();
+    let held = owner
+        .call("pty.lease.acquire", json!({"terminal_id":id}))
+        .await
+        .unwrap_err();
+    assert_eq!(held.rpc().unwrap().data.as_ref().unwrap()["reason"], "held");
+    lease.release().await.unwrap();
+    let next = owner
+        .call("pty.lease.acquire", json!({"terminal_id":id}))
+        .await
+        .unwrap();
+    assert!(next["fence"].as_u64().unwrap() > before);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_cli_errors_preserve_the_daemons_machine_codes() {
+    use tamma_cli::exit::CliError;
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut reader = session::try_attach(&home.root).await.unwrap();
+    for (args, method, params) in [
+        (
+            vec![
+                "threads", "send", "missing", "hello", "--mode", "queue", "--json",
+            ],
+            "thread.send",
+            json!({"thread_id":"missing","text":"hello","mode":"queue"}),
+        ),
+        (
+            vec!["threads", "wait", "missing", "--timeout", "1000", "--json"],
+            "thread.wait",
+            json!({"thread_id":"missing","timeout_ms":1000}),
+        ),
+        (
+            vec![
+                "threads",
+                "delegate",
+                "missing",
+                "--role",
+                "developer",
+                "--task",
+                "fixture",
+                "--title",
+                "Child",
+                "--isolation",
+                "worktree",
+                "--json",
+            ],
+            "thread.delegate",
+            json!({"parent_thread_id":"missing","role":"developer","task":"fixture","title":"Child","isolation":"worktree"}),
+        ),
+        (
+            vec!["threads", "steer", "missing", "hello", "--json"],
+            "thread.steer",
+            json!({"thread_id":"missing","text":"hello"}),
+        ),
+    ] {
+        let expected = CliError::from(reader.client.call(method, params).await.unwrap_err());
+        let result = tamma_async(home.path(), &args).await;
+        assert_eq!(code(&result), i32::from(expected.exit.code()), "{method}");
+        assert_eq!(
+            stdout_json(&result)["error"],
+            expected.to_json()["error"],
+            "{method}"
+        );
+    }
+    let explicit = tamma_async(home.path(), &["threads", "list", "--json"]).await;
+    let implicit = tamma_async(home.path(), &["threads", "--json"]).await;
+    assert_eq!(code(&explicit), 0);
+    assert_eq!(stdout_json(&explicit), stdout_json(&implicit));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_add_returns_an_id_the_daemon_can_resolve() {
+    let home = Home::new();
+    let project = tempfile::tempdir().unwrap();
+    tamma_git::Git::system()
+        .unwrap()
+        .cmd(project.path())
+        .args(["init", "-b", "fixture"])
+        .run()
+        .unwrap();
+    let daemon = home.start().await;
+    let out = tamma_async(
+        home.path(),
+        &["project", "add", project.path().to_str().unwrap(), "--json"],
+    )
+    .await;
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let project_id = stdout_json(&out)["project_id"].as_str().unwrap().to_owned();
+    let status = client(&daemon)
+        .await
+        .call("project.git_status", json!({"project_id":project_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["git"], true);
+    assert_eq!(status["project_id"], project_id);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timing_reads_a_run_from_the_event_store() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    submit(
+        &mut c,
+        "WORKFLOW.RUN.STARTED",
+        json!({"workflow_id": "wf-t", "definition_id": "adl.issue-to-pr"}),
+        json!([{"key": "workflowId", "value": "wf-t"}]),
+    )
+    .await;
+    submit(
+        &mut c,
+        "WORKFLOW.RUN.COMPLETED",
+        json!({"workflow_id": "wf-t", "status": "completed"}),
+        json!([{"key": "workflowId", "value": "wf-t"}]),
+    )
+    .await;
+
+    let out = tamma_async(home.path(), &["timing", "wf-t", "--json"]).await;
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let v = stdout_json(&out);
+    assert_eq!(v["command"], "timing");
+    assert_eq!(v["timing"]["workflow_id"], "wf-t");
+    assert_eq!(v["timing"]["status"], "completed");
+    assert_eq!(v["timing"]["phases"][0]["id"], "completion");
+
+    let out = tamma_async(home.path(), &["timing", "wf-t"]).await;
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("WHERE THE TIME WENT"));
+
+    let out = tamma_async(home.path(), &["timing", "wf-missing", "--json"]).await;
+    assert_eq!(code(&out), 6, "{}", String::from_utf8_lossy(&out.stdout));
     daemon.shutdown().await;
 }

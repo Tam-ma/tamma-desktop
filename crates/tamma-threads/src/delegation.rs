@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tamma_providers::{handoff::SuppliedContext, hub::SwitchRouteSpec};
 use uuid::Uuid;
 
 use crate::config::{self, Resolved};
@@ -35,6 +36,7 @@ use crate::tree::{
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegateParams {
+    context: Option<SuppliedContext>,
     parent_thread_id: String,
     role: String,
     task: String,
@@ -106,6 +108,26 @@ struct SwitchParams {
     instance_id: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    allow_outside_fallback: bool,
+    context: Option<SuppliedContext>,
+}
+
+impl SwitchParams {
+    fn route_spec(self, row: ThreadRow, role: String) -> SwitchRouteSpec {
+        SwitchRouteSpec {
+            workflow_id: row.thread_id,
+            project_id: row.project_id,
+            role,
+            stage_id: None,
+            target_instance_id: Some(self.instance_id),
+            target_model: self.model,
+            next_fallback: false,
+            allow_outside_fallback: self.allow_outside_fallback,
+            authorized_kind: None,
+            context: self.context,
+        }
+    }
 }
 
 /// A child to create (shared by delegate and panel).
@@ -428,12 +450,13 @@ impl Threads {
         }
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
-        let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
         // at all, is kept from the role). Nothing shares the project's orch worktree.
-        let role_mode = role_def["default_workspace_mode"].as_str();
+        let role_mode = resolved
+            .role(&role)
+            .and_then(|r| r["default_workspace_mode"].as_str());
         let isolation = match (p.isolation.as_deref(), role_mode) {
             (Some("shared"), _) if parent.workspace_mode == "orch" => "worktree".to_owned(),
             (Some(explicit), _) => explicit.to_owned(),
@@ -518,7 +541,7 @@ impl Threads {
                 .base_ref
                 .clone()
                 .or_else(|| (isolation == "worktree").then(|| "HEAD".to_owned())),
-            brief: task,
+            brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
             let mut parent = load_thread(tx, &p.parent_thread_id)?;
@@ -659,7 +682,7 @@ impl Threads {
             Some(rec) => Ok(rec),
             None => ws.create_with_setup_root(
                 &tamma_git::CreateRequest {
-                    repo_path: repo.into(),
+                    repo_path: repo.clone().into(),
                     workflow_id: row.thread_id.clone(),
                     base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
                     mode: tamma_git::CheckoutMode::Branch,
@@ -707,6 +730,13 @@ impl Threads {
             }
             Ok(())
         });
+        if let Ok(rec) = &result {
+            self.record_hook_baseline(
+                thread_id,
+                &rec.worktree_path,
+                Some(std::path::Path::new(&repo)),
+            );
+        }
     }
 
     /// Restart: retries checkouts whose intent committed but whose side effect never settled.
@@ -1014,57 +1044,120 @@ impl Threads {
     pub(crate) fn thread_switch_provider(&self, raw: Value) -> Result<Value> {
         let p: SwitchParams = parse(raw)?;
         let row = self.read(|c| load_thread(c, &p.thread_id))?;
-        guard_live(&row)?;
-        let resolved = self.resolve_for(row.repo_path.as_deref())?;
-        let routing_role = resolved
-            .role(&row.role_id)
-            .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| row.role_id.clone());
-        // The person's choice must be in the role's ranking; it runs the next turn only.
-        let ranking = self.cfg.providers.ranking(&routing_role, &row.project_id)?;
-        let Some((instance, model)) = ranking
-            .iter()
-            .find(|(i, m)| {
-                i.eq_ignore_ascii_case(&p.instance_id)
-                    && p.model.as_deref().is_none_or(|want| want == m)
-            })
-            .cloned()
-        else {
-            return Err(ThreadsError::conflict(
-                codes::ADMISSION_DENIED,
-                format!(
-                    "`{}` is not in the ranking for this kind of work (Settings → Agents → Roles)",
-                    p.instance_id
-                ),
-            ));
-        };
-        let model = Some(model).filter(|m| !m.is_empty());
-        self.tx(|tx| {
-            let mut row = load_thread(tx, &p.thread_id)?;
-            guard_live(&row)?;
-            let previous = row.provider_instance_id.clone();
-            // A live switch the person asked for: it starts the thread's next turn only.
-            // Nothing is pinned, so the turns after it follow the role's ranking again.
-            row.provider_instance_id = Some(instance.clone());
-            row.model_id = model.clone();
-            if let Some(o) = row.options.as_object_mut() {
-                o.insert(
-                    crate::tree::NEXT_TURN_START.into(),
-                    json!({"instance_id": instance, "model": model.clone().unwrap_or_default()}),
-                );
-            } else {
-                row.options = json!({crate::tree::NEXT_TURN_START: {"instance_id": instance, "model": model.clone().unwrap_or_default()}});
-            }
-            tx.execute(
-                "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4, updated_at = ?5 WHERE thread_id = ?1",
-                params![row.thread_id, instance, model, row.options.to_string(), now()],
-            )?;
-            if previous.as_deref() != Some(instance.as_str()) {
-                self.provider_switched(tx, &row, previous.as_deref().unwrap_or("unassigned"), &instance, model.as_deref(), "manual", None)?;
-            }
-            Ok(json!({"thread_id": row.thread_id, "provider_instance_id": instance, "model_id": model, "previous": previous}))
-        })
+        let role = self.switch_role(&row)?;
+        self.apply_provider_switch(p.route_spec(row, role))
     }
+
+    fn switch_role(&self, row: &ThreadRow) -> Result<String> {
+        guard_live(row)?;
+        let resolved = self.resolve_for(row.repo_path.as_deref())?;
+        Ok(routing_role_of(&resolved, &row.role_id))
+    }
+
+    fn apply_provider_switch(&self, spec: SwitchRouteSpec) -> Result<Value> {
+        let id = spec.workflow_id.clone();
+        let (result, resume) = self.tx(|tx| {
+            let row = load_thread(tx, &id)?;
+            if row.project_id != spec.project_id
+                || (spec.authorized_kind.is_some() && row.parent_thread_id.is_none())
+            {
+                return Err(ThreadsError::conflict(
+                    codes::SCOPE,
+                    "The thread's routing scope changed.",
+                ));
+            }
+            guard_live(&row)?;
+            let resolved = self.resolve_for_conn(tx, row.repo_path.as_deref())?;
+            if routing_role_of(&resolved, &row.role_id) != spec.role {
+                return Err(ThreadsError::conflict(codes::SCOPE, "The thread's routing role changed."));
+            }
+            let mut result = self.cfg.providers.switch_route(spec)?;
+            let instance = result["selected"]["instance_id"]
+                .as_str()
+                .unwrap_or_default();
+            let model = result["selected"]["model"]
+                .as_str()
+                .filter(|m| !m.is_empty());
+            let working = row.work_state == "working" || result["scheduled_for_next_turn"] == true;
+            let stalled = row.work_state == "idle"
+                && row
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("suspended: "));
+            if !working {
+                let mut options = row.options.clone();
+                if let Some(options) = options.as_object_mut() {
+                    options.remove(crate::tree::NEXT_TURN_START);
+                }
+                tx.execute(
+                    "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4,
+                       last_error = CASE WHEN ?5 THEN NULL ELSE last_error END, updated_at = ?6
+                     WHERE thread_id = ?1",
+                    params![
+                        row.thread_id,
+                        instance,
+                        model,
+                        options.to_string(),
+                        stalled,
+                        now()
+                    ],
+                )?;
+                if row.provider_instance_id.as_deref() != Some(instance)
+                    || row.model_id.as_deref() != model
+                {
+                    self.provider_switched(
+                        tx,
+                        &row,
+                        row.provider_instance_id.as_deref().unwrap_or("unassigned"),
+                        instance,
+                        model,
+                        "manual",
+                        None,
+                    )?;
+                }
+            }
+            let provider = json!(instance);
+            let model = json!(model);
+            result["thread_id"] = json!(id);
+            result["provider_instance_id"] = provider;
+            result["model_id"] = model;
+            result["previous"] = json!(row.provider_instance_id);
+            result["scheduled_for_next_turn"] = json!(working);
+            let resume = row.work_state == "idle" && (stalled || row.last_error.is_none())
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state = 'queued')",
+                    [&id], |r| r.get::<_, bool>(0),
+                )?;
+            Ok((result, resume))
+        })?;
+        if resume {
+            self.resume_one(&id)?;
+        }
+        Ok(result)
+    }
+}
+
+impl tamma_workflows::tools::ThreadSwitchSource for Threads {
+    fn role(&self, project: &str, thread: &str) -> tamma_workflows::Result<String> {
+        let row = self
+            .read(|c| load_thread(c, thread))
+            .map_err(thread_switch_error)?;
+        if row.project_id != project || row.parent_thread_id.is_none() {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "Choose a sub-agent thread in the active project.",
+            ));
+        }
+        self.switch_role(&row).map_err(thread_switch_error)
+    }
+
+    fn switch(&self, spec: SwitchRouteSpec) -> tamma_workflows::Result<Value> {
+        self.apply_provider_switch(spec)
+            .map_err(thread_switch_error)
+    }
+}
+
+fn thread_switch_error(error: ThreadsError) -> tamma_workflows::WorkflowError {
+    tamma_workflows::WorkflowError::new(error.code, error.message)
 }
 
 /// The notice for an ignored account pin, once per process.

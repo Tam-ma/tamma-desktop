@@ -18,6 +18,8 @@ import {
   parseSealedFrame,
   sealEnvelope,
   sealedAad,
+  SEALED_PURPOSES,
+  MAX_ENVELOPE_TTL_MS,
   type SealedPurpose,
   type XChaChaAead,
 } from "../src/sealed.js";
@@ -167,6 +169,19 @@ describe("saqr cross-language vectors", () => {
     const opened = await openEnvelope(noble, ikm, fromHex(v.frameHex), v.expiresAt - 1_000);
     expect(opened.ok).toBe(true);
     if (opened.ok) expect(new TextDecoder().decode(opened.plaintext)).toBe(v.plaintext);
+  });
+
+  it.each(SEALED_PURPOSES)("opens a fresh %s envelope at its lifetime boundary", async (purpose) => {
+    const secret = await seedFor("purpose-round-trip");
+    const plaintext = utf8("endpoint payload");
+    const now = 1000;
+    const expiresAt = now + MAX_ENVELOPE_TTL_MS;
+    const input = { secret, plaintext, header: fixture.envelope.header, purpose, epoch: 2, expiresAt };
+    const frame = await sealEnvelope(noble, input);
+    const opened = await openEnvelope(noble, secret, frame, now);
+    expect(opened).toMatchObject({ ok: true, plaintext, frame: { purpose, epoch: 2, expiresAt } });
+    expect(await openEnvelope(noble, secret, frame, now - 1)).toEqual({ ok: false, code: "ENVELOPE_MALFORMED" });
+    await expect(sealEnvelope(noble, { ...input, nonce: new Uint8Array(23) })).rejects.toThrow(RangeError);
   });
 
   it("rejects tampered, expired, wrong-epoch and rerouted sealed frames", async () => {

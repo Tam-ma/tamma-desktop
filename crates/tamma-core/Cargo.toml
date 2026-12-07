@@ -8,7 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `spawn_retry::write_executable` for other crates' tests.
+test-fixtures = []
+
 [dependencies]
+socket2.workspace = true
 dunce = "1"
 hex.workspace = true
 regex.workspace = true
@@ -18,16 +23,19 @@ sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 unicode-normalization.workspace = true
+url = "2"
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll"] }
-# `waitid` with `WNOWAIT` (nix has no `waitid` on macOS).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+# `waitid` with `WNOWAIT` (nix has no `waitid` on macOS) and fd-anchored `openat`/`mkdirat`/`fchmod`/`unlinkat`.
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # Reads a folder's access list: a tool folder any account can add files to is never searched.
 windows-permissions = "0.2.4"
+# Reads the environment Windows keeps in the registry (the live `PATH`), through a safe API.
+winreg = "0.56"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,12 +9,16 @@
 //! - Over-raises: `git reflog -5`, `git log -g --oneline`, `git config --local --no-includes -l`,
 //!   `cd crates && cargo test && cd .. && git status`, and default `rg foo` with gitignored `.env`
 //!   (while `grep -rn foo .` and `rg` with `.rgignore` / `--hidden` stay >= 85).
-//! - Perf bound: 12 KB / 2,000-component path fails closed in < 50 ms (was 2.5 s in debug).
+//! - Perf: a 12 KB / 2,000-component path fails closed, at a cost linear in its length (it took
+//!   2.5 s in debug).
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+
+#[path = "support/scaling.rs"]
+mod scaling;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
@@ -295,8 +299,10 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
             ("git log --walk-reflogs -n 5", "git.read", 1),
             ("git config --local --no-includes -l", "git.read", 1),
             ("git config --local --no-includes --list", "git.read", 1),
+            // A confirmed command counts only in the run folder itself (#320, fourth review
+            // H5): the `cd` is still followed, back to the root.
             (
-                "cd crates && cargo test && cd .. && git status",
+                "cd crates && cd .. && cargo test && git status",
                 "test.run",
                 30,
             ),
@@ -354,19 +360,22 @@ fn round15_perf_12kb_2000_component_path_fails_closed_fast() {
     let write_cmd = format!("echo x > {deep_path}");
     let diff_cmd = format!("git diff -- {deep_path} src/main.rs");
 
-    let start = Instant::now();
     let (_id_r, lv_r) = bash_with(&ctx, &read_cmd);
     let (_id_w, lv_w) = bash_with(&ctx, &write_cmd);
     let (_id_d, lv_d) = bash_with(&ctx, &diff_cmd);
-    let elapsed = start.elapsed();
-
-    // Debug build on shared CI runners: bound well below the old ~2.5 s, with room for noise.
-    assert!(
-        elapsed.as_millis() < 1_000,
-        "R15 perf regression: 3 x 12KB/2000-component paths took {:?}",
-        elapsed
-    );
     assert!(lv_r >= 85, "oversized read path got {lv_r}");
     assert_eq!(lv_w, 101, "oversized write path got {lv_w}");
     assert!(lv_d >= 85, "oversized git diff path got {lv_d}");
+
+    // The 2.5 s grew with the number of components. Growing the path 8x must not cost much more
+    // than 8x: a 1 s bound failed on loaded runners, while the growth rate is the same on any
+    // machine. Each call carries a fixed cost that hides a small quadratic term, so the large
+    // size is the largest the 16 KiB command cap allows (2,720 components; all three commands
+    // stay under it), where a quadratic has the most room to show.
+    scaling::assert_no_blowup("R15 deep path components", 340, |n| {
+        let path = vec!["a1234"; n].join("/");
+        bash_with(&ctx, &format!("cat {path}"));
+        bash_with(&ctx, &format!("echo x > {path}"));
+        bash_with(&ctx, &format!("git diff -- {path} src/main.rs"));
+    });
 }

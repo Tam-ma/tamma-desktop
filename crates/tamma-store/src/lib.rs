@@ -10,6 +10,7 @@
 //!   ([`blob`]).
 //! * Resource telemetry, explicit WAL checkpoints and append-throughput counters for the
 //!   daemon's self-healing engine ([`telemetry`]).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod append;
 pub mod blob;
@@ -28,4 +29,7 @@ pub use store::{
     BackupManifest, PragmaReport, ReconcileReport, ReplaySession, Store, StoreConfig,
     StoreDiagnostics, Synchronous,
 };
-pub use telemetry::{AppendStats, CheckpointMode, CheckpointReport, StoreTelemetry};
+pub use telemetry::{
+    AppendStats, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats,
+    StoreTelemetry,
+};

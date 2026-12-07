@@ -49,9 +49,11 @@ pub fn release_window_icons() {
 
 /// The marker file in the app's config folder that records the last version that refreshed
 /// the shell's icons.
+#[cfg(any(windows, test))]
 const SHELL_ICONS_MARKER: &str = "shell-icons-version";
 
 /// Whether this version still has to refresh the shell's icons, given the marker's contents.
+#[cfg(any(windows, test))]
 fn needs_shell_refresh(saved: Option<&str>, version: &str) -> bool {
     saved.map(str::trim) != Some(version)
 }
@@ -59,26 +61,55 @@ fn needs_shell_refresh(saved: Option<&str>, version: &str) -> bool {
 /// On Windows, the first time `version` runs, tell the shell its cached icons changed, then
 /// record `version` in `config_dir`. In the background, so startup never waits on Explorer.
 pub fn refresh_shell_icons_once(config_dir: Option<std::path::PathBuf>, version: String) {
-    let Some(dir) = config_dir else { return };
-    if !cfg!(windows) {
-        return;
+    #[cfg(windows)]
+    if let Some(dir) = config_dir {
+        refresh_icons(dir, version, win::notify_icons_changed);
     }
+    #[cfg(not(windows))]
+    let _ = (config_dir, version);
+}
+
+#[cfg(any(windows, test))]
+fn refresh_icons(
+    dir: std::path::PathBuf,
+    version: String,
+    notify: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
     let marker = dir.join(SHELL_ICONS_MARKER);
     let saved = std::fs::read_to_string(&marker).ok();
     if !needs_shell_refresh(saved.as_deref(), &version) {
-        return;
+        return None;
     }
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        win::notify_icons_changed();
+    Some(std::thread::spawn(move || {
+        notify();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(&marker, version);
-    });
+    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::needs_shell_refresh;
+    use super::*;
+
+    #[test]
+    fn shell_refresh_is_recorded_once_for_each_installed_version() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("settings");
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (version, needed) in [("1", true), ("1", false), ("2", true)] {
+            let tx = tx.clone();
+            let worker = refresh_icons(dir.clone(), version.into(), move || tx.send(()).unwrap());
+            assert_eq!(worker.is_some(), needed);
+            if let Some(worker) = worker {
+                worker.join().unwrap();
+            }
+            assert_eq!(rx.try_recv().is_ok(), needed);
+            assert_eq!(
+                std::fs::read_to_string(dir.join(SHELL_ICONS_MARKER)).unwrap(),
+                version
+            );
+        }
+    }
 
     #[test]
     fn refreshes_once_per_version() {

@@ -7,7 +7,7 @@
 //! store writer) tracks retention class, references and LRU order.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -96,14 +96,12 @@ impl BlobFiles {
         self.dir.join(&digest[..2]).join(digest)
     }
 
-    /// Durably writes `data`; returns its digest and whether a new file was created.
+    /// Durably writes `data`; returns its digest and whether a file was created or replaced.
     pub fn write(&self, data: &[u8]) -> io::Result<(String, bool)> {
         let digest = sha256_hex(data);
         let dest = self.path_for(&digest);
-        if let Ok(meta) = fs::metadata(&dest) {
-            if meta.len() == data.len() as u64 {
-                return Ok((digest, false));
-            }
+        if existing_regular_file_matches(&dest, data.len() as u64, &digest) {
+            return Ok((digest, false));
         }
         let tmp = self
             .dir
@@ -189,6 +187,26 @@ impl BlobFiles {
     }
 }
 
+fn existing_regular_file_matches(dest: &Path, expected_len: u64, expected_digest: &str) -> bool {
+    let Ok(file) = tamma_core::private_dir::open_regular_nofollow(dest) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected_len {
+        return false;
+    }
+    let mut existing_digest = Sha256::new();
+    let mut bounded = file.take(expected_len.saturating_add(1));
+    match io::copy(&mut bounded, &mut existing_digest) {
+        Ok(copied) => {
+            copied == expected_len && hex::encode(existing_digest.finalize()) == expected_digest
+        }
+        Err(_) => false,
+    }
+}
+
 fn private_create(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -242,5 +260,35 @@ mod tests {
         fs::write(tmp.path().join("tmp/abandoned.part"), b"x").unwrap();
         assert_eq!(files.sweep_tmp().unwrap(), 1);
         assert_eq!(files.read_verified(&sha256_hex(b"nope")).unwrap(), None);
+    }
+
+    #[test]
+    fn write_replaces_equal_length_corrupt_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = BlobFiles::new(tmp.path()).unwrap();
+        let (digest, _) = files.write(b"hello").unwrap();
+        fs::write(files.path_for(&digest), b"world").unwrap();
+
+        assert_eq!(files.write(b"hello").unwrap(), (digest.clone(), true));
+        assert_eq!(files.read_verified(&digest).unwrap().unwrap(), b"hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replaces_symlink_pointing_to_matching_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = BlobFiles::new(tmp.path()).unwrap();
+        let digest = sha256_hex(b"hello");
+        let target = tmp.path().join("external.txt");
+        fs::write(&target, b"hello").unwrap();
+        let dest = files.path_for(&digest);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+
+        assert_eq!(files.write(b"hello").unwrap(), (digest.clone(), true));
+        let meta = fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(files.read_verified(&digest).unwrap().unwrap(), b"hello");
     }
 }

@@ -7,6 +7,7 @@
   every view fits one window without a long scroll.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import {
     ACTIVE_DECISION_MODES,
@@ -263,16 +264,20 @@
     }
   }
 
-  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<void> {
+  /** Resolves true once the daemon confirmed the write, false when it was refused. */
+  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<boolean> {
     pointBusy = pointId;
     pointError = null;
     pointStatus = null;
     try {
       await daemon.setFastDecisionPoint(pointId, next);
-      const meta = DECISION_POINT_META.find((p) => p.id === pointId);
-      pointStatus = `${meta?.label ?? pointId}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      // Every point ID comes from a DECISION_POINT_META row.
+      const meta = DECISION_POINT_META.find((p) => p.id === pointId)!;
+      pointStatus = `${meta.label}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      return true;
     } catch (e) {
       pointError = e instanceof Error ? e.message : "Could not save this decision setting.";
+      return false;
     } finally {
       pointBusy = null;
     }
@@ -285,14 +290,9 @@
     void commitPoint(pointId, { ...current, mode });
   }
 
-  function changePointMode(pointId: DecisionPointId, rawMode: string): void {
-    const current = settings.points[pointId];
-    if (rawMode !== "observe" && rawMode !== "recommend" && rawMode !== "act") return;
-    if (rawMode === "act" && !hasCalibratedThresholds(current)) {
-      pointError = "Automatic use needs calibrated thresholds for this point first.";
-      return;
-    }
-    void commitPoint(pointId, { ...current, mode: rawMode });
+  /** The select offers only active modes, and keeps "act" disabled until thresholds are calibrated. */
+  function changePointMode(pointId: DecisionPointId, mode: (typeof ACTIVE_DECISION_MODES)[number]): void {
+    void commitPoint(pointId, { ...settings.points[pointId], mode });
   }
 
   async function saveRolePair(event: Event): Promise<void> {
@@ -305,13 +305,15 @@
       return;
     }
     const current = settings.points.P3;
-    await commitPoint("P3", {
+    const saved = await commitPoint("P3", {
       ...current,
       role_models: {
         ...current.role_models,
         [role]: { small, large },
       },
     });
+    // Keep a refused pair in the form so the person can retry it as typed.
+    if (!saved) return;
     pairSmall = "";
     pairLarge = "";
   }
@@ -577,13 +579,12 @@
 
       {#if keyPresent !== true || replacingKey}
         <form class="flex items-center gap-2" onsubmit={(e) => void saveKey(e)}>
-          <input
+          <input {...plainText}
             type="password"
             class="field h-8 flex-1 text-xs"
             placeholder={keyPresent === true ? "Enter a new key to replace the saved one" : "Paste your TypeSafe API key"}
             aria-label="TypeSafe API key"
             autocomplete="off"
-            spellcheck="false"
             bind:value={keyDraft}
             disabled={keyBusy !== null}
             data-testid="fast-decisions-key-input"
@@ -715,7 +716,7 @@
                 value={enabled ? policy.mode : "observe"}
                 disabled={!settings.consent || !enabled || busy}
                 data-testid="fast-decision-mode-{point.id}"
-                onchange={(e) => changePointMode(point.id, e.currentTarget.value)}
+                onchange={(e) => changePointMode(point.id, e.currentTarget.value as (typeof ACTIVE_DECISION_MODES)[number])}
               >
                 {#each ACTIVE_DECISION_MODES as mode (mode)}
                   <option
@@ -752,7 +753,7 @@
                 </ul>
               {/if}
               <form class="grid grid-cols-4 gap-1.5" onsubmit={(e) => void saveRolePair(e)}>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Role (e.g. coder)"
@@ -761,7 +762,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-role-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Small model"
@@ -770,7 +771,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-small-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Large model"

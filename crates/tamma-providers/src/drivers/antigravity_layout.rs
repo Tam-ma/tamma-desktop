@@ -621,6 +621,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = dir.path();
         let baseline = LogBaseline::before_launch(g.to_path_buf());
+        assert_eq!(baseline.folder(), g);
         assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Unknown);
         // Another process's log never counts, even one that says the right thing.
         write_log(g, 42420, FILE_LINE);
@@ -822,16 +823,14 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_agy(dir: &Path, version: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("agy");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &path,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\nexit 1\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
 

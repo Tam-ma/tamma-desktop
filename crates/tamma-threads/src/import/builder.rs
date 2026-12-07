@@ -91,9 +91,8 @@ pub fn pack(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         h.set_entry_type(tar::EntryType::Regular);
         let _ = tar.append_data(&mut h, path, body.as_slice());
     }
-    let gz = tar.into_inner().unwrap_or_else(|_| {
-        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())
-    });
+    // Finishing writes to a gzip encoder over an in-memory vector, which cannot fail.
+    let gz = tar.into_inner().expect("an in-memory tar finishes");
     gz.finish().unwrap_or_default()
 }
 

@@ -56,3 +56,7 @@ impl SecretVault for Keychain {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "keychain/tests/slot.rs"]
+mod tests;

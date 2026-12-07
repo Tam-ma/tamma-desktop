@@ -139,13 +139,31 @@ fn files_of(
 ) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     files.insert("README.txt".to_owned(), README.to_owned());
+    let completed_stages = &wf.graph[..wf.stage_index.min(wf.graph.len())];
+    let head = completed_stages.iter().rev().find_map(|stage| match stage {
+        crate::engine::StageDef::Implement { stage_id, .. } => {
+            wf.outputs.get(stage_id)?.get("head")?.as_str()
+        }
+        _ => None,
+    });
+    let current = |value: &Value| head.is_none_or(|head| value["revision"] == head);
+    // Completion verifies the landed commit, which can differ from the reviewed head.
+    let after_merge = wf.stage_index >= wf.graph.len()
+        || completed_stages.iter().any(|stage| matches!(
+            stage,
+            crate::engine::StageDef::Effect { action_key, .. } if action_key == "effect:forge.pr.merge"
+        ));
     for (stage, v) in &wf.outputs {
-        if stage == "done_evidence" {
+        if stage == "done_evidence" || (stage == "premerge_check" && !current(v)) {
             continue;
         }
         commands_in(&part(stage), v, 3, &mut files);
     }
-    if let Some(done) = wf.outputs.get("done_evidence").filter(|d| !d.is_null()) {
+    if let Some(done) = wf
+        .outputs
+        .get("done_evidence")
+        .filter(|d| !d.is_null() && (after_merge || current(d)))
+    {
         files.insert(
             "done-evidence.json".to_owned(),
             serde_json::to_string_pretty(done)?,
@@ -374,12 +392,59 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
 }
 
 /// What a turn is told about the run's records (`None` without a folder).
+/// Uses the policy's explicit `evidence_dir` (and requires it to be present in `read_roots`),
+/// never guessing from path suffixes so an original checkout ending in `runs/<id>/evidence` is
+/// never misidentified as Tamma's own records.
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.read_roots.first()?;
+    let dir = policy
+        .evidence_dir
+        .as_deref()
+        .filter(|d| policy.read_roots.iter().any(|r| r == d))?;
     Some(format!(
         "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
     ))
+}
+
+/// Factual environment note describing the run's private temporary folder (`None` without one).
+/// States environment facts only — never flow steps, tool prescriptions, or raw host paths.
+pub fn temp_dir_note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
+    let _ = policy.scratch_dir.as_deref()?;
+    if policy.sandbox_verified && policy.private_tmp_mounted {
+        Some(
+            "Environment: this run has a private temporary folder in TMPDIR, TEMP, and TMP (also mounted as /tmp)."
+                .to_owned(),
+        )
+    } else {
+        Some(
+            "Environment: this run has a private temporary folder in TMPDIR, TEMP, and TMP; use $TMPDIR for temporary files."
+                .to_owned(),
+        )
+    }
+}
+
+/// Creates (or reuses) a private per-run temporary folder at `<workflows_dir>/runs/<run_id>/tmp`
+/// with `0700` permissions on Unix, using directory-fd-anchored operations (`O_DIRECTORY |
+/// O_NOFOLLOW`, `mkdirat`, `fchmod`, `fstat`) so symlinks are never followed and `0700` failure
+/// fails closed.
+pub(crate) fn ensure_run_temp_dir(workflows_dir: &Path, run_id: &str) -> std::io::Result<PathBuf> {
+    if !plain(run_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid run id for temp folder",
+        ));
+    }
+    tamma_core::private_dir::ensure_private_dir(workflows_dir, &["runs", run_id, "tmp"])
+}
+
+/// Removes a per-run temporary folder created by [`ensure_run_temp_dir`], if present.
+/// On Unix, walks and removes strictly via open directory file descriptors (`O_DIRECTORY |
+/// O_NOFOLLOW` + `unlinkat`), refusing symlinks at any ancestor.
+pub(crate) fn remove_run_temp_dir(workflows_dir: &Path, run_id: &str) {
+    if !plain(run_id) {
+        return;
+    }
+    let _ = tamma_core::private_dir::remove_private_dir(workflows_dir, &["runs", run_id, "tmp"]);
 }
 
 /// Keeps one live output for a run. The run moves to the back; past the cap, the run that
@@ -428,6 +493,165 @@ impl Workflows {
         self.refresh_evidence(&wf)
     }
 
+    /// The run's private temporary folder (`0700` on Unix): its worktree's scratch folder when
+    /// it has a managed checkout, else `<workflows_dir>/runs/<workflow_id>/tmp`.
+    pub fn run_scratch_dir(&self, workflow_id: &str) -> Option<PathBuf> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok();
+        let from_ws = wf.as_ref().and_then(|wf| {
+            let ws = self.cfg.ports.workspace.as_ref()?;
+            let rec = crate::engine::existing_checkout(ws, wf).ok().flatten()?;
+            ws.scratch_dir(&rec.worktree_id).ok()
+        });
+        from_ws.or_else(|| self.run_temp_dir(workflow_id).ok())
+    }
+
+    pub(crate) fn run_temp_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
+        ensure_run_temp_dir(&self.cfg.dir, run_id)
+    }
+
+    pub(crate) fn remove_run_temp_dir(&self, run_id: &str) {
+        remove_run_temp_dir(&self.cfg.dir, run_id);
+    }
+
+    /// A private folder of Tamma's for the run's baseline checkouts
+    /// (`<workflows_dir>/runs/<run_id>/baseline`): never the agent's scratch folder.
+    pub(crate) fn run_baseline_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
+        if !plain(run_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid run id for the baseline folder",
+            ));
+        }
+        tamma_core::private_dir::ensure_private_dir(&self.cfg.dir, &["runs", run_id, "baseline"])
+    }
+
+    /// Removes [`Self::run_baseline_dir`], if present.
+    pub(crate) fn remove_run_baseline_dir(&self, run_id: &str) {
+        if plain(run_id) {
+            let _ = tamma_core::private_dir::remove_private_dir(
+                &self.cfg.dir,
+                &["runs", run_id, "baseline"],
+            );
+        }
+    }
+
+    /// Removes all private temporary folders belonging to `workflow_id`: both its
+    /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
+    /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
+    pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
+        self.remove_run_temp_dir(workflow_id);
+        self.remove_run_baseline_dir(workflow_id);
+        if let Some(ws) = self.cfg.ports.workspace.as_ref() {
+            if let Ok(rows) = ws.list(None) {
+                for row in rows.into_iter().filter(|r| r.workflow_id == workflow_id) {
+                    ws.remove_scratch(&row.worktree_id);
+                }
+            }
+        }
+    }
+
+    /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
+    /// `workflow_id` itself plus any child devrun owned by it.
+    fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
+        let mut ids = vec![workflow_id.to_owned()];
+        if let Ok(children) = self.read(|c| {
+            let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
+            let rows = stmt
+                .query_map([workflow_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }) {
+            ids.extend(children);
+        }
+        ids
+    }
+
+    /// Waits up to `timeout` for any active local driver of `workflow_id` (or its child devruns)
+    /// to finish exiting after cancellation.
+    pub(crate) fn wait_for_drivers_to_exit(&self, workflow_id: &str, timeout: std::time::Duration) {
+        let watched = self.driver_ids_for_run(workflow_id);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        while watched.iter().any(|id| driving.contains_key(id)) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            driving = match self.drive_done.wait_timeout(driving, left) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    /// If any local driver/turn for `workflow_id` (or its child devruns) is currently active in
+    /// `self.driving`, queues `(workflow_id, full_cancel)` onto that driver's exit hook and
+    /// returns `true`. Otherwise returns `false` so the caller can clean up immediately.
+    pub(crate) fn defer_cleanup_if_driving(&self, workflow_id: &str, full_cancel: bool) -> bool {
+        let watched = self.driver_ids_for_run(workflow_id);
+        let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(busy) = watched.iter().find(|id| driving.contains_key(*id)) else {
+            return false;
+        };
+        let mut deferred = self
+            .deferred_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = deferred.entry(busy.clone()).or_default();
+        if let Some((_, existing_full)) = list.iter_mut().find(|(id, _)| id == workflow_id) {
+            *existing_full |= full_cancel;
+        } else {
+            list.push((workflow_id.to_owned(), full_cancel));
+        }
+        true
+    }
+
+    /// Removes `workflow_id`'s private temp folders immediately if no local driver/turn for it is
+    /// still active; otherwise defers temp cleanup onto the active driver's exit and returns `true`.
+    pub(crate) fn cleanup_or_defer_run_temp(&self, workflow_id: &str) -> bool {
+        if self.defer_cleanup_if_driving(workflow_id, false) {
+            return true;
+        }
+        self.cleanup_run_temp(workflow_id);
+        false
+    }
+
+    /// Every run this database knows to be finished: workflows in a terminal status and
+    /// debugging or coding runs that are done. A run that isn't listed may still be running
+    /// (or isn't a workflow at all), so callers must treat it as active.
+    pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
+        self.read(|c| Ok(finished_ids(c))).unwrap_or_default()
+    }
+
+    /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
+    /// and managed worktree scratch folders for any run already in a terminal database state.
+    pub(crate) fn reconcile_terminal_temp_dirs(&self) {
+        let terminal = self.finished_run_ids();
+        if terminal.is_empty() {
+            return;
+        }
+        if let Ok(entries) =
+            tamma_core::private_dir::list_real_child_names(&self.cfg.dir, &["runs"])
+        {
+            for name in entries {
+                if terminal.contains(&name) {
+                    remove_run_temp_dir(&self.cfg.dir, &name);
+                }
+            }
+        }
+        if let Some(ws) = self.cfg.ports.workspace.as_ref() {
+            if let Ok(rows) = ws.list(None) {
+                for row in rows {
+                    if terminal.contains(&row.workflow_id) {
+                        ws.remove_scratch(&row.worktree_id);
+                    }
+                }
+            }
+        }
+    }
+
     /// The run's commits by its id, from the run as stored now (see [`revisions`]).
     pub fn run_revisions(&self, workflow_id: &str) -> Vec<String> {
         let Ok(wf) = self.read(|c| crate::engine::load_workflow(c, workflow_id)) else {
@@ -442,6 +666,17 @@ impl Workflows {
         revisions(&wf, record.as_ref().map(|r| r.resolved_base_oid.as_str()))
     }
 
+    /// The canonical path of the project's original checkout for a workflow's active worktree,
+    /// or `None` when the run is not in a managed worktree or fails closed.
+    pub fn run_original_checkout(&self, workflow_id: &str) -> Option<PathBuf> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok()?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = crate::engine::existing_checkout(ws, &wf).ok().flatten()?;
+        self.original_checkout_for(ws, &record)
+    }
+
     /// Keeps one output Tamma measured during a Tamma AI step (`live/<name>.txt`) for the
     /// later steps of the run, and rebuilds the folder with it.
     pub fn keep_live_evidence(&self, workflow_id: &str, name: &str, text: &str) -> Option<PathBuf> {
@@ -454,6 +689,26 @@ impl Workflows {
         }
         self.run_evidence(workflow_id)
     }
+}
+
+/// The finished runs in `c` (see [`Workflows::finished_run_ids`]); empty when they can't be
+/// read, so nothing a run owns is treated as finished.
+pub(crate) fn finished_ids(c: &Connection) -> std::collections::HashSet<String> {
+    let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut ids = std::collections::HashSet::new();
+        let mut stmt = c.prepare(
+            "SELECT workflow_id FROM workflows
+             WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
+        )?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+        if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'") {
+            ids.extend(dstmt.query_map([], |r| r.get::<_, String>(0))?.flatten());
+        }
+        Ok(ids)
+    };
+    read().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -651,5 +906,134 @@ mod tests {
         ] {
             assert!(kept.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn evidence_note_selects_only_explicit_evidence_dir_even_when_checkout_matches_suffix() {
+        let orig = PathBuf::from("/home/dev/project");
+        let only_orig = tamma_providers::approvals::ReadPolicy {
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+        assert!(note(&only_orig).is_none());
+
+        // Regression: an original checkout whose path happens to end in `runs/<id>/evidence`
+        // MUST NOT be misidentified as Tamma's own records when `evidence_dir` is absent.
+        let spoofed_checkout = PathBuf::from("/home/dev/workspace/runs/wf-1/evidence");
+        let checkout_with_evidence_suffix = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: None,
+            read_roots: vec![spoofed_checkout.clone()],
+            ..Default::default()
+        };
+        assert!(note(&checkout_with_evidence_suffix).is_none());
+
+        // When both an explicit `evidence_dir` and a suffix-matching original checkout are
+        // present, `note` describes ONLY the explicit `evidence_dir`.
+        let ev = PathBuf::from("/home/dev/.tamma/workflows/runs/wf-1/evidence");
+        let both = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: Some(ev.clone()),
+            read_roots: vec![spoofed_checkout.clone(), orig, ev.clone()],
+            ..Default::default()
+        };
+        let text = note(&both).expect("evidence note");
+        assert!(text.contains(&ev.display().to_string()));
+        assert!(!text.contains(&spoofed_checkout.display().to_string()));
+        assert!(!text.contains("/home/dev/project"));
+    }
+
+    #[test]
+    fn run_temp_dir_is_private_0700_rejects_symlinks_and_cleans_up() {
+        let (_tmp, home, _) = home();
+        let dir = ensure_run_temp_dir(&home, "wf-temp-1").unwrap();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        std::fs::write(dir.join("scratch.txt"), "hi").unwrap();
+        assert!(dir.join("scratch.txt").is_file());
+
+        // Rejects non-plain ids and symlinks at every ancestor (including `runs/` and `<run_id>/`),
+        // and removal never deletes through a symlinked ancestor.
+        assert!(ensure_run_temp_dir(&home, "../escape").is_err());
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside.path().join("tmp")).unwrap();
+            std::fs::write(outside.path().join("tmp/keep.txt"), "safe").unwrap();
+            let bad_parent = home.join("runs/wf-link");
+            std::os::unix::fs::symlink(outside.path(), &bad_parent).unwrap();
+            assert!(ensure_run_temp_dir(&home, "wf-link").is_err());
+            remove_run_temp_dir(&home, "wf-link");
+            assert!(
+                outside.path().join("tmp/keep.txt").is_file(),
+                "remove_run_temp_dir must never delete through a symlinked run dir"
+            );
+
+            // Symlinked `runs/` parent also fails closed on create and remove.
+            let linked_home_tmp = tempfile::tempdir().unwrap();
+            let linked_home = tamma_core::paths::canonicalize(linked_home_tmp.path()).unwrap();
+            let outside_runs = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside_runs.path().join("wf-1/tmp")).unwrap();
+            std::fs::write(outside_runs.path().join("wf-1/tmp/keep.txt"), "safe").unwrap();
+            std::os::unix::fs::symlink(outside_runs.path(), linked_home.join("runs")).unwrap();
+            assert!(ensure_run_temp_dir(&linked_home, "wf-1").is_err());
+            remove_run_temp_dir(&linked_home, "wf-1");
+            assert!(
+                outside_runs.path().join("wf-1/tmp/keep.txt").is_file(),
+                "remove_run_temp_dir must never delete through a symlinked runs dir"
+            );
+
+            // Reusing an existing dir tightens lax permissions back to 0700.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let reused = ensure_run_temp_dir(&home, "wf-temp-1").unwrap();
+            assert_eq!(reused, dir);
+            let mode = std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // Cleanup removes the folder.
+        remove_run_temp_dir(&home, "wf-temp-1");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn temp_dir_note_states_environment_facts_without_raw_host_paths_or_unmounted_tmp() {
+        let mut policy = tamma_providers::approvals::ReadPolicy::default();
+        assert!(temp_dir_note(&policy).is_none());
+
+        policy.scratch_dir = Some(PathBuf::from("/state/scratch/run-1"));
+        let unsandboxed = temp_dir_note(&policy).unwrap();
+        assert!(!unsandboxed.contains("/state/scratch/run-1"));
+        assert!(!unsandboxed.contains("/tmp"));
+        assert!(unsandboxed.contains("TMPDIR"));
+        assert!(unsandboxed.contains("TEMP"));
+        assert!(unsandboxed.contains("TMP"));
+        assert!(unsandboxed.contains("$TMPDIR"));
+
+        // sandbox_verified alone (e.g. macOS Seatbelt without private /tmp mount) must NOT mention
+        // `/tmp` at all.
+        policy.sandbox_verified = true;
+        let sandboxed_no_mount = temp_dir_note(&policy).unwrap();
+        assert!(!sandboxed_no_mount.contains("/state/scratch/run-1"));
+        assert!(!sandboxed_no_mount.contains("/tmp"));
+        assert!(sandboxed_no_mount.contains("$TMPDIR"));
+
+        // Only sandbox_verified + private_tmp_mounted states /tmp is mounted.
+        policy.private_tmp_mounted = true;
+        let sandboxed_mounted = temp_dir_note(&policy).unwrap();
+        assert!(!sandboxed_mounted.contains("/state/scratch/run-1"));
+        assert!(sandboxed_mounted.contains("mounted as /tmp"));
     }
 }

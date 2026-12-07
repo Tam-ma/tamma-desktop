@@ -66,7 +66,7 @@
         <Icon name={pinned ? "target" : "route"} size={13} />{pinned ? nameOf(pinned) : i18n.t("switcher.auto")}<Icon name="chevronDown" size={12} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-72 pop-surface p-1 text-xs" align="end" data-testid="switcher-menu">
+        <DropdownMenu.Content preventScroll={false} class="z-50 min-w-72 pop-surface p-1 text-xs" align="end" data-testid="switcher-menu">
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (pinned = null)}>
             <Icon name="route" size={13} /><span class="flex-1">{i18n.t("switcher.auto")}</span>{#if !pinned}<Icon name="check" size={12} />{/if}
           </DropdownMenu.Item>

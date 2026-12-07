@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   let { label, pct, detail = "", testId = undefined }: { label: string; pct: number | null; detail?: string; testId?: string } = $props();
-  const tone = $derived(pct === null ? "" : pct >= 95 ? "bg-danger" : pct >= 90 ? "bg-warn" : "bg-fg");
+  const toneFor = (value: number): string => (value >= 95 ? "bg-danger" : value >= 90 ? "bg-warn" : "bg-fg");
 </script>
 
 <div class="min-w-0" data-testid={testId}>
@@ -24,7 +24,7 @@
     {#if pct === null}
       <span class="absolute inset-0 bg-[repeating-linear-gradient(45deg,transparent_0_4px,var(--color-bg)_4px_8px)]"></span>
     {:else}
-      <span class="absolute inset-y-0 left-0 rounded-full {tone}" style:width="{pct}%"></span>
+      <span class="absolute inset-y-0 left-0 rounded-full {toneFor(pct)}" style:width="{pct}%"></span>
     {/if}
   </div>
   {#if detail}<p class="mt-1 truncate text-2xs text-muted">{detail}</p>{/if}

@@ -6,6 +6,7 @@
  * preserve earlier prose and place each tool line between the text segments
  * instead of clearing and rewriting the reply between steps.
  */
+import { i18n } from "../i18n/i18n.svelte";
 import type { OrcItem } from "../ipc/types";
 import type { TurnStreamEvent } from "../usage/provider-setup";
 
@@ -46,7 +47,8 @@ export function visibleProse(raw: string): string {
 export function formatToolStep(seg: Extract<ChatStreamSegment, { kind: "tool" }>): string {
   const base = seg.summary ? `${seg.name} · ${seg.summary}` : seg.name;
   if (seg.status === "running") return `${base}…`;
-  if (seg.status === "error") return `${base} (failed)`;
+  // A step that failed is the agent's to handle: nothing here asks the person to act.
+  if (seg.status === "error") return i18n.t("chat.tool.failed", { step: base });
   return base;
 }
 
@@ -110,17 +112,15 @@ export function appendChatTurnEvents(
     } else if (e.type === "tool_call_completed") {
       sealed = true;
       const callId = e.callId ?? "";
-      const target =
-        (callId
-          ? segments.find(
-              (s): s is Extract<ChatStreamSegment, { kind: "tool" }> =>
-                s.kind === "tool" && s.turn === turn && s.callId === callId,
-            ) ??
-            segments.find(
-              (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.callId === callId,
-            )
-          : undefined) ??
-        [...segments].reverse().find(
+      const target = callId
+        ? segments.find(
+            (s): s is Extract<ChatStreamSegment, { kind: "tool" }> =>
+              s.kind === "tool" && s.turn === turn && s.callId === callId,
+          ) ??
+          segments.find(
+            (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.callId === callId,
+          )
+        : [...segments].reverse().find(
           (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.status === "running",
         );
       if (target) target.status = e.isError ? "error" : "done";

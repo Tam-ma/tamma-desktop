@@ -17,7 +17,7 @@ pub mod builtin;
 pub(crate) mod commands;
 pub mod role_prompts;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -437,13 +437,9 @@ pub fn line_of(content: &str, offset: usize) -> usize {
 #[allow(clippy::result_large_err)]
 pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
     match toml::from_str::<toml::Table>(content) {
-        Ok(t) => serde_json::to_value(t).map_err(|e| {
-            Diagnostic::error(
-                "CONFIG.PARSE_ERROR",
-                file,
-                format!("unsupported TOML value: {e}"),
-            )
-        }),
+        // A parsed table has string keys and serde-compatible values; non-finite floats
+        // become null, so the conversion cannot fail.
+        Ok(t) => Ok(serde_json::to_value(t).expect("a parsed TOML table converts to JSON")),
         Err(e) => {
             let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", file, e.message().to_owned());
             d.file = Some(file.to_owned());
@@ -454,8 +450,27 @@ pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
 }
 
 /// Serializes a JSON object as TOML (Config Studio power mode).
+///
+/// TOML integers are signed 64-bit, so an unsigned value above `i64::MAX` is
+/// refused here rather than written into a file [`parse_toml`] would reject.
 pub fn to_toml(v: &Value) -> Result<String, String> {
+    if let Some(n) = unrepresentable_integer(v) {
+        return Err(format!(
+            "integer {n} is out of range for TOML (maximum {})",
+            i64::MAX
+        ));
+    }
     toml::to_string_pretty(v).map_err(|e| e.to_string())
+}
+
+/// The first number in `v` that is neither an `i64` nor a float.
+fn unrepresentable_integer(v: &Value) -> Option<&serde_json::Number> {
+    match v {
+        Value::Number(n) if !n.is_i64() && !n.is_f64() => Some(n),
+        Value::Array(items) => items.iter().find_map(unrepresentable_integer),
+        Value::Object(map) => map.values().find_map(unrepresentable_integer),
+        _ => None,
+    }
 }
 
 fn collect_files(dir: &Path, exts: &[&str], recursive: bool, out: &mut Vec<PathBuf>) {
@@ -680,9 +695,14 @@ pub fn load_local(repo_root: &Path) -> LayerDoc {
     out
 }
 
+/// `<repo>/.tamma`, the folder that holds `local.toml`.
+pub fn local_dir(repo_root: &Path) -> PathBuf {
+    repo_root.join(".tamma")
+}
+
 /// `<repo>/.tamma/local.toml`.
 pub fn local_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".tamma").join("local.toml")
+    local_dir(repo_root).join("local.toml")
 }
 
 // ------------------------------------------------------------------ merge
@@ -809,23 +829,24 @@ pub fn set_path(v: &mut Value, path: &str, value: Value) -> Result<(), String> {
     let Some((last, parents)) = segs.split_last() else {
         return Err("empty config path".into());
     };
-    if !v.is_object() {
-        *v = json!({});
-    }
-    let mut cur = v;
-    for seg in parents {
-        let obj = cur
-            .as_object_mut()
-            .ok_or_else(|| format!("`{seg}` is not a table"))?;
-        cur = obj.entry((*seg).to_owned()).or_insert_with(|| json!({}));
-        if !cur.is_object() {
-            return Err(format!("`{seg}` is not a table"));
+    let mut map = match std::mem::take(v) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let result = (|| {
+        let mut cur = &mut map;
+        for seg in parents {
+            cur = cur
+                .entry((*seg).to_owned())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| format!("`{seg}` is not a table"))?;
         }
-    }
-    cur.as_object_mut()
-        .ok_or_else(|| "parent is not a table".to_owned())?
-        .insert((*last).to_owned(), value);
-    Ok(())
+        cur.insert((*last).to_owned(), value);
+        Ok(())
+    })();
+    *v = Value::Object(map);
+    result
 }
 
 /// Removes `path`; returns whether anything was removed. Empty parent tables are pruned.
@@ -1291,18 +1312,40 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "expected a boolean",
         ));
     }
-    if v["project"]
-        .get("test_command_fingerprint")
-        .is_some_and(|f| {
+    for key in ["test_command_fingerprint", "lint_command_fingerprint"] {
+        if v["project"].get(key).is_some_and(|f| {
             !f.as_str().is_some_and(|f| {
                 f.is_empty() || (f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        }) {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("project.{key}"),
+                "expected a SHA-256 hex digest",
+            ));
+        }
+    }
+    if v["project"]
+        .get("lint_command_declined")
+        .is_some_and(|offer| {
+            !offer.as_array().is_some_and(|commands| {
+                commands.len() <= 64
+                    && commands.iter().all(|c| {
+                        c.as_array().is_some_and(|args| {
+                            !args.is_empty()
+                                && args.len() <= 64
+                                && args
+                                    .iter()
+                                    .all(|a| a.as_str().is_some_and(|s| s.len() <= 4096))
+                        })
+                    })
             })
         })
     {
         out.push(Diagnostic::error(
             "CONFIG.INVALID_VALUE",
-            "project.test_command_fingerprint",
-            "expected a SHA-256 hex digest",
+            "project.lint_command_declined",
+            "expected a list of command argument arrays",
         ));
     }
     if v["project"]
@@ -1475,8 +1518,8 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
         return out;
     }
     let p = "config.studio";
-    if let Some(f) = s["switching"]["failoverAtPct"].as_i64() {
-        if !(50..=100).contains(&f) {
+    if let Some(v) = s["switching"].get("failoverAtPct") {
+        if !v.as_i64().is_some_and(|f| (50..=100).contains(&f)) {
             out.push(Diagnostic::error(
                 "CONFIG.INVALID_VALUE",
                 format!("{p}.switching.failoverAtPct"),
@@ -1484,12 +1527,12 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
             ));
         }
     }
-    if let Some(a) = s["review"]["minApprovals"].as_i64() {
-        if !(0..=3).contains(&a) {
+    if let Some(v) = s["review"].get("minApprovals") {
+        if !v.as_i64().is_some_and(|a| (0..=3).contains(&a)) {
             out.push(Diagnostic::error(
                 "CONFIG.INVALID_VALUE",
                 format!("{p}.review.minApprovals"),
-                "min approvals must be 0-3",
+                "min approvals must be an integer from 0 to 3",
             ));
         }
     }
@@ -1503,6 +1546,8 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
                     format!("{kind} needs at least one model"),
                 ));
             }
+            let mut seen = BTreeSet::new();
+            let mut has_duplicate = false;
             for m in &items {
                 if !is_model_ref(m) {
                     out.push(Diagnostic::error(
@@ -1511,6 +1556,16 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
                         format!("`{m}` is not a provider/model id"),
                     ));
                 }
+                if !seen.insert(*m) {
+                    has_duplicate = true;
+                }
+            }
+            if has_duplicate {
+                out.push(Diagnostic::error(
+                    "CONFIG.INVALID_VALUE",
+                    format!("{p}.tasks.{kind}"),
+                    format!("{kind} lists a model twice"),
+                ));
             }
         }
     }

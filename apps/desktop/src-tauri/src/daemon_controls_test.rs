@@ -95,6 +95,17 @@ async fn desktop_user_session_can_change_dial_and_unauthenticated_client_cannot(
     .unwrap();
     let set = invoke(&desktop, json!({"op": "governance_dial_set", "value": 90})).await;
     assert_eq!(set["value"], 90);
+    let record = daemon_record(&desktop).await;
+    let page = desktop.replay(0, 512).await.unwrap();
+    let event = page
+        .events
+        .last()
+        .expect("setting the dial recorded an event");
+    assert!(record.contains(&format!(
+        "{} {} {}",
+        event["seq"], event["recorded_at"], event["type"]
+    )));
+    assert!(record.starts_with("runs: "));
     assert_eq!(
         invoke(&desktop, json!({"op": "governance_dial_get"})).await["value"],
         90
@@ -523,6 +534,7 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
         usage_reported: None,
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     });
 
     let reply = invoke(

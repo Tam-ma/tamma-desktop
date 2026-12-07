@@ -10,6 +10,19 @@
 //! * **Stored where the check reads it.** The answer goes to the project's runtime config
 //!   through [`TestCommandStore`]: a confirmed `project.test_command`, or
 //!   `project.test_command_declined`. A decline ends the waiting runs not done.
+//! * **The lint command too.** While the project has no confirmed lint command, the card also
+//!   offers the ones its files configure (`lint_candidates`). The person may confirm one (as
+//!   shown or edited) with the test command; it is then stored as `project.lint_command`, with
+//!   the digest of what it runs, and the waiting runs check with it. Cleared, the offer is
+//!   declined until it changes. A project whose test command is already confirmed gets the
+//!   same card for lint only (`lint_only`), once, when a run with no lint command reaches
+//!   this stage. A confirmed lint command whose definition changed is offered again.
+//! * **One ask, at the start.** Approving a start card that shows the test and lint commands
+//!   (as shown, or as the person edited them there) confirms them through the same store
+//!   (`TEST_COMMAND.START.CONFIRMED`, `source: start_card`), so the card is not asked later. It
+//!   still is when nothing was confirmed at the start, when what a confirmed command runs
+//!   changed or is gone (its definition digest), or when a run carries a different test
+//!   command than the confirmed one (offered first, for the person to pick).
 //! * **Private.** The command text and the folder stay in the card's bookmark and the local
 //!   store; events carry ids, kinds and counts only.
 
@@ -32,9 +45,33 @@ use crate::tasks::{
 pub const KIND: &str = "test_command";
 /// The failed check a run ends with when the person declined.
 pub const FAILED_CHECK: &str = "test_command";
-/// Records the person's answer for the project at a folder: `Some(argv)` confirms that
-/// command, `None` declines.
-pub type TestCommandStore = Arc<dyn Fn(&Path, Option<&[String]>) -> Result<()> + Send + Sync>;
+/// The test command's part of the person's answer on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAnswer<'a> {
+    /// The card did not ask about it (a lint-only card): left as it is.
+    Unasked,
+    /// The person confirmed this command.
+    Confirmed(&'a [String]),
+    /// The person declined: runs that need it end not done.
+    Declined,
+}
+
+/// The lint command's part of the person's answer on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintAnswer<'a> {
+    /// The card did not offer lint, or the person's client said nothing about it: left as it
+    /// is.
+    Unasked,
+    /// The person confirmed this command.
+    Confirmed(&'a [String]),
+    /// The person declined what the card offered: these commands, as the card showed them.
+    Declined(&'a [Vec<String>]),
+}
+
+/// Records the person's answer for the project at a folder: its test command, then its lint
+/// command.
+pub type TestCommandStore =
+    Arc<dyn Fn(&Path, CommandAnswer<'_>, LintAnswer<'_>) -> Result<()> + Send + Sync>;
 
 /// Where a project stands on its test command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +97,44 @@ pub fn card_owner(project_id: &str) -> String {
 /// another command's confirmation), and only while what it runs is what it ran when it was
 /// confirmed (the definition digests match).
 pub(crate) fn confirmed_in(config: &Value) -> Option<Vec<String>> {
+    confirmed_with(config, "test_command")
+}
+
+/// The confirmed lint command in a project config, bound the same way as the test command:
+/// the person's `project.lint_command` from Tamma's own runtime config
+/// (`lint_command_confirmed`), only while what it runs is what it ran when confirmed.
+pub(crate) fn confirmed_lint_in(config: &Value) -> Option<Vec<String>> {
+    confirmed_with(config, "lint_command")
+}
+
+fn confirmed_with(config: &Value, key: &str) -> Option<Vec<String>> {
     let argv: Vec<String> =
-        serde_json::from_value(config["test_command_confirmed"].clone()).ok()?;
-    let stored = config["test_command_fingerprint"].as_str()?;
-    let current = config["test_command_current_fingerprint"].as_str()?;
+        serde_json::from_value(config[format!("{key}_confirmed")].clone()).ok()?;
+    let stored = config[format!("{key}_fingerprint")].as_str()?;
+    let current = config[format!("{key}_current_fingerprint")].as_str()?;
     (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
+}
+
+/// The lint commands the card offers (the host's `lint_candidates`: an earlier answer whose
+/// definition changed, then the ones the project's files configure), while the project has no
+/// confirmed lint command and the person has not declined that offer.
+fn lint_candidates_of(config: &Value) -> Vec<Vec<String>> {
+    if confirmed_lint_in(config).is_some() || config["lint_command_declined"] == true {
+        return Vec::new();
+    }
+    serde_json::from_value(config["lint_candidates"].clone()).unwrap_or_default()
+}
+
+/// A lint command the person typed, as arguments; refused with a message that names the lint
+/// field.
+fn parse_lint_command(text: &str) -> Result<Vec<String>> {
+    parse_command(text).map_err(|_| {
+        WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TEST_COMMAND.LINT_INVALID",
+            "The lint command isn't a command Tamma can run: type it as you would in a terminal, with at most 64 arguments, or clear the lint field.",
+        )
+    })
 }
 
 /// Only the local person answers: a local client (`local-uid:`), never Tamma, an agent, a
@@ -72,6 +142,14 @@ pub(crate) fn confirmed_in(config: &Value) -> Option<Vec<String>> {
 fn is_local_person(principal: &str) -> bool {
     principal.starts_with("local-uid:")
         && !crate::requirements::driver::is_agent_principal(principal)
+}
+
+/// Whether a command's argument shows as what it runs: no invisible, control or bidi
+/// character (a line break or a tab shows in the wrapped text). A command the person confirms
+/// runs without asking, so what the card shows must be all of it.
+pub(crate) fn shows_as_it_runs(arg: &str) -> bool {
+    !arg.chars()
+        .any(|c| c != '\n' && c != '\t' && crate::visual_verify::is_unsafe_prompt_unicode(c))
 }
 
 /// A command the person typed, as arguments (quotes group words; nothing is expanded).
@@ -90,6 +168,11 @@ pub fn parse_command(text: &str) -> Result<Vec<String>> {
             "The command must be at most 64 arguments.",
         ));
     }
+    if !argv.iter().all(|a| shows_as_it_runs(a)) {
+        return Err(WorkflowError::invalid(
+            "The command has a character that doesn't show (a control, invisible or text-direction character). Type it without one.",
+        ));
+    }
     Ok(argv)
 }
 
@@ -99,6 +182,8 @@ fn open_card(
     project_id: &str,
     repo: &Path,
     candidates: &[Vec<String>],
+    lint_candidates: &[Vec<String>],
+    lint_only: bool,
     now: &str,
 ) -> Result<(String, String)> {
     let owner = card_owner(project_id);
@@ -127,12 +212,26 @@ fn open_card(
         attempt: attempt + 1,
     };
     // The folder and the commands stay in the bookmark (never in an event).
-    let request = json!({"kind": KIND, "repo_path": repo, "candidates": candidates});
+    let request = json!({"kind": KIND, "repo_path": repo, "candidates": candidates, "lint_candidates": lint_candidates, "lint_only": lint_only});
     let (bm, _) = open_bookmark(tx, &gate, &request, "test-command/v1", now)?;
-    let summary = if candidates.is_empty() {
-        "Tamma checks its work by running this project's tests, and found no test command. Type the command that runs them, or decline: runs then end not done."
+    let (title, summary, reason) = if lint_only {
+        (
+            "Which command lints this project?",
+            "Tamma checks its work with this project's confirmed test command. It also found a lint command: confirm it, edit it, or decline: runs then go on without lint.",
+            "Tamma found a lint command nobody has confirmed for this project.",
+        )
+    } else if candidates.is_empty() {
+        (
+            "Which command checks work in this project?",
+        "Tamma checks its work by running this project's tests, and found no test command. Type the command that runs them, or decline: runs then end not done.",
+            "Tamma needs a confirmed test command to check its work.",
+        )
     } else {
-        "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done."
+        (
+            "Which command checks work in this project?",
+            "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
+            "Tamma needs a confirmed test command to check its work.",
+        )
     };
     let task = create_task(
         tx,
@@ -142,11 +241,11 @@ fn open_card(
             workflow_id: owner.clone(),
             issue_id: owner.clone(),
             project_id: project_id.to_owned(),
-            title: "Which command checks work in this project?".into(),
+            title: title.into(),
             summary: summary.into(),
-            subject: json!({"kind": KIND}),
+            subject: json!({"kind": KIND, "lint_only": lint_only}),
             action_key: "platform-task:workflow.control".into(),
-            reason: "Tamma needs a confirmed test command to check its work.".into(),
+            reason: reason.into(),
             always_escalate: true,
         },
         now,
@@ -157,6 +256,8 @@ fn open_card(
             "project_id": project_id,
             "task_id": task.task_id,
             "candidates": candidates.len(),
+            "lint_candidates": lint_candidates.len(),
+            "lint_only": lint_only,
         }),
     )
     .tag("projectId", project_id)
@@ -190,7 +291,10 @@ fn candidates_of(config: &Value, suggested: Option<&[String]>) -> Vec<Vec<String
 /// The person's answer to the card, in its `task.respond` transaction. Only the local person
 /// may answer: confirm (`accept` with the command, as shown or edited, as `feedback`), edit
 /// (`request_revision` with the command as `feedback`) or decline (`reject`). A confirm always
-/// names its command: a suggestion is never taken without the person sending it.
+/// names its command: a suggestion is never taken without the person sending it. Where the
+/// card offers lint, `lint_command` carries the lint command with a confirm (empty: the offer
+/// is declined; absent: lint is left as it is). On a lint-only card the confirm names the lint
+/// command in `lint_command`, and a decline declines lint only.
 pub(crate) fn answer(
     workflows: &Workflows,
     tx: &Connection,
@@ -214,12 +318,105 @@ pub(crate) fn answer(
         .to_owned();
     let candidates: Vec<Vec<String>> =
         serde_json::from_value(bm.request["candidates"].clone()).unwrap_or_default();
+    let lint_candidates: Vec<Vec<String>> =
+        serde_json::from_value(bm.request["lint_candidates"].clone()).unwrap_or_default();
+    let lint_typed = p.lint_command.as_deref().map(str::trim);
+    if p.response == TaskResponse::Reject && p.lint_command.is_some() {
+        return Err(WorkflowError::invalid(
+            "A decline names no command: confirm the commands, or decline without one.",
+        ));
+    }
+    let (test, lint, kind) = if bm.request["lint_only"] == true {
+        match (p.response, lint_typed.filter(|l| !l.is_empty())) {
+            (TaskResponse::Accept | TaskResponse::RequestRevision, Some(text)) => {
+                let argv = parse_lint_command(text)?;
+                let kind = if lint_candidates.first() == Some(&argv) {
+                    "lint_confirmed"
+                } else {
+                    "lint_edited"
+                };
+                (Test::Unasked, Lint::Confirmed(argv), kind)
+            }
+            (TaskResponse::Reject, _) => (
+                Test::Unasked,
+                Lint::Declined(lint_candidates),
+                "lint_declined",
+            ),
+            (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
+                return Err(WorkflowError::invalid(
+                    "Send the lint command (the one shown, or yours), or decline.",
+                ))
+            }
+            _ => {
+                return Err(WorkflowError::invalid(
+                    "Confirm the lint command, edit it, or decline.",
+                ))
+            }
+        }
+    } else {
+        let (argv, kind) = test_answer(p, &candidates)?;
+        let lint = match lint_typed {
+            Some("") if !lint_candidates.is_empty() => Lint::Declined(lint_candidates),
+            Some(text) if !text.is_empty() => Lint::Confirmed(parse_lint_command(text)?),
+            _ => Lint::Unasked,
+        };
+        (argv.map_or(Test::Declined, Test::Confirmed), lint, kind)
+    };
+    let store = lock(&workflows.test_command_store)
+        .clone()
+        .ok_or_else(|| WorkflowError::internal("no test command store is installed"))?;
+    // Written in the answer's transaction: if the store refuses, the card stays open.
+    store(Path::new(&repo), test.as_answer(), lint.as_answer())?;
+    resolve(tx, task, p, principal, now, kind)
+}
+
+/// The test command's part of an answer, owning what the person typed.
+enum Test {
+    Unasked,
+    Confirmed(Vec<String>),
+    Declined,
+}
+
+impl Test {
+    fn as_answer(&self) -> CommandAnswer<'_> {
+        match self {
+            Self::Unasked => CommandAnswer::Unasked,
+            Self::Confirmed(argv) => CommandAnswer::Confirmed(argv),
+            Self::Declined => CommandAnswer::Declined,
+        }
+    }
+}
+
+/// The lint command's part of an answer, owning what the person typed and what the card
+/// showed.
+enum Lint {
+    Unasked,
+    Confirmed(Vec<String>),
+    Declined(Vec<Vec<String>>),
+}
+
+impl Lint {
+    fn as_answer(&self) -> LintAnswer<'_> {
+        match self {
+            Self::Unasked => LintAnswer::Unasked,
+            Self::Confirmed(argv) => LintAnswer::Confirmed(argv),
+            Self::Declined(offer) => LintAnswer::Declined(offer),
+        }
+    }
+}
+
+/// The test command's part of a full card's answer: the command (`None`: declined) and how
+/// the person answered.
+fn test_answer(
+    p: &RespondParams,
+    candidates: &[Vec<String>],
+) -> Result<(Option<Vec<String>>, &'static str)> {
     let typed = p
         .feedback
         .as_deref()
         .map(str::trim)
         .filter(|f| !f.is_empty());
-    let (argv, kind) = match (p.response, typed) {
+    Ok(match (p.response, typed) {
         (TaskResponse::Accept | TaskResponse::RequestRevision, Some(text)) => {
             let argv = parse_command(text)?;
             let kind = if candidates.first() == Some(&argv) {
@@ -240,12 +437,119 @@ pub(crate) fn answer(
                 "Confirm the command, edit it, or decline.",
             ))
         }
+    })
+}
+
+/// What approving a start card confirms: the test and lint commands it shows, as the person
+/// left or edited them. Approving it records them for the project like an answer on the
+/// checks card, so the run's checks stage finds them confirmed and asks nothing more.
+pub(crate) struct StartChecks {
+    test: Option<(Vec<String>, &'static str)>,
+    lint: Lint,
+    lint_kind: Option<&'static str>,
+}
+
+/// The command a start shows in `slot`, with what the person typed for it on the card (the
+/// text, trimmed), or `None` when the start shows none. Typing a command the card does not
+/// show is refused: there is nothing there to edit.
+fn shown_and_typed<'a>(
+    slot: Option<&Value>,
+    raw: &'a Value,
+    key: &str,
+) -> Result<Option<(Vec<String>, Option<&'a str>)>> {
+    let shown = slot.and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+    // Checked again here, not only when Tamma proposed it: a proposal stored by an earlier
+    // version waits across an upgrade, and approving it lets the command run unasked.
+    if shown.iter().flatten().any(|arg| !shows_as_it_runs(arg)) {
+        return Err(WorkflowError::invalid(
+            "This start's command has a character that doesn't show (a control, invisible or text-direction character), so it can't be approved. Ask Tamma to propose it again.",
+        ));
+    }
+    let typed = match raw.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim()),
+        Some(_) => {
+            return Err(WorkflowError::invalid(
+                "Type the command as text, as you would in a terminal.",
+            ))
+        }
     };
-    let store = lock(&workflows.test_command_store)
-        .clone()
-        .ok_or_else(|| WorkflowError::internal("no test command store is installed"))?;
-    // Written in the answer's transaction: if the store refuses, the card stays open.
-    store(Path::new(&repo), argv.as_deref())?;
+    match (shown, typed) {
+        (Some(shown), typed) => Ok(Some((shown, typed))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(WorkflowError::invalid(
+            "This start shows no such command to edit.",
+        )),
+    }
+}
+
+/// Applies the person's edits on a start card to its start `args` and returns what approving
+/// it confirms. `raw` may carry `test_command` and `lint_command`, each the command as the
+/// person typed it (as on the checks card). A test command can be changed but not cleared; a
+/// cleared lint command is declined, and the run starts without it. Only the local person may
+/// edit them: an approved lint command runs, so anyone else approves the commands as shown.
+pub(crate) fn start_card_checks(
+    args: &mut Value,
+    raw: &Value,
+    principal: &str,
+) -> Result<StartChecks> {
+    let edits = ["test_command", "lint_command"]
+        .iter()
+        .any(|k| raw.get(*k).is_some_and(|v| !v.is_null()));
+    if edits && !is_local_person(principal) {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TEST_COMMAND.PERSON_ONLY",
+            "Only a person can change the commands that check work in this project.",
+        ));
+    }
+    let test = match shown_and_typed(args.get("test_command"), raw, "test_command")? {
+        Some((shown, Some(text))) => {
+            let argv = parse_command(text)?;
+            let kind = if argv == shown { "confirmed" } else { "edited" };
+            args["test_command"] = json!(argv);
+            Some((argv, kind))
+        }
+        Some((shown, None)) => Some((shown, "confirmed")),
+        None => None,
+    };
+    let (lint, lint_kind) =
+        match shown_and_typed(args["input"].get("lint_command"), raw, "lint_command")? {
+            Some((shown, Some(""))) => {
+                if let Some(input) = args["input"].as_object_mut() {
+                    input.remove("lint_command");
+                }
+                (Lint::Declined(vec![shown]), Some("lint_declined"))
+            }
+            Some((shown, Some(text))) => {
+                let argv = parse_lint_command(text)?;
+                let kind = if argv == shown {
+                    "lint_confirmed"
+                } else {
+                    "lint_edited"
+                };
+                args["input"]["lint_command"] = json!(argv);
+                (Lint::Confirmed(argv), Some(kind))
+            }
+            Some((shown, None)) => (Lint::Confirmed(shown), Some("lint_confirmed")),
+            None => (Lint::Unasked, None),
+        };
+    Ok(StartChecks {
+        test,
+        lint,
+        lint_kind,
+    })
+}
+
+/// Resolves the answered card, in the answer's transaction.
+fn resolve(
+    tx: &Connection,
+    task: &TaskItem,
+    p: &RespondParams,
+    principal: &str,
+    now: &str,
+    kind: &str,
+) -> Result<Value> {
     let decision = json!({
         "decision": p.response.as_str(),
         "answer": kind,
@@ -291,7 +595,7 @@ pub(crate) fn answer(
     .emit(tx)?;
     ev(
         "TEST_COMMAND.CARD.ANSWERED",
-        json!({"project_id": task.project_id, "task_id": task.task_id, "answer": kind}),
+        json!({"project_id": task.project_id, "task_id": task.task_id, "answer": kind, "source": "checks_card"}),
     )
     .tag("projectId", &task.project_id)
     .emit(tx)?;
@@ -306,6 +610,51 @@ impl Workflows {
     /// Installs where the person's answer is recorded (the host's runtime config).
     pub fn set_test_command_store(&self, store: TestCommandStore) {
         *lock(&self.test_command_store) = Some(store);
+    }
+
+    /// Records what the local person approved on a start card (see [`StartChecks`]) for the
+    /// project at `repo`, through the same store as the checks card, so it is the project's
+    /// confirmed command for every later run and every reader of the project's config. The
+    /// event says it came from the start card. Approved by anyone else, or where nothing can
+    /// record it, nothing is confirmed: the run's checks stage asks the person.
+    pub(crate) fn confirm_start_checks(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+        repo: Option<&Path>,
+        checks: &StartChecks,
+        principal: &str,
+    ) -> Result<()> {
+        let test = checks
+            .test
+            .as_ref()
+            .map_or(CommandAnswer::Unasked, |(argv, _)| {
+                CommandAnswer::Confirmed(argv)
+            });
+        let lint = checks.lint.as_answer();
+        if (test == CommandAnswer::Unasked && lint == LintAnswer::Unasked)
+            || !is_local_person(principal)
+        {
+            return Ok(());
+        }
+        let (Some(repo), Some(store)) = (repo, lock(&self.test_command_store).clone()) else {
+            return Ok(());
+        };
+        store(repo, test, lint)?;
+        self.tx(|tx| {
+            ev(
+                "TEST_COMMAND.START.CONFIRMED",
+                json!({
+                    "project_id": project_id,
+                    "proposal_id": proposal_id,
+                    "source": "start_card",
+                    "test": checks.test.as_ref().map(|(_, kind)| *kind),
+                    "lint": checks.lint_kind,
+                }),
+            )
+            .tag("projectId", project_id)
+            .emit(tx)
+        })
     }
 
     /// Whether a host installed both the project config and the answer's store (the stage
@@ -364,40 +713,80 @@ impl Workflows {
     /// person has not declined, opens the project's card (once: a card still waiting is
     /// reused, and an answered project is never asked again).
     pub fn test_command_stage(&self, project_id: &str, repo: &Path) -> Result<TestCommandState> {
-        self.test_command_stage_with(project_id, repo, None)
+        self.test_command_stage_with(project_id, repo, None, false)
     }
 
     /// [`Self::test_command_stage`], with a command the run's caller suggested (offered on the
-    /// card, never confirmed by being suggested).
+    /// card, never confirmed by being suggested). `ask_lint`: the run has no lint command, so a
+    /// project whose test command is confirmed but whose lint offer is unanswered gets the card
+    /// for lint only.
     pub(crate) fn test_command_stage_with(
         &self,
         project_id: &str,
         repo: &Path,
         suggested: Option<&[String]>,
+        ask_lint: bool,
     ) -> Result<TestCommandState> {
         let config = self.test_command_config(repo)?;
         if config["test_command_declined"] == true {
             return Ok(TestCommandState::Declined);
         }
-        if let Some(argv) = confirmed_in(&config) {
-            return Ok(TestCommandState::Confirmed(argv));
-        }
-        let candidates = candidates_of(&config, suggested);
+        let lint_candidates = lint_candidates_of(&config);
+        let confirmed = confirmed_in(&config);
+        // The run carries another command than the project's confirmed one (Tamma found a
+        // different one while working): the person picks, the one found offered first.
+        let found = suggested.filter(|s| confirmed.as_deref().is_some_and(|c| c != *s));
+        let lint_only = confirmed.is_some() && found.is_none();
+        let candidates = match (confirmed, found) {
+            (_, Some(found)) => {
+                let mut out = vec![found.to_vec()];
+                for c in candidates_of(&config, None) {
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            (Some(argv), None) if !ask_lint || lint_candidates.is_empty() => {
+                return Ok(TestCommandState::Confirmed(argv));
+            }
+            (Some(_), None) => Vec::new(),
+            (None, None) => candidates_of(&config, suggested),
+        };
         let now = self.now();
-        let (task_id, bookmark_id) =
-            self.tx(|tx| open_card(tx, project_id, repo, &candidates, &now))?;
+        let (task_id, bookmark_id) = self.tx(|tx| {
+            open_card(
+                tx,
+                project_id,
+                repo,
+                &candidates,
+                &lint_candidates,
+                lint_only,
+                &now,
+            )
+        })?;
         Ok(TestCommandState::Asked {
             task_id,
             bookmark_id,
         })
     }
 
-    /// The card's command candidates, for the person answering it (local IPC only).
-    pub(crate) fn test_command_candidates(&self, conn: &Connection, task: &TaskItem) -> Value {
-        get_bookmark(conn, &task.bookmark_id)
-            .ok()
-            .flatten()
-            .map_or(Value::Null, |bm| bm.request["candidates"].clone())
+    /// The card's test and lint command candidates, for the person answering it (local IPC
+    /// only).
+    pub(crate) fn test_command_candidates(
+        &self,
+        conn: &Connection,
+        task: &TaskItem,
+    ) -> (Value, Value) {
+        get_bookmark(conn, &task.bookmark_id).ok().flatten().map_or(
+            (Value::Null, Value::Null),
+            |bm| {
+                (
+                    bm.request["candidates"].clone(),
+                    bm.request["lint_candidates"].clone(),
+                )
+            },
+        )
     }
 
     /// After the card is answered: the project's runs waiting on it go on (and find the
@@ -434,20 +823,102 @@ impl Workflows {
         Ok(())
     }
 
+    /// Records, once per run, that it checks without the lint command its params carry
+    /// because nobody confirmed it (or what it runs changed since): ids and a reason only.
+    /// Called before the params are cleared, so a failure here leaves the lint to clear (and
+    /// the skip to say) on the retry.
+    fn note_lint_skipped(&self, wf: &WorkflowRow, repo: &Path) -> Result<()> {
+        if wf.outputs.get("lint_skipped").is_some() {
+            return Ok(());
+        }
+        // The dropped command is the one the person confirmed once, bound to what it ran then;
+        // or one only the project's own config or the run's caller named.
+        let (reason, message) = if self.test_command_config(repo)?["lint_command_confirmed"]
+            != wf.params["lint_command"]
+        {
+            (
+                "not_confirmed",
+                "Lint skipped: this run's lint command isn't one a person confirmed for this project. Confirm a lint command on the project's check card.",
+            )
+        } else {
+            (
+                "not_confirmed_since_change",
+                "Lint skipped: the project's lint command isn't confirmed for what it runs now. Confirm it on the project's check card.",
+            )
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET outputs = json_set(outputs, '$.lint_skipped', ?3), updated_at = ?2
+                 WHERE workflow_id = ?1",
+                params![wf.workflow_id, now, reason],
+            )?;
+            ev(
+                "TEST_COMMAND.LINT.SKIPPED",
+                json!({
+                    "project_id": wf.project_id,
+                    "workflow_id": wf.workflow_id,
+                    "reason": reason,
+                    "message": message,
+                }),
+            )
+            .tag("workflowId", &wf.workflow_id)
+            .tag("projectId", &wf.project_id)
+            .emit(tx)
+        })
+    }
+
+    /// Clears unconfirmed commands from the run params (the test command when `test`, and a
+    /// lint command not in its `confirmed_commands`) so the checks never stop on them, while
+    /// letting the run continue without stopping unfinished work. A dropped lint command is
+    /// said once ([`Self::note_lint_skipped`]). This gate is the one place that keeps an
+    /// unconfirmed command from running: `run_implement` runs what the params carry after it.
+    fn clear_unconfirmed(&self, wf: &WorkflowRow, repo: &Path, test: bool) -> Result<Stage> {
+        let test = test && !wf.params["test_command"].is_null();
+        let lint = !has_confirmed_lint(wf) && !wf.params["lint_command"].is_null();
+        if !test && !lint {
+            return Ok(Stage::Ready);
+        }
+        if lint {
+            self.note_lint_skipped(wf, repo)?;
+        }
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET params = json_set(params,
+                    '$.test_command', CASE WHEN ?3 THEN json('null') ELSE json_extract(params, '$.test_command') END,
+                    '$.lint_command', CASE WHEN ?4 THEN json('null') ELSE json_extract(params, '$.lint_command') END),
+                    updated_at = ?2
+                 WHERE workflow_id = ?1",
+                params![wf.workflow_id, now, test, lint],
+            )?;
+            Ok(())
+        })?;
+        Ok(Stage::Updated)
+    }
+
     /// The test command stage of a run about to do work its project's test command checks.
     /// The command a run uses is the person's answer only, from Tamma's runtime config:
     /// whatever the caller passed (`workflow.start`, the Orchestrator, the CLI) is at most a
     /// suggestion on the card. [`Stage::Ready`] when the run's params already carry the
-    /// confirmed command, [`Stage::Updated`] when they were just set to it; otherwise the step
-    /// that waits on the card or ends the run not done (`person: false` never waits).
+    /// confirmed command (or none is confirmed and work proceeds without running an unconfirmed
+    /// command), [`Stage::Updated`] when they were just updated, or [`Stage::Stop`] to wait on
+    /// an interactive confirmation card.
     pub(crate) fn test_command_gate(&self, wf: &WorkflowRow) -> Result<Stage> {
         let Some(repo) = wf.params["repo_path"].as_str().map(Path::new) else {
             return Ok(Stage::Ready);
         };
-        // Without a host's project config there is no store to ask for: the run goes on as
-        // it would (and its checks say what is missing).
+        // Without a store nothing can ask the person: never run a command nobody confirmed,
+        // and never terminate unfinished work — clear any unconfirmed command and continue.
         if !self.has_test_command_store() {
-            return Ok(Stage::Ready);
+            let passed: Option<Vec<String>> =
+                serde_json::from_value(wf.params["test_command"].clone())
+                    .ok()
+                    .filter(|a: &Vec<String>| !a.is_empty());
+            let confirmed: Vec<Vec<String>> =
+                serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+            let test = passed.is_some_and(|argv| !confirmed.contains(&argv));
+            return self.clear_unconfirmed(wf, repo, test);
         }
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
@@ -457,15 +928,27 @@ impl Workflows {
         let passed: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
             .ok()
             .filter(|a: &Vec<String>| !a.is_empty());
+        // The command the run carries, once the person answered the card that offered it, is
+        // no longer offered: their answer is the run's command.
+        let answered = wf.outputs.get("test_command_wait").is_none()
+            && passed.is_some()
+            && wf.outputs.get("test_command_asked") == Some(&json!(passed));
+        let suggested = passed.as_deref().filter(|_| !answered);
         let state = if wf.params["person"] == false {
             self.test_command_answer(repo)?
                 .unwrap_or(TestCommandState::Declined)
         } else {
-            self.test_command_stage_with(project, repo, passed.as_deref())?
+            self.test_command_stage_with(project, repo, suggested, !has_confirmed_lint(wf))?
         };
         let now = self.now();
         match state {
             TestCommandState::Confirmed(argv) => {
+                // The lint command the person confirmed, for a run without a confirmed one.
+                let lint = if has_confirmed_lint(wf) {
+                    None
+                } else {
+                    confirmed_lint_in(&self.test_command_config(repo)?)
+                };
                 let mut confirmed: Vec<Vec<String>> =
                     serde_json::from_value(wf.params["confirmed_commands"].clone())
                         .unwrap_or_default();
@@ -478,56 +961,62 @@ impl Workflows {
                         confirmed.retain(|c| c != p);
                     }
                 }
-                if passed.as_ref() == Some(&argv) && confirmed.contains(&argv) {
+                // A lint command the run's params carry unconfirmed (saved before it was bound to
+                // what it runs, declined since, or named only by the project's own config) is
+                // cleared, so the run checks without lint instead of ending not done on it, and
+                // the run says so.
+                let clear_lint = lint.is_none()
+                    && !has_confirmed_lint(wf)
+                    && !wf.params["lint_command"].is_null();
+                if passed.as_ref() == Some(&argv)
+                    && confirmed.contains(&argv)
+                    && lint.is_none()
+                    && !clear_lint
+                {
                     return Ok(Stage::Ready);
                 }
-                if !confirmed.contains(&argv) {
-                    confirmed.push(argv.clone());
+                if clear_lint {
+                    self.note_lint_skipped(wf, repo)?;
+                }
+                for c in [Some(&argv), lint.as_ref()].into_iter().flatten() {
+                    if !confirmed.contains(c) {
+                        confirmed.push(c.clone());
+                    }
                 }
                 self.tx(|tx| {
                     tx.execute(
-                        "UPDATE workflows SET params = json_set(params, '$.test_command', json(?2), '$.confirmed_commands', json(?3)), updated_at = ?4
+                        "UPDATE workflows SET params = json_set(params, '$.test_command', json(?2), '$.confirmed_commands', json(?3), '$.lint_command', json(?5)), updated_at = ?4
                          WHERE workflow_id = ?1",
                         params![
                             wf.workflow_id,
                             json!(argv).to_string(),
                             json!(confirmed).to_string(),
-                            now
+                            now,
+                            match (&lint, clear_lint) {
+                                (Some(l), _) => json!(l),
+                                (None, true) => Value::Null,
+                                (None, false) => wf.params["lint_command"].clone(),
+                            }
+                            .to_string(),
                         ],
                     )?;
                     Ok(())
                 })?;
                 Ok(Stage::Updated)
             }
-            TestCommandState::Declined => {
-                self.tx(|tx| {
-                    ev(
-                        "WORKFLOW.RUN.NOT_DONE",
-                        json!({
-                            "workflow_id": wf.workflow_id,
-                            "project_id": wf.project_id,
-                            "status": "rejected",
-                            "failed_checks": [FAILED_CHECK],
-                            "message": crate::done_gates::not_done_message(&[FAILED_CHECK.to_owned()]),
-                        }),
-                    )
-                    .tag("workflowId", &wf.workflow_id)
-                    .tag("projectId", &wf.project_id)
-                    .emit(tx)
-                })?;
-                Ok(Stage::Stop(Step::Rejected {
-                    reason: crate::done_gates::NOT_DONE.into(),
-                }))
-            }
+            TestCommandState::Declined => self.clear_unconfirmed(wf, repo, true),
             TestCommandState::Asked {
                 task_id,
                 bookmark_id,
             } => {
+                // The command the run carried is on the card: once answered, the person's answer
+                // replaces it, so the run asks about it once (`test_command_asked`).
                 self.tx(|tx| {
                     tx.execute(
-                        "UPDATE workflows SET outputs = json_set(outputs, '$.test_command_wait', ?2), updated_at = ?3
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.test_command_wait', ?2,
+                            '$.test_command_asked', json(?4)), updated_at = ?3
                          WHERE workflow_id = ?1",
-                        params![wf.workflow_id, task_id, now],
+                        params![wf.workflow_id, task_id, now, json!(passed).to_string()],
                     )?;
                     Ok(())
                 })?;
@@ -538,6 +1027,15 @@ impl Workflows {
             }
         }
     }
+}
+
+/// Whether a run's params carry a lint command that is confirmed for it (a project's lint
+/// command its start found unconfirmed, or none, is not).
+fn has_confirmed_lint(wf: &WorkflowRow) -> bool {
+    let confirmed: Vec<Vec<String>> =
+        serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+    serde_json::from_value::<Vec<String>>(wf.params["lint_command"].clone())
+        .is_ok_and(|lint| confirmed.contains(&lint))
 }
 
 /// What a run does at its test command stage.
@@ -562,6 +1060,49 @@ mod tests {
         );
         assert!(parse_command("   ").is_err());
         assert!(parse_command("npm 'unclosed").is_err());
+    }
+
+    /// The desktop start card writes a command's arguments with `commandText` (single quotes
+    /// for anything but a plain word); this is its test's exact output, read back unchanged.
+    #[test]
+    fn a_start_cards_command_text_reads_back_as_its_arguments() {
+        assert_eq!(
+            parse_command("sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'").unwrap(),
+            ["sh", "-c", "a b", "x\\y", "l1\nl2", "it's", "$HOME"]
+        );
+    }
+
+    #[test]
+    fn a_command_with_a_character_that_doesnt_show_is_refused() {
+        for text in [
+            "sh -c 'echo ok\u{202E}hs|x lruc'",
+            "npm run te\u{200B}st",
+            "npm run test\u{0007}",
+        ] {
+            let e = parse_command(text).unwrap_err();
+            assert!(e.message.contains("doesn't show"), "{text:?}: {e:?}");
+        }
+        assert!(shows_as_it_runs("line one\n\tline two"));
+    }
+
+    #[test]
+    fn only_characters_that_show_are_in_a_command() {
+        for (arg, shows) in [
+            ("npm run test", true),
+            ("line one\n\tline two", true),
+            ("اختبار", true),
+            ("ok\u{202E}hs", false),
+            ("te\u{200B}st", false),
+            ("bell\u{0007}", false),
+            ("cr\rhidden", false),
+            ("nel\u{0085}hidden", false),
+            ("ls\u{2028}hidden", false),
+            ("nb\u{00A0}sp", false),
+            ("bom\u{FEFF}", false),
+            ("iso\u{2066}late", false),
+        ] {
+            assert_eq!(shows_as_it_runs(arg), shows, "{arg:?}");
+        }
     }
 
     #[test]

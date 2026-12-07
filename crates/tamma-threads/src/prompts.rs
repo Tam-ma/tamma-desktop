@@ -87,12 +87,9 @@ fn known(role: &str, action: &str) -> Result<()> {
     }
 }
 
-/// Refuses a symlink anywhere between the user layer root and `file`.
-fn no_symlinks(root: &Path, file: &Path) -> Result<()> {
+/// Refuses a symlink anywhere along `rel` below the user layer `root`.
+fn no_symlinks(root: &Path, rel: &Path) -> Result<()> {
     let mut cur = root.to_path_buf();
-    let rel = file.strip_prefix(root).map_err(|_| {
-        ThreadsError::invalid("prompt file must live inside the user config folder")
-    })?;
     for part in rel.components() {
         cur.push(part);
         if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -104,17 +101,11 @@ fn no_symlinks(root: &Path, file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `body` to `file` through a fresh temp file (`create_new`, so an existing path,
+/// Writes `body` to `dir/name` through a fresh temp file (`create_new`, so an existing path,
 /// symlink or not, is never followed) and an atomic rename; the temp file never outlives a
 /// failure.
-fn write_atomic(file: &Path, body: &[u8]) -> Result<()> {
-    let dir = file
-        .parent()
-        .ok_or_else(|| ThreadsError::internal("prompt file has no folder"))?;
-    let name = file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+fn write_atomic(dir: &Path, name: &str, body: &[u8]) -> Result<()> {
+    let file = dir.join(name);
     let tmp: PathBuf = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::now_v7().simple()));
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -124,7 +115,7 @@ fn write_atomic(file: &Path, body: &[u8]) -> Result<()> {
             f.write_all(body)?;
             f.sync_all()
         })
-        .and_then(|()| std::fs::rename(&tmp, file));
+        .and_then(|()| std::fs::rename(&tmp, &file));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -164,11 +155,14 @@ impl Threads {
         ))
     }
 
+    /// The entry for a pair [`known`] accepted. Every such pair is in the immutable built-in
+    /// layer beneath both override layers (`every_editable_prompt_has_a_builtin_entry`), so it
+    /// always resolves.
     fn prompt_entry(&self, repo: Option<&Path>, role: &str, action: &str) -> Result<Value> {
-        role_prompts::entry(&self.prompt_layers(repo)?, role, action).ok_or_else(|| {
-            ThreadsError::not_found(format!("no prompt for `{role}/{action}`"))
-                .with_data(json!({"code": codes::PROMPT_NOT_FOUND}))
-        })
+        Ok(
+            role_prompts::entry(&self.prompt_layers(repo)?, role, action)
+                .expect("every editable prompt has a built-in entry"),
+        )
     }
 
     pub(crate) fn config_prompts(&self, raw: Value) -> Result<Value> {
@@ -209,14 +203,14 @@ impl Threads {
         match scope_of(p.scope.as_deref(), repo.as_deref())? {
             Scope::User => {
                 let root = self.global_dir()?;
-                let file = role_prompts::user_file(root, &p.role, &p.action);
+                let dir_rel = role_prompts::user_dir_rel(&p.role);
+                let name = role_prompts::user_file_name(&p.action);
+                let rel = dir_rel.join(&name);
                 let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-                no_symlinks(root, &file)?;
-                if let Some(dir) = file.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                no_symlinks(root, &file)?;
-                write_atomic(&file, p.body.as_bytes())?;
+                no_symlinks(root, &rel)?;
+                std::fs::create_dir_all(root.join(&dir_rel))?;
+                no_symlinks(root, &rel)?;
+                write_atomic(&root.join(&dir_rel), &name, p.body.as_bytes())?;
             }
             Scope::Project => {
                 self.apply(
@@ -240,10 +234,11 @@ impl Threads {
         match scope_of(p.scope.as_deref(), repo.as_deref())? {
             Scope::User => {
                 let root = self.global_dir()?;
-                let file = role_prompts::user_file(root, &p.role, &p.action);
+                let rel = role_prompts::user_dir_rel(&p.role)
+                    .join(role_prompts::user_file_name(&p.action));
                 let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-                no_symlinks(root, &file)?;
-                match std::fs::remove_file(&file) {
+                no_symlinks(root, &rel)?;
+                match std::fs::remove_file(root.join(&rel)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),

@@ -4,6 +4,7 @@
   not in Tamma's data folder).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { ProjectsRoot } from "../../ipc/types";
   import { thisComputer } from "../../shell/add-project-target.svelte";
@@ -14,10 +15,23 @@
   let typed = $state("");
   let error = $state("");
   let busy = $state(false);
+  let rootVersion = 0;
 
   $effect(() => {
+    let active = true;
+    const version = rootVersion;
     // A failed read leaves the path blank; choosing or saving one shows its own error.
-    thisComputer.projectsRoot().then((r) => (root = r), () => (root = null));
+    thisComputer.projectsRoot().then(
+      (r) => {
+        if (active && version === rootVersion) root = r;
+      },
+      () => {
+        if (active && version === rootVersion) root = null;
+      },
+    );
+    return () => {
+      active = false;
+    };
   });
 
   async function run(change: () => Promise<ProjectsRoot | null>) {
@@ -26,7 +40,11 @@
     error = "";
     try {
       const next = await change();
-      if (next) { root = next; typed = ""; }
+      if (next) {
+        rootVersion += 1;
+        root = next;
+        typed = "";
+      }
     } catch (e) {
       error = addProjectError(e);
     } finally {
@@ -51,7 +69,7 @@
   <form class="flex flex-col gap-1" onsubmit={(e) => { e.preventDefault(); if (typed.trim()) void run(() => thisComputer.setProjectsRoot(typed)); }}>
     <label class="text-xs text-muted" for="{uid}-root">{i18n.t("project.root.input")}</label>
     <div class="flex gap-1.5">
-      <input id="{uid}-root" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+      <input {...plainText} id="{uid}-root" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off"
         placeholder="~/Projects" aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
         bind:value={typed} oninput={() => (error = "")} disabled={busy} data-testid="projects-root-input" />
       <button type="submit" class="btn !h-8" disabled={busy || !typed.trim()} data-testid="projects-root-save">{i18n.t("project.root.save")}</button>

@@ -19,6 +19,7 @@ mod accounts;
 mod forge;
 mod git_push;
 mod issues;
+mod juice;
 mod linear;
 mod publish;
 mod stacks;
@@ -136,6 +137,9 @@ pub struct ConnectorsConfig {
     pub faults: Arc<Faults>,
     /// Shares per-repository locks with the worktree service when present.
     pub workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Where the Juice sign-in is kept: the operating system's credential store. `None` means
+    /// Juice cannot be signed in (there is no file fallback for this credential).
+    pub juice_vault: Option<Arc<dyn SecretVault>>,
     /// Cached data older than this is labeled stale.
     pub stale_after_secs: u64,
     /// Entity lease for one in-flight mutation.
@@ -151,6 +155,7 @@ impl ConnectorsConfig {
             governance: Arc::new(ConfirmAll),
             faults: Faults::new(),
             workspace: None,
+            juice_vault: None,
             stale_after_secs: 15 * 60,
             lease_secs: 120,
         }
@@ -197,6 +202,11 @@ pub const METHODS: &[&str] = &[
     "tracker.jira.sprints",
     "tracker.jira.transitions",
     "tracker.jira.transition",
+    "connector.juice.status",
+    "connector.juice.sign_in.start",
+    "connector.juice.sign_in.cancel",
+    "connector.juice.key.set",
+    "connector.juice.sign_out",
 ];
 
 /// The connector runtime.
@@ -212,6 +222,7 @@ pub struct Connectors {
     credential_change: Mutex<()>,
     /// Supplies accepted D4 documents for publication (`None` → repository sources only).
     documents: Mutex<Option<DocumentSource>>,
+    juice: Arc<crate::juice::Juice>,
 }
 
 /// Loads a stored D4 document by id (`document.get` shape).
@@ -245,6 +256,7 @@ pub(crate) struct Mutation<'a> {
     pub confirmed: bool,
     pub account: &'a Account,
     pub target: String,
+    pub metadata: Option<Value>,
 }
 
 impl Connectors {
@@ -259,7 +271,9 @@ impl Connectors {
             Some(ws) => Some(ws.git().clone()),
             None => tamma_git::Git::system().ok(),
         };
+        let juice = crate::juice::Juice::new(cfg.transport.clone(), cfg.juice_vault.clone());
         let svc = Connectors {
+            juice,
             cfg,
             conn: Mutex::new(conn),
             sink,
@@ -330,6 +344,11 @@ impl Connectors {
             "tracker.jira.sprints" => self.jira_sprints(raw),
             "tracker.jira.transitions" => self.jira_transitions(raw),
             "tracker.jira.transition" => self.jira_transition(raw, principal),
+            "connector.juice.status" => self.juice_status(raw),
+            "connector.juice.sign_in.start" => self.juice_sign_in_start(raw),
+            "connector.juice.sign_in.cancel" => self.juice_sign_in_cancel(raw),
+            "connector.juice.key.set" => self.juice_key_set(raw),
+            "connector.juice.sign_out" => self.juice_sign_out(raw),
             other => Err(ConnectorError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method `{other}`"),
@@ -535,62 +554,176 @@ impl Connectors {
         })
     }
 
-    /// Runs one governed, idempotent effect (see the module docs).
-    pub(crate) fn mutate(
-        &self,
-        m: Mutation<'_>,
-        f: impl FnOnce() -> Result<(Value, Commit)>,
-    ) -> Result<Value> {
-        let digest = {
-            let mut p = m.params.clone();
-            if let Some(o) = p.as_object_mut() {
-                o.remove("confirmed");
-                o.remove("command_id");
-            }
-            crate::publish::sha256_hex(
-                format!("{}\n{}", m.scope, serde_json::to_string(&p)?).as_bytes(),
+    pub(crate) fn validate_command_id(cid: &str) -> Result<()> {
+        if cid.is_empty() || cid.len() > 128 || cid.chars().any(char::is_control) {
+            return Err(ConnectorError::invalid(
+                "command_id must be 1-128 printable characters",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mutation_digest(scope: &str, params: &Value) -> Result<String> {
+        let mut p = params.clone();
+        if let Some(o) = p.as_object_mut() {
+            o.remove("confirmed");
+            o.remove("command_id");
+        }
+        Ok(crate::publish::sha256_hex(
+            format!("{scope}\n{}", serde_json::to_string(&p)?).as_bytes(),
+        ))
+    }
+
+    fn check_receipt_in_conn(
+        conn: &Connection,
+        scope: &str,
+        cid: &str,
+        digest: &str,
+    ) -> Result<Option<Value>> {
+        let prior: Option<(String, String)> = conn
+            .query_row(
+                "SELECT digest, response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+                params![scope, cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-        };
-        if let Some(cid) = &m.command_id {
-            if cid.is_empty() || cid.len() > 128 || cid.chars().any(char::is_control) {
-                return Err(ConnectorError::invalid(
-                    "command_id must be 1-128 printable characters",
+            .optional()?;
+        if let Some((d, response)) = prior {
+            if d != digest {
+                return Err(ConnectorError::coded(
+                    ErrorCode::CommandIdReuse,
+                    codes::COMMAND_REUSE,
+                    "command_id was already used with different parameters",
                 ));
             }
-            let prior: Option<(String, String)> = self.read(|c| {
-                Ok(c.query_row(
-                    "SELECT digest, response FROM receipts WHERE scope = ?1 AND command_id = ?2",
-                    params![m.scope, cid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?)
-            })?;
-            if let Some((d, response)) = prior {
-                if d != digest {
+            let mut v: Value = serde_json::from_str(&response)?;
+            v["replayed"] = json!(true);
+            return Ok(Some(v));
+        }
+        Ok(None)
+    }
+
+    /// Checks receipts and outbox state for a forge command before performing any provider read.
+    /// Replays settled receipts offline, repairs receiptless settled rows when unambiguously
+    /// identifiable, and refuses changed-parameter reuse on settled or in-flight commands.
+    pub(crate) fn replay_or_validate_forge_command(
+        &self,
+        scope: &'static str,
+        cid: &str,
+        params: &Value,
+    ) -> Result<Option<Value>> {
+        Self::validate_command_id(cid)?;
+        let digest = Self::mutation_digest(scope, params)?;
+        if let Some(replayed) =
+            self.read(|c| Self::check_receipt_in_conn(c, scope, cid, &digest))?
+        {
+            return Ok(Some(replayed));
+        }
+        let existing: Option<(String, String)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT state, payload_digest FROM outbox_mutations
+                 WHERE scope = ?1 AND command_id = ?2",
+                params![scope, cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        if let Some((state, stored_digest)) = existing {
+            match state.as_str() {
+                "settled" => {
+                    if self.repair_settled_forge_receipt(scope, cid) {
+                        if let Some(replayed) =
+                            self.read(|c| Self::check_receipt_in_conn(c, scope, cid, &digest))?
+                        {
+                            return Ok(Some(replayed));
+                        }
+                    }
+                    if stored_digest != digest {
+                        return Err(ConnectorError::coded(
+                            ErrorCode::CommandIdReuse,
+                            codes::COMMAND_REUSE,
+                            "command_id was already used with different parameters",
+                        ));
+                    }
+                    return Err(ConnectorError::coded(
+                        ErrorCode::Conflict,
+                        codes::UNCERTAIN,
+                        "a previous attempt with this command_id was already settled without a stored receipt; read the resource and retry with a new command_id",
+                    ));
+                }
+                "dispatched" | "uncertain" if stored_digest != digest => {
                     return Err(ConnectorError::coded(
                         ErrorCode::CommandIdReuse,
                         codes::COMMAND_REUSE,
                         "command_id was already used with different parameters",
                     ));
                 }
-                let mut v: Value = serde_json::from_str(&response)?;
-                v["replayed"] = json!(true);
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one governed, idempotent effect (see the module docs).
+    pub(crate) fn mutate(
+        &self,
+        m: Mutation<'_>,
+        f: impl FnOnce() -> Result<(Value, Commit)>,
+    ) -> Result<Value> {
+        let digest = Self::mutation_digest(m.scope, m.params)?;
+        let is_forge_reconcilable = matches!(m.scope, "forge.pr.create" | "forge.pr.merge");
+        if let Some(cid) = &m.command_id {
+            Self::validate_command_id(cid)?;
+            if let Some(v) = self.read(|c| Self::check_receipt_in_conn(c, m.scope, cid, &digest))? {
                 return Ok(v);
             }
-            let state: Option<String> = self.read(|c| {
+            let existing: Option<(String, String)> = self.read(|c| {
                 Ok(c.query_row(
-                    "SELECT state FROM outbox_mutations WHERE scope = ?1 AND command_id = ?2",
+                    "SELECT state, payload_digest FROM outbox_mutations
+                     WHERE scope = ?1 AND command_id = ?2",
                     params![m.scope, cid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?)
             })?;
-            if matches!(state.as_deref(), Some("dispatched" | "uncertain")) {
-                return Err(ConnectorError::coded(
-                    ErrorCode::Conflict,
-                    codes::UNCERTAIN,
-                    "a previous attempt with this command_id has an unknown outcome; read the resource and retry with a new command_id",
-                ));
+            if let Some((state, stored_digest)) = existing {
+                match state.as_str() {
+                    "dispatched" | "uncertain" => {
+                        if stored_digest != digest {
+                            return Err(ConnectorError::coded(
+                                ErrorCode::CommandIdReuse,
+                                codes::COMMAND_REUSE,
+                                "command_id was already used with different parameters",
+                            ));
+                        }
+                        return Err(ConnectorError::coded(
+                            ErrorCode::Conflict,
+                            codes::UNCERTAIN,
+                            "a previous attempt with this command_id has an unknown outcome; read the resource and retry with a new command_id",
+                        ));
+                    }
+                    "settled" if is_forge_reconcilable => {
+                        if self.repair_settled_forge_receipt(m.scope, cid) {
+                            if let Some(v) = self
+                                .read(|c| Self::check_receipt_in_conn(c, m.scope, cid, &digest))?
+                            {
+                                return Ok(v);
+                            }
+                        }
+                        if stored_digest != digest {
+                            return Err(ConnectorError::coded(
+                                ErrorCode::CommandIdReuse,
+                                codes::COMMAND_REUSE,
+                                "command_id was already used with different parameters",
+                            ));
+                        }
+                        return Err(ConnectorError::coded(
+                            ErrorCode::Conflict,
+                            codes::UNCERTAIN,
+                            "a previous attempt with this command_id was already settled without a stored receipt; read the resource and retry with a new command_id",
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
         let decision = self
@@ -624,11 +757,66 @@ impl Connectors {
             .command_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let metadata_text = m.metadata.as_ref().map(serde_json::to_string).transpose()?;
         let now = tamma_core::now_rfc3339();
         let lease_until = i64::try_from(now_epoch_secs() + self.cfg.lease_secs).unwrap_or(i64::MAX);
         let now_secs = i64::try_from(now_epoch_secs()).unwrap_or(0);
         // Admission (durable, with its audit event) before any dispatch.
-        self.tx(|tx| {
+        let concurrent_replay: Option<Value> = self.tx(|tx| {
+            if m.command_id.is_some() {
+                if let Some(replayed) =
+                    Self::check_receipt_in_conn(tx, m.scope, &command_id, &digest)?
+                {
+                    return Ok(Some(replayed));
+                }
+                let existing: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "SELECT state, payload_digest, lease_until FROM outbox_mutations
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![m.scope, command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((state, stored_digest, existing_lease)) = existing {
+                    match state.as_str() {
+                        "dispatched" | "uncertain" => {
+                            if stored_digest != digest {
+                                return Err(ConnectorError::coded(
+                                    ErrorCode::CommandIdReuse,
+                                    codes::COMMAND_REUSE,
+                                    "command_id was already used with different parameters",
+                                ));
+                            }
+                            return Err(ConnectorError::coded(
+                                ErrorCode::Conflict,
+                                codes::UNCERTAIN,
+                                "a previous attempt with this command_id has an unknown outcome; read the resource and retry with a new command_id",
+                            ));
+                        }
+                        "admitted" if existing_lease > now_secs => {
+                            return Err(ConnectorError::conflict(
+                                codes::IN_FLIGHT,
+                                "another mutation of this resource is in flight",
+                            ));
+                        }
+                        "settled" if is_forge_reconcilable => {
+                            if stored_digest != digest {
+                                return Err(ConnectorError::coded(
+                                    ErrorCode::CommandIdReuse,
+                                    codes::COMMAND_REUSE,
+                                    "command_id was already used with different parameters",
+                                ));
+                            }
+                            return Err(ConnectorError::coded(
+                                ErrorCode::Conflict,
+                                codes::UNCERTAIN,
+                                "a previous attempt with this command_id was already settled without a stored receipt; read the resource and retry with a new command_id",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let busy: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM outbox_mutations
                  WHERE target = ?1 AND state IN ('admitted', 'dispatched') AND lease_until > ?2",
@@ -644,10 +832,21 @@ impl Connectors {
             tx.execute(
                 "INSERT INTO outbox_mutations (scope, command_id, actor, action_key, account_id,
                     account_generation, target, payload_digest, governance, state, lease_until,
-                    attempts, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'admitted', ?10, 1, ?11, ?11)
-                 ON CONFLICT (scope, command_id) DO UPDATE SET state = 'admitted',
-                    attempts = outbox_mutations.attempts + 1, lease_until = excluded.lease_until,
+                    attempts, detail, metadata, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'admitted', ?10, 1, NULL, ?11, ?12, ?12)
+                 ON CONFLICT (scope, command_id) DO UPDATE SET
+                    actor = excluded.actor,
+                    action_key = excluded.action_key,
+                    account_id = excluded.account_id,
+                    account_generation = excluded.account_generation,
+                    target = excluded.target,
+                    payload_digest = excluded.payload_digest,
+                    governance = excluded.governance,
+                    metadata = excluded.metadata,
+                    state = 'admitted',
+                    detail = NULL,
+                    attempts = outbox_mutations.attempts + 1,
+                    lease_until = excluded.lease_until,
                     updated_at = excluded.updated_at",
                 params![
                     m.scope,
@@ -660,6 +859,7 @@ impl Connectors {
                     digest,
                     governance.to_string(),
                     lease_until,
+                    metadata_text,
                     now,
                 ],
             )?;
@@ -670,8 +870,11 @@ impl Connectors {
             )
             .tag("accountId", &m.account.account_id)
             .emit(tx)?;
-            Ok(())
+            Ok(None)
         })?;
+        if let Some(replayed) = concurrent_replay {
+            return Ok(replayed);
+        }
         // Dequeue: recheck the binding generation, then dispatch.
         let current = self.read(|c| accounts::load(c, &m.account.account_id))?;
         let fenced = current
@@ -700,14 +903,14 @@ impl Connectors {
         }
         set_state("dispatched", None)?;
         match f() {
-            Ok((mut response, commit)) => {
+            Ok((response, commit)) => {
                 let response_text = serde_json::to_string(&response)?;
                 let scope = m.scope;
                 let account_id = m.account.account_id.clone();
                 let target = m.target.clone();
                 let keep_receipt = m.command_id.is_some();
                 let cid = command_id.clone();
-                self.tx(move |tx| {
+                let mut final_response = self.tx(move |tx| {
                     commit(tx)?;
                     let now = tamma_core::now_rfc3339();
                     tx.execute(
@@ -715,13 +918,34 @@ impl Connectors {
                          WHERE scope = ?1 AND command_id = ?2",
                         params![scope, cid, now],
                     )?;
-                    if keep_receipt {
-                        tx.execute(
+                    let stored_response = if keep_receipt {
+                        let inserted = tx.execute(
                             "INSERT INTO receipts (scope, command_id, digest, response, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT (scope, command_id) DO NOTHING",
                             params![scope, cid, digest, response_text, now],
                         )?;
-                    }
+                        if inserted == 0 {
+                            let (existing_digest, existing_raw): (String, String) = tx.query_row(
+                                "SELECT digest, response FROM receipts
+                                 WHERE scope = ?1 AND command_id = ?2",
+                                params![scope, cid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                            if existing_digest != digest {
+                                return Err(ConnectorError::coded(
+                                    ErrorCode::CommandIdReuse,
+                                    codes::COMMAND_REUSE,
+                                    "command_id was already used with different parameters",
+                                ));
+                            }
+                            serde_json::from_str(&existing_raw)?
+                        } else {
+                            response
+                        }
+                    } else {
+                        response
+                    };
                     ev(
                         "CONNECTOR.MUTATION.SETTLED",
                         json!({"command_id": cid, "action": scope, "account_id": account_id,
@@ -729,10 +953,10 @@ impl Connectors {
                     )
                     .tag("accountId", &account_id)
                     .emit(tx)?;
-                    Ok(())
+                    Ok(stored_response)
                 })?;
-                response["command_id"] = json!(command_id);
-                Ok(response)
+                final_response["command_id"] = json!(command_id);
+                Ok(final_response)
             }
             Err(e) => {
                 let outcome = if e.is_uncertain() {
@@ -748,7 +972,7 @@ impl Connectors {
                 self.tx(move |tx| {
                     tx.execute(
                         "UPDATE outbox_mutations SET state = ?3, detail = ?4, updated_at = ?5
-                         WHERE scope = ?1 AND command_id = ?2",
+                         WHERE scope = ?1 AND command_id = ?2 AND state != 'settled'",
                         params![scope, cid, outcome, code, tamma_core::now_rfc3339()],
                     )?;
                     ev(
@@ -786,3 +1010,7 @@ impl Connectors {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service_recovery.rs"]
+mod service_recovery;

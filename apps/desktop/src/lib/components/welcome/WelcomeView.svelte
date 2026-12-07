@@ -1,7 +1,8 @@
 <!--
   First-run Welcome & local discovery (D6-1). A projection consumer, not a
   state owner: everything shown comes from the daemon connection,
-  `worktree.list` and the provider accounts; wizard-local state is only the
+  `worktree.list`, each coding tool's own check (`provider.detect`) and the
+  provider accounts; wizard-local state is only the
   step position and draft choices (resumable, every step skippable). Each
   source renders an explicit state — checking / ready / unavailable / missing
   — and never fake progress. The initial dial goes through the SAME policy
@@ -18,7 +19,9 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { safeDetail, startErrorCode, startErrorCopy } from "../../welcome/start-error";
-  import { accountItems, cliItems, daemonItem, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import { accountItems, cliItems, daemonItem, loadProgress, PROVIDER_CLI_DRIVERS, repoItems, resumeStep, saveProgress, toolDetections, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import { probeAllDrivers, probeProviderCli, providerSettingsStore } from "../settings/providers/providerStore.svelte";
+  import type { ProviderDetection } from "../settings/providers/providerStatus";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
 
   const storage = (() => {
@@ -48,7 +51,44 @@
   const retrying = $derived(retry?.phase === "running");
   const repos = $derived(repoItems(daemon.state.projects, worktrees, repoError).filter((r) => !ignored.includes(r.id)));
   const loadingAccounts = $derived(daemon.connection.phase === "connecting" || daemon.connection.phase === "idle");
-  const clis = $derived(cliItems(daemon.state.accounts, loadingAccounts));
+  /**
+   * Each coding tool's own check (by driver): run once when the providers step shows while
+   * Tamma is connected, again after a reconnect, and on "Check again". Re-rendering or coming
+   * back to the step doesn't run it again. A check that fails leaves no result for that tool
+   * ("unavailable", never "Not found"). An account whose program was chosen by its file
+   * ("Choose the file…") is checked as that account, so the file chosen counts.
+   */
+  let cliCheck = $state<"idle" | "running" | "done">("idle");
+  let detections = $state<Record<string, ProviderDetection> | null>(null);
+  function checkTools(): void {
+    cliCheck = "running";
+    const chosen = providerSettingsStore.instances.filter((i) => i.binaryPath?.trim());
+    void Promise.all([
+      probeAllDrivers(PROVIDER_CLI_DRIVERS, true),
+      Promise.all(
+        chosen.map(async (i) => ({
+          driver: i.driver,
+          detection: await probeProviderCli({ instanceId: i.instanceId, driver: i.driver, binary: i.binaryPath, daemonOnline: true }),
+        })),
+      ),
+    ])
+      // Both probes catch their own failures (an unchecked tool reads as unavailable).
+      .then(([byDriver, byAccount]) => {
+        detections = toolDetections(byDriver, byAccount);
+      })
+      .finally(() => {
+        cliCheck = "done";
+      });
+  }
+  $effect(() => {
+    if (step !== "providers" || daemon.connection.phase !== "connected" || cliCheck !== "idle") return;
+    checkTools();
+  });
+  // Disconnected: checked again once Tamma is back.
+  $effect(() => {
+    if (daemon.connection.phase !== "connected" && cliCheck === "done") cliCheck = "idle";
+  });
+  const clis = $derived(cliItems(daemon.state.accounts, detections, loadingAccounts || cliCheck === "running" || (cliCheck === "idle" && daemon.connection.phase === "connected")));
   const accounts = $derived(accountItems(daemon.state.accounts));
   const summary = $derived(effectSummary(daemon.state.actionCatalog, dial));
 
@@ -217,8 +257,16 @@
       <p class="text-xs text-muted">{i18n.t("welcome.providersBody")}</p>
       <ul class="grid gap-1.5 sm:grid-cols-2">
         {#each clis as c (c.id)}
-{@render itemRow(c)}{/each}
+          <div class="flex items-center gap-2">
+            <div class="min-w-0 flex-1">{@render itemRow(c)}</div>
+            {#if c.state === "missing" && c.driver}
+              {@const driver = c.driver}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.addProviderAccount(driver)} data-testid="welcome-choose-{c.id}">{i18n.t("provider.tool.chooseFile")}</button>
+            {/if}
+          </div>
+        {/each}
       </ul>
+      <button type="button" class="btn btn-sm self-start" disabled={cliCheck === "running" || daemon.connection.phase !== "connected"} onclick={checkTools} data-testid="welcome-check-tools">{i18n.t("provider.tool.checkAgain")}</button>
       {#if accounts.length}
         <h3 class="eyebrow">{i18n.t("welcome.accounts")}</h3>
         <ul class="flex flex-col gap-1.5">{#each accounts as a (a.id)}

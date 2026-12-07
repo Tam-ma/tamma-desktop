@@ -11,7 +11,7 @@
 
   function stage(): void {
     const p = pending;
-    const pid = daemon.state.activeProjectId;
+    const pid = daemon.chatProjectId;
     if (p && pid) ui.setDraft(pid, p.prompt);
     ui.pendingNewWorkflow = null;
   }

@@ -2,6 +2,7 @@
 //! tag rules and the `provider_instances` projection contract), carry no secrets and no machine
 //! paths. A rejected append is only logged by the daemon, so this guards against silently lost
 //! `PROVIDER.*` evidence.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
@@ -248,7 +249,8 @@ fn changing_the_binary_retries_an_unsupported_quota_method() {
         ProviderHub::open(
             HubConfig {
                 factory: factory.clone(),
-                ..HubConfig::new(dir.path().join("providers"))
+                // Tamma's folder beside the program set by path, not around it.
+                ..HubConfig::new(dir.path().join("tamma").join("providers"))
             },
             Arc::new(|_| {}),
             tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -271,10 +273,20 @@ fn changing_the_binary_retries_an_unsupported_quota_method() {
     let supported =
         || hub.quota_snapshot(Some("work")).unwrap()["accounts"][0]["probe_supported"].clone();
     assert_eq!(supported(), false);
-    hub.update(spec(
-        json!({"instance_id":"work","binary":dir.path().join("new-cli")}),
-    ))
-    .unwrap();
+    // A program Tamma can start: a chosen file is checked like one found by name.
+    let cli = dir.path().join(if cfg!(windows) {
+        "new-cli.exe"
+    } else {
+        "new-cli"
+    });
+    std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    hub.update(spec(json!({"instance_id":"work","binary":cli})))
+        .unwrap();
     assert!(supported().is_null());
 }
 

@@ -5,6 +5,7 @@
   own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { invoke } from "@tauri-apps/api/core";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
@@ -17,6 +18,7 @@
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
   import ProviderEnvironmentSection from "./ProviderEnvironmentSection.svelte";
   import ProviderModelsSection from "./ProviderModelsSection.svelte";
+  import ToolNotFound from "./ToolNotFound.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
     getProviderStatusKey,
@@ -28,6 +30,32 @@
   } from "./providerStatus";
   import { providerSettingsStore, type InstanceModelPrefs } from "./providerStore.svelte";
   import { accountFolderErrorMessage, normalFolderFor, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
+
+  type BaseProps = {
+    instance: ProviderInstance;
+    detection: ProviderDetection | undefined;
+    selected?: boolean;
+    daemonOffline?: boolean;
+    refreshingModels?: boolean;
+    onSelect?: (() => void) | undefined;
+    onToggleEnabled: (enabled: boolean) => Promise<void>;
+    onUpdateModel?: ((model: string) => Promise<void>) | undefined;
+    onUpdateFolder?: ((home: AccountHome) => Promise<void>) | undefined;
+    onSignedOut?: (() => Promise<void>) | undefined;
+  };
+  type EditorCallbacks = {
+    onUpdateDisplayName: (displayName: string) => Promise<void>;
+    onUpdateAccentColor: (accentColor: string) => Promise<void>;
+    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
+    /** Detects the tool again; `strict` (after Install) throws when the check itself fails. */
+    onRefreshDetection: (opts?: { strict?: boolean }) => Promise<void>;
+    onRefreshModels: () => Promise<void>;
+    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
+    onRemove: () => Promise<void>;
+  };
+  type Props =
+    | (BaseProps & { mode: "list"; modelPrefs?: undefined } & Partial<EditorCallbacks>)
+    | (BaseProps & { mode: "editor"; modelPrefs: InstanceModelPrefs } & EditorCallbacks);
 
   let {
     mode,
@@ -49,27 +77,7 @@
     onModelPrefsChange,
     onRemove,
     onSignedOut,
-  }: {
-    mode: "list" | "editor";
-    instance: ProviderInstance;
-    detection: ProviderDetection | undefined;
-    selected?: boolean;
-    daemonOffline?: boolean;
-    modelPrefs: InstanceModelPrefs;
-    refreshingModels?: boolean;
-    onSelect?: (() => void) | undefined;
-    onToggleEnabled: (enabled: boolean) => Promise<void>;
-    onUpdateDisplayName: (displayName: string) => Promise<void>;
-    onUpdateAccentColor: (accentColor: string) => Promise<void>;
-    onUpdateModel?: (model: string) => Promise<void>;
-    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
-    onUpdateFolder?: (home: AccountHome) => Promise<void>;
-    onRefreshDetection: () => Promise<void>;
-    onRefreshModels: () => Promise<void>;
-    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
-    onRemove: () => Promise<void>;
-    onSignedOut?: (() => Promise<void>) | undefined;
-  } = $props();
+  }: Props = $props();
 
   let addingDefault = $state(false);
   let newModel = $state("");
@@ -93,7 +101,9 @@
   let busy = $state<string | null>(null);
   let sectionError = $state<string | null>(null);
 
-  const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
+  // Only editor cards receive model preferences, and only the editor branch reads them.
+  const prefs = $derived(modelPrefs as InstanceModelPrefs);
+  const customModels = $derived(instance.customModels ?? prefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
@@ -140,7 +150,7 @@
     busy = "name";
     sectionError = null;
     try {
-      await onUpdateDisplayName(trimmed);
+      await onUpdateDisplayName!(trimmed);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
       displayNameDraft = instance.displayName;
@@ -157,7 +167,7 @@
     busy = "binary";
     sectionError = null;
     try {
-      await onUpdateBinaryPath(trimmed);
+      await onUpdateBinaryPath!(trimmed);
       binaryPathDraft = trimmed;
       return true;
     } catch (e) {
@@ -197,7 +207,7 @@
     busy = "accent";
     sectionError = null;
     try {
-      await onUpdateAccentColor(color);
+      await onUpdateAccentColor!(color);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -209,7 +219,7 @@
     busy = "remove";
     sectionError = null;
     try {
-      await onRemove();
+      await onRemove!();
       confirmRemove = false;
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
@@ -219,11 +229,11 @@
   }
 
   function toggleFavorite(slug: string): void {
-    const has = modelPrefs.favoriteModels.includes(slug);
-    onModelPrefsChange({
+    const has = prefs.favoriteModels.includes(slug);
+    onModelPrefsChange!({
       favoriteModels: has
-        ? modelPrefs.favoriteModels.filter((s) => s !== slug)
-        : [...modelPrefs.favoriteModels, slug],
+        ? prefs.favoriteModels.filter((s) => s !== slug)
+        : [...prefs.favoriteModels, slug],
     });
   }
 
@@ -381,7 +391,7 @@
       </select>
       {#if addingDefault}
         <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); const model = newModel.trim(); if (model) void chooseModel(model); }}>
-          <input data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
+          <input {...plainText} data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
           <button data-testid="provider-add-model-save-{instance.instanceId}" class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
         </form>
       {/if}
@@ -408,7 +418,7 @@
 
       <label class="flex min-w-44 flex-1 flex-col gap-1 text-xs">
         <span class="text-2xs font-medium text-muted">Display name</span>
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 text-xs"
           disabled={daemonOffline || busy === "name"}
@@ -468,7 +478,7 @@
         {instance}
         {detection}
         {daemonOffline}
-        {onRefreshDetection}
+        onRefreshDetection={onRefreshDetection!}
         {onSignedOut}
       />
       {/key}
@@ -485,7 +495,7 @@
             {:else if detection && !detection.installed}
               <span class="font-medium text-warn" data-testid="provider-binary-not-found">{t("provider.tool.notFound")}: <code class="font-mono">{detection.binaryName}</code></span>
             {:else}
-              Leave blank to auto-detect <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> on PATH.
+              Leave blank to find <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> automatically.
             {/if}
           </p>
         </div>
@@ -494,34 +504,22 @@
           class="btn btn-sm btn-ghost !h-7 text-xs"
           disabled={busy !== null}
           data-testid="provider-detect-btn"
-          onclick={() => void onRefreshDetection()}
+          onclick={() => void onRefreshDetection!()}
         >
           <Icon name="refresh" size={12} />Detect
         </button>
       </div>
 
       {#if detection && !detection.installed}
-        <div class="flex flex-col gap-1.5" data-testid="provider-binary-searched">
-          {#if detection.searched?.length}
-            <p class="text-xs text-muted">{t("provider.tool.lookedIn")}</p>
-            <ul class="max-h-32 overflow-auto rounded border border-line px-2 py-1 font-mono text-2xs text-muted">
-              {#each detection.searched as dir (dir)}
-                <li class="truncate" title={dir}>{dir}</li>
-              {/each}
-            </ul>
-          {/if}
-          <div>
-            <button
-              type="button"
-              class="btn btn-sm !h-8 text-xs"
-              disabled={daemonOffline || busy === "binary"}
-              data-testid="provider-binary-choose"
-              onclick={() => void chooseBinaryFile()}
-            >
-              {t("provider.tool.chooseFile")}
-            </button>
-          </div>
-        </div>
+        <ToolNotFound
+          {detection}
+          toolLabel={meta?.shortLabel ?? instance.displayName}
+          disabled={daemonOffline || busy === "binary"}
+          onChooseFile={() => void chooseBinaryFile()}
+          onInstalled={() => onRefreshDetection!({ strict: true })}
+        />
+      {:else if detection?.otherAppCopy}
+        <p class="text-xs text-warn" data-testid="provider-other-app-copy">{t("provider.tool.otherAppCopy")}</p>
       {/if}
 
       <form
@@ -531,12 +529,11 @@
           void commitBinaryPath();
         }}
       >
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 min-w-52 flex-1 font-mono text-xs"
           placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.displayName}
           aria-label="CLI binary path"
-          spellcheck="false"
           disabled={daemonOffline || busy === "binary"}
           bind:value={binaryPathDraft}
           data-testid="provider-binary-input"
@@ -576,16 +573,16 @@
         driver={instance.driver}
         discoveredModels={instance.models.filter(model => !customModels.includes(model))}
         {customModels}
-        hiddenModels={modelPrefs.hiddenModels}
-        favoriteModels={modelPrefs.favoriteModels}
-        modelOrder={modelPrefs.modelOrder}
+        hiddenModels={prefs.hiddenModels}
+        favoriteModels={prefs.favoriteModels}
+        modelOrder={prefs.modelOrder}
         refreshing={refreshingModels}
         canRefresh={!daemonOffline}
-        {onRefreshModels}
-        onCustomModelsChange={(next) => onModelPrefsChange({ customModels: next })}
-        onHiddenModelsChange={(next) => onModelPrefsChange({ hiddenModels: next })}
+        onRefreshModels={onRefreshModels!}
+        onCustomModelsChange={(next) => onModelPrefsChange!({ customModels: next })}
+        onHiddenModelsChange={(next) => onModelPrefsChange!({ hiddenModels: next })}
         onToggleFavorite={toggleFavorite}
-        onModelOrderChange={(next) => onModelPrefsChange({ modelOrder: next })}
+        onModelOrderChange={(next) => onModelPrefsChange!({ modelOrder: next })}
       />
     </div>
     {/if}

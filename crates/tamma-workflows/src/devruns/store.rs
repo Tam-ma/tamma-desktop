@@ -178,16 +178,22 @@ fn row(r: &Row<'_>) -> rusqlite::Result<DevRunRow> {
     })
 }
 
+pub(crate) fn find(conn: &Connection, run_id: &str) -> Result<Option<DevRunRow>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
+        .optional()?)
+}
+
 pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
-    conn.query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
-        .optional()?
+    find(conn, run_id)?
         .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
 }
 
 /// The open runs of a work run (a cancelled work run ends them).
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active' ORDER BY started_at_ms"
+        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY (parent_run_id IS NOT NULL), started_at_ms, rowid"
     ))?;
     let rows = stmt
         .query_map([work_id], row)?
@@ -229,17 +235,24 @@ pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>
 pub(crate) fn list(
     conn: &Connection,
     project_id: Option<&str>,
+    thread_id: Option<&str>,
+    work_workflow_id: Option<&str>,
     open_only: bool,
     limit: usize,
 ) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND (?2 = 0 OR status = 'active')
-         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR thread_id = ?2)
+           AND (?3 IS NULL OR work_workflow_id = ?3)
+           AND (?4 = 0 OR status = 'active')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?5"
     ))?;
     let rows = stmt
         .query_map(
             params![
                 project_id,
+                thread_id,
+                work_workflow_id,
                 i64::from(open_only),
                 i64::try_from(limit).unwrap_or(200)
             ],
@@ -378,6 +391,43 @@ pub struct RunCounts {
     pub missing_code: bool,
 }
 
+/// One red result Tamma did not accept, kept with its step: what the next attempt was told
+/// and the test run it was measured from. Local only, like the rest of [`Facts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedRefusalRecord {
+    pub step_seq: u32,
+    /// [`super::trusted::RedRefusal::code`].
+    pub code: String,
+    /// The note the next red attempt was given.
+    pub note: String,
+    /// The tests the note names (undeclared failing tests, or new tests that already pass).
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Tamma's own test run, at most [`RedRefusalRecord::MAX_OUTPUT_BYTES`] of its end.
+    pub output: String,
+}
+
+impl RedRefusalRecord {
+    pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+}
+
+/// What Tamma read from one of its own test runs ([`super::trusted::measured_inputs`]), kept
+/// in the run's data so a refusal or a failed check can be proven from the store. Its event
+/// (`DEVRUN.TESTS.MEASURED`) carries only the counts and closed codes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredRecord {
+    pub step_seq: u32,
+    pub stage: String,
+    /// The tests by name and count, the source and the output's redacted end, plus what the
+    /// stage judged from them (red's undeclared tests and re-run, green's failing guards).
+    pub inputs: serde_json::Value,
+}
+
+impl MeasuredRecord {
+    /// The most records a run keeps (the newest).
+    pub const MAX_KEPT: usize = 32;
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -426,18 +476,67 @@ pub struct Facts {
     /// The failing tests the run before red names (local: test names from the project).
     #[serde(default)]
     pub baseline_failing: Option<Vec<String>>,
+    /// Every test the run before red names, passing or failing (see
+    /// [`super::trusted::ran_tests`]).
+    #[serde(default)]
+    pub baseline_ran: Option<Vec<String>>,
     #[serde(default)]
     pub baseline_step: u32,
     #[serde(default)]
     pub dirty_before: Vec<(String, String)>,
     #[serde(default)]
     pub red_files: Vec<String>,
+    /// Every test file the run keeps unchanged from red on: the red files and each test file
+    /// git tracked then (helpers and fixtures too). A run recorded before this was kept is
+    /// loaded with its `red_files` here. Not guarded: test settings in a manifest
+    /// (`[[test]] test = false` in Cargo.toml, `jest` in package.json). Hashing the whole
+    /// manifest would count the dependencies green rightly adds as an edit to the tests.
+    #[serde(default)]
+    pub guarded_test_files: Vec<String>,
+    /// The run's red hash was recorded before the guarded files were kept, over each whole file
+    /// as read (no line-end change, no test part): it is checked the same way, so a run resumed
+    /// across the upgrade does not read as an edit of its tests.
+    #[serde(default)]
+    pub whole_file_red_hash: bool,
+    /// Tamma's own lint run after verify rewrote the guarded tests (a fixing formatter): the
+    /// hash after it, and verify's hash before it. A later step that left them as the linter
+    /// did reports verify's hash, so the formatter's change is not counted as the agent's.
+    #[serde(default)]
+    pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
+    /// The guarded test files as they were at each red hash a step may be held to: red's, and
+    /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
+    /// edits them without a reason, or the reviewer rejects the change (newest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_snapshots: Vec<RedSnapshot>,
+    /// What Tamma put back of the red tests before a step (its prompt names the files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_restored: Option<RedRestore>,
+    /// The red hash the run is held to now (red's, or a change the reviewer accepted), read
+    /// from the local policy before each step: a snapshot for it is never pruned.
+    #[serde(skip)]
+    pub held_red_sha256: Option<String>,
+    /// The working time of the step whose receipt waits to be sent (ms), charged to the run
+    /// once the policy takes it.
+    #[serde(default)]
+    pub pending_work_ms: i64,
+    /// The run's working time so far (ms): its steps' measured time, never its waits.
+    #[serde(default)]
+    pub work_ms: i64,
     #[serde(default)]
     pub tests_written: Option<u32>,
     #[serde(default)]
     pub tests_failed: Option<u32>,
+    /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
+    #[serde(default)]
+    pub red_refused: Option<super::trusted::RedRefusal>,
+    /// Every red result Tamma did not accept, oldest first.
+    #[serde(default)]
+    pub red_refusals: Vec<RedRefusalRecord>,
+    /// What Tamma read from its own test runs at red, green and verify, newest last.
+    #[serde(default)]
+    pub measured: Vec<MeasuredRecord>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]
@@ -452,22 +551,82 @@ pub struct Facts {
     /// The debug hand-off's fix and how it verified it (green's next attempt reads it).
     #[serde(default)]
     pub debug_fix: Option<String>,
+    /// What the person answered about missing programs before this run started (a debug
+    /// hand-off's coding run's answers): its policy starts with them.
+    #[serde(default)]
+    pub answered_tools: super::missing_tool::Answered,
     /// The tail of Desktop's last lint run (local; the next prompt reads it).
     #[serde(default)]
     pub last_lint_output: Option<String>,
-    // --- both ---
-    /// Who wrote the run's turns: (provider instance, model).
+    /// Whether Desktop ran the project's tests (and saw their result) at the stage that last
+    /// needed them: `Some(false)` when that stage had no test command to run, so the run never
+    /// claims the tests passed or failed (see `driver::measure_coding`).
     #[serde(default)]
+    pub tests_ran: Option<bool>,
+    /// The same for the lint command.
+    #[serde(default)]
+    pub lint_ran: Option<bool>,
+    /// The agent's shell failures in a row, across turns (see [`super::shell`]).
+    #[serde(default)]
+    pub shell_failures: Vec<super::shell::ShellFailure>,
+    // --- both ---
+    /// Who wrote the run's turns, as stored before the kinds of model were named:
+    /// (provider instance, a model of unnamed kind). Read for the accounts only; their models
+    /// are unknown. Never written now ([`Self::turn_authors`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<(String, String)>,
+    /// Who wrote the run's turns: the account and the turn's models by kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_authors: Vec<crate::ports::TurnAuthor>,
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Monotonic continuation counter incremented whenever a retention-pruned remote run
+    /// (`unknown_instance`) is restarted from local state so `start` uses a fresh idempotency key.
+    #[serde(default)]
+    pub restart_seq: u32,
+    /// Consecutive `unknown_instance` restarts without reaching an active remote step or wait.
+    #[serde(default)]
+    pub consecutive_unknown_instance: u32,
+    /// Earliest timestamp (ms) before retrying another remote restart after repeated 404s.
+    #[serde(default)]
+    pub retry_after_ms: Option<i64>,
     /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
     /// step again without a receipt (capped by the driver).
     #[serde(default)]
     pub interrupted_step: u32,
     #[serde(default)]
     pub interrupted_turns: u32,
+    /// Closed error code of the current stall (e.g. `IMPLEMENT.DEPS.PENDING`), cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    /// Structured closed-code/count details of the current stall (e.g. pending dep approval metadata),
+    /// cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_data: Option<serde_json::Value>,
+}
+
+/// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedSnapshot {
+    pub sha256: String,
+    pub files: Vec<(String, Option<String>)>,
+}
+
+impl RedSnapshot {
+    /// Snapshots kept per run: red's first one always stays.
+    pub const MAX_KEPT: usize = 6;
+}
+
+/// What Tamma put back of the red tests before step `step_seq`: the files it restored, and the
+/// ones that still differ that it left (it could not write them, or they hold product code
+/// beside inline tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedRestore {
+    pub step_seq: u32,
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 /// The local data of a run.
@@ -488,12 +647,24 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 request: r.get(0)?,
                 labels: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
                 worktree: r.get(2)?,
-                facts: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                facts: facts_from_json(&r.get::<_, String>(3)?),
             })
         },
     )
     .optional()?
     .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
+}
+
+/// Stored facts. A run recorded before `guarded_test_files` was kept guards its red files: red
+/// always guards at least those, so an empty list beside red files is such a run, and its red
+/// hash was taken over the whole files as read (`Facts::whole_file_red_hash`).
+fn facts_from_json(raw: &str) -> Facts {
+    let mut facts: Facts = serde_json::from_str(raw).unwrap_or_default();
+    if facts.guarded_test_files.is_empty() && !facts.red_files.is_empty() {
+        facts.guarded_test_files.clone_from(&facts.red_files);
+        facts.whole_file_red_hash = true;
+    }
+    facts
 }
 
 pub(crate) fn save_facts(conn: &Connection, run_id: &str, facts: &Facts) -> Result<()> {
@@ -613,5 +784,64 @@ mod tests {
         let f: Facts = serde_json::from_str(old).unwrap();
         assert_eq!((f.interrupted_step, f.interrupted_turns), (0, 0));
         assert_eq!(f.notes.as_deref(), Some("x"));
+    }
+
+    /// A run that red finished before `guarded_test_files` was kept, resumed at green: it
+    /// guards the red files it recorded, hashed the way they were recorded then, so an
+    /// unchanged test is not called an edit.
+    #[test]
+    fn a_run_recorded_before_guarded_files_guards_its_red_files() {
+        let old = r#"{"red_files":["tests/greet_test.rs"],"red_tests_sha256":"ab"}"#;
+        let f = facts_from_json(old);
+        assert_eq!(f.guarded_test_files, ["tests/greet_test.rs"]);
+        // A run red has not reached, and one that kept its list, load as stored.
+        assert!(facts_from_json("{}").guarded_test_files.is_empty());
+        let kept = r#"{"red_files":["a_test.rs"],"guarded_test_files":["a_test.rs","b_test.rs"]}"#;
+        assert_eq!(
+            facts_from_json(kept).guarded_test_files,
+            ["a_test.rs", "b_test.rs"]
+        );
+        // What red hashed then is what green hashes now: before this build, red hashed each
+        // whole file as read. An inline Rust test module and CRLF line ends are where the two
+        // ways differ.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        let cases = [
+            (
+                "src/lib.rs",
+                "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n",
+            ),
+            ("tests/greet_test.rs", "#[test]\r\nfn greets() {}\r\n"),
+        ];
+        for (path, body) in cases {
+            std::fs::write(dir.path().join(path), body).unwrap();
+            // The hash a build before this one recorded: path, NUL, whole content, NUL.
+            let mut old = Vec::new();
+            old.extend_from_slice(path.as_bytes());
+            old.push(0);
+            old.extend_from_slice(body.as_bytes());
+            old.push(0);
+            let recorded = crate::requirements::stages::sha256_hex(&old);
+            let saved = format!(r#"{{"red_files":["{path}"],"red_tests_sha256":"{recorded}"}}"#);
+            let f = facts_from_json(&saved);
+            assert!(f.whole_file_red_hash, "{path}");
+            assert_eq!(
+                super::super::driver::red_hash(dir.path(), &f),
+                Some(recorded),
+                "{path}"
+            );
+            // A run recorded by this build keeps its own way of hashing.
+            let current = format!(r#"{{"red_files":["{path}"],"guarded_test_files":["{path}"]}}"#);
+            let f = facts_from_json(&current);
+            assert!(!f.whole_file_red_hash);
+            assert_eq!(
+                super::super::driver::red_hash(dir.path(), &f),
+                Some(super::super::trusted::red_tests_sha256(
+                    dir.path(),
+                    &[path.to_owned()]
+                ))
+            );
+        }
     }
 }

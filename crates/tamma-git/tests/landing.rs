@@ -1,5 +1,6 @@
 //! Local landing never writes in the person's own checkout, except for the one fast-forward
 //! [`Workspace::land_local_into_root`] allows (#217), tested at the end of this file.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -43,7 +44,7 @@ impl Fx {
     /// A repository on `main` with a local edit and an untracked file in its checkout.
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -478,13 +479,13 @@ impl Fx {
 fn an_ignored_file_at_an_added_path_is_never_overwritten() {
     let fx = Fx::new();
     fx.clean_root();
-    std::fs::write(fx.repo.join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::write(fx.repo.join(".git/info/exclude"), "settings.ini\n").unwrap();
     let secret = b"LOCAL_ONLY=1\r\nkept as is\n";
-    std::fs::write(fx.repo.join(".env"), secret).unwrap();
-    // The work force-adds a tracked `.env`.
+    std::fs::write(fx.repo.join("settings.ini"), secret).unwrap();
+    // The work force-adds a tracked `settings.ini` (not a secret name: a secret is stopped before this).
     let head = fx.work_with("w1", |wt| {
-        std::fs::write(wt.join(".env"), "from the work\n").unwrap();
-        git(wt, &["add", "-f", ".env"]);
+        std::fs::write(wt.join("settings.ini"), "from the work\n").unwrap();
+        git(wt, &["add", "-f", "settings.ini"]);
     });
     let before = fx.root_bytes();
 
@@ -495,7 +496,7 @@ fn an_ignored_file_at_an_added_path_is_never_overwritten() {
         Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
     );
     assert_eq!(fx.root_bytes(), before);
-    assert!(std::fs::read(fx.repo.join(".env")).unwrap() == secret);
+    assert!(std::fs::read(fx.repo.join("settings.ini")).unwrap() == secret);
 }
 
 #[test]
@@ -639,6 +640,7 @@ impl Fx {
         let lib = self.repo.parent().unwrap().join("lib");
         std::fs::create_dir(&lib).unwrap();
         git(&lib, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
         git(&lib, &["config", "core.autocrlf", "false"]);
         std::fs::write(lib.join("lib.txt"), "v1\n").unwrap();
         git(&lib, &["add", "-A"]);

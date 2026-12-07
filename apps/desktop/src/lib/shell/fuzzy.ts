@@ -22,7 +22,7 @@ export function fuzzyScore(query: string, text: string): number {
     const found = t.indexOf(ch, ti);
     if (found < 0) return 0;
     if (first < 0) first = found;
-    const boundary = found === 0 || /[\s/·:._-]/.test(t[found - 1] ?? "");
+    const boundary = found === 0 || /[\s/·:._-]/.test(t.charAt(found - 1));
     run = found === ti && ti > 0 ? run + 1 : 0;
     score += 1 + run * 2 + (boundary ? 3 : 0);
     ti = found + 1;

@@ -22,8 +22,9 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tamma_core::process::Cmd;
 
 #[cfg(not(unix))]
 use command_group::{CommandGroup, GroupChild};
@@ -408,33 +409,31 @@ fn root_parts_ok(path: &Path) -> bool {
 /// folder, and a folder if it exists. Each check holds for the path as written and with its
 /// links resolved, so a link to `~/.ssh` or `/` is refused too.
 pub fn validate_root(path: &Path, tamma_home: Option<&Path>) -> Result<PathBuf, CommandError> {
-    let bad = || {
-        err(
-            "PROJECT.ROOT_INVALID",
-            "Choose a folder you own, not a hidden folder or the top of a drive",
-        )
-    };
     let Some(real) = resolved(path) else {
-        return Err(bad());
+        return Err(root_invalid());
     };
     if !root_parts_ok(path) || !root_parts_ok(&real) {
-        return Err(bad());
+        return Err(root_invalid());
     }
     if let Some(data) = tamma_home {
         let mut data_forms = vec![data.to_path_buf()];
         data_forms.extend(resolved(data));
         if inside_folded(path, &data_forms) || inside_folded(&real, &data_forms) {
-            return Err(bad());
+            return Err(root_invalid());
         }
     }
     if path.exists() && !path.is_dir() {
-        return Err(bad());
+        return Err(root_invalid());
     }
     Ok(path.to_path_buf())
 }
 
 fn user_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, CommandError> {
-    app.path().home_dir().map_err(|_| {
+    resolve_home(app.path().home_dir())
+}
+
+fn resolve_home(path: tauri::Result<PathBuf>) -> Result<PathBuf, CommandError> {
+    path.map_err(|_| {
         err(
             "PROJECT.ROOT_INVALID",
             "Tamma couldn't find your home folder",
@@ -447,10 +446,7 @@ fn data_folder(home: &Path) -> Option<PathBuf> {
 }
 
 fn root_file<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, CommandError> {
-    app.path()
-        .app_config_dir()
-        .map(|d| d.join(ROOT_FILE))
-        .map_err(|_| err("SETTINGS.PATH", "Cannot find settings"))
+    Ok(ipc::settings_directory(app.path().app_config_dir())?.join(ROOT_FILE))
 }
 
 /// The saved root, or the default when none is saved (or the saved one is no longer valid).
@@ -526,31 +522,51 @@ pub fn projects_root_set<R: Runtime>(
 
 /// Chooses the projects root in the folder dialog. `None` when the person cancels.
 #[tauri::command]
-pub async fn projects_root_pick(
-    app: tauri::AppHandle,
+pub async fn projects_root_pick<R: Runtime>(
+    app: AppHandle<R>,
 ) -> Result<Option<ProjectsRoot>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
-    let start = current_root(&app)?.path;
+    pick_root_with(&app, |start, send| {
+        let mut dialog = app.dialog().file();
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_folder(move |folder| {
+            let _ = send.send(folder);
+        });
+    })
+    .await
+}
+
+pub(crate) async fn pick_root_with<R: Runtime>(
+    app: &AppHandle<R>,
+    show: impl FnOnce(
+        Option<PathBuf>,
+        tokio::sync::oneshot::Sender<Option<tauri_plugin_dialog::FilePath>>,
+    ),
+) -> Result<Option<ProjectsRoot>, CommandError> {
+    let start = current_root(app)?.path;
     let (send, recv) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file();
-    if start.is_dir() {
-        dialog = dialog.set_directory(start);
-    }
-    dialog.pick_folder(move |folder| {
-        let _ = send.send(folder);
-    });
-    let Some(folder) = recv
+    show(start.is_dir().then_some(start), send);
+    let folder = recv
         .await
-        .map_err(|_| err("DIALOG.CLOSED", "The folder dialog closed"))?
-    else {
+        .map_err(|_| err("DIALOG.CLOSED", "The folder dialog closed"))?;
+    save_picked_root(app, folder)
+}
+
+pub(crate) fn save_picked_root<R: Runtime>(
+    app: &AppHandle<R>,
+    folder: Option<tauri_plugin_dialog::FilePath>,
+) -> Result<Option<ProjectsRoot>, CommandError> {
+    let Some(folder) = folder else {
         return Ok(None);
     };
     let picked = folder
         .into_path()
         .map_err(|_| err("DIALOG.PATH", "That folder can't be used"))?;
-    let home = user_home(&app)?;
+    let home = user_home(app)?;
     let root = validate_root(&picked, data_folder(&home).as_deref())?;
-    save_root(&app, Some(&root)).map(Some)
+    save_root(app, Some(&root)).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -773,9 +789,20 @@ pub fn resolve_git(env: &[(String, String)], excluded: &[PathBuf]) -> Option<Pat
     let mut found = crate::providers::resolve_executable_in_env("git", env, is_windows);
     if found.is_none() && is_windows {
         for var in ["ProgramFiles", "ProgramW6432"] {
-            if let Some((_, base)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(var)) {
-                let candidate = PathBuf::from(base).join("Git").join("cmd").join("git.exe");
-                if candidate.is_file() {
+            // Only a local folder, checked like every tool (nobody else can change it).
+            let base = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(var))
+                .and_then(|(_, v)| tamma_core::tool_path::local_folder(v));
+            if let Some(base) = base {
+                let candidate = base.join("Git").join("cmd").join("git.exe");
+                let excluded = tamma_core::tool_path::excluded_roots();
+                if candidate.is_file()
+                    && candidate
+                        .parent()
+                        .is_some_and(|d| tamma_core::tool_path::usable_entry(d, &excluded))
+                    && tamma_core::tool_path::usable_program(&candidate)
+                {
                     found = Some(candidate);
                     break;
                 }
@@ -783,7 +810,7 @@ pub fn resolve_git(env: &[(String, String)], excluded: &[PathBuf]) -> Option<Pat
         }
     }
     found.filter(|git| {
-        git.is_absolute()
+        tamma_core::tool_path::is_local_absolute(git)
             && !crate::providers::is_windows_batch_shim(git)
             && !tamma_core::tool_path::inside_any(git, excluded)
     })
@@ -861,8 +888,8 @@ fn git_base_args() -> Vec<String> {
     ]
 }
 
-fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Command {
-    let mut cmd = Command::new(git);
+fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Cmd {
+    let mut cmd = Cmd::new(git);
     cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .args(git_base_args())
@@ -871,8 +898,9 @@ fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Command
     crate::account_env::scrub(&mut cmd);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::providers::WINDOWS_CREATE_NO_WINDOW);
+        // Programs git starts by name are never taken from the working folder.
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
     cmd
 }
@@ -913,13 +941,13 @@ pub fn create_project(
 
 /// New project: makes a plain empty folder under the projects root.
 #[tauri::command]
-pub async fn project_create(
-    app: tauri::AppHandle,
+pub async fn project_create<R: Runtime>(
+    app: AppHandle<R>,
     name: String,
 ) -> Result<ProjectTarget, CommandError> {
     let root = current_root(&app)?.path;
     let data = data_folder(&user_home(&app)?);
-    tokio::task::spawn_blocking(move || {
+    crate::ipc::spawn_blocking(move || {
         create_project(&root, data.as_deref(), &name).map(|path| ProjectTarget { path })
     })
     .await
@@ -1033,23 +1061,25 @@ type GitProcess = std::process::Child;
 type GitProcess = GroupChild;
 
 #[cfg(unix)]
-fn spawn_git(cmd: &mut Command) -> std::io::Result<GitProcess> {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `setsid` is async-signal-safe and only detaches the child from our terminal.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    cmd.spawn()
+fn spawn_git(cmd: &mut Cmd) -> std::io::Result<GitProcess> {
+    cmd.spawn_std(|c| {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid` is async-signal-safe and only detaches the child from our terminal.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c.spawn()
+    })
 }
 
 #[cfg(not(unix))]
-fn spawn_git(cmd: &mut Command) -> std::io::Result<GitProcess> {
-    cmd.group_spawn()
+fn spawn_git(cmd: &mut Cmd) -> std::io::Result<GitProcess> {
+    cmd.spawn_std(|c| c.group_spawn())
 }
 
 #[cfg(unix)]
@@ -1449,8 +1479,8 @@ pub fn clone_project(
 /// Clones a Git URL (pasted, or a connected host's repository) into the projects root.
 /// Progress arrives as `shell.clone_progress` events with this request id.
 #[tauri::command]
-pub async fn project_clone(
-    app: tauri::AppHandle,
+pub async fn project_clone<R: Runtime>(
+    app: AppHandle<R>,
     jobs: State<'_, CloneJobs>,
     url: String,
     request_id: String,
@@ -1477,7 +1507,7 @@ pub async fn project_clone(
     }
     let emit_app = app.clone();
     let id = request_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::ipc::spawn_blocking(move || {
         let env = git_env();
         let git = find_git(&root, &env)?;
         clone_project(
@@ -2039,6 +2069,7 @@ mod tests {
         use super::super::*;
         use super::tmp;
         use std::os::unix::fs::PermissionsExt;
+        use tamma_core::process::Cmd as Command;
 
         fn real_git() -> Option<(PathBuf, Vec<(String, String)>)> {
             let env = git_env();
@@ -2489,3 +2520,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "clone_cancel_test.rs"]
+mod clone_cancel_test;

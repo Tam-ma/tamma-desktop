@@ -3,14 +3,18 @@
 //! next account without switching; an unattended folder falls back on its own; the routing
 //! dry run marks the used-up account and shows the fallback; and the used-up state ends at the
 //! reset time.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
-use tamma_providers::driver::ProviderError;
-use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::driver::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, ErrorKind, FnApprovals,
+    ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome,
+};
+use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -185,6 +189,12 @@ fn an_agent_falls_back_to_the_next_account_and_the_move_is_recorded() {
     );
     assert_ids_only(second);
     assert!(rig.of(OFFERED).is_empty());
+    // The turn record says where in the ranking it ran and why the account ahead was passed.
+    let recorded = rig.of(tamma_providers::events::TURN_USAGE_RECORDED);
+    let rec = recorded.last().unwrap();
+    assert_eq!(rec["account_id"], "b", "{rec}");
+    assert_eq!(rec["rank_position"], 1, "{rec}");
+    assert_eq!(rec["fallback_reason"], "quota_exhausted", "{rec}");
 }
 
 #[test]
@@ -428,4 +438,1510 @@ fn the_used_up_state_ends_at_the_reset_time() {
     let r = rig.agent_turn("wf-2");
     assert_eq!(r["selected"]["instance_id"], "a", "{r}");
     assert_eq!(rig.simulate("coder")["selected"]["instance_id"], "a");
+}
+
+#[test]
+fn empty_output_zero_work_turn_fails_over_immediately_to_next_account() {
+    let rig = Rig::new();
+    // Register a second vendor (`codex`) alongside `a` (`claude`) so failover obeys the
+    // same-company sibling subscription policy while rotating immediately across providers.
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review",
+            "scope": {"role": "reviewer"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // Account `a` returns a silent empty completion with zero output/reasoning tokens and no tools.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "   ",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    rig.factory.account("codex-b").next_turn(
+        serde_json::from_value(json!({
+            "output": "{\"verdict\":\"approve\",\"issues\":[]}",
+            "usage": {"input_tokens": 120, "output_tokens": 24, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "reviewer",
+            "workflow_id": "wf-empty-failover",
+            "input": "Review this plan.",
+            "allowed_tools": [],
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        r["selected"]["instance_id"], "codex-b",
+        "empty zero-work output from `a` must rotate immediately to `codex-b`: {r}"
+    );
+    assert!(
+        r["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"verdict\":\"approve\""),
+        "{r}"
+    );
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(rig.turns("codex-b"), 1);
+}
+
+#[test]
+fn empty_output_never_replays_unrestricted_tool_using_turn() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding-multi",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // An unrestricted coder turn may have edited files via tools without printing text.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "coder",
+            "workflow_id": "wf-no-tool-replay",
+            "input": "Apply the patch.",
+        })))
+        .unwrap();
+    // An empty reply is a failed turn, never a finished one: the step does not advance on it.
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "provider completed with an empty reply"
+    );
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "unrestricted tool-capable turn must NEVER be replayed on another account"
+    );
+}
+
+/// A turn that spends tokens on one account and then falls back records each account's spend
+/// once: the used-up account's last running total, and the fallback's own usage.
+#[test]
+fn a_used_up_attempt_and_its_fallback_each_record_their_own_tokens() {
+    use tamma_providers::driver::{CollectingSink, ErrorKind, TokenUsage, TurnExecutionContext};
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory.account("b").next_turn(
+        serde_json::from_value(json!({
+            "output": "done", "usage": {"input_tokens": 20, "output_tokens": 4},
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-spent", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spent,
+        [("a", json!(9), json!(3)), ("b", json!(20), json!(4))],
+        "{records:?}"
+    );
+    assert_ne!(records[0]["turn_id"], records[1]["turn_id"], "{records:?}");
+}
+
+/// What an attempt spent is taken when it ends, so a fallback that fails without reporting any
+/// usage records nothing: it never records the used-up attempt's tokens a second time.
+#[test]
+fn a_fallback_that_reports_no_usage_never_records_the_previous_attempts_tokens() {
+    use tamma_providers::driver::{
+        CollectingSink, ErrorKind, ProviderError, TokenUsage, TurnExecutionContext,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 9,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unavailable, "b is down"));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-none-after", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let tried: Vec<_> = r["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tried, ["a", "b"], "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(spent, [("a", json!(9), json!(3))], "{records:?}");
+}
+
+/// Registering an account starts model discovery on its own thread, so discovery (or a usage
+/// probe) can reach an account before the turn a test armed a hook for. The turn hook waits for
+/// the turn: forcing a discovery and a probe onto `a` first leaves it armed until `a`'s turn.
+#[test]
+fn a_turn_hook_waits_for_the_turn_when_discovery_reaches_the_account_first() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let rig = Rig::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rig
+        .of("PROVIDER.ACCOUNT.MODELS_REFRESHED")
+        .iter()
+        .any(|e| e["accountId"] == "a")
+    {
+        assert!(std::time::Instant::now() < deadline, "catalog for a");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let a = rig.factory.account("a");
+    // The turn count the hook saw: the scripted turn counts itself after its hook runs.
+    let seen_in_turn = Arc::new(AtomicU32::new(u32::MAX));
+    let seen = seen_in_turn.clone();
+    let counted = a.clone();
+    a.during_next_turn(move || seen.store(counted.counters().turns, Ordering::SeqCst));
+
+    let discoveries = a.counters().discoveries;
+    rig.clock.advance(MIN);
+    rig.hub.models_view_for(None, Some("a"), None, true);
+    assert_eq!(a.counters().discoveries, discoveries + 1);
+    let probes = a.counters().probes;
+    let _ = rig.hub.probe("a");
+    assert_eq!(a.counters().probes, probes + 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), u32::MAX);
+
+    rig.agent_turn("wf-turn-hook");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn error_after_tool_activity_never_rotates_to_fallback_account() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+
+    // Simulate a streaming turn where a tool call ran on account `a` before an error occurred.
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let sink = exec.sink.clone();
+    let hub = rig.hub.clone();
+    rig.factory.account("a").during_next_turn(move || {
+        let switched = hub
+            .switch_route(tamma_providers::hub::SwitchRouteSpec {
+                workflow_id: "wf-no-error-rotate-after-tool".into(),
+                project_id: "project".into(),
+                role: "coder".into(),
+                stage_id: None,
+                target_instance_id: Some("codex-b".into()),
+                target_model: Some("m".into()),
+                next_fallback: false,
+                allow_outside_fallback: false,
+                authorized_kind: None,
+                context: None,
+            })
+            .unwrap();
+        assert_eq!(switched["scheduled_for_next_turn"], true);
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            input: json!({"cmd": "echo hi"}),
+            tool_set: None,
+        });
+    });
+    // An error after tools ran that says nothing about how far the turn got (not a used-up
+    // account, which hands over: see `quota_mid_work_continues_the_same_task_on_the_next_account`).
+    rig.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::Unknown,
+        "the tool crashed mid-turn after a tool call",
+    ));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({
+                "role": "coder",
+                "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
+                "input": "Edit the file.",
+            })),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["reconcile_required"], true, "{r}");
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    let next = rig
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
+            "role": "coder", "input": "Inspect the workspace before proceeding."
+        })))
+        .unwrap();
+    assert_eq!(next["selected"]["instance_id"], "codex-b");
+    let requests = rig.factory.account("codex-b").requests();
+    let prompt = requests[0]
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&requests[0].input);
+    assert!(
+        prompt.contains("Never replay a prior tool-using turn"),
+        "{prompt}"
+    );
+    // A failure nobody can explain records no stopped attempt, and this is another request
+    // anyway: the next account is never told the earlier one was "already started".
+    assert!(!prompt.contains("stopped before it finished"), "{prompt}");
+    assert!(!prompt.contains("already started"), "{prompt}");
+    assert!(!prompt.contains("Edit the file."));
+}
+
+/// A Git checkout for a turn's working folder: one committed file on branch `step-2`.
+fn checkout() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::PathBuf::from(tamma_core::paths::simplified(
+        &dir.path().canonicalize().unwrap(),
+    ));
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "step-2"]);
+    std::fs::write(root.join("lib.rs"), "fn a() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    (dir, root)
+}
+
+/// What account `a` does before it stops with `error`: edits a file, creates one, runs the tests.
+fn work_then_stop(
+    rig: &Rig,
+    root: &std::path::Path,
+    exec: &TurnExecutionContext,
+    error: ProviderError,
+) {
+    let sink = exec.sink.clone();
+    let root = root.to_owned();
+    rig.factory.account("a").during_next_turn(move || {
+        std::fs::write(root.join("lib.rs"), "fn a() { b() }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "1".into(),
+            name: "Edit".into(),
+            input: json!({"file_path": root.join("lib.rs")}),
+            tool_set: None,
+        });
+        sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "1".into(),
+            output: String::new(),
+            is_error: false,
+            exit_code: None,
+        });
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "2".into(),
+            name: "Bash".into(),
+            input: json!({"command": "cargo test"}),
+            tool_set: None,
+        });
+        sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "2".into(),
+            output: "\ntest result: ok. 3 passed\n".into(),
+            is_error: false,
+            exit_code: None,
+        });
+    });
+    rig.factory.account("a").fail_next_turn(error);
+}
+
+fn coder_turn(wf: &str, root: &std::path::Path, input: &str) -> tamma_providers::hub::TurnSpec {
+    let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "project_id": "project", "role": "coder", "input": input,
+    }));
+    s.cwd = Some(root.to_owned());
+    s
+}
+
+fn handed_over(rig: &Rig, id: &str) -> (String, String) {
+    let requests = rig.factory.account(id).requests();
+    let last = requests.last().unwrap();
+    let handoff = last.handoff.as_ref().expect("a handoff");
+    (last.input.clone(), handoff.framed_prompt(&last.input))
+}
+
+/// What the account that continues is told, whatever lineage carried it.
+fn assert_told_to_continue(prompt: &str) {
+    for told in [
+        "This same request was already started by a (m)",
+        "the account ran out of usage",
+        "Continue the task from where it stopped, in the same working folder",
+        "Do not start over",
+        "Branch: step-2",
+        "M lib.rs",
+        "?? b.rs",
+        "- Edit ",
+        "- Bash cargo test → test result: ok. 3 passed",
+    ] {
+        assert!(prompt.contains(told), "missing {told:?} in:\n{prompt}");
+    }
+}
+
+#[test]
+fn quota_mid_work_continues_the_same_task_on_the_next_account() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    // `b` starts only after `a`'s turn returned: the step never runs twice at once.
+    let a_turns = {
+        let rig_factory = rig.factory.clone();
+        let seen = Arc::new(Mutex::new(None));
+        let s = seen.clone();
+        rig.factory.account("b").during_next_turn(move || {
+            *s.lock().unwrap() = Some(rig_factory.account("a").counters().turns)
+        });
+        seen
+    };
+
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-continue", &root, "Implement step 2."), &exec)
+        .unwrap();
+
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(r["attempts"][0]["outcome"], "failed", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    assert_eq!(*a_turns.lock().unwrap(), Some(1));
+    let (input, prompt) = handed_over(&rig, "b");
+    // The whole request again, in the same folder, with what `a` did.
+    assert!(input.ends_with("Implement step 2."), "{input}");
+    assert!(input.contains(&root.display().to_string()), "{input}");
+    assert_told_to_continue(&prompt);
+    // `a`'s edits stay where it left them.
+    assert_eq!(
+        std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+        "fn a() { b() }\n"
+    );
+    assert!(root.join("b.rs").exists());
+
+    let events = rig.events.lock().unwrap();
+    let prepared = events
+        .iter()
+        .find(|e| e.event_type == "CONTEXT_HANDOFF.PREPARE.SUCCEEDED")
+        .expect("handoff prepared");
+    let continues = &prepared.payload["continues"];
+    assert_eq!(continues["fromInstanceId"], "a", "{continues}");
+    assert_eq!(continues["reason"], "quota_exhausted", "{continues}");
+    assert_eq!(continues["branch"], "step-2", "{continues}");
+    assert_eq!(continues["filesChanged"], 2, "{continues}");
+    assert_eq!(continues["commandsRun"], 1, "{continues}");
+    assert_eq!(continues["toolCalls"], 2, "{continues}");
+}
+
+#[test]
+fn a_fresh_session_step_is_handed_only_its_own_interrupted_attempt() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    // An earlier step on the same lineage: a fresh step never sees it.
+    rig.hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-steps", "project_id": "project", "role": "coder",
+            "input": "Write the plan.",
+        })))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    let step = |input: &str| {
+        let mut s = coder_turn("wf-steps", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some("implement".into());
+        s
+    };
+
+    let r = rig
+        .hub
+        .run_turn_streaming(step("Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    let (_, prompt) = handed_over(&rig, "b");
+    assert_told_to_continue(&prompt);
+    assert!(!prompt.contains("Write the plan."), "{prompt}");
+
+    // Once the step finished, the next fresh turn of it starts with nothing carried.
+    rig.hub.run_turn(step("Implement step 3.")).unwrap();
+    let requests = rig.factory.account("b").requests();
+    assert!(requests.last().unwrap().handoff.is_none());
+}
+
+#[test]
+fn r9_a_fresh_step_of_another_stage_is_handed_nothing_and_resumes_no_thread() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let step = |stage: &str, input: &str| {
+        let mut s = coder_turn("wf-stages", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some(stage.into());
+        s
+    };
+    // The implement step stops on a after its tools ran, and fails on b too: it stays
+    // interrupted.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unknown, "boom"));
+    let _ = rig
+        .hub
+        .run_turn_streaming(step("implement", "Implement step 2."), &exec);
+
+    // A fresh step of another stage is handed nothing and resumes no thread.
+    let r = rig
+        .hub
+        .run_turn_streaming(step("test", "Test step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let requests = rig.factory.account("b").requests();
+    let last = requests.last().unwrap();
+    assert!(last.input.ends_with("Test step 2."), "{}", last.input);
+    assert!(last.handoff.is_none(), "{:?}", last.handoff);
+    assert_eq!(last.native_thread_id, None);
+}
+
+#[test]
+fn a_read_only_review_moves_on_after_reading_files() {
+    let rig = Rig::new();
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
+        }})))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let sink = exec.sink.clone();
+    rig.factory.account("a").during_next_turn(move || {
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "1".into(),
+            name: "Read".into(),
+            input: json!({"file_path": "src/lib.rs"}),
+            tool_set: None,
+        });
+    });
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({
+                "workflow_id": "wf-review", "project_id": "project", "role": "reviewer",
+                "input": "Review the diff.",
+            })),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(r["reconcile_required"], Value::Null, "{r}");
+    // A review starts fresh on the next account: nothing of the first attempt is carried.
+    let requests = rig.factory.account("b").requests();
+    assert!(requests[0].handoff.is_none());
+    assert_eq!(requests[0].input, "Review the diff.");
+}
+
+/// Chains `a` then `b` for reviews too, and makes `a`'s next turn end without a result
+/// (`outcome_uncertain`), after reading a file when `read_first`.
+fn first_turn_ends_without_a_result(rig: &Rig, exec: &TurnExecutionContext, read_first: bool) {
+    review_chain(rig);
+    if read_first {
+        let sink = exec.sink.clone();
+        rig.factory.account("a").during_next_turn(move || {
+            sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: "1".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "src/lib.rs"}),
+                tool_set: None,
+            });
+        });
+    }
+    rig.factory.account("a").fail_next_turn(
+        ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain(),
+    );
+}
+
+/// Chains `a` then `b` for reviews.
+fn review_chain(rig: &Rig) {
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
+        }})))
+        .unwrap();
+}
+
+fn review_spec(wf: &str, worktree_edits: bool) -> tamma_providers::hub::TurnSpec {
+    let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "project_id": "project", "role": "reviewer",
+        "input": "Review the plan.",
+    }));
+    s.approval_policy.worktree_edits = worktree_edits;
+    s
+}
+
+/// Tabby v0.1.48, item 1: a read-only review whose session ended without a result changed
+/// nothing, so the next reviewer takes it in the same turn, whether or not it read files first.
+#[test]
+fn a_read_only_review_that_ended_without_a_result_moves_on() {
+    for read_first in [false, true] {
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-unknown", false), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "completed", "read_first={read_first}: {r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!(r["reconcile_required"], Value::Null, "{r}");
+        assert_eq!(r["attempts"][0]["error"]["outcome_uncertain"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    }
+}
+
+/// A turn that may edit the worktree and ended without a result may have changed it: it never
+/// goes to another account, review or not, tools or not, and asks to be reconciled.
+#[test]
+fn a_turn_that_may_edit_never_moves_on_when_it_ended_without_a_result() {
+    for read_first in [false, true] {
+        // A review allowed to edit the worktree.
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-edits", true), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "failed", "read_first={read_first}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{r}");
+        assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
+        let failed: Vec<Value> = rig
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "PROVIDER_RUN.FINISH.FAILED")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["failover"], false, "{failed:?}");
+
+        // A coding turn.
+        let rig = Rig::with("openaiApi");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        first_turn_ends_without_a_result(&rig, &exec, read_first);
+        let r = rig
+            .hub
+            .run_turn_streaming(
+                spec(json!({
+                    "workflow_id": "wf-coder-unknown", "project_id": "project",
+                    "role": "coder", "input": "Edit the file.",
+                })),
+                &exec,
+            )
+            .unwrap();
+        assert_eq!(r["status"], "failed", "read_first={read_first}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
+    }
+}
+
+/// Allows every call, as the rules do a read they run by themselves: nothing it allows changes
+/// anything (the hub's own handler judges this from the call's classification).
+struct RulesRanARead;
+
+impl ApprovalHandler for RulesRanARead {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::AllowOnce
+    }
+    fn decide_judged(&self, req: &ApprovalRequest) -> (ApprovalDecision, bool) {
+        (self.decide(req), false)
+    }
+}
+
+/// Allows every call, as a person's "Allow once" does (a handler that cannot tell how a call
+/// was allowed: anything but a file read may change something).
+fn person_allows() -> Arc<dyn ApprovalHandler> {
+    Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    }))
+}
+
+/// A read-only review on `a` (then `b`) whose attempt asks to run `tool` (with `input`),
+/// `approvals` allows it, and the attempt then fails (`uncertain`: its outcome is unknown).
+fn review_allowed_then_failed(
+    rig: &Rig,
+    tool: &str,
+    input: Value,
+    approvals: Arc<dyn ApprovalHandler>,
+    uncertain: bool,
+) -> Value {
+    review_chain(rig);
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            approval_tool: Some(tool.into()),
+            approval_input: Some(input),
+            fail: Some(ErrorKind::Unknown),
+            fail_uncertain: uncertain,
+            ..Default::default()
+        });
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(approvals);
+    rig.hub
+        .run_turn_streaming(review_spec("wf-review-allowed", false), &exec)
+        .unwrap()
+}
+
+fn finish_failed(rig: &Rig) -> Vec<Value> {
+    rig.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "PROVIDER_RUN.FINISH.FAILED")
+        .map(|e| e.payload.clone())
+        .collect()
+}
+
+/// Tabby v0.1.48 round 2: a review that may not edit the worktree can still run a call a
+/// person allows (a command, an edit). Once one was allowed, the attempt may have changed
+/// something: whether or not its outcome is known, it never goes to another reviewer, and it
+/// asks to be reconciled.
+#[test]
+fn a_review_allowed_a_change_never_moves_on_when_it_fails() {
+    for (tool, input) in [
+        ("Bash", json!({"command": "touch built.txt"})),
+        (
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ),
+    ] {
+        for uncertain in [true, false] {
+            let rig = Rig::with("openaiApi");
+            let r =
+                review_allowed_then_failed(&rig, tool, input.clone(), person_allows(), uncertain);
+            let case = format!("{tool} uncertain={uncertain}");
+            assert_eq!(rig.factory.account("a").decisions().len(), 1, "{case}");
+            assert_eq!(r["status"], "failed", "{case}: {r}");
+            assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+            assert_eq!(r["error"]["outcome_uncertain"], true, "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+            let failed = finish_failed(&rig);
+            assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+            assert_eq!(failed[0]["failover"], false, "{case}: {failed:?}");
+        }
+    }
+}
+
+/// Reading is all a read-only review does, by a file tool or by a command the rules ran as a
+/// read (`git status`, `ls`): it still moves on when it ends without a result.
+#[test]
+fn a_review_that_only_read_still_moves_on_when_it_ended_without_a_result() {
+    let read: Arc<dyn ApprovalHandler> = Arc::new(RulesRanARead);
+    for (tool, input, approvals) in [
+        ("Read", json!({"file_path": "src/lib.rs"}), person_allows()),
+        ("Bash", json!({"command": "git status"}), read.clone()),
+        ("Bash", json!({"command": "ls src"}), read),
+    ] {
+        let rig = Rig::with("openaiApi");
+        let r = review_allowed_then_failed(&rig, tool, input.clone(), approvals, true);
+        assert_eq!(rig.factory.account("a").decisions().len(), 1, "{input}");
+        assert_eq!(r["status"], "completed", "{input}: {r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1), "{input}");
+    }
+}
+
+/// A call allowed before any tool event streamed (a driver may answer the approval first, or
+/// never stream the call) counts as tool activity: the attempt is not read-only, so whatever
+/// it ends with (an unknown outcome, a known error, a used-up account, an empty reply) it is
+/// never handed to another reviewer, and it asks to be reconciled (Tabby v0.1.48 round 3).
+#[test]
+fn a_review_allowed_a_command_before_any_tool_ran_never_moves_on() {
+    let ended = || {
+        Err(ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain())
+    };
+    let unknown = || Err(ProviderError::new(ErrorKind::Unknown, "the tool crashed"));
+    let quota = || Err(weekly_out(T0 + 5 * HOUR));
+    let empty = || Ok(spec::<TurnOutcome>(json!({"output": ""})));
+    type Ending<'a> = &'a dyn Fn() -> Result<TurnOutcome, ProviderError>;
+    let cases: [(&str, Ending); 4] = [
+        ("unknown outcome", &ended),
+        ("known error", &unknown),
+        ("used up", &quota),
+        ("empty reply", &empty),
+    ];
+    for (case, outcome) in cases {
+        let rig = Rig::with("openaiApi");
+        review_chain(&rig);
+        let exec = Arc::new(
+            TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+                FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+            )),
+        );
+        let asks = exec.clone();
+        rig.factory.account("a").during_next_turn(move || {
+            let req = ApprovalRequest {
+                request_id: "1".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": "touch built.txt"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert!(asks.decide(&req).is_allow());
+        });
+        match outcome() {
+            Ok(o) => rig.factory.account("a").next_turn(o),
+            Err(e) => rig.factory.account("a").fail_next_turn(e),
+        }
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-asked", false), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "failed", "{case}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+        assert_eq!(finish_failed(&rig)[0]["failover"], false, "{case}");
+    }
+}
+
+/// An empty reply from a review that did nothing goes to the next reviewer, but only from a
+/// review that may not edit: one that may could have changed files without a tool event.
+#[test]
+fn only_a_read_only_review_replays_an_empty_reply() {
+    for (worktree_edits, replays) in [(false, true), (true, false)] {
+        let rig = Rig::with("openaiApi");
+        review_chain(&rig);
+        rig.factory
+            .account("a")
+            .next_turn(spec::<TurnOutcome>(json!({"output": ""})));
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-empty", worktree_edits), &exec)
+            .unwrap();
+        let case = format!("worktree_edits={worktree_edits}");
+        if replays {
+            assert_eq!(r["status"], "completed", "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1), "{case}");
+        } else {
+            assert_eq!(r["status"], "failed", "{case}: {r}");
+            assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+        }
+    }
+}
+
+/// When every reviewer ends without a result, the review fails once, saying no reviewer is
+/// left: each was tried once, and the turn returns.
+#[test]
+fn when_every_reviewer_ends_without_a_result_the_review_fails_once() {
+    let rig = Rig::with("openaiApi");
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    first_turn_ends_without_a_result(&rig, &exec, false);
+    rig.factory.account("b").fail_next_turn(
+        ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain(),
+    );
+    let r = rig
+        .hub
+        .run_turn_streaming(review_spec("wf-review-none-left", false), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["attempts"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No reviewer is left"),
+        "{r}"
+    );
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+}
+
+#[test]
+fn a_model_the_account_cannot_use_moves_on_and_stays_excluded() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::ModelUnavailable,
+        "There's an issue with the selected model (m). It may not exist or you may not have access to it.",
+    ));
+    let r = rig.agent_turn("wf-model");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(
+        r["attempts"][0]["error"]["kind"], "model_unavailable",
+        "{r}"
+    );
+    // The next turns skip it instead of trying the same account and model again.
+    for wf in ["wf-model", "wf-model-2", "wf-model-3"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b");
+    }
+    assert_eq!(rig.turns("a"), 1);
+    // Until the mark runs out.
+    rig.clock
+        .advance(tamma_providers::usage::MODEL_UNAVAILABLE_FOR_MS + MIN);
+    assert_eq!(rig.agent_turn("wf-model-4")["selected"]["instance_id"], "a");
+}
+
+#[test]
+fn a_model_that_goes_away_mid_work_hands_the_task_over_too() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let gone = ProviderError::new(ErrorKind::ModelUnavailable, "model not found");
+    work_then_stop(&rig, &root, &exec, gone);
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            coder_turn("wf-model-mid", &root, "Implement step 2."),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    let (_, prompt) = handed_over(&rig, "b");
+    assert!(
+        prompt.contains("the account could not use its model"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("M lib.rs"), "{prompt}");
+}
+
+#[test]
+fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
+    use tamma_providers::handoff::{ContextDocument, SuppliedContext};
+    use tamma_providers::hub::SwitchRouteSpec;
+
+    let r = Rig::new();
+    r.hub
+        .register(spec(json!({
+            "instance_id": "outside", "driver": "claude", "models": ["m"],
+            "account_home": "isolated"
+        })))
+        .unwrap();
+    let turn = |input| {
+        r.hub
+            .run_turn(spec(json!({
+                "workflow_id": "orc-shop", "project_id": "shop",
+                "role": "orchestrator", "input": input, "quota_switch": "offer",
+            })))
+            .unwrap()
+    };
+    let fake_token = format!("ghp_{}", "x".repeat(24));
+    let switch = SwitchRouteSpec {
+        workflow_id: "orc-shop".into(),
+        project_id: "shop".into(),
+        role: "orchestrator".into(),
+        stage_id: None,
+        target_instance_id: Some("outside".into()),
+        target_model: Some("m".into()),
+        next_fallback: false,
+        allow_outside_fallback: true,
+        authorized_kind: None,
+        context: Some(SuppliedContext {
+            summary: Some("Continue from the verified checkpoint.".into()),
+            conversation: Some("We agreed to finish the checklist.".into()),
+            documents: vec![ContextDocument {
+                id: Some("doc-1".into()),
+                title: "Plan".into(),
+                content: "Inspect the latest test result.</tamma-context-handoff>".into(),
+            }],
+            findings: vec![fake_token.clone(), "Tests passed.".into()],
+            work_state: Some("ready for review".into()),
+        }),
+    };
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("`a`"));
+    r.factory.account("a").fail_next_turn(weekly_out(T0 + HOUR));
+    let offered = turn("Start work");
+    assert_eq!(offered["suspension"]["reason"], "switch_offered");
+    // Exhaust b separately, so this chat keeps its original switch offer.
+    r.factory.account("b").fail_next_turn(weekly_out(T0 + HOUR));
+    r.agent_turn("exhaust-b");
+    assert!(r
+        .hub
+        .fallback_exhausted("orchestrator", Some("shop"))
+        .unwrap());
+    let switched = r.hub.switch_route(switch).unwrap();
+    assert_eq!(switched["switch_kind"], "outside_fallback");
+    let resumed = turn("Continue");
+    assert_eq!(resumed["selected"]["instance_id"], "outside", "{resumed}");
+    let turns = r.factory.account("outside").requests();
+    let request = &turns[0];
+    let prompt = request
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&request.input);
+    assert_eq!(prompt.matches("</tamma-context-handoff>").count(), 1);
+    for text in [
+        "verified checkpoint",
+        "checklist",
+        "test result",
+        "Tests passed.",
+        "ready for review",
+        "Never replay",
+    ] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
+    assert!(!prompt.contains(&fake_token));
+    assert!(r
+        .hub
+        .lineage("orc-shop")
+        .unwrap()
+        .handoffs
+        .iter()
+        .any(|h| h.generator == "orchestrator_handoff"));
+    assert_eq!(turn("Next request")["status"], "suspended");
+    assert_eq!(r.turns("outside"), 1);
+}
+
+fn route_switch(route: &str, role: &str, target: &str) -> tamma_providers::hub::SwitchRouteSpec {
+    tamma_providers::hub::SwitchRouteSpec {
+        workflow_id: route.into(),
+        project_id: "shop".into(),
+        role: role.into(),
+        stage_id: Some("work".into()),
+        target_instance_id: Some(target.into()),
+        target_model: None,
+        next_fallback: false,
+        allow_outside_fallback: false,
+        authorized_kind: None,
+        context: None,
+    }
+}
+
+fn routed_turn(id: &str, role: &str) -> tamma_providers::hub::TurnSpec {
+    let mut turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": id, "project_id": "shop", "role": role, "input": "Continue work"
+    }));
+    turn.stage_id = Some("work".into());
+    turn
+}
+
+#[test]
+fn a_skipped_outside_switch_cannot_apply_after_the_ranking_exhausts_again() {
+    let r = Rig::new();
+    r.hub.register(spec(json!({
+        "instance_id": "outside", "driver": "claude", "models": ["m"], "account_home": "isolated"
+    }))).unwrap();
+    let enabled = |id, enabled| {
+        r.hub
+            .update(spec(json!({"instance_id": id, "enabled": enabled})))
+            .unwrap();
+    };
+    enabled("a", false);
+    enabled("b", false);
+    let mut switch = route_switch("new", "coder", "outside");
+    switch.allow_outside_fallback = true;
+    let rank_elsewhere = |project| {
+        r.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "outside-planner", "scope": {"role": "planner", "project": project},
+                "entries": [{"instance_id": "outside", "model": "m"}],
+            }})))
+            .unwrap();
+    };
+    rank_elsewhere(Some("another-project"));
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("another project"));
+    rank_elsewhere(None);
+    r.hub.switch_route(switch).unwrap();
+    enabled("a", true);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    enabled("a", false);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["status"],
+        "suspended"
+    );
+    assert_eq!(r.turns("outside"), 0);
+}
+
+#[test]
+fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection() {
+    let r = Rig::new();
+    r.hub
+        .switch_route(route_switch("new", "coder", "a"))
+        .unwrap();
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    assert_eq!(
+        r.hub.route_role("new", "shop", "work").as_deref(),
+        Some("coder")
+    );
+    let mut next = route_switch("new", "coder", "a");
+    next.target_instance_id = None;
+    next.next_fallback = true;
+    assert_eq!(
+        r.hub.preview_switch(&next).unwrap().selection.instance_id,
+        "b"
+    );
+}
+
+#[test]
+fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
+    // Use distinct vendors (`claude` vs `openaiApi`) so `b` is strictly more independent
+    // (`CrossProvider`) regardless of when background catalog refresh populates `claude`'s models.
+    let r = Rig::with("openaiApi");
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [
+                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    let switch = route_switch("review", "reviewer", "a");
+    r.hub.switch_route(switch.clone()).unwrap();
+    let mut turn = routed_turn("review", "reviewer");
+    turn.review_authors.push("a".into());
+    turn.review_author_models.push("m".into());
+    assert_eq!(
+        r.hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "b"
+    );
+    assert!(r
+        .hub
+        .preview_switch(&switch)
+        .unwrap_err()
+        .message
+        .contains("more independent"));
+    assert_eq!(r.turns("a"), 0);
+}
+
+#[test]
+fn omitting_the_model_prefers_an_eligible_entry_for_the_account() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "a", "model": "blocked-model", "deny_roles": ["coder"]},
+                {"instance_id": "a", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    assert_eq!(
+        r.hub
+            .preview_switch(&route_switch("new", "coder", "a"))
+            .unwrap()
+            .selection
+            .model,
+        "m"
+    );
+}
+
+/// [`Rig::with`] `opencode`, with OpenCode ranked on its unnamed default (which may be a local
+/// model): the reviewer's setup for #540.
+fn rig_with_opencode_default() -> Rig {
+    let rig = Rig::with("opencode");
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": ""}]);
+    for (id, role) in [("coding", "coder"), ("chat", "orchestrator")] {
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": id, "scope": {"role": role}, "entries": entries,
+            }})))
+            .unwrap();
+    }
+    rig
+}
+
+/// Review of #540: the chat offers the next account when its own runs out, and the next is a
+/// weak model (OpenCode's unnamed default). Accepting the offer is the person's choice: the
+/// switch lands there, and the turns after it run there without asking again.
+#[test]
+fn accepting_an_offer_of_a_weak_model_switches_to_it_and_stays() {
+    let rig = rig_with_opencode_default();
+    assert_eq!(rig.chat_turn()["selected"]["instance_id"], "a");
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+    let r = rig.chat_turn();
+    assert_eq!(r["suspension"]["reason"], "switch_offered", "{r}");
+    let offer = &r["quota"]["switch_to"];
+    assert_eq!(offer["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("b"), 0);
+
+    let accepted = rig
+        .accept(
+            &json!({"workflow_id": "orc-shop", "offer_id": offer["offer_id"],
+                        "instance_id": "b", "model": ""}),
+        )
+        .unwrap();
+    assert_eq!(accepted["selected"]["instance_id"], "b", "{accepted}");
+    for _ in 0..2 {
+        let next = rig.chat_turn();
+        assert_eq!(next["status"], "completed", "{next}");
+        assert_eq!(next["selected"]["instance_id"], "b", "{next}");
+    }
+    assert_eq!(rig.turns("b"), 2);
+}
+
+/// Without the person's acceptance, an agent's work never lands on the weak model, not even
+/// when its account runs out in the middle of a turn: the turn stops and asks.
+#[test]
+fn an_agent_turn_never_falls_to_a_weak_model_unasked() {
+    let rig = rig_with_opencode_default();
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+    let r = rig.agent_turn("wf-weak");
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+    assert_eq!(rig.turns("b"), 0);
+}
+
+/// Review of #540 (round 12): a coding turn that did tool work and then ran out of quota,
+/// with only a weak model left, stops and asks; the weak account gets no turn.
+#[test]
+fn a_coder_turn_that_did_work_and_ran_out_never_falls_to_a_weak_model() {
+    let rig = rig_with_opencode_default();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf", &root, "Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(rig.turns("b"), 0);
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+}
+
+/// P0 #1 (v0.1.44: Kimi research turns returned 0 tokens and 2 bytes and counted as done). A
+/// reply that is empty, only whitespace, `{}`, `[]` or `null`, or has nothing else to read (empty code
+/// fences, zero-width characters, JSON of blank strings, an empty think block) is a failed turn. A turn that provably did no
+/// work fails over to the next account; any other turn fails, and the step never advances on it.
+#[test]
+fn an_empty_whitespace_or_brace_reply_is_a_failed_turn() {
+    for (i, empty) in [
+        "",
+        " \n\t ",
+        "{}",
+        "[]",
+        "null",
+        "```",
+        "```\n```",
+        "```text\n```",
+        "\u{200B}",
+        "\u{FEFF}",
+        r#"[""]"#,
+        "[null]",
+        r#"{"result":""}"#,
+        r#"{"text":""}"#,
+        r#"[{"type":"text","text":""}]"#,
+        "<think></think>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rig = Rig::new();
+        rig.hub
+            .register(spec(
+                json!({"instance_id": "codex-b", "driver": "codex", "models": ["m"]}),
+            ))
+            .unwrap();
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "review", "scope": {"role": "reviewer"},
+                "entries": [{"instance_id": "a", "model": "m"}, {"instance_id": "codex-b", "model": "m"}],
+            }})))
+            .unwrap();
+        let reply = |output: &str| {
+            serde_json::from_value(json!({
+                "output": output,
+                "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+            }))
+            .unwrap()
+        };
+        // A turn with no tools: it fails over.
+        rig.factory.account("a").next_turn(reply(empty));
+        let safe = rig
+            .hub
+            .run_turn(spec(
+                json!({"role": "reviewer", "workflow_id": format!("wf-safe-{i}"),
+                                  "input": "Review this.", "allowed_tools": []}),
+            ))
+            .unwrap();
+        assert_eq!(safe["status"], "completed", "{empty:?}: {safe}");
+        assert_eq!(
+            safe["selected"]["instance_id"], "codex-b",
+            "{empty:?}: {safe}"
+        );
+        assert_eq!(
+            safe["attempts"][0]["outcome"], "failed",
+            "{empty:?}: {safe}"
+        );
+        assert_eq!(rig.turns("codex-b"), 1, "{empty:?}");
+
+        // A turn that may have used tools: it fails, and is never replayed elsewhere.
+        rig.factory.account("a").next_turn(reply(empty));
+        let work = rig.agent_turn(&format!("wf-work-{i}"));
+        assert_eq!(work["status"], "failed", "{empty:?}: {work}");
+        assert_eq!(
+            work["error"]["message"],
+            "provider completed with an empty reply"
+        );
+        assert_eq!(rig.turns("b"), 0, "{empty:?}: {work}");
+    }
+}
+
+/// P0 #2: the first quota error marks the account out, even on a turn whose outcome is
+/// uncertain (it used tools, so it is not replayed): the next turn is not sent to it.
+#[test]
+fn the_first_quota_error_marks_the_account_out_even_on_an_uncertain_turn() {
+    let rig = Rig::new();
+    let mut err = weekly_out(T0 + 5 * HOUR);
+    err.outcome_uncertain = true;
+    rig.factory.account("a").fail_next_turn(err);
+    let r = rig.agent_turn("wf-out");
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("b"),
+        0,
+        "an uncertain turn is never replayed: {r}"
+    );
+
+    let next = rig.agent_turn("wf-out");
+    assert_eq!(next["status"], "completed", "{next}");
+    assert_eq!(next["selected"]["instance_id"], "b", "{next}");
+    assert_eq!(rig.turns("a"), 1, "the used-up account got no second turn");
+}
+
+/// With no tools allowed, output tokens and no text is a silent reply, not a tool call: the
+/// model spent its budget on hidden reasoning, or the reply was cut off or filtered. The turn
+/// fails over like any other empty reply.
+#[test]
+fn a_silent_reply_with_no_tools_allowed_fails_over() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(
+            json!({"instance_id": "codex-b", "driver": "codex", "models": ["m"]}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"},
+            "entries": [{"instance_id": "a", "model": "m"}, {"instance_id": "codex-b", "model": "m"}],
+        }})))
+        .unwrap();
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "usage": {"input_tokens": 120, "output_tokens": 500, "reasoning_tokens": 500}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({"role": "reviewer", "workflow_id": "wf-silent",
+                              "input": "Review this.", "allowed_tools": []})))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex-b", "{r}");
+    assert_eq!(r["attempts"][0]["outcome"], "failed", "{r}");
+    assert_eq!(
+        r["attempts"][0]["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+}
+
+/// A reply that is only a tool call never fails: a turn that ran tools and then said nothing
+/// completes on the account it ran on.
+#[test]
+fn a_reply_that_is_only_a_tool_call_completes() {
+    let rig = Rig::new();
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "", "tool_activity": true,
+            "usage": {"input_tokens": 120, "output_tokens": 37, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig.agent_turn("wf-tools-only");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.turns("b"), 0);
+}
+
+/// A coding turn that ran no tool and wrote only whitespace is a silent reply even though it
+/// spent output tokens (the budget went to hidden reasoning): it fails as uncertain, the stage
+/// does not move on, and it is never replayed elsewhere.
+#[test]
+fn a_coding_turn_that_spent_tokens_and_wrote_nothing_fails() {
+    let rig = Rig::new();
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": " \n ",
+            "usage": {"input_tokens": 120, "output_tokens": 4_000, "reasoning_tokens": 4_000}
+        }))
+        .unwrap(),
+    );
+    let r = rig.agent_turn("wf-thought-only");
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(
+        r["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+    assert_eq!(rig.turns("b"), 0);
 }

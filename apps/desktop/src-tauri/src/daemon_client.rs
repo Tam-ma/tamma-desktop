@@ -54,9 +54,13 @@ pub fn call_timeout(method: &str) -> Duration {
         "provider.quota.probe" | "provider.limits.try_again" => Duration::from_secs(75),
         // `agy update` may run for 5 minutes, then agy is asked its version.
         "provider.account.agy.update" => Duration::from_secs(6 * 60),
-        // agy is asked its version (8 s at most), then the updater service and, when it doesn't
-        // answer, the public changelog are read (10 s at most each).
-        "provider.account.agy.hint" => Duration::from_secs(45),
+        // agy is asked its version (8 s, and 30 s more on a first start that waits for the
+        // antivirus scan), then the updater service and, when it doesn't answer, the public
+        // changelog are read (10 s at most each).
+        "provider.account.agy.hint" => Duration::from_secs(75),
+        // A check runs the program's `--version` (as above) and then its sign-in check (10 s).
+        "provider.detect" => Duration::from_secs(60),
+        "provider.account.agy.version" => Duration::from_secs(45),
         // A chat turn (and a held message routed as a new request, which runs one) runs a
         // model and may start a workflow: it can take minutes.
         "orc.chat" | "requirements.route" => CHAT_TURN_TIMEOUT,
@@ -424,29 +428,33 @@ pub fn endpoint_is_trusted(root: &Path, endpoint: &Path) -> bool {
     }
 }
 
+fn published_endpoint(root: &Path, info: PidInfo) -> Result<Endpoint, ClientError> {
+    // The daemon canonicalizes its root; compare like with like.
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
+        (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or_else(|_| info.endpoint.clone()),
+        _ => info.endpoint.clone(),
+    };
+    if endpoint_is_trusted(&canon_root, &canon_endpoint) {
+        return Ok(Endpoint {
+            path: info.endpoint,
+            source: EndpointSource::PidFile,
+            pid: Some(info.pid),
+        });
+    }
+    Err(ClientError::Endpoint(
+        "daemon.pid advertises an endpoint outside the state root".into(),
+    ))
+}
+
 /// Resolve the daemon endpoint from `TAMMA_HOME` conventions.
 pub fn discover_endpoint(root: &Path) -> Result<Endpoint, ClientError> {
     let pid_path = root.join("daemon.pid");
     if let Ok(raw) = std::fs::read(&pid_path) {
         if let Ok(info) = serde_json::from_slice::<PidInfo>(&raw) {
-            // The daemon canonicalizes its root; compare like with like.
-            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
-                (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
-                    .map(|d| d.join(name))
-                    .unwrap_or_else(|_| info.endpoint.clone()),
-                _ => info.endpoint.clone(),
-            };
-            if endpoint_is_trusted(&canon_root, &canon_endpoint) {
-                return Ok(Endpoint {
-                    path: info.endpoint,
-                    source: EndpointSource::PidFile,
-                    pid: Some(info.pid),
-                });
-            }
-            return Err(ClientError::Endpoint(
-                "daemon.pid advertises an endpoint outside the state root".into(),
-            ));
+            return published_endpoint(root, info);
         }
     }
     if cfg!(windows) {
@@ -867,11 +875,13 @@ pub(crate) mod tests {
         use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};
         // Longer than tammad's own limit, so its answer (or its own timeout) arrives.
         assert!(call_timeout("provider.account.agy.update") > UPDATE_TIMEOUT);
-        assert!(
-            call_timeout("provider.account.agy.hint")
-                > tamma_providers::detect::VERSION_PROBE_TIMEOUT + HINT_TIMEOUT * 2
-        );
-        assert_eq!(call_timeout("provider.account.agy.version"), CALL_TIMEOUT);
+        use tamma_core::first_start::FIRST_START_TIMEOUT;
+        use tamma_providers::detect::{AUTH_PROBE_TIMEOUT, VERSION_PROBE_TIMEOUT};
+        // A version check, tried again once on a program's first start.
+        let version = VERSION_PROBE_TIMEOUT + FIRST_START_TIMEOUT;
+        assert!(call_timeout("provider.account.agy.hint") > version + HINT_TIMEOUT * 2);
+        assert!(call_timeout("provider.account.agy.version") > version);
+        assert!(call_timeout("provider.detect") > version + AUTH_PROBE_TIMEOUT);
         assert_eq!(
             call_timeout("provider.quota.probe"),
             Duration::from_secs(75)
@@ -1015,6 +1025,76 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_root_after_metadata_read_preserves_only_the_conventional_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gone");
+        let endpoint = root.join("daemon.sock");
+        let accepted = published_endpoint(
+            &root,
+            PidInfo {
+                pid: 17,
+                endpoint: endpoint.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            accepted,
+            Endpoint {
+                pid: Some(17),
+                source: EndpointSource::PidFile,
+                path: endpoint
+            }
+        );
+        let other = temp.path().join("other/daemon.sock");
+        assert!(matches!(
+            published_endpoint(
+                &root,
+                PidInfo {
+                    pid: 17,
+                    endpoint: other
+                }
+            ),
+            Err(ClientError::Endpoint(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_uses_only_a_named_tamma_pipe_from_published_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            matches!(discover_endpoint(root), Err(ClientError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        for (name, trusted) in [
+            (r"\\.\pipe\tamma-test", true),
+            (r"\\.\pipe\tamma-", false),
+            (r"\\.\pipe\other", false),
+            (r"\\.\pipe\tamma-test\child", false),
+        ] {
+            std::fs::write(
+                root.join("daemon.pid"),
+                json!({"pid":17,"endpoint":name}).to_string(),
+            )
+            .unwrap();
+            let resolved = discover_endpoint(root);
+            if trusted {
+                assert_eq!(
+                    resolved.unwrap(),
+                    Endpoint {
+                        pid: Some(17),
+                        source: EndpointSource::PidFile,
+                        path: PathBuf::from(name)
+                    }
+                );
+            } else {
+                assert!(matches!(resolved, Err(ClientError::Endpoint(_))));
+            }
+        }
+    }
+
     /// A short, unique directory (Unix socket paths are capped at ~104 bytes).
     #[cfg(unix)]
     pub(crate) fn unique_dir(tag: &str) -> PathBuf {
@@ -1110,7 +1190,8 @@ pub(crate) mod tests {
                                     "encoding":"json",
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
-                                    "store_id":"store-mock","head":head.to_string()}})).await;
+                                    "store_id":"store-mock","head":head.to_string(),
+                                    "user_session_verified": req["params"].get("user_session").is_some()}})).await;
                                 continue;
                             }
                             if hung.load(Ordering::SeqCst)

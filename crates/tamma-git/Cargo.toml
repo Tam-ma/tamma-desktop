@@ -11,17 +11,22 @@ publish.workspace = true
 [dependencies]
 tamma-core.workspace = true
 tamma-sensitive-paths.workspace = true
+flate2.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "dir"] }
 
 [dev-dependencies]
+tamma-core = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
 
 [lints]

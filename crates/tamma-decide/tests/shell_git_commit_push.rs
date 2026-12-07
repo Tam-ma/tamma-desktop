@@ -1,0 +1,354 @@
+//! Repo-hygiene PR 5: an agent's raw `git commit` / `git push` asks at 101 in every form git
+//! can be reached by, and the escalations that were there keep their own actions.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use tamma_decide::matrix::git_write::{GitWriteKind, GIT_COMMIT_SHELL, GIT_PUSH_SHELL};
+use tamma_decide::matrix::{
+    classify_call_with_map, shell_git_writes, shipped_matrix, ActionMatrix, Classification,
+    CommandMap, LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
+};
+
+struct Run {
+    _tmp: tempfile::TempDir,
+    worktree: PathBuf,
+}
+
+fn run() -> Run {
+    let tmp = tempfile::tempdir().unwrap();
+    let worktree = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("wt");
+    std::fs::create_dir_all(worktree.join("app")).unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "feature"])
+        .current_dir(&worktree)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    Run {
+        _tmp: tmp,
+        worktree,
+    }
+}
+
+fn ctx(run: &Run) -> MatchContext {
+    MatchContext::for_run(&run.worktree).with_cwd(&run.worktree)
+}
+
+fn classify(ctx: &MatchContext, map: &CommandMap, command: &str) -> Classification {
+    classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        map,
+        &ShippedLevels,
+    )
+}
+
+/// Both maps: the built-in one (dial 75) and the empty fail-closed one.
+fn both(run: &Run, command: &str) -> [Classification; 2] {
+    let c = ctx(run);
+    [
+        classify(&c, CommandMap::builtin_ref(), command),
+        classify(&c, CommandMap::empty_ref(), command),
+    ]
+}
+
+#[test]
+fn every_commit_form_asks_at_101() {
+    let run = run();
+    for cmd in [
+        "git commit -m 'fix'",
+        "git commit -qm 'fix'",
+        "git add -A && git commit -qm 'fix'",
+        "git commit --amend --no-edit",
+        "git commit -F msg.txt",
+        "git -C app commit -m x",
+        "git -c user.name=x commit -m x",
+        "git --no-pager commit -m x",
+        "env GIT_DIR=.git git commit -m x",
+        "GIT_INDEX_FILE=/tmp/idx git commit -m x",
+        "git -c alias.ci=commit ci -m x",
+        "git commit-tree HEAD^{tree} -p HEAD -m x",
+        "git update-ref refs/heads/feature abc123",
+        "git commit-tree HEAD^{tree} -m x | xargs git update-ref refs/heads/feature",
+        "git.exe -C app commit -m x",
+        "GIT.EXE -C app commit -m x",
+        "GIT-COMMIT.EXE -m x",
+        "/usr/lib/git-core/git-commit-tree HEAD^{tree} -m x",
+        "git-update-ref refs/heads/feature abc123",
+        "git-stash create",
+        "git --no-advice --no-lazy-fetch commit -m x",
+        "git --attr-source HEAD commit -m x",
+        "git --attr-source=HEAD commit -m x",
+        "git --super-prefix dir/ commit -m x",
+        "git notes add -m x",
+        "git notes --ref=review append -m x",
+        "git notes --ref review edit",
+        "git notes copy one two",
+        "bash -c -- 'git commit -m x'",
+        "sh -c -e 'git commit -m x'",
+        "bash -c - 'git commit -m x'",
+        "sh -c - 'git commit -m x'",
+        "env EXAMPLE=1 bash -c -- 'git commit -m x'",
+        "env EXAMPLE=1 sh -c -e 'git commit -m x'",
+        "git stash",
+        "git stash -u",
+        "git stash push -q -- app",
+        "git stash save wip",
+        "git stash create",
+        "git stash store -m x abc123",
+        "git rebase --continue",
+        "git cherry-pick --continue",
+        "git merge --continue",
+        "git am 0001-fix.patch",
+        "bash -c 'git commit -m x'",
+        "sh -c \"git add . && git commit -m x\"",
+        "cd app && git commit -m x",
+        "/usr/bin/git commit -m x",
+        "echo ok; git commit -m x",
+    ] {
+        for cls in both(&run, cmd) {
+            assert_eq!(cls.level, 101, "{cmd}: {} {}", cls.action_id, cls.level);
+        }
+        let [built, _] = both(&run, cmd);
+        assert!(
+            [GIT_COMMIT_SHELL, "fs.write.outside", "fs.write.git_hooks"]
+                .contains(&built.action_id.as_str())
+                || built
+                    .part_decisions
+                    .iter()
+                    .any(|p| p.action_id == GIT_COMMIT_SHELL),
+            "{cmd}: {}",
+            built.action_id
+        );
+    }
+}
+
+#[test]
+fn plain_commit_names_the_shell_commit_action() {
+    let run = run();
+    for cmd in [
+        "git commit -m 'fix'",
+        "git add -A && git commit -qm 'fix'",
+        "git -C app commit -m x",
+        "git commit-tree HEAD^{tree} -m x",
+        "git stash create",
+        "git rebase --continue",
+    ] {
+        for cls in both(&run, cmd) {
+            assert_eq!(cls.action_id, GIT_COMMIT_SHELL, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn every_push_form_asks_at_101() {
+    let run = run();
+    for cmd in [
+        "git push",
+        "git push -u origin feature",
+        "git push origin HEAD",
+        "git push origin feature:refs/heads/feature",
+        "git -C app push",
+        "git push origin v1.0.0",
+        "git push origin --tags",
+        "GIT-PUSH.EXE origin feature",
+        "git-send-pack origin feature",
+        "git send-pack origin feature",
+        "git commit -m x && git push",
+        "bash -c 'git push'",
+    ] {
+        for cls in both(&run, cmd) {
+            assert_eq!(cls.level, 101, "{cmd}: {} {}", cls.action_id, cls.level);
+            assert!(
+                cls.part_decisions.is_empty()
+                    || cls
+                        .part_decisions
+                        .iter()
+                        .any(|p| p.action_id == GIT_PUSH_SHELL),
+                "{cmd}: {:?}",
+                cls.part_decisions
+            );
+        }
+    }
+}
+
+#[test]
+fn the_older_escalations_keep_their_actions() {
+    let run = run();
+    for (cmd, want) in [
+        ("git commit --no-verify -m x", "checks.skip.local"),
+        ("git commit -nm x", "checks.skip.local"),
+        ("HUSKY=0 git commit -m x", "checks.skip.local"),
+        ("git push --no-verify", "checks.skip.local"),
+        ("git push --force origin feature", "git.push.force.shared"),
+        ("git push -f", "git.push.force.shared"),
+        ("GIT-PUSH.EXE -f", "git.push.force.shared"),
+        ("git push origin +feature", "git.push.force.shared"),
+        (
+            "git push --force-with-lease origin feature",
+            "git.push.force.shared",
+        ),
+        ("git push origin --delete old", "git.branch.delete.remote"),
+    ] {
+        for cls in both(&run, cmd) {
+            assert_eq!((cls.action_id.as_str(), cls.level), (want, 101), "{cmd}");
+        }
+    }
+    // A push to the default branch was `git.push.default` (97); the shell push asks above it.
+    let c = ctx(&run).with_fact("branch.is_default", "true");
+    let cls = classify(&c, CommandMap::builtin_ref(), "git push origin main");
+    assert_eq!((cls.action_id.as_str(), cls.level), (GIT_PUSH_SHELL, 101));
+}
+
+#[test]
+fn other_git_work_is_unchanged() {
+    let run = run();
+    for cmd in [
+        "git status",
+        "git diff",
+        "git log --oneline -5",
+        "git add -A",
+        "git stash list",
+        "git stash pop -q",
+    ] {
+        let [built, _] = both(&run, cmd);
+        assert!(
+            built.action_id != GIT_COMMIT_SHELL && built.action_id != GIT_PUSH_SHELL,
+            "{cmd}: {}",
+            built.action_id
+        );
+        assert!(built.level < 101, "{cmd}: {}", built.level);
+    }
+}
+
+fn writes(cwd: &Path, cmd: &str) -> Vec<(GitWriteKind, Option<PathBuf>, bool)> {
+    shell_git_writes(cmd, cwd)
+        .unwrap()
+        .into_iter()
+        .map(|w| (w.kind, w.dir, w.after_other_work))
+        .collect()
+}
+
+#[test]
+fn the_approval_check_finds_each_write_and_its_folder() {
+    let wt = Path::new("/home/dev/run/wt");
+    let here = Some(wt.to_path_buf());
+    let app = Some(wt.join("app"));
+    use GitWriteKind::*;
+    for (cmd, want) in [
+        ("git status && git diff", vec![]),
+        (
+            "pwd && cd app && git status && git commit -m draft",
+            vec![(Commit, app.clone(), false)],
+        ),
+        (
+            "xargs -I {} printf %s {} && git commit -m draft",
+            vec![(Commit, here.clone(), true)],
+        ),
+        ("git commit -m x", vec![(Commit, here.clone(), false)]),
+        ("git -C app commit -m x", vec![(Commit, app.clone(), false)]),
+        (
+            "cd app && git commit -m x",
+            vec![(Commit, app.clone(), false)],
+        ),
+        (
+            "env -C app git commit -m x",
+            vec![(Commit, app.clone(), false)],
+        ),
+        (
+            "bash -c 'cd app && git commit -m x'",
+            vec![(Commit, None, false)],
+        ),
+        (
+            "git add -A && git commit -m x && git push",
+            vec![(Commit, here.clone(), false), (Push, here.clone(), true)],
+        ),
+        (
+            "GIT_DIR=/tmp/x git commit -m x",
+            vec![(Commit, None, false)],
+        ),
+        (
+            "git --git-dir=/tmp/x commit -m x",
+            vec![(Commit, None, false)],
+        ),
+        (
+            "git --work-tree=/tmp commit -m x",
+            vec![(Commit, None, false)],
+        ),
+        (
+            "git -c alias.ci=commit ci -m x",
+            vec![(CommitPlumbing, None, false)],
+        ),
+        ("cd \"$D\" && git commit -m x", vec![(Commit, None, false)]),
+        (
+            "git commit-tree t -m x",
+            vec![(CommitPlumbing, here.clone(), false)],
+        ),
+        ("git push origin $BRANCH", vec![(Push, None, false)]),
+        // A part before the commit or push that the check can't see through.
+        (
+            "npm test && git add -A && git commit -m x",
+            vec![(Commit, here.clone(), true)],
+        ),
+        (
+            "echo x > .env && git add -A && git commit -m x",
+            vec![(Commit, here.clone(), true)],
+        ),
+        (
+            "git cherry-pick abc && git push",
+            vec![(Push, here.clone(), true)],
+        ),
+        (
+            "echo done; git commit -m x",
+            vec![(Commit, here.clone(), false)],
+        ),
+        // An alias from git config, or an add-on.
+        ("git ci -m x", vec![(Alias, here.clone(), false)]),
+        (
+            "git config alias.ci commit && git ci -m x",
+            vec![(Alias, here.clone(), true)],
+        ),
+        ("git lfs pull", vec![(Alias, here.clone(), false)]),
+    ] {
+        assert_eq!(writes(wt, cmd), want, "{cmd}");
+    }
+}
+
+/// A person who lowers the shell push still meets `git.push.default` (97) on the default branch.
+#[derive(Debug)]
+struct LowShellPush;
+
+impl LevelResolver for LowShellPush {
+    fn effective_level(&self, matrix: &ActionMatrix, id: &str) -> Option<(u8, LevelSource)> {
+        if id == GIT_PUSH_SHELL {
+            return Some((60, LevelSource::Override));
+        }
+        ShippedLevels.effective_level(matrix, id)
+    }
+}
+
+#[test]
+fn the_default_branch_escalation_still_holds_under_a_lowered_shell_push() {
+    let run = run();
+    let c = ctx(&run).with_fact("branch.is_default", "true");
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        &c,
+        &ToolCall::Bash {
+            command: "git push origin main".into(),
+        },
+        CommandMap::builtin_ref(),
+        &LowShellPush,
+    );
+    assert_eq!(
+        (cls.action_id.as_str(), cls.level),
+        ("git.push.default", 97)
+    );
+}

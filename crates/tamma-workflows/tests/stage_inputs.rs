@@ -1,6 +1,7 @@
 //! Every stage gets the inputs it needs (see `tamma_workflows::inputs::needs`), and says so in
 //! `WORKFLOW.INPUTS.RECORDED` with ids, kinds and counts only. One test per stage: each fails
 //! when that stage ran without a needed input the run had.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -75,6 +76,7 @@ fn adl() -> &'static Adl {
                     "test_command": ["cargo", "test"],
                     "brief": "Add a greeting.",
                     "title": "Add greeting",
+                    "context": {"summary": "Keep the greeting interface."},
                 }),
                 "local:test",
             )
@@ -278,4 +280,95 @@ fn a_missing_needed_input_stops_the_turn() {
     assert_eq!(err.stable_code(), Some("WORKFLOW.INPUT.MISSING"));
     set.add(InputKind::TestSpec, "doc-spec");
     set.enforce(&available).unwrap();
+}
+
+#[test]
+fn legacy_implementations_receive_supplied_context_and_reviews_keep_the_graph_stage() {
+    let run = adl();
+    assert!(!run.implements.is_empty());
+    for request in &run.implements {
+        assert_eq!(request.stage_id.as_deref(), Some("implement"));
+        assert!(request
+            .render_prompt()
+            .contains("<tamma-supplied-context untrusted=\"true\">"));
+        assert!(request
+            .render_prompt()
+            .contains("Keep the greeting interface."));
+    }
+    let mut reviews = run
+        .agent
+        .iter()
+        .filter(|r| r.sub_thread_id.contains(":diff_review-r"));
+    assert!(reviews
+        .by_ref()
+        .next()
+        .is_some_and(|r| r.stage_id.as_deref() == Some("diff_review")));
+    assert!(reviews.all(|r| r.stage_id.as_deref() == Some("diff_review")));
+}
+
+/// The tester binds a test case to every planned task, so it gets the whole plan: every task
+/// id and title, however long the plan is. (A benchmark plan of 21 KB reached the tester cut
+/// off in its sixth task of ten; the tester then searched its own transcript for the rest.)
+#[test]
+fn the_tester_gets_the_whole_plan() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[("tests/greeting.rs", "#[test] fn greets() {}\n")],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greeting.rs", "pub fn greet() {}\n")],
+    );
+    h.runner.outcomes(&[false, true, true]);
+    let tasks: Vec<Value> = (1..=12)
+        .map(|n| {
+            json!({"id": format!("T{n}"), "title": format!("Planned step {n}"),
+                   "files": ["src/greeting.rs"], "testIntent": "t".repeat(1500), "dependsOn": []})
+        })
+        .collect();
+    let plan = json!({"summary": "A long plan.", "tasks": tasks});
+    assert!(
+        plan.to_string().len() > 16 * 1024,
+        "longer than the old cap"
+    );
+    h.agent.push_body(K::Plan, plan);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "issue_id": "ISSUE-8",
+            "project_id": "proj",
+            "repo_path": repo.to_string_lossy(),
+            "test_command": ["cargo", "test"],
+            "brief": "Add a greeting.",
+            "title": "Add greeting",
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let tester = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::TestSpec)
+        .expect("the tester ran");
+    let prompt = tester.render_prompt();
+    for n in 1..=12 {
+        assert!(
+            prompt.contains(&format!("\"id\":\"T{n}\""))
+                && prompt.contains(&format!("\"title\":\"Planned step {n}\"")),
+            "task T{n} is missing from the tester's prompt"
+        );
+    }
+    assert!(!prompt.contains("…[truncated]"), "{prompt}");
 }
