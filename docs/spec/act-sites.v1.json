@@ -5914,11 +5914,29 @@
     },
     {
       "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "ask_person",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
       "events": [
         "WORKFLOW.RUN.NOT_DONE"
       ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
       "function": "hold",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.NOT_DONE"
+      ],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "hold_for_orchestrator",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6445,6 +6463,22 @@
       "function": "write_folder",
       "kind": "fs_write",
       "site": "std::fs::create_dir(&fresh)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(file()?, &mutated)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(file()?, &original).map_err(|_| {"
     },
     {
       "count": 1,
