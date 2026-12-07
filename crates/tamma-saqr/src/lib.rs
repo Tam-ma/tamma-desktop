@@ -43,7 +43,7 @@ pub use root_key::{MemoryRootKeyStore, RootKeyStore};
 pub use service::{
     account_subject, null_sink, Clock, CommandExecutor, EventSink, LocalDevice, Origin,
     OutboundDesktopPeer, PeerRelayTarget, RemoteCommand, Saqr, SaqrConfig, SaqrEvent,
-    VerifiedPeerDevice, EVENT_TYPES,
+    SessionsClosed, SessionsClosedHook, VerifiedPeerDevice, EVENT_TYPES,
 };
 
 /// Saqr wire protocol version (QR `v`, relay envelope `v`, Noise prologue).

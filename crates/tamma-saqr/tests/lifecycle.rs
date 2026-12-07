@@ -1177,6 +1177,135 @@ fn a_reused_command_id_with_a_different_body_is_refused() {
 }
 
 #[test]
+fn dropped_sessions_are_announced_with_their_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let seen: Arc<Mutex<Vec<tamma_saqr::SessionsClosed>>> = Arc::default();
+    let sink = seen.clone();
+    h.saqr
+        .on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            sink.lock().unwrap().push(c.clone());
+        }));
+    h.call(
+        "remote.route.select",
+        json!({"configure": [{"kind": "lan", "address": "192.168.1.5:7443"}, {"kind": "relay", "address": "wss://relay.example.invalid"}],
+               "reports": [{"kind": "lan", "healthy": true, "latencyMs": 2}, {"kind": "relay", "healthy": true}]}),
+    )
+    .unwrap();
+    let phone = DeviceKeys::generate();
+    let other = DeviceKeys::generate();
+    h.pair(&phone);
+    h.pair(&other);
+
+    // A route switch drops every session; reconnect.
+    let s1 = h.session(&phone).unwrap();
+    h.call(
+        "remote.route.select",
+        json!({"reports": [{"kind": "lan", "healthy": false}]}),
+    )
+    .unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last.reason, codes::SESSION_UNKNOWN);
+        assert_eq!(
+            last.sessions,
+            vec![(s1.session_id.clone(), phone.device_id.clone())]
+        );
+        assert_eq!(last.revoked_device, None);
+    }
+    assert!(!h.saqr.has_session(&s1.session_id));
+
+    // A revoke drops only that device's sessions and names the device.
+    let mine = h.session(&phone).unwrap();
+    let theirs = h.session(&other).unwrap();
+    h.call("device.revoke", json!({"deviceId": phone.device_id}))
+        .unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last.reason, codes::DEVICE_REVOKED);
+        assert_eq!(
+            last.sessions,
+            vec![(mine.session_id.clone(), phone.device_id.clone())]
+        );
+        assert_eq!(
+            last.revoked_device.as_deref(),
+            Some(phone.device_id.as_str())
+        );
+    }
+    assert!(!h.saqr.has_session(&mine.session_id));
+    assert!(h.saqr.has_session(&theirs.session_id));
+}
+
+#[test]
+fn the_closed_sessions_hook_may_call_back_into_saqr() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let weak = Arc::downgrade(&h.saqr);
+    let (tx, rx) = mpsc::channel();
+    h.saqr
+        .on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            // Run under the database or session lock, these would never return.
+            let saqr = weak.upgrade().unwrap();
+            let status = saqr.call("remote.status", json!({})).is_ok();
+            let open = c.sessions.iter().any(|(id, _)| saqr.has_session(id));
+            let _ = tx.send((c.reason, status, open));
+        }));
+    h.call(
+        "remote.route.select",
+        json!({"configure": [{"kind": "lan", "address": "192.168.1.5:7443"}, {"kind": "relay", "address": "wss://relay.example.invalid"}],
+               "reports": [{"kind": "lan", "healthy": true, "latencyMs": 2}, {"kind": "relay", "healthy": true}]}),
+    )
+    .unwrap();
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    h.session(&phone).unwrap();
+    let wait = |what: &str| {
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{what}: the hook deadlocked"))
+    };
+
+    let saqr = h.saqr.clone();
+    std::thread::spawn(move || {
+        saqr.call(
+            "remote.route.select",
+            json!({"reports": [{"kind": "lan", "healthy": false}]}),
+        )
+    });
+    assert_eq!(wait("route switch"), (codes::SESSION_UNKNOWN, true, false));
+
+    h.session(&phone).unwrap();
+    let saqr = h.saqr.clone();
+    let device = phone.device_id.clone();
+    std::thread::spawn(move || saqr.call("device.revoke", json!({"deviceId": device})));
+    assert_eq!(wait("revoke"), (codes::DEVICE_REVOKED, true, false));
+}
+
+#[test]
+fn a_revoke_racing_a_session_open_leaves_no_session() {
+    for round in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let h = host(dir.path());
+        let phone = DeviceKeys::generate();
+        h.pair(&phone);
+        let opened = std::thread::scope(|scope| {
+            let open = scope.spawn(|| h.session(&phone));
+            let revoke =
+                scope.spawn(|| h.call("device.revoke", json!({"deviceId": phone.device_id})));
+            revoke.join().unwrap().unwrap();
+            open.join().unwrap()
+        });
+        if let Ok(s) = opened {
+            assert!(
+                !h.saqr.has_session(&s.session_id),
+                "round {round}: a session opened across a revoke survived it"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_device_cannot_pair_under_this_computers_own_id() {
     let dir = tempfile::tempdir().unwrap();
     let h = host(dir.path());
