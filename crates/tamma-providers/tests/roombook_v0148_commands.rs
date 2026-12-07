@@ -410,18 +410,13 @@ impl Run {
 }
 
 /// seq 2047 (22:56:26, write-tests red-2, role tester), seq 2622 (23:05:27, refactor-6): the
-/// agent put `dangerouslyDisableSandbox: true` in the input of `npm test` itself
-/// (`reasonCode: sandbox_off`, 101, `ACT.SANDBOX.BYPASSED` `honored: false`: the flag is stripped
-/// and the command runs in the sandbox after the answer). Nothing in the store says why the
-/// agent sent it: the run's local-server asks (`net.listen.local`, seq 2507 and four more) all
-/// came from commands without the flag, so the run has no evidence of a server behind it.
-///
-/// Turning the sandbox off is its own action whatever the command is (owner ruling, pinned by
-/// `sandbox_off_request.rs`), so this is the recorded class and stays it on #580's head, which
-/// moves `net.listen.local` to 40 but does not touch the flag. This pins that for the two
-/// recorded commands, so a change to the local-server level cannot reopen the flagged form.
+/// agent put `dangerouslyDisableSandbox: true` in the input of `npm test` itself. Tamma strips
+/// the flag and runs the command in its sandbox, so since TAM-96 (#601) the request is the
+/// command it carries, not `shell.run.unsandboxed` at 101 (`sandbox_off_request.rs` pins the
+/// rule). This pins it for the two recorded commands, as this branch's reader reads them: the
+/// flagged form decides exactly as the unflagged one, the confirmed test command, no ask.
 #[test]
-fn the_recorded_flagged_npm_test_commands_are_the_unsandboxed_action() {
+fn the_recorded_flagged_npm_test_commands_are_the_command_they_carry() {
     let run = &*RUN;
     for (edits, line) in [
         (
@@ -430,15 +425,15 @@ fn the_recorded_flagged_npm_test_commands_are_the_unsandboxed_action() {
         ),
         (WRITES, "npm test 2>&1 | tail -10"),
     ] {
-        let got = run.decide_sandbox_off(edits, line);
+        let flagged = run.decide_sandbox_off(edits, line);
+        let plain = run.decide(edits, line);
         assert_eq!(
-            (got.action.as_str(), got.level, got.asks),
-            ("shell.run.unsandboxed", 101, true),
+            (flagged.action.as_str(), flagged.level, flagged.asks),
+            (plain.action.as_str(), plain.level, plain.asks),
             "{line}"
         );
-        // Without the flag the same command is the confirmed test command: no ask at 75.
-        let plain = run.decide(edits, line);
-        assert!(plain.level < 101, "{line}: unflagged got {plain:?}");
+        assert!(!flagged.asks && flagged.level < 101, "{line}: {flagged:?}");
+        assert_ne!(flagged.action, "shell.run.unsandboxed", "{line}");
     }
 }
 
