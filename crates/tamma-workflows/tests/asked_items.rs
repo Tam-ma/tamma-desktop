@@ -1312,10 +1312,53 @@ const LOOSE_ROW_TEST: &str =
 const EXACT_ROW_TEST: &str =
     "test('row', () => {\n  assert.equal(row(), '€50.00 → $54.25');\n});\n";
 
+/// The production code the run adds: the row, as the person wrote it.
+const ROW_CODE: &str = "export const row = () => '€50.00 → $54.25';\n";
+
+/// Runs the delivered tests against the checkout it is given, as `node --test` would: the
+/// row's test passes when `src/row.js` gives what it compares. A test that compares the row
+/// as written needs every character; one that compares it after `plain()` only finds the
+/// amount `50.00`. The scripted outcomes still come first, and every call is recorded on the
+/// harness runner.
+#[derive(Debug)]
+struct RowRunner(Arc<tamma_workflows::ports::ScriptedRunner>);
+
+impl tamma_workflows::ports::CommandRunner for RowRunner {
+    fn run(
+        &self,
+        cwd: &std::path::Path,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> tamma_workflows::ports::CommandOutcome {
+        let scripted = self.0.run(cwd, argv, timeout);
+        let (Ok(test), true) = (
+            std::fs::read_to_string(cwd.join("test/row.test.js")),
+            scripted.exit_code == Some(0),
+        ) else {
+            return scripted;
+        };
+        let code = std::fs::read_to_string(cwd.join("src/row.js")).unwrap_or_default();
+        let pass = if test.contains("plain(") {
+            code.contains("50.00")
+        } else {
+            code.contains(TABBY_ROW)
+        };
+        if pass {
+            return scripted;
+        }
+        tamma_workflows::ports::CommandOutcome {
+            exit_code: Some(1),
+            output_tail: "test row ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed".into(),
+            ..scripted
+        }
+    }
+}
+
 /// Runs the tabby request with the delivered tests of `case`; returns the run, its work id
 /// and its status.
 fn tabby_row_run(case: RowTests) -> (Run, String, Value) {
-    let (h, repo) = Harness::new().with_git();
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(RowRunner(h.runner.clone())));
     let run = open(h);
     let ids: Vec<String> = tabby_ledger().items.iter().map(|i| i.id.clone()).collect();
     run.model.push("write", write_reply(&ids, &[]));
@@ -1325,9 +1368,10 @@ fn tabby_row_run(case: RowTests) -> (Run, String, Value) {
         LOOSE_ROW_TEST
     };
     let rust = ("tests/row.rs", "#[test]\nfn ac1_row() { assert!(true); }\n");
-    run.h
-        .implementer
-        .on(ImplementPhase::Green, &[("test/row.test.js", first), rust]);
+    run.h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/row.js", ROW_CODE), ("test/row.test.js", first), rust],
+    );
     let repair = if case == RowTests::Repaired {
         EXACT_ROW_TEST
     } else {
@@ -1617,5 +1661,119 @@ fn a_reply_that_says_an_item_is_not_wanted_asks_the_person_to_drop_it() {
                 task["task_id"].as_str().unwrap()
             )),
         "{summary}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 5 of #574 (03c3bfb8).
+
+/// The wake the Orchestrator reads for a run held for it says it decides; it never tells it
+/// that the person decides.
+#[test]
+fn r5_h2_the_wake_for_a_run_held_for_the_orchestrator_does_not_say_the_person_decides() {
+    let (run, _work, _s) = tabby_row_run(RowTests::LooseAfterRepair);
+    let wakes = run_wakes(&run, "run.not_done");
+    let db =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages WHERE message_id = ?1",
+            [&wakes[0]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !body.contains("they decide how to go on") && !body.contains("Tell the person"),
+        "{body}"
+    );
+}
+
+/// A restart drives every escalated run again. A run held for the Orchestrator waits for its
+/// decision: it is not checked again, no repair round starts, nobody is woken twice, and it is
+/// never "done".
+#[test]
+fn r5_h4_a_restart_leaves_a_run_held_for_the_orchestrator_as_it_was() {
+    let (run, work, s) = tabby_row_run(RowTests::LooseAfterRepair);
+    assert_eq!(s["escalation"]["decides"], "orchestrator", "{s}");
+    let count = || {
+        (
+            run.h.events_of("WORKFLOW.RUN.FIXING").len(),
+            run.h.events_of("WORKFLOW.RUN.NOT_DONE").len(),
+            run.h.events_of("WORKFLOW.RUN.COMPLETED").len(),
+            run_wakes(&run, "run.not_done").len(),
+            run.h.implementer.calls().len(),
+            run.h.runner.calls().len(),
+        )
+    };
+    let before = count();
+    run.wf.drive(&work).unwrap();
+    run.wf.drive(&work).unwrap();
+    let after = count();
+    let s = run.status(&work);
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert_eq!(s["escalation"]["decides"], "orchestrator", "{s}");
+    assert_eq!(before, after);
+}
+
+/// Each change of the asked row is a mutation run in the completion check's own checkout, and
+/// each one is recorded with which point it changed, which tests failed and how long it took.
+/// The runs are made once, before merge: the landed commit, with the same diff, reuses the
+/// verdict and starts no new mutation run. The run's worktree is never changed.
+#[test]
+fn each_mutation_of_the_asked_row_is_recorded_with_its_cost() {
+    let (run, work, s) = tabby_row_run(RowTests::Exact);
+    assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
+    let mutated = run.h.events_of("WORKFLOW.EXACT_STRING.MUTATED");
+    let points: Vec<_> = mutated.iter().map(|e| e["point"].clone()).collect();
+    assert_eq!(
+        points,
+        [json!("first"), json!("last"), json!("inner")],
+        "{mutated:?}"
+    );
+    // The landed commit's check ran the tests once more, and no mutation.
+    let checkouts: Vec<_> = run
+        .h
+        .runner
+        .calls()
+        .into_iter()
+        .filter(|(d, _)| d.to_string_lossy().contains("tamma-verify-"))
+        .map(|(d, _)| d)
+        .collect();
+    let landed = checkouts.last().unwrap();
+    assert_eq!(
+        checkouts.iter().filter(|d| *d == landed).count(),
+        1,
+        "{checkouts:?}"
+    );
+    for e in &mutated {
+        assert_eq!(e["workflow_id"], work.as_str(), "{e}");
+        assert_eq!(e["origin"], "ASK-28", "{e}");
+        assert_eq!(e["caught"], true, "{e}");
+        assert_eq!(e["failed_tests"], 1, "{e}");
+        assert_eq!(e["failed_test_names"], json!(["row"]), "{e}");
+        assert!(e["duration_ms"].is_u64(), "{e}");
+    }
+    // The run's worktree still holds the row as written.
+    let calls = run.h.runner.calls();
+    let dirs: std::collections::BTreeSet<_> = calls.iter().map(|(d, _)| d.clone()).collect();
+    for d in dirs.iter().filter(|d| d.join("src/row.js").exists()) {
+        assert_eq!(
+            std::fs::read_to_string(d.join("src/row.js")).unwrap(),
+            ROW_CODE
+        );
+    }
+}
+
+/// Tests that compare the row only after `plain()` leave a change of it unnoticed: the row is
+/// not proven, and the recorded runs show which change no test caught.
+#[test]
+fn a_loose_comparison_leaves_a_mutation_uncaught_and_says_so() {
+    let (run, _work, _s) = tabby_row_run(RowTests::LooseAfterRepair);
+    let mutated = run.h.events_of("WORKFLOW.EXACT_STRING.MUTATED");
+    assert!(
+        mutated
+            .iter()
+            .any(|e| e["caught"] == false && e["failed_tests"] == 0),
+        "{mutated:?}"
     );
 }

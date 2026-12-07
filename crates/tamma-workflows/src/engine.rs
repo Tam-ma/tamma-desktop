@@ -4050,6 +4050,10 @@ impl Workflows {
                 Ok(())
             })?;
         }
+        // Held for the Orchestrator's decision: it waits for that, unchecked and unrepaired.
+        if crate::done_gates::held_for_orchestrator(wf) {
+            return Ok(Some("escalated".into()));
+        }
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             // Local-only runs have nothing for a model to check: they finish here.
             if local_only(&wf.graph) && !wf.dry_run {

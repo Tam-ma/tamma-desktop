@@ -140,6 +140,10 @@ pub struct Item {
     /// The exact strings the quote gives (`'€50.00 → $54.25'`), character for character.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact: Vec<String>,
+    /// The lead-in line its list or paragraph follows ("Show the rows like this:"), when the
+    /// person wrote one: it can ask for the item's strings to be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
 }
 
 impl Item {
@@ -300,10 +304,16 @@ pub fn build(sources: &[Source]) -> Ledger {
     let mut ledger = Ledger::default();
     for s in sources {
         let units: Vec<(String, Role)> = match s.kind {
-            SourceKind::Message => message_units(&s.text)
-                .into_iter()
-                .map(|u| (u, Role::Ask))
-                .collect(),
+            SourceKind::Message => {
+                for (quote, lead) in message_units(&s.text) {
+                    if let Some(id) = push_item(&mut ledger, &s.id, s.kind, quote, Role::Ask) {
+                        if let Some(item) = ledger.items.iter_mut().find(|i| i.id == id) {
+                            item.lead = lead;
+                        }
+                    }
+                }
+                continue;
+            }
             SourceKind::Answer => sentences(&s.text)
                 .iter()
                 .filter_map(|u| undeferred(u))
@@ -342,6 +352,7 @@ fn push_item(
         proposed_drop: None,
         proposed_by: None,
         decision: None,
+        lead: None,
     });
     Some(id)
 }
@@ -452,6 +463,16 @@ fn in_quotes(chars: &[char]) -> Vec<bool> {
 /// line that ends inside a quote goes on with the next line, joined by the line break
 /// ("…'€50.00 →" then "$54.25' …").
 fn ask_lines(text: &str) -> Vec<(bool, String)> {
+    ask_lines_led(text)
+        .into_iter()
+        .map(|(listed, body, _)| (listed, body))
+        .collect()
+}
+
+/// [`ask_lines`], each with the lead-in line it follows: a list's items follow the lead-in
+/// before the list, and the first paragraph line after a lead-in follows it ("…like this:"
+/// then "`€50.00 → $54.25`").
+fn ask_lines_led(text: &str) -> Vec<(bool, String, Option<String>)> {
     let fence = |t: &str| t.starts_with("```") || t.starts_with("~~~");
     // A heading is "#"s and a space ("## Notes"); "#42 must be fixed" is not one.
     let heading = |t: &str| {
@@ -459,6 +480,8 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
         rest.len() < t.len() && rest.starts_with(' ')
     };
     let mut out = Vec::new();
+    let mut lead: Option<String> = None;
+    let mut listing = false;
     let mut fenced = false;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
@@ -466,6 +489,9 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
         if fence(t) {
             fenced = !fenced;
             continue;
+        }
+        if heading(t) {
+            lead = None;
         }
         if fenced || t.is_empty() || heading(t) {
             continue;
@@ -490,8 +516,17 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
                 lines.next();
             }
         }
-        if listed || !body.ends_with(':') {
-            out.push((listed, body));
+        if listed {
+            listing = lead.is_some();
+            out.push((listed, body, lead.clone()));
+        } else if body.ends_with(':') {
+            lead = Some(body);
+            listing = false;
+        } else {
+            // The paragraph after a list under a lead-in does not follow that lead-in.
+            let led = lead.take().filter(|_| !listing);
+            listing = false;
+            out.push((listed, body, led));
         }
     }
     out
@@ -499,17 +534,22 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
 
 /// A message's items: each list item whole, and each sentence of its prose, in the order
 /// written (see [`ask_lines`]); questions, and clauses that leave things open, left out.
-fn message_units(text: &str) -> Vec<String> {
+fn message_units(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    for (listed, body) in ask_lines(text) {
+    for (listed, body, lead) in ask_lines_led(text) {
         if listed {
             if !is_question(&body) {
-                out.extend(undeferred(&body));
+                out.extend(undeferred(&body).map(|u| (u, lead.clone())));
             }
         } else {
             let mut found = Vec::new();
             line_sentences(&body, &mut found);
-            out.extend(found.iter().filter_map(|u| undeferred(u)));
+            out.extend(
+                found
+                    .iter()
+                    .filter_map(|u| undeferred(u))
+                    .map(|u| (u, lead.clone())),
+            );
         }
     }
     out
@@ -1472,7 +1512,7 @@ pub const EXACT_MAX: usize = 200;
 /// What `text` quotes in '…', "…", `…`, “…” or ‘…’ (an apostrophe inside a word is not a
 /// quote) when it holds a symbol or a digit: the shape of something shown or sent
 /// ("€50.00 → $54.25", "1.085"), not a word in quotes. Any length.
-fn quoted(text: &str) -> Vec<String> {
+fn quoted(text: &str, any_shape: bool) -> Vec<String> {
     const PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
@@ -1498,7 +1538,7 @@ fn quoted(text: &str) -> Vec<String> {
                     && !matches!(c, '-' | '\'' | ',' | '.'))
         });
         // A quote wrapped onto the next line is one quote; one that runs on longer is not.
-        if shaped
+        if (shaped || any_shape)
             && inner.chars().count() >= 2
             && inner.matches('\n').count() <= 1
             && !out.contains(&inner)
@@ -1518,12 +1558,27 @@ fn is_quote(q: &str) -> bool {
 /// The exact strings `text` gives (see [`quoted`]), up to [`EXACT_MAX`] characters each. A
 /// quoted sentence counts ("No rooms free on 25 October. Try another day.").
 pub fn exact_strings(text: &str) -> Vec<String> {
-    quoted(text).into_iter().filter(|q| !is_quote(q)).collect()
+    quoted(text, false)
+        .into_iter()
+        .filter(|q| !is_quote(q))
+        .collect()
+}
+
+/// Every string `text` quotes, up to [`EXACT_MAX`] characters, words without a digit or a
+/// symbol too (`ok`, "Saved"): the strings [`exact_to_show`] looks at.
+fn quoted_strings(text: &str) -> Vec<String> {
+    quoted(text, true)
+        .into_iter()
+        .filter(|q| !is_quote(q))
+        .collect()
 }
 
 /// The quoted text of `text` that is not checked as an exact string (see [`is_quote`]).
 pub fn unchecked_quotes(text: &str) -> Vec<String> {
-    quoted(text).into_iter().filter(|q| is_quote(q)).collect()
+    quoted(text, false)
+        .into_iter()
+        .filter(|q| is_quote(q))
+        .collect()
 }
 
 /// Characters that show nothing: a string with one of them is not the string without it.
@@ -1749,63 +1804,214 @@ pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, 
     out
 }
 
-/// The exact strings a test must show the program producing ([`unshown_exact`]): of
-/// [`exact_given`], those the item or criterion asks the program to show or produce. That is
-/// a string an output word governs (show, display, print, say, read, output, render, format,
-/// label, message, title, reply, respond, error) in its sentence, which covers "show it like
-/// '…'", or one the person marks exact ("exactly", "verbatim", "character for character")
-/// right before or after it. A string not found in its text is kept: an extra repair item
-/// costs less than a false done. Commands, routes, status codes, field values and quoted
-/// reports are left out: the card still shows them, and the spec lines are still checked for
-/// them written in another form ([`exact_changes`]).
+/// The strings the person asks the program to show or produce: the ones the done gate
+/// `exact_strings` needs runtime evidence for ([`crate::exact_proof`]). Of every string an
+/// item or accepted criterion quotes ([`quoted_strings`]), a string is asked to be shown when,
+/// in its clause, an output word governs it and is not negated ("show", "returns", "prints";
+/// "Don't show `X`" is not), or a word that may be output does ("put", "write", "log"):
+/// unclear goes to a test. It is also asked when the person marks it exact ("exactly",
+/// "verbatim", "character for character") before it in its sentence or right after it, or
+/// when the lead-in line of its list or paragraph ("Show the rows like this:") has such a
+/// word or mark. A string not found in its text is asked too. Commands, routes, status codes,
+/// field values and quoted reports are not: the card still shows them, and the spec lines
+/// are still checked for them written in another form ([`exact_changes`]).
 pub fn exact_to_show(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut add = |text: &str, exact: &[String], origin: &str| {
-        for e in exact {
+    let mut add = |lead: Option<&str>, text: &str, origin: &str| {
+        for e in quoted_strings(text) {
             let line = e.replace('\n', " ");
-            if asks_to_show(text, e) && !out.iter().any(|(s, _)| *s == line) {
+            if asks_to_show(lead, text, &e) && !out.iter().any(|(s, _)| *s == line) {
                 out.push((line, origin.to_owned()));
             }
         }
     };
     for item in ledger.live() {
-        add(&item.quote, &item.exact, &item.id);
+        add(item.lead.as_deref(), &item.quote, &item.id);
     }
     for c in requirements
         .map(crate::done_gates::acceptance_criteria)
         .unwrap_or_default()
     {
-        add(&c.text, &exact_strings(&c.text), &c.id);
+        add(None, &c.text, &c.id);
     }
     out
 }
 
-/// Whether `text` asks for `exact` to be shown or produced (see [`exact_to_show`]).
-fn asks_to_show(text: &str, exact: &str) -> bool {
+/// The words of `text`, in lower case, an apostrophe kept inside a word ("don't").
+fn lower_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .map(|w| w.trim_matches(['\'', '’']).replace('’', "'").to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether `text` (under its `lead`-in line, if any) asks for `exact` to be shown or produced
+/// (see [`exact_to_show`]). Only where `exact` stands quoted counts: "room 12" inside
+/// "`room 12 → 14`" is not that string.
+fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
+    let marked = |words: &[String], raw: &str| {
+        words.iter().any(|w| marks_exact(w))
+            || raw.to_lowercase().contains("character for character")
+    };
+    if lead.is_some_and(|l| {
+        let ws = lower_words(l);
+        asks_output(&ws, true) || marked(&ws, l)
+    }) {
+        return true;
+    }
+    const QUOTES: &[char] = &['\'', '"', '`', '“', '”', '‘', '’'];
+    let ends = sentence_ends(text);
     let mut found = false;
     for (at, _) in text.match_indices(exact) {
-        found = true;
         let end = at + exact.len();
-        let ends = sentence_ends(text);
+        let quoted = text[..at].ends_with(QUOTES) && text[end..].starts_with(QUOTES);
+        if !quoted {
+            continue;
+        }
+        found = true;
         let start = ends.iter().rev().find(|&&e| e <= at).copied().unwrap_or(0);
         let stop = ends
             .iter()
             .find(|&&e| e > end)
             .copied()
             .unwrap_or(text.len());
-        let words = |s: &str| -> Vec<String> {
-            s.split(|c: char| !c.is_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .map(str::to_lowercase)
-                .collect()
-        };
-        let before = words(&text[start..at]);
-        let after = words(&text[end..stop]);
-        if before.iter().chain(&after).any(|w| output_word(w)) || marked_exact(&before, &after) {
+        // Marked exact before it in its sentence, or right after it.
+        let after = lower_words(&text[end..stop]);
+        if marked(&lower_words(&text[start..at]), &text[start..at])
+            || after.first().is_some_and(|w| marks_exact(w))
+            || text[end..stop]
+                .trim_start_matches(QUOTES)
+                .trim_start()
+                .to_lowercase()
+                .starts_with("character for character")
+        {
+            return true;
+        }
+        // The output word must govern it: it is in the string's own clause.
+        let turns = clause_turns(&text[start..stop], at - start, end - start);
+        let from = turns
+            .iter()
+            .filter(|(_, e)| *e <= at - start)
+            .map(|(_, e)| start + e)
+            .max()
+            .unwrap_or(start);
+        let to = turns
+            .iter()
+            .filter(|(b, _)| *b >= end - start)
+            .map(|(b, _)| start + b)
+            .min()
+            .unwrap_or(stop);
+        // A failure stated before a colon, then what the program shows ("The last half hour
+        // can never be booked: the page says "…""): that string is the bug as it is now, not
+        // an ask. An imperative or a modal after the colon still asks ("…: show `…`").
+        if reports_the_failure(&text[start..at]) {
+            continue;
+        }
+        let mut before = lower_words(&text[from..at]);
+        // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
+        // before it: the words that govern that one govern this one.
+        if before
+            .iter()
+            .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
+        {
+            let prev = turns
+                .iter()
+                .filter(|(_, e)| start + e < from)
+                .map(|(_, e)| start + e)
+                .max()
+                .unwrap_or(start);
+            before = lower_words(&text[prev..at]);
+        }
+        // A word that may be output ("put", "write", "log") governs only as a verb before
+        // the string: after it, "log" in "their `deploy:local` log" names a thing.
+        if asks_output(&before, true) || asks_output(&lower_words(&text[end..to]), false) {
             return true;
         }
     }
     !found
+}
+
+/// Whether `head` (a sentence up to a quoted string) states a failure before a colon and then
+/// says, with a subject and no modal, what the program shows: "X can never be booked: the
+/// page says". Not when the words after the colon ask ("show", "it must say").
+fn reports_the_failure(head: &str) -> bool {
+    const FAILURE: &[&str] = &[
+        "never", "not", "can't", "cannot", "won't", "doesn't", "isn't", "fails", "failed",
+        "refused", "broken",
+    ];
+    const ASKING: &[&str] = &[
+        "must", "should", "shall", "will", "to", "needs", "need", "please", "instead", "now",
+    ];
+    let Some((failure, after)) = head.rsplit_once(": ") else {
+        return false;
+    };
+    let after = lower_words(after);
+    let verb = after.iter().position(|w| output_word(w));
+    lower_words(failure)
+        .iter()
+        .any(|w| FAILURE.contains(&w.as_str()))
+        && verb.is_some_and(|v| v > 0 && !after[..v].iter().any(|w| ASKING.contains(&w.as_str())))
+}
+
+/// The places in `sentence` where one clause ends and the next starts, as (start, end) byte
+/// spans: ", ", ": ", or a word that starts another clause (" and ", " but ", " now ", " then ",
+/// " while ", " whereas ", " so "). None inside the string at `at..end`.
+fn clause_turns(sentence: &str, at: usize, end: usize) -> Vec<(usize, usize)> {
+    const TURNS: &[&str] = &[
+        ", ",
+        ": ",
+        " and ",
+        " but ",
+        " now ",
+        " then ",
+        " while ",
+        " whereas ",
+        " so ",
+    ];
+    let mut out: Vec<(usize, usize)> = TURNS
+        .iter()
+        .flat_map(|t| {
+            sentence
+                .match_indices(t)
+                .map(move |(i, _)| (i, i + t.len()))
+        })
+        .filter(|&(b, e)| e <= at || b >= end)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Whether `w` marks a string exact.
+fn marks_exact(w: &str) -> bool {
+    matches!(w, "exactly" | "verbatim")
+}
+
+/// Whether the words `ws` of a clause hold an output word, or with `maybe` one that may be
+/// output, that no negation turns round ("don't show", "never display", "must not print").
+fn asks_output(ws: &[String], maybe: bool) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "not",
+        "never",
+        "no",
+        "don't",
+        "dont",
+        "doesn't",
+        "doesnt",
+        "mustn't",
+        "shouldn't",
+        "can't",
+        "cannot",
+        "won't",
+        "isn't",
+        "aren't",
+        "without",
+    ];
+    ws.iter().enumerate().any(|(i, w)| {
+        (output_word(w) || (maybe && maybe_output(w)))
+            && !ws[i.saturating_sub(3)..i]
+                .iter()
+                .any(|n| NEGATIONS.contains(&n.as_str()))
+    })
 }
 
 /// Where the sentences of `text` end (byte offsets just past each end): after a line break or
@@ -1833,41 +2039,54 @@ fn sentence_ends(text: &str) -> Vec<usize> {
 }
 
 /// Whether `w` (lower case) is a form of a word that asks for output: "shows", "shown",
-/// "displayed", "printing", "formatted", "labelled", "titled", "replies".
+/// "displayed", "printing", "formatted", "labelled", "titled", "replies", "returns",
+/// "produces", "emits".
 fn output_word(w: &str) -> bool {
     const OUTPUT: &[&str] = &[
         "show", "display", "print", "say", "read", "output", "render", "format", "label",
-        "message", "title", "reply", "respond", "error",
+        "message", "title", "reply", "respond", "error", "return", "produce", "emit",
     ];
     const ENDINGS: &[&str] = &[
         "", "s", "es", "ing", "ed", "d", "n", "ted", "ting", "led", "ling",
     ];
-    matches!(w, "replies" | "replied")
+    matches!(w, "replies" | "replied" | "producing")
         || OUTPUT.iter().any(|v| {
             w.strip_prefix(v)
                 .is_some_and(|rest| ENDINGS.contains(&rest))
         })
 }
 
-/// Whether the words right `before` or right `after` a string mark it exact: "exactly",
-/// "verbatim" or "character for character", with only "the text", "the string", "as" or
-/// "this" between.
-fn marked_exact(before: &[String], after: &[String]) -> bool {
-    const BETWEEN: &[&str] = &["the", "text", "string", "wording", "words", "as", "this"];
-    let marks = |ws: &[&str]| {
-        matches!(ws.first(), Some(&("exactly" | "verbatim")))
-            || ws.starts_with(&["character", "for", "character"])
-    };
-    let mut back: Vec<&str> = before.iter().rev().map(String::as_str).collect();
-    while back.first().is_some_and(|w| BETWEEN.contains(w)) {
-        back.remove(0);
-    }
-    back.truncate(3);
-    back.reverse();
-    let back_marked = matches!(back.last(), Some(&("exactly" | "verbatim")))
-        || back.ends_with(&["character", "for", "character"]);
-    let ahead: Vec<&str> = after.iter().map(String::as_str).collect();
-    back_marked || marks(&ahead)
+/// Whether `w` (lower case) may ask for output, though it is not an output word: put, write,
+/// log, send, echo, alert, notify, warn, toast, announce. Unclear goes to a test.
+fn maybe_output(w: &str) -> bool {
+    matches!(
+        w,
+        "put"
+            | "puts"
+            | "putting"
+            | "write"
+            | "writes"
+            | "writing"
+            | "log"
+            | "logs"
+            | "logged"
+            | "logging"
+            | "send"
+            | "sends"
+            | "sending"
+            | "echo"
+            | "echoes"
+            | "echoed"
+            | "alert"
+            | "alerts"
+            | "notify"
+            | "notifies"
+            | "warn"
+            | "warns"
+            | "toast"
+            | "announce"
+            | "announces"
+    )
 }
 
 /// Each line of `text` that writes an exact string in another form (see [`changed_form`]),
@@ -1927,661 +2146,6 @@ fn whole(line: &str, token: &str) -> bool {
         !(starts && line[..at].ends_with(char::is_alphanumeric))
             && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric))
     })
-}
-
-/// Each exact string (with where it comes from) that no enabled test in `diff` is shown to
-/// produce exactly. A string is shown exact only by a test the diff adds to a test file that
-/// is enabled (not skipped, not commented out) and asserts that the produced output equals
-/// or contains it written literally (or a constant bound directly to that literal: `const
-/// EXPECTED = '€50.00 → $54.25';`), with no transform on the output side (trimming,
-/// normalising, replacing, case folding, splitting and joining, a helper the output is passed
-/// through). The literal is read after only its own string-literal decoding (escapes, raw
-/// strings). Anything else (a pattern, a fixture or snapshot file, a copy of the constant, a
-/// comparison of a changed output) does not show it.
-///
-/// `heads` holds each test file of the diff as it is at the landed commit: whether a test is
-/// enabled is read from the whole file, so an added test inside a module or block that was
-/// already skipped or disabled does not count. A test file missing from `heads` shows
-/// nothing.
-pub fn unshown_exact(
-    given: &[(String, String)],
-    diff: &str,
-    heads: &BTreeMap<String, String>,
-) -> Vec<(String, String)> {
-    let tests: Vec<(Vec<Statement>, Vec<usize>)> = added_test_lines(diff)
-        .into_iter()
-        .filter_map(|(path, added)| {
-            let head = heads.get(&path)?;
-            let lines: Vec<&str> = head.lines().collect();
-            Some((enabled(&path, &lines), added))
-        })
-        .collect();
-    // The constants bound directly to a literal, in every test file of the diff.
-    let constants: Vec<(&str, String)> = tests
-        .iter()
-        .flat_map(|(file, _)| file)
-        .filter_map(|st| binding(&st.text))
-        .filter_map(|(name, value)| literal(value).map(|v| (name, v)))
-        .collect();
-    given
-        .iter()
-        .filter(|(exact, _)| {
-            !tests.iter().any(|(file, added)| {
-                file.iter()
-                    .filter(|st| added.iter().any(|l| (st.first..=st.last).contains(l)))
-                    .any(|st| asserts_exact(&st.text, exact, &constants, file))
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The test files `diff` adds lines to: each path with the indexes (from 0) of its added
-/// lines in the landed file, read from the hunk headers (`@@ -3,0 +4,2 @@`).
-pub fn added_test_lines(diff: &str) -> Vec<(String, Vec<usize>)> {
-    let mut files: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut header = true;
-    let mut next = 0usize;
-    for l in diff.lines() {
-        if l.starts_with("diff --git") {
-            header = true;
-            files.push((String::new(), Vec::new()));
-        } else if let Some(hunk) = l.strip_prefix("@@ ") {
-            header = false;
-            next = hunk
-                .split_whitespace()
-                .find_map(|t| t.strip_prefix('+'))
-                .and_then(|t| t.split(',').next())
-                .and_then(|n| n.parse::<usize>().ok())
-                .map_or(0, |n| n.saturating_sub(1));
-        } else if header {
-            if let (Some(path), Some(file)) = (l.strip_prefix("+++ "), files.last_mut()) {
-                let path = path.trim().trim_start_matches("b/");
-                if is_test_path(path) {
-                    file.0 = path.to_owned();
-                }
-            }
-        } else if l.starts_with('+') {
-            if let Some(file) = files.last_mut() {
-                file.1.push(next);
-            }
-            next += 1;
-        } else if l.starts_with(' ') {
-            next += 1;
-        }
-    }
-    files.retain(|(path, added)| !path.is_empty() && !added.is_empty());
-    files
-}
-
-/// The statements of a test file's `lines` that run: comments left out (`//`, `/* … */`
-/// and, in Python, `#`), and so are the tests a skip marker disables (`it.skip(…)`, `xit(…)`,
-/// `describe.skip(…)`, `@pytest.mark.skip…`, `@unittest.skip…`, `#[ignore]`, a module under
-/// `#[cfg(any())]`) with their bodies.
-fn enabled(path: &str, lines: &[&str]) -> Vec<Statement> {
-    let python = path.ends_with(".py");
-    // A comment line is kept as an empty line: statements keep their line indexes.
-    let mut code: Vec<&str> = Vec::new();
-    let mut block = false;
-    for line in lines {
-        let t = line.trim_start();
-        let comment = if block || t.starts_with("/*") {
-            block = !t.contains("*/");
-            true
-        } else {
-            t.starts_with("//") || t.starts_with("* ") || (python && t.starts_with('#'))
-        };
-        code.push(if comment { "" } else { line });
-    }
-    const SKIPS: &[&str] = &[
-        "it.skip(",
-        "test.skip(",
-        "describe.skip(",
-        "it.todo(",
-        "test.todo(",
-        "xit(",
-        "xtest(",
-        "xdescribe(",
-        "@pytest.mark.skip",
-        "@unittest.skip",
-        "@skip",
-        "#[ignore",
-        "#[cfg(any())]",
-        "#[cfg(FALSE)]",
-        "#[cfg(false)]",
-        "#[cfg(never)]",
-    ];
-    let mut out = Vec::new();
-    // A skip marker that is its own statement (a decorator, an attribute) disables the
-    // definition after it; one that opens a block disables the block.
-    let mut marked = false;
-    let mut until: Option<(bool, usize)> = None;
-    for st in statements(&code) {
-        if let Some((by_indent, level)) = until {
-            let inside = if by_indent {
-                st.indent > level
-            } else {
-                st.depth > level
-            };
-            if inside {
-                continue;
-            }
-            until = None;
-        }
-        let skip = SKIPS.iter().any(|m| {
-            st.text
-                .match_indices(m)
-                .any(|(at, _)| !st.text[..at].ends_with(ident))
-        });
-        if skip || marked {
-            marked = skip && st.after == st.depth && !st.text.ends_with(':');
-            if !marked {
-                until = Some(if st.after > st.depth {
-                    (false, st.depth)
-                } else {
-                    (true, st.indent)
-                });
-            }
-            continue;
-        }
-        out.push(st);
-    }
-    out
-}
-
-/// Whether the statement `text` asserts that a produced output equals or contains `exact`
-/// written literally (see [`unshown_exact`]). `file` holds the other statements of its test
-/// file: an output side whose name a statement of the file changes is not read as it is.
-fn asserts_exact(
-    text: &str,
-    exact: &str,
-    constants: &[(&str, String)],
-    file: &[Statement],
-) -> bool {
-    let expected = |side: &str| {
-        let side = side.trim();
-        literal(side)
-            .or_else(|| {
-                constants
-                    .iter()
-                    .find(|(name, _)| *name == side)
-                    .map(|(_, v)| v.clone())
-            })
-            .is_some_and(|v| v.contains(exact))
-    };
-    let produced = |side: &str| produced(side, constants, file);
-    comparisons(text)
-        .iter()
-        .any(|(a, b)| (expected(b) && produced(a)) || (expected(a) && produced(b)))
-}
-
-/// Whether `side` is a produced output read as it is: not a literal or a constant, no
-/// transform on it, and not a name the test fills with a changed value. The name at its root
-/// (`shown`, `state` of `state.shown`, `seen` of `seen[0]`) must not appear in a statement of
-/// `file` that changes something and asserts nothing (`const shown = el.textContent.trim()`,
-/// `state.shown = …trim()`, `seen.push(….trim())`).
-fn produced(side: &str, constants: &[(&str, String)], file: &[Statement]) -> bool {
-    let side = side.trim();
-    let side = side.strip_prefix("await ").unwrap_or(side).trim();
-    if side.is_empty() || literal(side).is_some() || constants.iter().any(|(n, _)| *n == side) {
-        return false;
-    }
-    // A free function the output is passed through (`clean(el.textContent)`, `str(x)`,
-    // `format!("{}", x)`): the whole side is one call with arguments, not a method.
-    let wraps = side.find('(').is_some_and(|open| {
-        let name = side[..open].trim_end_matches('!');
-        !name.is_empty()
-            && name.chars().all(ident)
-            && group(side, open)
-                .is_some_and(|(args, end)| end == side.len() - 1 && !args.trim().is_empty())
-    });
-    let root_end = side.find(|c: char| !ident(c)).unwrap_or(side.len());
-    let root = &side[..root_end];
-    let filled = !root.is_empty()
-        && file.iter().any(|st| {
-            comparisons(&st.text).is_empty() && mentions(&st.text, root) && transforms(&st.text)
-        });
-    !transforms(side) && !wraps && !filled
-}
-
-/// Whether `text` calls something that changes a string: trims, strips, replaces,
-/// normalises, folds case, splits or joins, filters or maps, substitutes, cleans.
-fn transforms(text: &str) -> bool {
-    const STEMS: &[&str] = &[
-        "trim",
-        "strip",
-        "replace",
-        "normaliz",
-        "normalis",
-        "lower",
-        "upper",
-        "casefold",
-        "collapse",
-        "clean",
-        "sanitiz",
-        "sanitis",
-        "whitespace",
-        "squish",
-        "squeeze",
-        "dedent",
-        "plain",
-    ];
-    const NAMES: &[&str] = &[
-        "split",
-        "rsplit",
-        "join",
-        "filter",
-        "map",
-        "sub",
-        "subn",
-        "title",
-        "capitalize",
-        "fold",
-    ];
-    let chars: Vec<char> = text.chars().collect();
-    chars.iter().enumerate().any(|(i, c)| {
-        if *c != '(' {
-            return false;
-        }
-        let end = if i > 0 && chars[i - 1] == '!' {
-            i - 1
-        } else {
-            i
-        };
-        let start = (0..end)
-            .rev()
-            .find(|&k| !ident(chars[k]))
-            .map_or(0, |k| k + 1);
-        let name: String = chars[start..end].iter().collect::<String>().to_lowercase();
-        STEMS.iter().any(|t| name.contains(t)) || NAMES.contains(&name.as_str())
-    })
-}
-
-/// Whether `line` names `name` as a whole word.
-fn mentions(line: &str, name: &str) -> bool {
-    line.match_indices(name)
-        .any(|(at, _)| !line[..at].ends_with(ident) && !line[at + name.len()..].starts_with(ident))
-}
-
-/// The pairs a statement compares for equality or containment, either way round:
-/// `expect(a).toBe(b)` (and `toEqual`, `toStrictEqual`, `toContain`; never under `.not`),
-/// `assert_eq!(a, b)`, `assert.equal(a, b)` and its kin, `assertEqual(a, b)`, `assertIn(b,
-/// a)`, `a == b` or `a === b` in an assertion, `b in a` in a Python assertion, and
-/// `a.contains(b)` / `a.includes(b)` in an assertion.
-fn comparisons(text: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    // Where `name` is called, as a whole name; `expect(` and `assert(` only as functions,
-    // not as methods (Rust's `Option::expect(…)`), the named asserts as either.
-    let named = |name: &str| {
-        let method = !matches!(name, "expect(" | "assert(" | "assert!(");
-        text.match_indices(name)
-            .filter(|(at, _)| !text[..*at].ends_with(|c: char| ident(c) || (c == '.' && !method)))
-            .map(|(at, _)| at + name.len() - 1)
-            .collect::<Vec<usize>>()
-    };
-    // expect(a).matcher(b)
-    for open in named("expect(") {
-        let Some((a, end)) = group(text, open) else {
-            continue;
-        };
-        let rest = &text[end + 1..];
-        let Some(paren) = rest.find('(') else {
-            continue;
-        };
-        let chain: Vec<&str> = rest[..paren].split('.').map(str::trim).collect();
-        let matcher = chain.last().copied().unwrap_or_default();
-        if chain.contains(&"not")
-            || !matches!(matcher, "toBe" | "toEqual" | "toStrictEqual" | "toContain")
-        {
-            continue;
-        }
-        if let Some((b, _)) = group(text, end + 1 + paren) {
-            out.push((a.to_owned(), b.to_owned()));
-        }
-    }
-    // assert-style calls of two arguments.
-    for name in [
-        "assert_eq!(",
-        "assert.equal(",
-        "assert.strictEqual(",
-        "assert.deepEqual(",
-        "assert.deepStrictEqual(",
-        "assert.include(",
-        "assert.Equal(",
-        "assert.Contains(",
-        "assertEqual(",
-        "assertEquals(",
-        "assertIn(",
-        "assert_equal(",
-    ] {
-        let mut calls: Vec<&str> = named(name)
-            .into_iter()
-            .filter_map(|open| group(text, open).map(|(args, _)| args))
-            .collect();
-        // Without brackets, as Ruby writes it: `assert_equal row.text, '…'`.
-        calls.extend(text.strip_prefix(&format!("{} ", &name[..name.len() - 1])));
-        // Go's testify passes the test first: `assert.Equal(t, want, got)`.
-        let from = usize::from(matches!(name, "assert.Equal(" | "assert.Contains("));
-        for args in calls {
-            if let [a, b, ..] = &top_level(args, ",")[from..] {
-                out.push(((*a).to_owned(), (*b).to_owned()));
-            }
-        }
-    }
-    // `==` and containment inside an assertion: `assert!(…)`, `assert(…)`, `assert …`.
-    let mut bodies: Vec<&str> = Vec::new();
-    for open in named("assert!(").into_iter().chain(named("assert(")) {
-        if let Some((inner, _)) = group(text, open) {
-            bodies.push(top_level(inner, ",")[0]);
-        }
-    }
-    for open in named("expect(") {
-        if let Some((inner, _)) = group(text, open) {
-            bodies.push(inner);
-        }
-    }
-    if let Some(rest) = text.strip_prefix("assert ") {
-        bodies.push(top_level(rest, ",")[0]);
-    }
-    for body in bodies {
-        for op in ["===", "=="] {
-            if let [a, b] = top_level(body, op).as_slice() {
-                // `!==` and `!=` compare for a difference.
-                if !a.trim_end().ends_with(['!', '=']) && !b.starts_with('=') {
-                    out.push(((*a).to_owned(), (*b).to_owned()));
-                }
-                break;
-            }
-        }
-        if let [needle, hay] = top_level(body, " in ").as_slice() {
-            if !needle.trim_end().ends_with(" not") && !needle.trim_start().starts_with("not ") {
-                out.push(((*hay).to_owned(), (*needle).to_owned()));
-            }
-        }
-        for method in [".contains(", ".includes("] {
-            if let Some(at) = body.find(method) {
-                let open = at + method.len() - 1;
-                let receiver = &body[..at];
-                if let Some((arg, end)) = group(body, open) {
-                    if !receiver.trim_start().starts_with('!') && body[end + 1..].trim().is_empty()
-                    {
-                        out.push((receiver.to_owned(), arg.to_owned()));
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The text inside the bracket group that opens at `open` (a "(" in `text`), and where it
-/// closes; `None` when it does not close.
-fn group(text: &str, open: usize) -> Option<(&str, usize)> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (i, c) in text[open..].char_indices() {
-        let i = open + i;
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some(_) if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => match c {
-                '"' | '\'' | '`' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((&text[open + 1..i], i));
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    None
-}
-
-/// `text` split at the occurrences of `sep` outside brackets and strings.
-fn top_level<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut start = 0;
-    let mut skip_to = 0;
-    for (i, c) in text.char_indices() {
-        if i < skip_to {
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some(_) if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => match c {
-                '"' | '\'' | '`' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                _ if depth == 0 && text[i..].starts_with(sep) => {
-                    out.push(&text[start..i]);
-                    start = i + sep.len();
-                    skip_to = start;
-                }
-                _ => {}
-            },
-        }
-    }
-    out.push(&text[start..]);
-    out
-}
-
-/// The string a code literal holds, after only its own decoding: `'…'`, `"…"`, a template
-/// literal with nothing interpolated, a raw string (`r"…"`, `r#"…"#`, `r'…'`, kept as
-/// written), and in Rust the same as a `String` (`"…".to_string()`, `.to_owned()`,
-/// `.into()`, `String::from("…")`). `None` for anything else.
-fn literal(text: &str) -> Option<String> {
-    let t = text.trim();
-    let t = t
-        .strip_prefix("String::from(")
-        .and_then(|r| r.strip_suffix(')'))
-        .unwrap_or(t)
-        .trim();
-    let t = [".to_string()", ".to_owned()", ".into()"]
-        .iter()
-        .find_map(|s| t.strip_suffix(s))
-        .unwrap_or(t);
-    let (raw, t) = match t.strip_prefix(['r', 'R']) {
-        Some(rest) if rest.starts_with(['"', '\'', '#']) => (true, rest),
-        _ => (false, t),
-    };
-    if raw && t.starts_with('#') {
-        let hashes = t.chars().take_while(|c| *c == '#').count();
-        let close = format!("\"{}", "#".repeat(hashes));
-        let inner = t[hashes..]
-            .strip_prefix('"')?
-            .strip_suffix(close.as_str())?;
-        return Some(inner.to_owned());
-    }
-    let q = t.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
-    let inner = t[1..].strip_suffix(q)?;
-    if q == '`' && inner.contains("${") {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == q {
-            // The literal ended before the text did: two strings, not one.
-            return None;
-        }
-        if c != '\\' || raw {
-            out.push(c);
-            continue;
-        }
-        match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '0' => out.push('\0'),
-            'x' => {
-                let hex: String = chars.by_ref().take(2).collect();
-                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-            }
-            'u' if chars.peek() == Some(&'{') => {
-                chars.next();
-                let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-            }
-            'u' => {
-                let hex: String = chars.by_ref().take(4).collect();
-                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-            }
-            other => out.push(other),
-        }
-    }
-    Some(out)
-}
-
-/// Whether a diff path is a test file.
-fn is_test_path(path: &str) -> bool {
-    let path = path.to_lowercase();
-    let name = path.rsplit('/').next().unwrap_or(&path);
-    path.split('/')
-        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e"))
-        || [".test.", ".spec.", "_test.", "_spec."]
-            .iter()
-            .any(|m| name.contains(m))
-        || name.starts_with("test_")
-}
-
-/// A statement of test code: its lines joined, with the indent of its first line and how
-/// many brackets are open before and after it.
-struct Statement {
-    text: String,
-    indent: usize,
-    depth: usize,
-    after: usize,
-    /// The indexes of its first and last line.
-    first: usize,
-    last: usize,
-}
-
-/// The statements of `lines`. A statement goes on over the next line while a "(" or "[" is
-/// open (`expect(` / `  el.textContent.trim()` / `).toBe('…');`), when its line ends in "="
-/// or "=>", or when the next line starts with "." (a chained call). A "{" ends one: the
-/// block's statements are statements of their own.
-fn statements(lines: &[&str]) -> Vec<Statement> {
-    let mut out = Vec::new();
-    let mut stack: Vec<char> = Vec::new();
-    let mut current: Option<Statement> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let depth = stack.len();
-        let st = current.get_or_insert_with(|| Statement {
-            text: String::new(),
-            indent: line.len() - line.trim_start().len(),
-            depth,
-            after: depth,
-            first: i,
-            last: i,
-        });
-        st.last = i;
-        if !st.text.is_empty() {
-            st.text.push(' ');
-        }
-        st.text.push_str(t);
-        brackets(t, &mut stack);
-        st.after = stack.len();
-        let next = lines[i + 1..]
-            .iter()
-            .map(|l| l.trim())
-            .find(|l| !l.is_empty());
-        let goes_on = matches!(stack.last(), Some('(' | '['))
-            || t.ends_with('=')
-            || t.ends_with("=>")
-            || next.is_some_and(|n| n.starts_with('.'));
-        if !goes_on {
-            out.extend(current.take());
-        }
-    }
-    out.extend(current);
-    out
-}
-
-/// Opens and closes `stack` with the brackets of `line`, outside its strings and its line
-/// comment.
-fn brackets(line: &str, stack: &mut Vec<char>) {
-    let mut quote: Option<char> = None;
-    let mut prev = ' ';
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            chars.next();
-            prev = ' ';
-            continue;
-        }
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => match c {
-                '"' | '`' => quote = Some(c),
-                // A Rust lifetime (`&'a str`, `<'a>`) is not a quote.
-                '\'' if !ident(prev)
-                    && !(matches!(prev, '&' | '<') && chars.peek().is_some_and(|n| ident(*n))) =>
-                {
-                    quote = Some(c)
-                }
-                '(' | '[' | '{' => stack.push(c),
-                ')' | ']' | '}' => {
-                    stack.pop();
-                }
-                '/' if prev == '/' => return,
-                _ => {}
-            },
-        }
-        prev = c;
-    }
-}
-
-/// Whether `c` can be part of a name in code.
-fn ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
-}
-
-/// The name a statement binds a value to, and the value: `const EXPECTED = …`, `let row:
-/// &str = …`, `static ROW: &str = …`, `ROW = …` (a trailing ";" left out).
-fn binding(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim_start();
-    let t = ["export ", "pub "]
-        .iter()
-        .fold(t, |t, p| t.strip_prefix(p).unwrap_or(t));
-    let rest = ["const ", "let ", "var ", "static "]
-        .iter()
-        .find_map(|k| t.strip_prefix(k))
-        .unwrap_or(t);
-    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
-    let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
-    let (name, after) = rest.split_at(end);
-    let after = after.trim_start();
-    let value = match after.strip_prefix(':') {
-        Some(typed) => typed.split_once('=').map(|(_, v)| v)?,
-        None => after
-            .strip_prefix('=')
-            .filter(|v| !v.starts_with(['=', '>']))?,
-    };
-    let value = value.trim().trim_end_matches(';').trim_end();
-    (!name.is_empty() && !value.is_empty()).then_some((name, value))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3497,6 +3061,13 @@ mod tests {
                 "Rate must be > 0",
             ),
             ("Title the page `Q3 / 2026`.", "Q3 / 2026"),
+            // A failure before the colon, then an ask: an imperative, or a modal.
+            ("It can't be moved: show `Room taken`.", "Room taken"),
+            (
+                "It can't be moved: the page must say `Room taken`.",
+                "Room taken",
+            ),
+            ("It can be moved: the page says `Moved`.", "Moved"),
             ("It replies `ok: 1` to a ping.", "ok: 1"),
             ("Send the header `X-Rate: 1` exactly.", "X-Rate: 1"),
             ("Send exactly the text `X-Rate: 1` with it.", "X-Rate: 1"),
@@ -3519,6 +3090,8 @@ mod tests {
             "When it fails, the console said `Error: no such expense` and we had to reload.",
             "A user wrote: \"Also, wrangler says it.\" Their `deploy:local` log is below.",
             "Show the total; `npm test` must pass.",
+            "The last half hour (23:30–00:00) can never be booked: the page says \"a booking must not span two days\".",
+            "Saving fails: the dialog shows `Error 7`.",
         ] {
             assert!(to_show(text).is_empty(), "{text}: {:?}", to_show(text));
         }
@@ -3529,512 +3102,13 @@ mod tests {
             [("ready: yes".to_owned(), "AC-1".to_owned())]
         );
         // A string its text does not hold is kept: unclear goes to a test.
-        assert!(asks_to_show("Keep it.", "€1"));
-        assert!(!asks_to_show("Run `npm test`.", "npm test"));
+        assert!(asks_to_show(None, "Keep it.", "€1"));
+        assert!(!asks_to_show(None, "Run `npm test`.", "npm test"));
         // A sentence ends at ";" too.
-        assert!(!asks_to_show("Show the total; run `npm test`.", "npm test"));
-    }
-
-    fn diff(path: &str, lines: &[&str]) -> String {
-        let added: String = lines.iter().map(|l| format!("+{l}\n")).collect();
-        format!(
-            "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n{added}",
-            lines.len()
-        )
-    }
-
-    /// Whether `lines`, a new test file at `path`, show the row exact.
-    fn shown(path: &str, lines: &[&str]) -> bool {
-        let heads = BTreeMap::from([(path.to_owned(), lines.join("\n"))]);
-        unshown_exact(&row(), &diff(path, lines), &heads).is_empty()
-    }
-
-    /// Whether adding the lines marked `+` to a test file, whose other lines were already
-    /// there, shows the row exact.
-    fn shown_in(path: &str, file: &[&str]) -> bool {
-        let head: Vec<&str> = file
-            .iter()
-            .map(|l| l.strip_prefix('+').unwrap_or(l))
-            .collect();
-        let mut d = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
-        for (i, l) in file.iter().enumerate() {
-            if let Some(added) = l.strip_prefix('+') {
-                d.push_str(&format!("@@ -{i},0 +{},1 @@\n+{added}\n", i + 1));
-            }
-        }
-        let heads = BTreeMap::from([(path.to_owned(), head.join("\n"))]);
-        unshown_exact(&row(), &d, &heads).is_empty()
-    }
-
-    /// Whether a test is enabled is read from the whole file at the landed commit: a test
-    /// added inside a module or block that was already disabled or skipped shows nothing; the
-    /// same test added where the file runs shows the row.
-    #[test]
-    fn a_test_added_inside_an_already_disabled_block_shows_nothing() {
-        let rust = |attr: &str| -> Vec<String> {
-            vec![
-                attr.to_owned(),
-                "mod rows {".into(),
-                "    #[test]".into(),
-                "    fn row_is_exact() {".into(),
-                "+        assert_eq!(super::row(), \"€50.00 → $54.25\");".into(),
-                "    }".into(),
-                "}".into(),
-            ]
-        };
-        for attr in [
-            "#[cfg(any())]",
-            "#[cfg(FALSE)]",
-            "#[cfg(false)]",
-            "#[cfg(never)]",
-        ] {
-            let file = rust(attr);
-            let file: Vec<&str> = file.iter().map(String::as_str).collect();
-            assert!(!shown_in("tests/rows.rs", &file), "{attr}");
-        }
-        let file = rust("#[cfg(test)]");
-        let file: Vec<&str> = file.iter().map(String::as_str).collect();
-        assert!(shown_in("tests/rows.rs", &file));
-        let ignored = [
-            "#[test]",
-            "#[ignore]",
-            "fn row_is_exact() {",
-            "+    assert_eq!(row(), \"€50.00 → $54.25\");",
-            "}",
-        ];
-        assert!(!shown_in("tests/rows.rs", &ignored));
-        let skipped = [
-            "describe.skip('rows', () => {",
-            "  it('row', () => {",
-            "+    expect(row.textContent).toBe('€50.00 → $54.25');",
-            "  });",
-            "});",
-        ];
-        assert!(!shown_in("t/row.test.js", &skipped));
-        let commented = [
-            "/*",
-            "it('row', () => {",
-            "+  expect(row.textContent).toBe('€50.00 → $54.25');",
-            "});",
-            "*/",
-        ];
-        assert!(!shown_in("t/row.test.js", &commented));
-        let python = [
-            "@pytest.mark.skip(reason='later')",
-            "def test_row():",
-            "+    assert page.total() == '€50.00 → $54.25'",
-        ];
-        assert!(!shown_in("tests/test_row.py", &python));
-        let running = [
-            "describe('rows', () => {",
-            "  it('row', () => {",
-            "+    expect(row.textContent).toBe('€50.00 → $54.25');",
-            "  });",
-            "});",
-        ];
-        assert!(shown_in("t/row.test.js", &running));
-        // A comparison already in the file that the diff does not add shows nothing.
-        let untouched = [
-            "it('row', () => {",
-            "  expect(row.textContent).toBe('€50.00 → $54.25');",
-            "+  expect(1).toBe(1);",
-            "});",
-        ];
-        assert!(!shown_in("t/row.test.js", &untouched));
-        // Comment lines keep the lines after them in place.
-        let after_comment = [
-            "// The row as the list shows it.",
-            "/* checked by hand too */",
-            "+it('row', () => { expect(row.textContent).toBe('€50.00 → $54.25'); });",
-        ];
-        assert!(shown_in("t/row.test.js", &after_comment));
-        // A statement over several lines counts when the diff adds any of its lines.
-        let wrapped = [
-            "it('row', () => {",
-            "  expect(row.textContent)",
-            "+    .toBe('€50.00 → $54.25');",
-            "});",
-        ];
-        assert!(shown_in("t/row.test.js", &wrapped));
-        // A constant bound in a line the diff does not add still counts.
-        let constant = [
-            "const ROW = '€50.00 → $54.25';",
-            "+it('row', () => { expect(row.textContent).toBe(ROW); });",
-        ];
-        assert!(shown_in("t/row.test.js", &constant));
-        // A test file not read at the landed commit shows nothing.
-        let line = "expect(row.textContent).toBe('€50.00 → $54.25');";
-        assert!(
-            !unshown_exact(&row(), &diff("t/row.test.js", &[line]), &BTreeMap::new()).is_empty()
-        );
-    }
-
-    /// The added lines are placed by the hunk headers, past context lines and removed lines.
-    #[test]
-    fn added_lines_are_placed_by_their_hunk_headers() {
-        let d = "diff --git a/t/a.test.js b/t/a.test.js\n--- a/t/a.test.js\n+++ b/t/a.test.js\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n keep\n@@ -9 +9,2 @@\n+x\n+y\ndiff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n+z\ndiff --git a/t/gone.test.js b/t/gone.test.js\n--- a/t/gone.test.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
-        let d = format!("{d}diff --git a/t/b.test.js b/t/b.test.js\n--- /dev/null\n+++ b/t/b.test.js\n@@ -0,0 +1 @@\n+w\n");
-        assert_eq!(
-            added_test_lines(&d),
-            [
-                ("t/a.test.js".to_owned(), vec![1, 8, 9]),
-                ("t/b.test.js".to_owned(), vec![0])
-            ]
-        );
-        // A removed line that reads like a file header is not one.
-        let d = "diff --git a/t/a.test.js b/t/a.test.js\n--- a/t/a.test.js\n+++ b/t/a.test.js\n@@ -1 +1 @@\n--- x\n+++ y\n";
-        assert_eq!(added_test_lines(d), [("t/a.test.js".to_owned(), vec![0])]);
-    }
-
-    /// An enabled test that compares the produced output with the string written literally
-    /// shows it exact, in each way tests are written.
-    #[test]
-    fn an_exact_string_is_shown_by_a_test_that_compares_its_literal() {
-        for (path, line) in [
-            (
-                "t/row.test.js",
-                "expect(row.textContent).toBe('€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "expect(row.textContent).toEqual(\"€50.00 → $54.25\");",
-            ),
-            (
-                "t/row.test.js",
-                "expect(row.textContent).toStrictEqual(`€50.00 → $54.25`);",
-            ),
-            (
-                "t/row.test.js",
-                "expect(page.text()).toContain('Total: €50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "await expect(page.textContent('#total')).resolves.toBe('€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "assert.equal(row.textContent, '€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "assert.strictEqual('€50.00 → $54.25', row.textContent);",
-            ),
-            (
-                "t/row.test.js",
-                "assert.deepEqual(row.textContent, '€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "assert.deepStrictEqual(row.textContent, '€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "assert.include(page.html(), '€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "assert(row.textContent === '€50.00 → $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "expect(page.text().includes('€50.00 → $54.25')).toBe(true);",
-            ),
-            (
-                "t/row.test.js",
-                "expect(row.textContent).toBe('\\u20ac50.00 \\u2192 $54.25');",
-            ),
-            (
-                "t/row.test.js",
-                "expect(row.textContent).toBe('\\u{20ac}50.00 \\u{2192} \\x2454.25');",
-            ),
-            ("tests/row.rs", "assert_eq!(row(), \"€50.00 → $54.25\");"),
-            (
-                "tests/row.rs",
-                "assert_eq!(\"€50.00 → $54.25\".to_string(), row());",
-            ),
-            (
-                "tests/row.rs",
-                "assert_eq!(row(), String::from(\"€50.00 → $54.25\"));",
-            ),
-            ("tests/row.rs", "assert_eq!(row(), r\"€50.00 → $54.25\");"),
-            ("tests/row.rs", "assert_eq!(row(), r#\"€50.00 → $54.25\"#);"),
-            (
-                "tests/row.rs",
-                "assert!(row() == \"€50.00 → $54.25\".to_owned());",
-            ),
-            (
-                "tests/row.rs",
-                "assert!(page.html().contains(\"€50.00 → $54.25\"));",
-            ),
-            (
-                "tests/test_row.py",
-                "assert page.total() == '€50.00 → $54.25'",
-            ),
-            (
-                "tests/test_row.py",
-                "assert page.total() == r'€50.00 → $54.25', 'the total'",
-            ),
-            (
-                "tests/test_row.py",
-                "assert '€50.00 → $54.25' in page.html()",
-            ),
-            (
-                "tests/test_row.py",
-                "self.assertEqual(page.total(), '€50.00 → $54.25')",
-            ),
-            (
-                "tests/test_row.py",
-                "self.assertIn('€50.00 → $54.25', page.html())",
-            ),
-            (
-                "spec/row_spec.rb",
-                "assert_equal row.text, '€50.00 → $54.25'",
-            ),
-            (
-                "src/row_test.go",
-                "assert.Equal(t, \"€50.00 → $54.25\", row.Text())",
-            ),
-            (
-                "src/row_test.go",
-                "assert.Contains(t, page.HTML(), \"€50.00 → $54.25\")",
-            ),
-            (
-                "src/RowTest.java",
-                "assertEquals(\"€50.00 → $54.25\", row.text());",
-            ),
-        ] {
-            let path = if path == "src/RowTest.java" {
-                "src/test/RowTest.java"
-            } else {
-                path
-            };
-            assert!(shown(path, &[line]), "{path}: {line}");
-        }
-        // A constant bound directly to the literal.
-        assert!(shown(
-            "t/row.test.js",
-            &[
-                "const ROW = '€50.00 → $54.25';",
-                "expect(row.textContent).toBe(ROW);"
-            ]
+        assert!(!asks_to_show(
+            None,
+            "Show the total; run `npm test`.",
+            "npm test"
         ));
-        assert!(shown(
-            "tests/row.rs",
-            &[
-                "const ROW: &str = \"€50.00 → $54.25\";",
-                "assert_eq!(row(), ROW);"
-            ]
-        ));
-    }
-
-    /// Anything else leaves the string not shown exact: an output changed before the
-    /// comparison, a negated comparison, a pattern, a literal compared with a literal, another
-    /// string, a copy of the constant, and code that is not a test.
-    #[test]
-    fn nothing_else_shows_an_exact_string() {
-        for (path, line) in [
-            ("t/row.test.js", "expect(row.textContent.trim()).toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent.replace(/\\u00a0/g, ' ')).toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent.toLowerCase()).toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent.split(' ').filter(Boolean).join(' ')).toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(clean(row.textContent)).toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent).not.toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent).toMatch('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent).toMatch(/€50\\.00 → \\$54\\.25/);"),
-            ("t/row.test.js", "expect('€50.00 → $54.25').toBe('€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(row.textContent).toBe('€50.00\\u00a0→\\u00a0$54.25');"),
-            ("t/row.test.js", "expect(row.textContent).toBe('€50.00 -> $54.25');"),
-            ("t/row.test.js", "expect(row.textContent).toBe(`€50.00 → ${amount}`);"),
-            ("t/row.test.js", "expect(row.textContent).toBe('€50.00 → $54.25' + suffix);"),
-            ("t/row.test.js", "assert.notEqual(row.textContent, '€50.00 → $54.25');"),
-            ("t/row.test.js", "assert(row.textContent !== '€50.00 → $54.25');"),
-            ("t/row.test.js", "expect(!page.text().includes('€50.00 → $54.25')).toBe(true);"),
-            ("tests/row.rs", "assert_eq!(row().trim_end(), \"€50.00 → $54.25\");"),
-            ("tests/row.rs", "assert_eq!(format!(\"{}\", row()), \"€50.00 → $54.25\");"),
-            ("tests/row.rs", "assert_ne!(row(), \"€50.00 → $54.25\");"),
-            ("tests/row.rs", "assert!(row() != \"€50.00 → $54.25\");"),
-            ("tests/test_row.py", "assert ' '.join(page.total().split()) == '€50.00 → $54.25'"),
-            ("tests/test_row.py", "assert page.total().rstrip() == '€50.00 → $54.25'"),
-            ("tests/test_row.py", "assert re.sub(r' +', ' ', page.total()) == '€50.00 → $54.25'"),
-            ("tests/test_row.py", "assert str(page.total()) == '€50.00 → $54.25'"),
-            ("tests/test_row.py", "assert '€50.00 → $54.25' not in page.html()"),
-            ("src/row_test.go", "assert.Equal(t, \"€50.00 → $54.25\")"),
-            ("src/row.js", "expect(row.textContent).toBe('€50.00 → $54.25');"),
-        ] {
-            assert!(!shown(path, &[line]), "{path}: {line}");
-        }
-        // A copy of the constant, a field of an object constant.
-        assert!(!shown(
-            "t/row.test.js",
-            &[
-                "const ROW = '€50.00 → $54.25';",
-                "const WANT = ROW;",
-                "expect(row.textContent).toBe(WANT);"
-            ]
-        ));
-        assert!(!shown(
-            "t/row.test.js",
-            &[
-                "const ROWS = { total: '€50.00 → $54.25' };",
-                "expect(row.textContent).toBe(ROWS.total);"
-            ]
-        ));
-        // Not shown at all: no test in the diff.
-        assert_eq!(unshown_exact(&row(), "", &BTreeMap::new()), row());
-    }
-
-    /// A test that does not run shows nothing: a commented-out comparison and a skipped test,
-    /// with its whole body; the tests after it run.
-    #[test]
-    fn a_test_that_does_not_run_shows_nothing() {
-        let exact = "  expect(row.textContent).toBe('€50.00 → $54.25');";
-        for lines in [
-            &["// expect(row.textContent).toBe('€50.00 → $54.25');"][..],
-            &["/* expect(row.textContent).toBe('€50.00 → $54.25'); */"],
-            &["/*", exact, "*/"],
-            &[
-                "/**",
-                " * expect(row.textContent).toBe('€50.00 → $54.25');",
-                " */",
-            ],
-            &["it.skip('row', () => {", exact, "});"],
-            &["test.skip('row', () => {", exact, "});"],
-            &["xit('row', () => {", exact, "});"],
-            &["xtest('row', () => {", exact, "});"],
-            &[
-                "describe.skip('rows', () => {",
-                "  it('row', () => {",
-                exact,
-                "  });",
-                "});",
-            ],
-            &[
-                "xdescribe('rows', () => {",
-                "  it('row', () => {",
-                exact,
-                "  });",
-                "});",
-            ],
-            &["it.todo('row', () => {", exact, "});"],
-            &["test.todo('row', () => {", exact, "});"],
-        ] {
-            assert!(!shown("t/row.test.js", lines), "{lines:?}");
-        }
-        for lines in [
-            &["# assert page.total() == '€50.00 → $54.25'"][..],
-            &[
-                "@pytest.mark.skip(reason='flaky')",
-                "def test_row():",
-                "    assert page.total() == '€50.00 → $54.25'",
-            ],
-            &[
-                "@pytest.mark.skipif(True, reason='x')",
-                "def test_row():",
-                "    assert page.total() == '€50.00 → $54.25'",
-            ],
-            &[
-                "@unittest.skip('x')",
-                "def test_row(self):",
-                "    self.assertEqual(page.total(), '€50.00 → $54.25')",
-            ],
-            &[
-                "@skip",
-                "def test_row():",
-                "    assert page.total() == '€50.00 → $54.25'",
-            ],
-        ] {
-            assert!(!shown("tests/test_row.py", lines), "{lines:?}");
-        }
-        assert!(!shown(
-            "tests/row.rs",
-            &[
-                "#[test]",
-                "#[ignore]",
-                "fn row() {",
-                "    assert_eq!(row(), \"€50.00 → $54.25\");",
-                "}"
-            ]
-        ));
-        // The tests after a skipped one run; a "#" outside Python is not a comment.
-        assert!(shown(
-            "t/row.test.js",
-            &[
-                "it.skip('a', () => {",
-                "});",
-                "it('row', () => {",
-                exact,
-                "});"
-            ]
-        ));
-        assert!(shown(
-            "tests/test_row.py",
-            &[
-                "@pytest.mark.skip",
-                "def test_a():",
-                "    pass",
-                "def test_row():",
-                "    assert page.total() == '€50.00 → $54.25'"
-            ]
-        ));
-        assert!(shown(
-            "tests/row.rs",
-            &[
-                "#[test]",
-                "fn row() {",
-                "    assert_eq!(row(), \"€50.00 → $54.25\");",
-                "}"
-            ]
-        ));
-        assert!(shown("t/row.test.js", &["myskip('a');", exact]));
-    }
-
-    /// A comparison wrapped over lines is read as one statement.
-    #[test]
-    fn a_comparison_wrapped_over_lines_is_one_statement() {
-        for lines in [
-            &["expect(", "  row.textContent", ").toBe('€50.00 → $54.25');"][..],
-            &["expect(row.textContent)", "  .toBe('€50.00 → $54.25');"],
-            &[
-                "const ROW =",
-                "  '€50.00 → $54.25';",
-                "expect(row.textContent).toBe(ROW);",
-            ],
-            &[
-                "assert_eq!(",
-                "    row(),",
-                "    \"€50.00 → $54.25\",",
-                ");",
-            ],
-        ] {
-            assert!(shown("t/row.test.js", lines), "{lines:?}");
-        }
-        assert!(!shown(
-            "t/row.test.js",
-            &[
-                "expect(",
-                "  row.textContent.trim()",
-                ").toBe('€50.00 → $54.25');"
-            ]
-        ));
-    }
-
-    /// A literal is read with only its own decoding: two literals joined are not one, and a
-    /// broken escape is not a literal.
-    #[test]
-    fn a_literal_is_read_with_its_own_decoding_only() {
-        assert_eq!(
-            literal("'a\\nb\\tc\\rd\\0e\\'f'").as_deref(),
-            Some("a\nb\tc\rd\0e'f")
-        );
-        assert_eq!(literal("r'a\\nb'").as_deref(), Some("a\\nb"));
-        assert_eq!(literal("R\"a\\b\"").as_deref(), Some("a\\b"));
-        assert_eq!(literal("'a' + 'b'"), None);
-        assert_eq!(literal("'\\xZZ'"), None);
-        assert_eq!(literal("'\\u{zz}'"), None);
-        assert_eq!(literal("'\\uzzzz'"), None);
-        assert_eq!(literal("'abc\\'"), None);
-        assert_eq!(literal("r#\"a\"#").as_deref(), Some("a"));
-        assert_eq!(literal("r#\"a\""), None);
-        assert_eq!(literal("rows"), None);
     }
 }

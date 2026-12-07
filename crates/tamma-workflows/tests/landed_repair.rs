@@ -32,6 +32,45 @@ impl ChatModel for ConfirmDelivered {
     }
 }
 
+/// Runs `tests/ready.rs` against the checkout as cargo would: a test that compares
+/// `app::status()` with "ready: yes" needs every character of it in `src/lib.rs`; one that
+/// only checks it contains "ready" needs only that word. The scripted outcomes come first,
+/// and each call is recorded on the harness runner.
+#[derive(Debug)]
+struct ReadyRunner(Arc<tamma_workflows::ports::ScriptedRunner>);
+
+impl tamma_workflows::ports::CommandRunner for ReadyRunner {
+    fn run(
+        &self,
+        cwd: &std::path::Path,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> tamma_workflows::ports::CommandOutcome {
+        let scripted = self.0.run(cwd, argv, timeout);
+        let (Ok(test), true) = (
+            std::fs::read_to_string(cwd.join("tests/ready.rs")),
+            scripted.exit_code == Some(0),
+        ) else {
+            return scripted;
+        };
+        let code = std::fs::read_to_string(cwd.join("src/lib.rs")).unwrap_or_default();
+        let wants = if test.contains(".contains(") {
+            "ready"
+        } else {
+            "\"ready: yes\""
+        };
+        if !test.contains("status()") || code.contains(wants) {
+            return scripted;
+        }
+        tamma_workflows::ports::CommandOutcome {
+            exit_code: Some(101),
+            output_tail: "test ac1_ready ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed"
+                .into(),
+            ..scripted
+        }
+    }
+}
+
 fn readiness_project() -> (Harness, std::path::PathBuf) {
     let (h, repo) = Harness::new().with_git();
     std::fs::write(
@@ -126,7 +165,10 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
         "run_command",
     ];
     for gate in gates {
-        let (h, repo) = readiness_project();
+        let (mut h, repo) = readiness_project();
+        if gate == "exact_strings" {
+            h.test_runner = Some(Arc::new(ReadyRunner(h.runner.clone())));
+        }
         std::fs::create_dir(repo.join("tests")).unwrap();
         std::fs::write(repo.join("tests/old.rs"), OLD).unwrap();
         std::fs::write(
@@ -156,14 +198,21 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
             "test_count" => "Report readiness and add one test.",
             _ => "Report readiness.",
         };
-        let mut green = vec![("src/lib.rs", "pub fn ready() -> bool { true }\n")];
+        let mut green = vec![(
+            "src/lib.rs",
+            if gate == "exact_strings" {
+                "pub fn ready() -> bool { true }\npub fn status() -> String { \"ready: yes\".into() }\n"
+            } else {
+                "pub fn ready() -> bool { true }\n"
+            },
+        )];
         if gate == "tests_kept" {
             green.push(("tests/old.rs", "// removed\n"));
         }
-        // The criterion's exact string, tested only after trimming the output; the fix
-        // round compares it literally.
+        // The criterion's exact string, tested only for a part of it, so a change of its last
+        // character goes unnoticed; the fix round compares it literally.
         const LOOSE: &str =
-            "#[test]\nfn ac1_ready() { assert_eq!(app::status().trim(), \"ready: yes\"); }\n";
+            "#[test]\nfn ac1_ready() { assert!(app::status().contains(\"ready\")); }\n";
         const EXACT: &str =
             "#[test]\nfn ac1_ready() { assert_eq!(app::status(), \"ready: yes\"); }\n";
         if gate == "exact_strings" {

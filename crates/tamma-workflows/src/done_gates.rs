@@ -1120,12 +1120,12 @@ pub(crate) struct Inputs<'a> {
     /// The named run commands and what became of each (`passed`, `failed`,
     /// `needs_confirmation`, `skipped`).
     pub run_commands: Vec<Value>,
-    /// The exact strings the person gave and the accepted criteria give, each with where it
-    /// comes from, that a test must show produced ([`crate::asked::exact_to_show`]).
+    /// The exact strings the person asked the program to show or produce, and those of the
+    /// accepted criteria, each with where it comes from ([`crate::asked::exact_to_show`]).
     pub exact: Vec<(String, String)>,
-    /// Each test file the diff adds lines to, as it is at the landed commit (by path): a
-    /// test's skip or disabled state is read from the whole file.
-    pub test_files: BTreeMap<String, String>,
+    /// The runtime evidence for each of them ([`crate::exact_proof`]); `None` when the
+    /// mutation runs could not be made on this change.
+    pub exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
 }
 
 /// The gates' checks, their local evidence and the counts that may leave it.
@@ -1273,23 +1273,39 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         Vec::new()
     };
 
-    // Each exact string must be shown by an enabled test that compares the produced output
-    // with it written literally ([`crate::asked::unshown_exact`]).
-    let exact_strings = match (inp.diff, inp.landed) {
+    // Each asked exact string needs runtime evidence: every change of its literal in the added
+    // code made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
+    let exact_strings = match (&inp.exact_proofs, inp.landed) {
         (_, false) => skipped(),
         _ if inp.exact.is_empty() => Ok(()),
-        (None, true) => Err("The landed change could not be read to check its tests.".to_owned()),
-        (Some(d), true) => {
-            let open: Vec<String> = crate::asked::unshown_exact(&inp.exact, d, &inp.test_files)
-                .into_iter()
-                .map(|(exact, origin)| format!("{origin}'s \"{exact}\""))
+        (None, true) => Err(
+            "The asked exact strings could not be checked: the change's tests did not run here."
+                .to_owned(),
+        ),
+        (Some(proofs), true) => {
+            use crate::exact_proof::Verdict;
+            let open: Vec<String> = proofs
+                .iter()
+                .filter_map(|p| {
+                    let why = match p.verdict {
+                        Verdict::Proven => return None,
+                        Verdict::NotProven => "no test failed when it was changed",
+                        Verdict::NotFound => {
+                            "the change's added code does not hold it as written: built at run time, or written with escapes"
+                        }
+                        Verdict::BaselineFailed => {
+                            "the tests did not pass on this commit, so changing it proved nothing"
+                        }
+                    };
+                    Some(format!("{}'s \"{}\" written literally ({why})", p.origin, p.exact))
+                })
                 .collect();
             if open.is_empty() {
                 Ok(())
             } else {
                 Err(format!(
-                    "Not shown exact: add an enabled test that asserts the produced output equals or contains {} written literally, with nothing on the output side that changes it (trimming, normalising, replacing, case folding, a helper it is passed through), comparing with the string itself or a constant bound directly to it.",
-                    open.join(", ")
+                    "Not shown exact: add an enabled test that asserts the produced output equals or contains {}, so that it fails when any character of the string changes.",
+                    open.join("; ")
                 ))
             }
         }
@@ -1338,6 +1354,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "removal_allowed": allowed,
         "test_diff": diff,
         "run_commands": inp.run_commands,
+        "exact_proofs": inp.exact_proofs,
     });
     let counts = json!({
         "criteria": criteria.len(),
@@ -1592,6 +1609,13 @@ pub(crate) fn hold_not_done(
     }
 }
 
+/// Whether `wf` is held for the Orchestrator's decision ([`hold_for_orchestrator`]). Nothing
+/// a drive does changes its diff, so a drive leaves it as it is: it is not checked again.
+pub(crate) fn held_for_orchestrator(wf: &WorkflowRow) -> bool {
+    wf.status == "escalated"
+        && wf.escalation.as_ref().map(|e| &e["decides"]) == Some(&json!(ORCHESTRATOR))
+}
+
 /// Whether a not-done `check` on `wf` goes to the Orchestrator alone (see [`hold_not_done`]).
 fn orchestrator_decides(wf: &WorkflowRow, check: &Value) -> bool {
     let failures = failing_checks(check);
@@ -1661,8 +1685,7 @@ fn hold_for_orchestrator(
 /// ([`hold`]): their not-done question, with the failing check and its reason.
 pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Result<Value> {
     let wf = crate::engine::load_workflow(tx, workflow_id)?;
-    let decides = wf.escalation.as_ref().map(|e| &e["decides"]);
-    if wf.status != "escalated" || decides != Some(&json!(ORCHESTRATOR)) {
+    if !held_for_orchestrator(&wf) {
         return Err(crate::error::WorkflowError::invalid(
             "This run is not waiting on the Orchestrator's decision.",
         ));
@@ -2556,41 +2579,55 @@ mod tests {
         assert!(o.acceptance_open.is_empty());
     }
 
-    /// Each exact string must be shown by an enabled test that compares the produced output
-    /// with it written literally; a diff that cannot be read shows nothing.
+    /// Each asked exact string needs runtime evidence: only a string every change of which made
+    /// a test fail passes; one not proven, not in the added code, or on a commit whose tests
+    /// failed is not shown exact, and so is one whose runs could not be made.
     #[test]
-    fn exact_strings_are_shown_by_a_test_that_compares_them_literally() {
+    fn exact_strings_pass_only_on_runtime_evidence() {
+        use crate::exact_proof::{Proof, Verdict};
         let exact = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
-        let diff = |line: &str| {
-            format!("diff --git a/t/row.test.js b/t/row.test.js\n+++ b/t/row.test.js\n@@ -0,0 +1 @@\n+{line}\n")
+        let proof = |verdict| Proof {
+            exact: exact[0].0.clone(),
+            origin: exact[0].1.clone(),
+            verdict,
+            occurrences: 1,
+            cap_hit: false,
+            runs: Vec::new(),
         };
-        let head = |line: &str| BTreeMap::from([("t/row.test.js".to_owned(), line.to_owned())]);
-        let exact_line = "expect(row.textContent).toBe('€50.00 → $54.25');";
-        let loose_line = "expect(row.textContent.trim()).toBe('€50.00 → $54.25');";
-        let (shown, loose) = (diff(exact_line), diff(loose_line));
-        let mut inp = inputs(&shown, "Show the total.", None);
+        let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
+        let mut inp = inputs(diff, "Show the total.", None);
         // No exact string: nothing to show.
         assert!(check(&evaluate(&inp), "exact_strings").is_ok());
         inp.exact = exact.clone();
-        // The test file is read at the landed commit; unread, it shows nothing.
-        assert!(check(&evaluate(&inp), "exact_strings").is_err());
-        inp.test_files = head(exact_line);
+        inp.exact_proofs = Some(vec![proof(Verdict::Proven)]);
         assert!(check(&evaluate(&inp), "exact_strings").is_ok());
-        let mut open = inputs(&loose, "Show the total.", None);
-        open.exact = exact.clone();
-        open.test_files = head(loose_line);
-        let why = check(&evaluate(&open), "exact_strings")
-            .clone()
-            .unwrap_err();
-        assert!(
-            why.starts_with("Not shown exact: add an enabled test that asserts the produced output equals or contains ASK-1's \"€50.00 → $54.25\" written literally"),
-            "{why}"
-        );
-        open.diff = None;
-        assert!(check(&evaluate(&open), "exact_strings")
+        for (verdict, why) in [
+            (Verdict::NotProven, "no test failed when it was changed"),
+            (Verdict::NotFound, "does not hold it as written"),
+            (
+                Verdict::BaselineFailed,
+                "the tests did not pass on this commit",
+            ),
+        ] {
+            inp.exact_proofs = Some(vec![proof(verdict)]);
+            let err = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+            assert!(
+                err.starts_with("Not shown exact: add an enabled test that asserts the produced output equals or contains ASK-1's \"€50.00 → $54.25\" written literally (")
+                    && err.contains(why),
+                "{err}"
+            );
+        }
+        inp.exact_proofs = None;
+        assert!(check(&evaluate(&inp), "exact_strings")
             .clone()
             .unwrap_err()
-            .contains("could not be read"));
+            .contains("could not be checked"));
+        // Not landed: skipped.
+        inp.landed = false;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("Skipped"));
         assert_eq!(
             DoneGate::ExactStrings.repair(),
             (

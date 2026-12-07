@@ -14,6 +14,7 @@
   import {
     BUCKETS,
     answeredByLabel,
+    mutationPointLabel,
     bucketCells,
     delayLabel,
     fmtClock,
@@ -304,6 +305,38 @@
                   <td>{answeredByLabel(answer.answeredBy, t)}</td>
                   <td dir="ltr" class="text-end tabular-nums">{fmtDuration(answer.waitMs)}</td>
                   <td><bdi dir="ltr" class="font-mono">{answer.subject}</bdi></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+
+      {#if run.mutations.length > 0}
+        <div class="overflow-x-auto">
+          <table class="min-w-full" data-testid="run-timing-mutations">
+            <caption class="text-start font-medium">{t("runTiming.mutations")}</caption>
+            <thead class="text-faint">
+              <tr>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.checked")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.origin")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.place")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.point")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.caught")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.failed")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.length")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each run.mutations as mutation, i (i)}
+                <tr data-caught={mutation.caught}>
+                  <td dir="ltr" class="tabular-nums">{fmtClock(mutation.recordedAtMs)}</td>
+                  <td><bdi dir="ltr" class="font-mono">{mutation.origin}</bdi></td>
+                  <td dir="ltr" class="text-end tabular-nums">{mutation.occurrence}</td>
+                  <td>{mutationPointLabel(mutation.point, t)}</td>
+                  <td>{mutation.caught ? t("runTiming.caught") : t("runTiming.uncaught")}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{mutation.failedTests}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(mutation.ms)}</td>
                 </tr>
               {/each}
             </tbody>

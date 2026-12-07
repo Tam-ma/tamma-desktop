@@ -281,7 +281,7 @@ pub(crate) fn run_not_done(
         "Run {} is not done: Tamma's own checks failed ({message}). It now waits for the person, who has a question about it. Do not report it as done or completed, and do not start another run for the same work. Tell the person in one or two sentences which checks failed and that the run waits for their answer.",
         wf.workflow_id
     );
-    run_wake(tx, wf, "run.not_done", text, now).map(Some)
+    run_wake(tx, wf, "run.not_done", text, RUN_OPEN, now).map(Some)
 }
 
 /// Records the Orchestrator's wake-up for a run held for its decision
@@ -299,7 +299,7 @@ pub(crate) fn run_held_for_orchestrator(
         "Run {} is not done ({message}): its repair round did not add the tests asked for. {reason} No card has gone to the person. Decide whether the person is needed. If they are, call workflow.ask_person with workflow_id {}: it gives them the not-done question. Otherwise the run stays held; you may cancel it with workflow.cancel. Do not report it as done or completed, and do not start another run for the same work.",
         wf.workflow_id, wf.workflow_id
     );
-    run_wake(tx, wf, "run.not_done", text, now)
+    run_wake(tx, wf, "run.not_done", text, RUN_HELD, now)
 }
 
 /// Records, in the transaction that starts a run's one automatic fix round, a wake-up for
@@ -345,15 +345,23 @@ pub(crate) fn run_fixing(
         "Run {} is not done yet: Tamma's own checks failed before merge ({checks}), so nothing was merged. Tamma is now fixing those checks once by itself and will check again; if they still fail, the run waits for the person and you will be told. Do not report the run as done, and do not start another run for the same work. Tell the person in one sentence that the checks failed and Tamma is fixing them.",
         wf.workflow_id
     );
-    run_wake(tx, wf, "run.fixing", text, now).map(Some)
+    run_wake(tx, wf, "run.fixing", text, RUN_OPEN, now).map(Some)
 }
 
+/// Why a turn woken about an open run cannot start another run for the same work.
+const RUN_OPEN: &str = "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.";
+/// The same for a run held for the Orchestrator's own decision: no card has gone to the
+/// person, so the turn does not hand the decision to them.
+const RUN_HELD: &str = "This run is still open and held for your decision. You decide whether the person is needed: ask them with workflow.ask_person, or leave the run held or cancel it.";
+
 /// A wake-up about one of the Orchestrator's runs: a trigger message and its event.
+/// `reason` says why the turn cannot start another run for the same work.
 fn run_wake(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
     kind: &str,
     text: String,
+    reason: &str,
     now: &str,
 ) -> Result<String> {
     let project = wf.project_id.as_str();
@@ -369,10 +377,10 @@ fn run_wake(
                 "text": text,
                 "workflow_id": wf.workflow_id,
                 "original_request": wf.params["input"]["original_request"],
-                // The run is still open (fixing, or waiting for the person): the turn tells
-                // the person and cannot start another run for the same work.
+                // The run is still open (fixing, waiting for the person, or held for the
+                // Orchestrator): the turn cannot start another run for the same work.
                 "must_ask": true,
-                "must_ask_reason": "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.",
+                "must_ask_reason": reason,
             }),
             correlation_id: Some(&wf.workflow_id),
             causation_id: Some(&wf.workflow_id),

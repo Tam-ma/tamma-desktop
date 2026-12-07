@@ -12,7 +12,7 @@
 
 use crate::done_gates::DoneGate;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -352,8 +352,10 @@ struct BaseEvidence {
     test_diff: Option<String>,
     /// Files outside test paths that held tests at the base commit (kept here).
     base_test_files: Vec<String>,
-    /// The test files the landed change adds lines to, as they are at the landed commit.
-    test_files: BTreeMap<String, String>,
+    /// The runtime evidence for each asked exact string ([`crate::exact_proof`]); `None` when
+    /// the mutation runs could not be made (no readable diff, a check that needs
+    /// confirmation).
+    exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
     /// Each command's exit code and redacted output excerpt (kept here).
     excerpts: Vec<Value>,
     /// The run or deploy commands the requirements name, and what became of each.
@@ -371,6 +373,9 @@ struct GateContext {
     texts: Vec<String>,
     /// (landed commit, command digest) pairs a person confirmed.
     confirmed: Vec<(String, String)>,
+    /// The asked exact strings that need runtime evidence, each with where it comes from
+    /// ([`crate::asked::exact_to_show`]).
+    exact: Vec<(String, String)>,
 }
 
 impl GateContext {
@@ -387,8 +392,7 @@ impl GateContext {
 struct GatePlan {
     diff: Option<String>,
     base_test_files: Vec<String>,
-    /// The test files the diff adds lines to, read at the landed commit (by path).
-    test_files: BTreeMap<String, String>,
+
     runs: Vec<RunPlan>,
     /// Test or lint commands whose scripts or files this change edited.
     changed_checks: Vec<Vec<String>>,
@@ -1372,9 +1376,12 @@ impl Workflows {
             .collect();
         let mut texts = ask_texts.clone();
         texts.extend(requirements.iter().cloned());
+        let exact =
+            crate::asked::exact_to_show(&ledger.unwrap_or_default(), requirements.as_deref());
         let ctx = GateContext {
             texts,
             confirmed: answers.confirmed.clone(),
+            exact: exact.clone(),
         };
         let git = ws.git();
         let mut evidence = BaseEvidence::default();
@@ -1389,7 +1396,6 @@ impl Workflows {
             evidence.revision = head.to_owned();
             evidence.test_diff = plan.diff.clone();
             evidence.base_test_files = plan.base_test_files.clone();
-            evidence.test_files = plan.test_files.clone();
             let pin = crate::check_pin::at_commit(git, repo, parent);
             let clean = || -> std::result::Result<(), String> {
                 let head_now = git
@@ -1432,11 +1438,8 @@ impl Workflows {
             base_test_files: evidence.base_test_files.clone(),
             answers,
             run_commands: evidence.run_commands.clone(),
-            exact: crate::asked::exact_to_show(
-                &ledger.unwrap_or_default(),
-                requirements.as_deref(),
-            ),
-            test_files: evidence.test_files.clone(),
+            exact,
+            exact_proofs: evidence.exact_proofs.clone(),
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
@@ -1735,6 +1738,83 @@ impl Workflows {
     /// commit. Each command's exit code, counts and a redacted excerpt are kept in `evidence`.
     /// Once the checks pass, the run or deploy commands the requirements name (`runs`) run too.
     #[allow(clippy::too_many_arguments)]
+    /// The runtime evidence for each asked exact string of `ctx` on the checkout `dir`
+    /// ([`crate::exact_proof::prove`]): the confirmed test command runs once per changed point
+    /// of each literal the change added. Each run is recorded as a
+    /// `WORKFLOW.EXACT_STRING.MUTATED` event, with the failing tests' names (bounded) and how
+    /// long it took; a verdict reused from an earlier check makes no run. `None` without a
+    /// readable diff.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_exact(
+        &self,
+        wf: &WorkflowRow,
+        dir: &Path,
+        cmds: &[Vec<String>],
+        ctx: &GateContext,
+        plan: &GatePlan,
+        baseline_passed: bool,
+        clean: &dyn Fn() -> std::result::Result<(), String>,
+    ) -> std::result::Result<Option<Vec<crate::exact_proof::Proof>>, String> {
+        let (Some(diff), Some(test)) = (plan.diff.as_deref(), cmds.first()) else {
+            return Ok(None);
+        };
+        if ctx.exact.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.ensure_deps_ready_for_path(dir)
+            .map_err(|e| e.to_string())?;
+        let mut run = || {
+            self.cfg
+                .ports
+                .runner
+                .run(dir, test, self.cfg.limits.test_timeout)
+        };
+        // The runs are made once: an earlier check's verdict holds while the literal's file
+        // has the same diff (the landed commit after the check before merge).
+        let prior: Vec<crate::exact_proof::Proof> = wf
+            .outputs
+            .get("completion_test_cache")
+            .and_then(|c| serde_json::from_value(c["exact_proofs"].clone()).ok())
+            .unwrap_or_default();
+        let proofs = crate::exact_proof::prove(
+            &ctx.exact,
+            diff,
+            dir,
+            baseline_passed,
+            &prior,
+            &mut run,
+            clean,
+        )?;
+        self.tx(|tx| {
+            for proof in proofs.iter().filter(|p| !p.reused) {
+                for r in &proof.runs {
+                    ev(
+                        "WORKFLOW.EXACT_STRING.MUTATED",
+                        json!({
+                            "workflow_id": wf.workflow_id,
+                            "project_id": wf.project_id,
+                            "origin": proof.origin,
+                            "occurrence": r.occurrence,
+                            "point": r.point.id(),
+                            "caught": r.caught,
+                            "failed_tests": r.failed.len(),
+                            "failed_test_names": r.failed.iter()
+                                .take(crate::exact_proof::MAX_NAMES)
+                                .collect::<Vec<_>>(),
+                            "duration_ms": r.duration_ms,
+                        }),
+                    )
+                    .tag("workflowId", &wf.workflow_id)
+                    .tag("projectId", &wf.project_id)
+                    .emit(tx)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Some(proofs))
+    }
+
     fn run_verified_commands(
         &self,
         wf: &WorkflowRow,
@@ -1812,6 +1892,19 @@ impl Workflows {
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok());
                     evidence.test_cache = Some(cached.clone());
+                    // The mutation runs are kept with the results they were made for: run
+                    // again only for other asked strings.
+                    let proofs = (cached["exact"] == json!(ctx.exact))
+                        .then(|| serde_json::from_value(cached["exact_proofs"].clone()).ok())
+                        .flatten();
+                    evidence.exact_proofs = match proofs {
+                        Some(proofs) => Some(proofs),
+                        None => self.prove_exact(wf, dir, &cmds, ctx, plan, true, &clean)?,
+                    };
+                    if let Some(cache) = evidence.test_cache.as_mut() {
+                        cache["exact"] = json!(ctx.exact);
+                        cache["exact_proofs"] = json!(evidence.exact_proofs);
+                    }
                     return Ok(());
                 }
             }
@@ -1878,6 +1971,11 @@ impl Workflows {
                 "excerpt": crate::done_gates::excerpt(&r.output_tail),
             }));
         }
+        // The asked exact strings: runtime evidence on this commit, from the test command's
+        // runs with each literal changed. The unchanged commit's own run is the baseline.
+        let baseline_passed = evidence.tests.first().is_some_and(|r| r["passed"] == true);
+        evidence.exact_proofs =
+            self.prove_exact(wf, dir, &cmds, ctx, plan, baseline_passed, &clean)?;
         let runs_passed = evidence
             .run_commands
             .iter()
@@ -1895,6 +1993,8 @@ impl Workflows {
                 .collect::<Vec<_>>(),
             "tests_counted": evidence.tests_counted,
             "passed": passed && runs_passed,
+            "exact": ctx.exact,
+            "exact_proofs": evidence.exact_proofs,
         }));
         if !passed {
             return Err(format!("A verification command failed on {base_label}."));
@@ -1956,22 +2056,6 @@ impl Workflows {
                 })
                 .unwrap_or_default()
         };
-        // The test files the change adds lines to, whole, as they are at the landed commit.
-        let test_files: BTreeMap<String, String> = diff
-            .as_deref()
-            .map(crate::asked::added_test_lines)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(path, _)| {
-                let o = git
-                    .cmd(repo)
-                    .args(["show", &format!("{landed}:{path}")])
-                    .run_allow_fail()
-                    .ok()
-                    .filter(|o| o.success())?;
-                Some((path, String::from_utf8_lossy(&o.stdout).into_owned()))
-            })
-            .collect();
         let show = |oid: &str| {
             git.cmd(repo)
                 .args(["show", &format!("{oid}:package.json")])
@@ -2005,7 +2089,6 @@ impl Workflows {
             return GatePlan {
                 diff,
                 base_test_files,
-                test_files,
                 runs: Vec::new(),
                 changed_checks,
             };
@@ -2057,7 +2140,6 @@ impl Workflows {
         GatePlan {
             diff,
             base_test_files,
-            test_files,
             runs,
             changed_checks,
         }
@@ -2225,7 +2307,6 @@ impl Workflows {
                 evidence.diff = diff;
                 evidence.test_diff = plan.diff.clone();
                 evidence.base_test_files = plan.base_test_files.clone();
-                evidence.test_files = plan.test_files.clone();
                 let pin = crate::check_pin::at_commit(git, repo, parent);
                 let Some(tmp) = tmp else {
                     return Err(crate::done_gates::SKIPPED.into());
@@ -2321,7 +2402,6 @@ impl Workflows {
             evidence.diff = diff;
             evidence.test_diff = plan.diff.clone();
             evidence.base_test_files = plan.base_test_files.clone();
-            evidence.test_files = plan.test_files.clone();
             let pin = crate::check_pin::at_commit(git, repo, parent);
             let Some(tmp) = tmp else {
                 return Err(crate::done_gates::SKIPPED.into());
@@ -2607,6 +2687,10 @@ impl Workflows {
             let mut ctx = GateContext {
                 texts: ask_texts.clone(),
                 confirmed: answers.confirmed.clone(),
+                exact: crate::asked::exact_to_show(
+                    &ledger.clone().unwrap_or_default(),
+                    requirements.as_deref(),
+                ),
             };
             if let Some(doc) = &requirements {
                 ctx.texts.push(doc.clone());
@@ -2863,11 +2947,8 @@ impl Workflows {
                 base_test_files: base.base_test_files.clone(),
                 answers: answers.clone(),
                 run_commands: base.run_commands.clone(),
-                exact: crate::asked::exact_to_show(
-                    &ledger.clone().unwrap_or_default(),
-                    requirements.as_deref(),
-                ),
-                test_files: base.test_files.clone(),
+                exact: ctx.exact.clone(),
+                exact_proofs: base.exact_proofs.clone(),
             });
             gate_checks.extend(outcome.completion_checks());
             let mut local = outcome.evidence;
