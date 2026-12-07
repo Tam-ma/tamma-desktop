@@ -71,7 +71,7 @@ describe("live projection", () => {
     const s = live();
     applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { project_id: "p1", completed: true }, "1")], false, []);
     expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(true);
-    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { project_id: "p1", projectId: "p1", completed: false }, "2")], false, []);
+    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { projectId: "p1", completed: false }, "2")], false, []);
     expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(false);
   });
 

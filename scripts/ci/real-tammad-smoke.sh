@@ -33,7 +33,7 @@ finish() {
     echo "tammad's log:"
     cat "$log"
   fi
-  rm -rf "$dir" "$log"
+  rm -rf "$dir" "$log" || true
   exit "$code"
 }
 trap finish EXIT
