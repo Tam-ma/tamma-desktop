@@ -485,9 +485,9 @@ async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
     let events = all_events(&mut c).await;
     assert!(events.contains("REQUIREMENTS.RUN.CANCELLED"), "{events}");
 
-    // With nothing open here any more, the next start still ends the server's run, once. The
-    // first daemon has fully stopped by now (its restart recovery included), so every cancel
-    // from here on is the second daemon's.
+    // With nothing open here any more, the next start still ends the server's run, once.
+    // `restart` stops the first daemon fully (its restart recovery included) before the second
+    // starts, so every cancel after it is the second daemon's.
     let server_runs = mock.requirements_runs();
     assert_eq!(server_runs.len(), 1, "{}", requests_seen(&mock));
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, false).await;

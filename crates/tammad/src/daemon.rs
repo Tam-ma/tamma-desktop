@@ -1608,10 +1608,16 @@ fn start_workflow_background(
     };
     tokio::spawn(async move {
         let _ = recovery.await;
+        // A shutdown that came while recovery ran stops here: no tick after it.
+        if shutdown.is_cancelled() {
+            return;
+        }
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                // Shutdown wins over a tick that is due at the same moment.
+                biased;
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let wf = wf.clone();
@@ -1935,12 +1941,15 @@ async fn serve(
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
     // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
     // they neither write the stores nor call out once this daemon has stopped.
-    if let Some(background) = workflow_background {
-        if tokio::time::timeout(config.drain_timeout, background)
+    if let Some(mut background) = workflow_background {
+        if tokio::time::timeout(config.drain_timeout, &mut background)
             .await
             .is_err()
         {
-            tracing::warn!("workflow recovery still running at shutdown");
+            // Abort rather than detach: the task must not go on into the ticker once the
+            // stores are closed (a blocking step already running can't be stopped).
+            background.abort();
+            tracing::warn!("workflow recovery or a schedule tick still running at shutdown");
         }
     }
     // Deliver any committed workflow events before the store closes (the rest redeliver at
