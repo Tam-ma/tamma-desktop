@@ -2388,3 +2388,63 @@ fn a_glob_over_a_missing_or_matched_folder_is_classed_as_a_write_into_it() {
     // A project glob with nothing protected under it still runs.
     assert_eq!(read("src/*"), JudgeOutcome::Allowed);
 }
+
+/// Round 4, finding A. A link out of the project stops the glob's walk, so the writes after it
+/// were never checked: a glob whose folder holds one is refused for writes, wherever it leads
+/// (a read root the step may read, or a file outside the project at a dial that reads it).
+#[cfg(unix)]
+#[test]
+fn a_glob_whose_walk_meets_a_link_out_is_not_cleared_for_writes() {
+    let outside = tempfile::tempdir().unwrap();
+    let out_file = outside.path().join("note.txt");
+    std::fs::write(&out_file, "x").unwrap();
+    let setup = |f: &Fixture| {
+        let sub = f.root.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&out_file, sub.join("link")).unwrap();
+        std::fs::write(sub.join("opencode.json"), "{}").unwrap();
+    };
+    let read = |f: &Fixture, glob: &str| {
+        let req = ApprovalRequest {
+            input: json!({ "pattern": glob }),
+            tool_name: "FrobTool".into(),
+            ..bash("")
+        };
+        f.map(&req, &list(&[&[("fs.read", &[glob], &[])]])).outcome
+    };
+    // The link leads into a read root the step may read.
+    let mut rooted = Fixture::new();
+    rooted.policy.read_roots = vec![outside.path().canonicalize().unwrap()];
+    setup(&rooted);
+    assert!(glob_write_probes(rooted.root.path(), "*").is_none());
+    for glob in ["*", "sub/**"] {
+        assert_ne!(read(&rooted, glob), JudgeOutcome::Allowed, "{glob}");
+    }
+    // The link leads out of the project at a dial that reads outside it.
+    let mut high = Fixture::new();
+    high.policy.dial = 90;
+    setup(&high);
+    assert!(glob_write_probes(high.root.path(), "*").is_none());
+    assert_ne!(read(&high, "*"), JudgeOutcome::Allowed);
+}
+
+/// Round 4, finding B. A program's name is matched without case, as a case-insensitive disk
+/// finds it (`Python3` runs `python3` on macOS).
+#[test]
+fn a_runner_is_known_whatever_its_case() {
+    let f = Fixture::new();
+    let glob = list(&[&[("fs.read", &["src/**"], &[])]]);
+    let mut bad = Vec::new();
+    for command in [
+        "Python3 $(ls src)",
+        "Python3.12 $(ls src)",
+        "/usr/bin/SH $(ls src)",
+        "EVAL $(ls src)",
+    ] {
+        let mapped = f.map(&bash(command), &glob);
+        if mapped.outcome != JudgeOutcome::UnseeableValue {
+            bad.push((command, mapped.outcome));
+        }
+    }
+    assert!(bad.is_empty(), "shown the model: {bad:?}");
+}
