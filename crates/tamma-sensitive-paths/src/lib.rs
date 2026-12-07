@@ -505,7 +505,7 @@ pub fn secret_place(path: &Path) -> bool {
         || path.components().any(|c| match c {
             Component::Normal(part) => {
                 let part = part.to_string_lossy();
-                part.contains(PATTERN_WILDCARDS) && pattern_secret_token(&part).is_some()
+                part.contains(PATTERN_WILDCARDS) && token_rule(&part, false).is_some()
             }
             _ => false,
         })
@@ -573,9 +573,20 @@ pub const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 /// its names hold ([`secret_token`], with its allow-list), read once as written and once with
 /// an escape letter glued to a name dropped (`\bid_rsa` is `id_rsa` to a regex).
 pub fn pattern_secret_token(pattern: &str) -> Option<String> {
-    [false, true]
-        .into_iter()
-        .find_map(|strip| secret_token(&pattern_tokens(pattern, strip)))
+    token_rule(pattern, true)
+}
+
+/// The token rule, with a backslash escaping the dot-name after it only when `escapes`, as in
+/// a regex. A path never escapes a name: a POSIX glob reads `\.` as a literal `.`, so
+/// `src/*\.key*` matches `server.key` and is no escaped extension.
+fn token_rule(pattern: &str, escapes: bool) -> Option<String> {
+    [false, true].into_iter().find_map(|strip| {
+        let mut tokens = pattern_tokens(pattern, strip);
+        for token in &mut tokens {
+            token.escaped &= escapes;
+        }
+        secret_token(&tokens)
+    })
 }
 
 /// A pattern's names with its regex and glob syntax stripped: each run of name characters
@@ -649,8 +660,8 @@ fn file_entry(name: &str) -> Option<(String, Hit)> {
 }
 
 /// The list entry a lower-case name matches as a whole: a secret name, or a service account's
-/// prefix and suffix together. A name with the dot-name that extends it is judged by these
-/// only (`secrets\.yml`, `service-account*.json`): its own parts carry the prefix and suffix.
+/// prefix and suffix together. A name with the dot-names that extend it is judged by these
+/// only ([`run_entry`]): its own parts carry the prefix and suffix.
 fn whole_entry(name: &str) -> Option<(String, Hit)> {
     let [account, json] = SECRET_SERVICE_ACCOUNT;
     if let Some(n) = SECRET_NAMES.iter().find(|n| **n == name) {
@@ -662,9 +673,28 @@ fn whole_entry(name: &str) -> Option<(String, Hit)> {
     }
 }
 
+/// The list entry a run of lower-case names matches as a whole ([`whole_entry`]): a name with
+/// the dot-names that extend it, joined one more at a time (`secrets\.yml\.bak` is
+/// `secrets.yml`, `service-account\.prod\.json`). A join is read no further than the longest
+/// secret name unless it opens as a service account, so a long run costs linear time.
+fn run_entry(run: &[String]) -> Option<(String, Hit)> {
+    let longest = SECRET_NAMES.iter().map(|n| n.len()).fold(0, usize::max);
+    let mut joined = String::new();
+    for name in run {
+        joined.push_str(name);
+        if let Some(hit) = whole_entry(&joined) {
+            return Some(hit);
+        }
+        if joined.len() > longest && !joined.starts_with(SECRET_SERVICE_ACCOUNT[0]) {
+            return None;
+        }
+    }
+    None
+}
+
 /// The token rule: the first name that is a secret folder ([`SECRET_DIRS`]), opens a folder's
 /// secret file ([`SECRET_DIR_FILES`]) or is a secret file name (whole, by prefix or by suffix,
-/// alone or with the dot-name that extends it: `secrets\.yml`), compared without regard
+/// alone or with the dot-names that extend it: `secrets\.yml`), compared without regard
 /// to ASCII case. It is returned as the list entry it matched, never as written, so a record of
 /// it holds no part of the path or pattern.
 ///
@@ -687,6 +717,17 @@ pub fn secret_token(tokens: &[Token<'_>]) -> Option<String> {
             run_end[i - 1] = run_end[i];
         }
     }
+    // Each run's names joined (`config\.json` is `config.json`), so a folder's secret file is
+    // found however its dots are written, and the run each token stands in. The first token
+    // opens a run, as `run_end` reads it.
+    let mut joined: Vec<String> = Vec::new();
+    let mut run_of = Vec::with_capacity(tokens.len());
+    for (i, token) in tokens.iter().enumerate() {
+        if i == 0 || !token.continues {
+            joined.push(lower[i..=run_end[i]].concat());
+        }
+        run_of.push(joined.len() - 1);
+    }
     let last_name = lower.iter().rposition(|name| !name.is_empty());
     for (i, name) in lower.iter().enumerate() {
         if name.is_empty() {
@@ -695,24 +736,26 @@ pub fn secret_token(tokens: &[Token<'_>]) -> Option<String> {
         if let Some(dir) = SECRET_DIRS.iter().find(|dir| **dir == name.as_str()) {
             return Some((*dir).to_owned());
         }
-        if let Some(file) = SECRET_DIR_FILES
-            .iter()
-            .find(|file| opens_with_dir_file(&lower[i..], file))
-        {
+        // The folder is this name as written (`\.a\.docker` holds `.docker`), and its file the
+        // runs after its own.
+        if let Some(file) = SECRET_DIR_FILES.iter().find(|file| {
+            opens_with_dir_file(&lower[i..], file)
+                || (file[0] == name.as_str()
+                    && opens_with_dir_file(&joined[run_of[i] + 1..], &file[1..]))
+        }) {
             return Some(file.join("/"));
         }
-        let extended = (run_end[i] > i).then(|| format!("{name}{}", lower[i + 1]));
-        let Some((entry, hit)) = file_entry(name).or_else(|| whole_entry(extended.as_deref()?))
+        let Some((entry, hit)) = file_entry(name).or_else(|| run_entry(&lower[i..=run_end[i]]))
         else {
             continue;
         };
         let whole = match run_end[i] - i {
-            0 => Some(name.as_str()),
-            1 => extended.as_deref(),
+            0 => Some(name.clone()),
+            1 => Some(format!("{name}{}", lower[i + 1])),
             _ => None,
         };
         let public_key = lower[run_end[i]].ends_with(PUBLIC_KEY_EXTENSION);
-        let template = whole.is_some_and(|w| SECRET_TEMPLATES.contains(&w));
+        let template = whole.is_some_and(|w| SECRET_TEMPLATES.contains(&w.as_str()));
         let backup = hit == Hit::Suffix && run_end[i] == i + 1 && lower[i + 1] == BACKUP_EXTENSION;
         let escaped_extension = hit == Hit::Suffix
             && tokens[i].escaped
@@ -747,6 +790,7 @@ fn the_folder_rules_name_no_folder() {
         "fn opens_with_dir_file",
         "fn file_entry",
         "fn whole_entry",
+        "fn run_entry",
         "pub fn secret_token",
     ] {
         let start = src.find(name).expect(name);

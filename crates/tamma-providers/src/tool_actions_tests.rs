@@ -2201,6 +2201,24 @@ fn pin_escaped_extensions_and_templates_with_a_tail_run() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A folder's secret file asks with its dot-names joined (`config\.json`), and a secret name
+/// in a run of any length asks (`service-account\.prod\.json`).
+#[test]
+fn a_secret_file_with_escaped_dots_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.a\.docker\config\.json",
+            r"\.docker\config\.json",
+            r"\.docker/config\.json",
+            r"\w+\.a\service-account\.prod\.json",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A dot-folder alone is no secret: only the file the shared lists name in it is.
 #[test]
 fn a_dot_folder_without_its_file_runs() {

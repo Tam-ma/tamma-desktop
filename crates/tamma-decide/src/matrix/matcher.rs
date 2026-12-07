@@ -19137,7 +19137,15 @@ mod tests {
         for path in ["src/credentials/index.ts", "src/id_rsa*.pub", "src/**/*.rs"] {
             assert!(!is_sensitive_file_path(Path::new(path)), "{path}");
         }
-        for path in ["src/credentials*/x", "src/**/credentials*/x", "src/.env*/x"] {
+        // A path never escapes a name: a POSIX glob reads `\.` as a literal `.`.
+        for path in [
+            "src/credentials*/x",
+            "src/**/credentials*/x",
+            "src/.env*/x",
+            r"src/*\.key*",
+            r"src/*\.pem?",
+            r"src/*\.key*/x",
+        ] {
             assert!(is_sensitive_file_path(Path::new(path)), "{path}");
             let read = ToolCall::Read { path: path.into() };
             assert_eq!(id(read), "fs.read.secrets", "{path}");
@@ -19146,6 +19154,13 @@ mod tests {
             path: "src/credentials/index.ts".into(),
         };
         assert_ne!(id(read), "fs.read.secrets");
+        // The predicate excuses a public key, but the matrix's own `Read(**/id_rsa*)` rule
+        // still asks for a direct read of one.
+        assert!(!is_sensitive_file_path(Path::new("src/id_rsa.pub")));
+        let read = ToolCall::Read {
+            path: "src/id_rsa.pub".into(),
+        };
+        assert_eq!(id(read), "fs.read.secrets");
         for command in ["cat src/*.env", "cat src/credentials*/x"] {
             let shell = ToolCall::Bash {
                 command: command.into(),

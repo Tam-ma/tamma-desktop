@@ -241,3 +241,61 @@ fn a_pattern_is_read_with_its_syntax_stripped() {
         assert_eq!(pattern_secret_token(pattern), None, "{pattern}");
     }
 }
+
+/// A path never escapes a name: a POSIX glob reads `\.` as a literal `.`, so `src/*\.key*`
+/// matches `server.key` and is a secret place, not a regex's escaped extension.
+#[test]
+fn a_path_part_never_escapes_a_name() {
+    for path in [
+        r"src/*\.key*",
+        r"src/*\.pem?",
+        r"src/*\.key*/x",
+        r"src/id_rsa\.pub*/x",
+    ] {
+        let want = !path.contains("pub");
+        assert_eq!(secret_place(Path::new(path)), want, "{path}");
+        assert_eq!(is_secret_path(Path::new(path)), want, "{path}");
+    }
+}
+
+/// A folder's secret file is found with its dot-names joined (`config\.json`), and a secret
+/// name is found in a run of any length (`service-account\.prod\.json`).
+#[test]
+fn a_secret_name_is_found_with_its_dot_names_joined() {
+    for (pattern, want) in [
+        (r"\w+\.a\.docker\config\.json", ".docker/config.json"),
+        (r"\.docker\config\.json", ".docker/config.json"),
+        (r"\.docker/config\.json", ".docker/config.json"),
+        (r"\.config\gh\hosts\.yml", ".config/gh/hosts.yml"),
+        (
+            r"\w+\.a\service-account\.prod\.json",
+            "service-account*.json",
+        ),
+        (r"service-account*.prod*.json*", "service-account*.json"),
+        (r"\bsecrets\.yml\.bak", "secrets.yml"),
+        // The file as written, before what extends it, is found too.
+        (r"\.kube\config\.bak", ".kube/config"),
+    ] {
+        assert_eq!(
+            pattern_secret_token(pattern).as_deref(),
+            Some(want),
+            "{pattern}"
+        );
+    }
+    assert!(secret_place(Path::new("src/service-account*.prod*.json*")));
+    // The first token opens a run, whatever its own `continues` says.
+    assert_eq!(
+        secret_token(&[escaped(".env", true)]).as_deref(),
+        Some(".env")
+    );
+    // A run that only starts like a secret name is none.
+    // A folder's file in another folder is none.
+    for pattern in [
+        r"\.docker\config\.jsonx",
+        r"\w+\.a\service-account\.prod\.yaml",
+        r"\w+\.x\config\.json",
+        r"\.a\.kube\x\config",
+    ] {
+        assert_eq!(pattern_secret_token(pattern), None, "{pattern}");
+    }
+}
