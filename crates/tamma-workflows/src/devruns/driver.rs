@@ -3918,12 +3918,14 @@ mod tests {
     /// Names and details kept in the run's data have secrets and local paths redacted.
     #[test]
     fn kept_names_are_redacted() {
+        // Built at run time so the source holds no key-shaped literal.
+        let fake = format!("sk-live-{}", "0123456789abcdef");
         let names = vec![
-            "api_key=sk-live-0123456789abcdef in the fixture".to_owned(),
+            format!("api_key={fake} in the fixture"),
             "reads /etc/tamma/secret.conf".to_owned(),
         ];
         let kept = redacted_names(&names).join("\n");
-        assert!(!kept.contains("sk-live-0123456789abcdef"), "{kept}");
+        assert!(!kept.contains(&fake), "{kept}");
         assert!(!kept.contains("/etc/tamma/secret.conf"), "{kept}");
         assert!(kept.contains("in the fixture"), "{kept}");
     }
