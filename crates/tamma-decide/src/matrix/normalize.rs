@@ -244,6 +244,7 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         newline_value: false,
         line_breaks: false,
         split_words: false,
+        git_changed: false,
         fns: BTreeMap::new(),
         calling: Vec::new(),
         dry: false,
@@ -1928,6 +1929,120 @@ fn plain_words(value: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(&WORD_BREAK.to_string()))
 }
 
+/// The `git` subcommands that read and change nothing `git ls-files` reads.
+const GIT_READS: &[&str] = &["ls-files", "status", "diff", "log", "show", "rev-parse"];
+
+/// Whether a part may change what `git ls-files` reads: it runs `git` with anything but one
+/// of [`GIT_READS`] right after it (global options included), or names `.git` or a `GIT_…`
+/// variable anywhere.
+fn may_change_git(text: &str) -> bool {
+    if text.contains(".git") || text.contains("GIT_") {
+        return true;
+    }
+    let words: Vec<&str> = text.split(' ').collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let program = w.trim_matches(['\'', '"']);
+        (program == "git" || program.ends_with("/git"))
+            && !words
+                .get(i + 1)
+                .is_some_and(|next| GIT_READS.contains(next))
+    })
+}
+
+/// Whether `words` is a filter that only drops or reorders the lines it reads from standard
+/// input, printing each one kept as it is: `grep` with only pattern options and one pattern
+/// (`-v -e P`, `-E`, `-F`, `-i`, `-x`, `-w`, …, no file, no `-H`, `-n`, `-o`, `-f`), `sort`
+/// with `-u`, `-r` or `-f` only, `head`/`tail` with a line count, or `uniq`.
+fn line_filter(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    match program.as_str() {
+        "grep" => grep_filter(args),
+        "sort" => args.iter().all(|a| {
+            a.strip_prefix('-')
+                .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b"urf".contains(&b)))
+                || matches!(a.as_str(), "--unique" | "--reverse" | "--ignore-case")
+        }),
+        "head" | "tail" => match args {
+            [] => true,
+            [n] => n
+                .strip_prefix("-n")
+                .or_else(|| n.strip_prefix('-'))
+                .is_some_and(line_count),
+            [flag, n] => flag == "-n" && line_count(n),
+            _ => false,
+        },
+        "uniq" => args.is_empty(),
+        _ => false,
+    }
+}
+
+/// A line count for `head`/`tail -n` (`tail -n +N` starts at line N).
+fn line_count(n: &str) -> bool {
+    let n = n.strip_prefix('+').unwrap_or(n);
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `grep`'s words when it only selects lines: options from `-vEFGixw` (in clusters, with `-e
+/// P` or `-eP` taking a pattern), their long forms, then one pattern unless `-e` gave one.
+fn grep_filter(args: &[String]) -> bool {
+    let mut patterns = 0usize;
+    let mut operands = 0usize;
+    let mut i = 0;
+    let mut options = true;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if !options || a == "-" || !a.starts_with('-') {
+            operands += 1;
+            continue;
+        }
+        if a == "--" {
+            options = false;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            if long.starts_with("regexp=") {
+                patterns += 1;
+            } else if !matches!(
+                long,
+                "invert-match"
+                    | "extended-regexp"
+                    | "fixed-strings"
+                    | "basic-regexp"
+                    | "ignore-case"
+                    | "line-regexp"
+                    | "word-regexp"
+            ) {
+                return false;
+            }
+            continue;
+        }
+        for (at, flag) in a.bytes().enumerate().skip(1) {
+            match flag {
+                b'v' | b'E' | b'F' | b'G' | b'i' | b'x' | b'w' => {}
+                b'e' => {
+                    patterns += 1;
+                    if at + 1 == a.len() {
+                        if args.get(i).is_none() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => return false,
+            }
+        }
+    }
+    // With `-e` every other word is a file; without, the first is the pattern.
+    if patterns > 0 {
+        operands == 0
+    } else {
+        operands == 1
+    }
+}
+
 /// What `xargs` adds after its program's words: names read when it runs.
 const XARGS_NAMES: &str = "\"$tamma_unread_value\"";
 
@@ -2137,6 +2252,10 @@ struct State {
     /// words outside quotes is split into those words ([`WORD_BREAK`]). An assignment is not
     /// split by the shell, and a redirection target of several words is an error.
     split_words: bool,
+    /// Set once the script may have changed what `git ls-files` reads: a `git` command other
+    /// than a read, a word naming `.git`, or a `GIT_…` variable set. From then on a
+    /// substitution's listing of tracked files is not known here.
+    git_changed: bool,
     /// Functions the script defines, by name: their bodies, run again where they are called,
     /// and whether the definition certainly ran (see [`State::function_def`]).
     fns: BTreeMap<String, (Vec<Tok>, bool)>,
@@ -2163,6 +2282,9 @@ impl State {
         self.out_len += text.len() + 4;
         if self.out_len > MAX_OUTPUT {
             return None;
+        }
+        if may_change_git(&text) {
+            self.git_changed = true;
         }
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
@@ -2212,6 +2334,7 @@ impl State {
             "PWD" => self.cwd = None,
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
+            n if n.starts_with("GIT_") => self.git_changed = true,
             _ => {}
         }
     }
@@ -2292,6 +2415,7 @@ impl State {
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
             Some("ls") => self.listed_files(&toks),
+            Some("git") => self.tracked_listing(&toks),
             Some("cat") if words.len() == 1 && toks.len() == 2 => match toks[1] {
                 Tok::Heredoc { quoted, body, .. } => {
                     let plain = *quoted || !body.contains(['$', '`', '\\']);
@@ -2333,6 +2457,38 @@ impl State {
         if sort {
             names.sort_unstable();
         }
+        Some(names.join(" "))
+    }
+
+    /// What `git ls-files [| FILTER]…` prints, when the script hasn't changed what git reads
+    /// and each filter only drops or reorders lines ([`line_filter`]): the tracked files under
+    /// the folder it runs in ([`super::tracked::tracked_files`]). A filter can only drop names,
+    /// so every name of the listing is one git may print, and only plain regular files inside
+    /// the folder are given.
+    fn tracked_listing(&self, toks: &[&Tok]) -> Option<String> {
+        if self.git_changed {
+            return None;
+        }
+        let mut segments = toks.split(|t| matches!(t, Tok::Op("|")));
+        let words = |seg: &[&Tok]| -> Option<Vec<String>> {
+            seg.iter()
+                .map(|t| match t {
+                    Tok::Word(w) => literal(w),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = words(segments.next()?)?;
+        if first != ["git", "ls-files"] {
+            return None;
+        }
+        for seg in segments {
+            if !line_filter(&words(seg)?) {
+                return None;
+            }
+        }
+        let cwd = Path::new(self.cwd.as_deref()?);
+        let names = super::tracked::tracked_files(cwd)?;
         Some(names.join(" "))
     }
 
@@ -2752,7 +2908,7 @@ impl State {
         for w in words {
             if let Tok::Word(w) = &toks[w] {
                 for sub in substitutions(w)? {
-                    self.inner(&sub, depth, parts)?;
+                    self.substitution(&sub, depth, parts)?;
                 }
             }
         }
@@ -2870,7 +3026,7 @@ impl State {
         if let Some(words) = &words {
             for w in words {
                 for sub in substitutions(w)? {
-                    self.inner(&sub, depth, parts)?;
+                    self.substitution(&sub, depth, parts)?;
                 }
                 let v = self.expand(w);
                 if v.len() > MAX_OUTPUT {
@@ -3126,7 +3282,7 @@ impl State {
             return self.fail(Why::Dynamic(what));
         }
         for sub in body_substitutions(expr)? {
-            self.inner(&sub, depth, parts)?;
+            self.substitution(&sub, depth, parts)?;
         }
         let b = expr.as_bytes();
         let mut i = 0;
@@ -3165,6 +3321,28 @@ impl State {
         self.cond += 1;
         let r = self.seq(&toks, depth + 1, parts);
         self.cond -= 1;
+        r
+    }
+
+    /// A `$(…)`, `` `…` `` or `<(…)` script: its commands are parts of their own. It runs in a
+    /// subshell, so the folder the command around it runs in, and whether that is known, stay
+    /// as they were (a `cd` inside, or the `;` before its first part, moves nothing outside).
+    fn substitution(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        let kept = (
+            self.cwd.clone(),
+            self.cd_chain,
+            self.sure_cd,
+            self.next_and,
+            self.negated,
+        );
+        let r = self.inner(script, depth, parts);
+        (
+            self.cwd,
+            self.cd_chain,
+            self.sure_cd,
+            self.next_and,
+            self.negated,
+        ) = kept;
         r
     }
 
@@ -3293,7 +3471,7 @@ impl State {
             }
         }
         for sub in &subs {
-            self.inner(sub, depth, parts)?;
+            self.substitution(sub, depth, parts)?;
         }
 
         if let Some(t) = test {
@@ -3782,6 +3960,7 @@ impl State {
         self.tmp_overridden = true;
         self.ifs_changed = true;
         self.status_assigned = true;
+        self.git_changed = true;
         self.cwd = None;
     }
 }
@@ -5637,6 +5816,115 @@ mod tests {
         assert!(f(&format!("while :; do echo {word}; done")).is_none());
     }
 
+    /// A substitution runs in a subshell: the folder the command around it runs in stays known,
+    /// and a `cd` inside it moves nothing outside. `eval` runs in this shell, so its `cd` does.
+    #[test]
+    fn a_substitution_leaves_the_folder_it_runs_in() {
+        let g = |c: &str| {
+            flatten(c, None, Some(Path::new("/run/wt")))
+                .map(|f| f.joined())
+                .unwrap()
+        };
+        for c in [
+            "cd /etc && cat $(true) $(pwd)/x",
+            "cd /etc && cat $(cd /tmp) $(pwd)/x",
+            "cd /etc && cat <(cd /tmp) $(pwd)/x",
+        ] {
+            let joined = g(c);
+            assert!(joined.ends_with(" /etc/x"), "{c}: {joined}");
+        }
+        let joined = g("cd /etc && eval cd /tmp && cat $(pwd)/x");
+        assert!(!joined.ends_with("cat /etc/x"), "{joined}");
+    }
+
+    /// Only a filter that drops or reorders lines, printing each kept as it is, is one.
+    #[test]
+    fn a_line_filter_only_drops_or_reorders_lines() {
+        let w = |c: &str| c.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for c in [
+            "grep x",
+            "grep -v x",
+            "grep -v -e x",
+            "grep -ve x",
+            "grep -vex",
+            "grep -e x -e y",
+            "grep -Eiw x",
+            "grep --invert-match --regexp=x",
+            "grep -F -- -x",
+            "sort",
+            "sort -ur",
+            "sort --unique",
+            "head",
+            "head -5",
+            "head -n 5",
+            "head -n5",
+            "tail -n +2",
+            "uniq",
+        ] {
+            assert!(line_filter(&w(c)), "{c}");
+        }
+        for c in [
+            "grep",
+            "grep -v",
+            "grep -e",
+            "grep x f",
+            "grep -e x f",
+            "grep -H x",
+            "grep -n x",
+            "grep -o x",
+            "grep -c x",
+            "grep -l x",
+            "grep -r x",
+            "grep -f p",
+            "grep -vf p",
+            "grep --file=p",
+            "grep --label=x x",
+            "sort -o f",
+            "sort f",
+            "sort -k 2",
+            "head -c 5",
+            "head f",
+            "head -n",
+            "head -n x",
+            "tail -f",
+            "tail -n 1 f",
+            "uniq -c",
+            "uniq f",
+            "sed p",
+            "cat",
+            "xargs echo",
+        ] {
+            assert!(!line_filter(&w(c)), "{c}");
+        }
+    }
+
+    /// A part that may change what `git ls-files` reads.
+    #[test]
+    fn a_part_that_may_change_what_git_reads() {
+        for t in [
+            "git add -A",
+            "git -C . status",
+            "git",
+            "/usr/bin/git config core.worktree /",
+            "'git' commit",
+            "cp x .git/index",
+            "export GIT_DIR=/x",
+            "echo x | git apply",
+        ] {
+            assert!(may_change_git(t), "{t}");
+        }
+        for t in [
+            "git status",
+            "git ls-files",
+            "git diff --stat",
+            "ls",
+            "echo gitx",
+            "cd src",
+        ] {
+            assert!(!may_change_git(t), "{t}");
+        }
+    }
+
     /// An `echo`'s `[…]` glob is left as written, for the matcher's simple-subset gate.
     #[test]
     fn an_echo_bracket_glob_is_left_as_written() {
@@ -5999,6 +6287,15 @@ mod tests {
             ("select", format!("select x in {}; do ls; done", fill("a "))),
             ("an invalid tail", format!("{}ls ; ;", fill("ls; "))),
             ("xargs options", format!("ls | xargs {}cat", fill("-0 "))),
+            (
+                "git ls-files filters",
+                format!("wc -l $(git ls-files{})", fill(" | grep -v a")),
+            ),
+            (
+                "grep options",
+                format!("wc -l $(git ls-files | grep {}x)", fill("-vix ")),
+            ),
+            ("git words", fill("git status; ")),
             (
                 "mktemp options",
                 format!("D=$(mktemp {}\"$TMPDIR/x.XXXX\"); ls \"$D\"", fill("-d ")),

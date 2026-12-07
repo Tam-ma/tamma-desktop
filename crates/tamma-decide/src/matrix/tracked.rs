@@ -1,0 +1,448 @@
+//! What `git ls-files` prints in a folder, read from the checkout's own index file, without
+//! running git (a repository's config can make git run programs). The reader uses it to know
+//! the names a `$(git ls-files | …)` substitution gives a command.
+//!
+//! The answer is only given when every name is certainly a regular file inside the folder,
+//! spelled so that no program can read it as an option and the shell splits it into exactly
+//! that word. Anything this module can't vouch for gives `None`, and the substitution stays a
+//! value not known here.
+
+use std::path::{Component, Path, PathBuf};
+
+/// The largest index file read (a bigger one is not read at all).
+const MAX_INDEX_BYTES: u64 = 32 << 20;
+/// The largest config file read.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// The most names, and bytes of names, one listing gives.
+const MAX_NAMES: usize = 1 << 14;
+const MAX_LISTING_BYTES: usize = 256 * 1024;
+
+/// Environment variables that change which repository, index or work tree git reads, or add
+/// config. Set in this process (which the agent's shell inherits), the listing isn't known.
+const GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+/// A regular file's mode in the index (git records only these two).
+const MODE_FILE: u32 = 0o100_644;
+const MODE_EXEC: u32 = 0o100_755;
+
+/// The names `git ls-files` prints when run in `cwd`, in its order, when each is a plain,
+/// tracked regular file under `cwd` that exists as one now.
+pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
+    if GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+        return None;
+    }
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let (root, gitdir) = discover(cwd)?;
+    let common = match read_small(&gitdir.join("commondir"), 4096) {
+        Some(c) => {
+            let c = Path::new(c.trim_end_matches(['\n', '\r']));
+            if c.is_absolute() {
+                c.to_path_buf()
+            } else {
+                gitdir.join(c)
+            }
+        }
+        None => gitdir.clone(),
+    };
+    // The repository's config must be readable and set nothing that moves the work tree.
+    config_ok(&read_small(&common.join("config"), MAX_CONFIG_BYTES)?).then_some(())?;
+    let worktree_config = gitdir.join("config.worktree");
+    if std::fs::symlink_metadata(&worktree_config).is_ok() {
+        config_ok(&read_small(&worktree_config, MAX_CONFIG_BYTES)?).then_some(())?;
+    }
+    let index_path = gitdir.join("index");
+    let meta = std::fs::symlink_metadata(&index_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INDEX_BYTES {
+        return None;
+    }
+    let index = std::fs::read(&index_path).ok()?;
+    let entries = parse_index(&index)?;
+    let prefix = relative_prefix(cwd, &root)?;
+    let mut names: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    for (path, mode) in entries {
+        let Some(rel) = path.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        if !matches!(mode, MODE_FILE | MODE_EXEC) || !plain_name(rel) {
+            return None;
+        }
+        // An unmerged path is listed once per stage: one name is enough to judge.
+        if names.last().is_some_and(|n| n == rel) {
+            continue;
+        }
+        if !regular_file_under(cwd, rel) {
+            return None;
+        }
+        bytes += rel.len() + 1;
+        if names.len() == MAX_NAMES || bytes > MAX_LISTING_BYTES {
+            return None;
+        }
+        names.push(rel.to_owned());
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// The work tree's top folder and its git folder, found as git finds them: the nearest folder
+/// at or above `cwd` holding `.git`, a folder, or a file `gitdir: PATH` (a linked worktree).
+fn discover(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    for dir in cwd.ancestors() {
+        let dot = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some((dir.to_path_buf(), dot));
+        }
+        if !meta.is_file() {
+            return None;
+        }
+        let text = read_small(&dot, 4096)?;
+        let target = text
+            .strip_prefix("gitdir: ")?
+            .trim_end_matches(['\n', '\r']);
+        let target = Path::new(target);
+        let gitdir = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            dir.join(target)
+        };
+        return Some((dir.to_path_buf(), gitdir));
+    }
+    None
+}
+
+/// A whole file of at most `limit` bytes, as text.
+fn read_small(path: &Path, limit: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Whether a git config file leaves the work tree where the `.git` entry is: no
+/// `core.worktree`, not bare, no included file (which may set either), the usual object
+/// format, and no line continued onto the next (which this reading doesn't follow).
+fn config_ok(text: &str) -> bool {
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.ends_with('\\') {
+            return false;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            section = rest
+                .split(|c: char| c == ']' || c == '"' || c.is_whitespace())
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if section.starts_with("include") {
+                return false;
+            }
+            continue;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().trim_matches('"').to_ascii_lowercase();
+        match (section.as_str(), key.as_str()) {
+            ("core", "worktree") => return false,
+            ("core", "bare") if !matches!(value.as_str(), "false" | "no" | "off" | "0") => {
+                return false;
+            }
+            ("extensions", "objectformat") if value != "sha1" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The paths and modes of an index file, version 2 or 3, with no extension git requires to
+/// read the entries (a split or sparse index): its entries are not all here.
+fn parse_index(data: &[u8]) -> Option<Vec<(String, u32)>> {
+    const HASH: usize = 20;
+    let u32_at = |at: usize| -> Option<u32> {
+        let b = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if data.len() < 12 + HASH || data.get(..4)? != b"DIRC" {
+        return None;
+    }
+    let version = u32_at(4)?;
+    if !matches!(version, 2 | 3) {
+        return None;
+    }
+    let count = usize::try_from(u32_at(8)?).ok()?;
+    let end = data.len() - HASH;
+    let mut entries = Vec::with_capacity(count.min(end / 62));
+    let mut at = 12;
+    for _ in 0..count {
+        let mode = u32_at(at + 24)?;
+        let flags = data.get(at + 60..at + 62)?;
+        let flags = u16::from_be_bytes([flags[0], flags[1]]);
+        let extended = flags & 0x4000 != 0;
+        if extended && version < 3 {
+            return None;
+        }
+        let head = if extended { 64 } else { 62 };
+        let start = at + head;
+        let len = usize::from(flags & 0x0fff);
+        let name_end = start + data.get(start..end)?.iter().position(|&b| b == 0)?;
+        if len < 0x0fff && name_end - start != len {
+            return None;
+        }
+        let name = std::str::from_utf8(&data[start..name_end]).ok()?;
+        entries.push((name.to_owned(), mode));
+        // Each entry is padded with 1 to 8 NULs to a multiple of 8 bytes.
+        at += (head + (name_end - start) + 8) & !7;
+        if at > end {
+            return None;
+        }
+    }
+    // Extensions: an optional one starts with a capital letter; any other is required to read
+    // the index (a split index's `link`, a sparse index's `sdir`) and is not read here.
+    while at < end {
+        let sig = data.get(at..at + 4)?;
+        if !sig[0].is_ascii_uppercase() {
+            return None;
+        }
+        let size = usize::try_from(u32_at(at + 4)?).ok()?;
+        at = at.checked_add(8)?.checked_add(size)?;
+    }
+    (at == end).then_some(entries)
+}
+
+/// `cwd` below `root`, as the path prefix the index's names under it start with (`""` at the
+/// top, else `a/b/`).
+fn relative_prefix(cwd: &Path, root: &Path) -> Option<String> {
+    let rel = cwd.strip_prefix(root).ok()?;
+    let mut prefix = String::new();
+    for c in rel.components() {
+        let Component::Normal(part) = c else {
+            return None;
+        };
+        prefix.push_str(part.to_str()?);
+        prefix.push('/');
+    }
+    Some(prefix)
+}
+
+/// A name the shell gives a program as exactly that word, which no program reads as an
+/// option and which names a file below the folder: ASCII letters, digits and `._/+@,%:=-`
+/// (no space, quote, glob, `$`, `\` or control character), not starting with `-` or `~`, and
+/// every part a plain name (no `.`, `..` or empty part).
+pub(crate) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '~'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/+@,%:=-".contains(&b))
+        && name.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+/// Whether `rel` below `dir` is a regular file now, reached through real folders only (no
+/// link anywhere on the way).
+fn regular_file_under(dir: &Path, rel: &str) -> bool {
+    let mut at = dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+            return false;
+        };
+        let ok = if parts.peek().is_some() {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An index file of `entries` (name, mode, extended flag), version `version`, with the
+    /// extensions given, and a zero checksum (not checked here).
+    fn index(version: u32, entries: &[(&str, u32, bool)], extensions: &[&[u8]]) -> Vec<u8> {
+        let mut d = b"DIRC".to_vec();
+        d.extend(version.to_be_bytes());
+        d.extend(u32::try_from(entries.len()).unwrap().to_be_bytes());
+        for (name, mode, extended) in entries {
+            let start = d.len();
+            d.extend([0u8; 24]);
+            d.extend(mode.to_be_bytes());
+            d.extend([0u8; 12 + 20]);
+            let len = u16::try_from(name.len().min(0xfff)).unwrap();
+            let flags = len | if *extended { 0x4000 } else { 0 };
+            d.extend(flags.to_be_bytes());
+            if *extended {
+                d.extend([0u8; 2]);
+            }
+            d.extend(name.as_bytes());
+            let used = d.len() - start;
+            d.extend(vec![0u8; (used + 8) / 8 * 8 - used]);
+        }
+        for e in extensions {
+            d.extend(*e);
+        }
+        d.extend([0u8; 20]);
+        d
+    }
+
+    fn ext(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut e = sig.to_vec();
+        e.extend(u32::try_from(body.len()).unwrap().to_be_bytes());
+        e.extend(body);
+        e
+    }
+
+    #[test]
+    fn an_index_gives_its_names_and_modes() {
+        let long = "d/".repeat(3000) + "x";
+        let d = index(
+            2,
+            &[
+                ("a.js", MODE_FILE, false),
+                ("b/c.sh", MODE_EXEC, false),
+                (&long, MODE_FILE, false),
+            ],
+            &[&ext(b"TREE", b"xyz")],
+        );
+        let got = parse_index(&d).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("a.js".to_owned(), MODE_FILE),
+                ("b/c.sh".to_owned(), MODE_EXEC),
+                (long, MODE_FILE)
+            ]
+        );
+        let d = index(3, &[("a.js", MODE_FILE, true)], &[]);
+        assert_eq!(
+            parse_index(&d).unwrap(),
+            vec![("a.js".to_owned(), MODE_FILE)]
+        );
+    }
+
+    /// What isn't certainly the whole list is not read.
+    #[test]
+    fn an_index_this_reading_cannot_vouch_for_is_none() {
+        let one = [("a.js", MODE_FILE, false)];
+        // Version 4 compresses names; an extended entry needs version 3.
+        assert!(parse_index(&index(4, &one, &[])).is_none());
+        assert!(parse_index(&index(2, &[("a.js", MODE_FILE, true)], &[])).is_none());
+        // A split index's entries are in another file; a sparse index's folders are entries.
+        assert!(parse_index(&index(2, &one, &[&ext(b"link", b"")])).is_none());
+        assert!(parse_index(&index(2, &one, &[&ext(b"sdir", b"")])).is_none());
+        // Truncated, a wrong length, a wrong signature, or an extension past the end.
+        let d = index(2, &one, &[]);
+        assert!(parse_index(&d[..d.len() - 25]).is_none());
+        let mut bad = d.clone();
+        // The first entry's name length (its flags' low byte, at 12 + 61).
+        bad[73] = 9;
+        assert!(parse_index(&bad).is_none());
+        let mut bad = d.clone();
+        bad[0] = b'X';
+        assert!(parse_index(&bad).is_none());
+        let mut long_ext = ext(b"TREE", b"");
+        long_ext[7] = 200;
+        assert!(parse_index(&index(2, &one, &[&long_ext])).is_none());
+        // More entries counted than there are.
+        let mut bad = d;
+        bad[11] = 2;
+        assert!(parse_index(&bad).is_none());
+    }
+
+    #[test]
+    fn a_config_that_moves_the_work_tree_is_refused() {
+        assert!(config_ok(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tignorecase = true\n[remote \"origin\"]\n\turl = x\n"
+        ));
+        assert!(config_ok(
+            "[extensions]\n\tworktreeConfig = true\n\tobjectformat = sha1\n"
+        ));
+        for c in [
+            "[core]\n\tworktree = /\n",
+            "[CORE]\n\tWorkTree=/x\n",
+            "[core]\n\tbare\n",
+            "[core]\n\tbare = true\n",
+            "[include]\n\tpath = x\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = x\n",
+            "[extensions]\n\tobjectformat = sha256\n",
+            "[core]\n\tx = a \\\n",
+        ] {
+            assert!(!config_ok(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_name_is_one_word_no_option_and_below_the_folder() {
+        for n in ["a.js", "src/a-b.js", "a+b@c,d%e:f=g", "x/.env"] {
+            assert!(plain_name(n), "{n}");
+        }
+        for n in [
+            "",
+            "-f",
+            "--files0-from=x",
+            "~x",
+            "a b",
+            "a*",
+            "a?",
+            "[a]",
+            "{a,b}",
+            "$x",
+            "a\\b",
+            "a'b",
+            "a\"b",
+            "a\tb",
+            "a\nb",
+            "é",
+            "../a",
+            "a/../b",
+            "./a",
+            "a//b",
+            "a/",
+            "a/.",
+        ] {
+            assert!(!plain_name(n), "{n:?}");
+        }
+    }
+
+    /// The index is read in one pass: a 1 MiB index of names reads well inside the deadline.
+    #[test]
+    fn an_index_reads_in_linear_time() {
+        let names: Vec<String> = (0..40_000).map(|i| format!("src/f{i}.js")).collect();
+        let entries: Vec<(&str, u32, bool)> = names
+            .iter()
+            .map(|n| (n.as_str(), MODE_FILE, false))
+            .collect();
+        let d = index(2, &entries, &[]);
+        assert!(d.len() >= 1 << 20, "{} bytes", d.len());
+        let deadline = std::time::Duration::from_secs(5);
+        let t0 = std::time::Instant::now();
+        let got = parse_index(&d).unwrap();
+        assert!(t0.elapsed() < deadline, "{:?}", t0.elapsed());
+        assert_eq!(got.len(), 40_000);
+    }
+}

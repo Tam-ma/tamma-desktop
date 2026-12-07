@@ -14,6 +14,7 @@ mod normalize;
 mod plat_path;
 mod read_meter;
 pub mod risky_services;
+mod tracked;
 
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
