@@ -10822,6 +10822,12 @@ pub fn scan_search_dir_for_protection(
 
 /// Shared H16 sensitive-path predicate used uniformly by direct reads (`classify_read_single`),
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
+///
+/// A literal part keeps the path rules (secret folders anywhere, a secret file name last), so a
+/// folder named `credentials` is no secret; a part that is a pattern (`credentials*`, `.env*`)
+/// gets the shared token rule ([`tamma_sensitive_paths::secret_place`]). The token rule's
+/// allow-list holds here too: a public key (`id_rsa.pub`) is not secret unless a secret folder
+/// holds it.
 fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let name = if cfg!(windows) {
@@ -10832,37 +10838,15 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         if is_env_example_file(name) {
             return false;
         }
-        if is_sensitive_filename(name) {
+        let public_key = name
+            .to_ascii_lowercase()
+            .ends_with(tamma_sensitive_paths::PUBLIC_KEY_EXTENSION);
+        if is_sensitive_filename(name) && !public_key {
             return true;
         }
     }
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if comps.is_empty() {
-        return false;
-    }
-    for (idx, comp) in comps.iter().enumerate() {
-        let next = comps.get(idx + 1).map(String::as_str);
-        match comp.as_str() {
-            ".ssh" | ".aws" | ".gnupg" | ".password-store" | ".azure" => return true,
-            ".docker" if next.is_some_and(|n| n == "config.json" || n == "*") => return true,
-            ".kube" if next.is_some_and(|n| n == "config" || n == "*") => return true,
-            ".config" if next == Some("gcloud") => return true,
-            ".config"
-                if next == Some("gh")
-                    && comps.get(idx + 2).map(String::as_str) == Some("hosts.yml") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    // The folder rules are the shared list's, so a folder cannot be secret here only.
+    tamma_sensitive_paths::secret_place(path)
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -19119,6 +19103,84 @@ mod tests {
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
         assert_eq!(super::shell_flat_text(&big), None);
+    }
+
+    /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
+    /// and the entry with a literal `*` (a glob an approval sees) for its file, is as secret to
+    /// the matcher as it is to `is_secret_path`.
+    #[test]
+    fn the_matcher_agrees_with_the_shared_folder_file_list() {
+        let mut wrong = Vec::new();
+        for entry in tamma_sensitive_paths::SECRET_DIR_FILES {
+            let (last, folders) = entry.split_last().expect("an entry");
+            let mut paths = vec![entry.join("/").replace('*', "x")];
+            if *last != "*" {
+                paths.push(format!("{}/*", folders.join("/")));
+            }
+            for p in paths {
+                let shared = tamma_sensitive_paths::is_secret_path(std::path::Path::new(&p));
+                let matcher = super::is_sensitive_file_path(std::path::Path::new(&p));
+                if shared != matcher {
+                    wrong.push(format!("{p}: shared={shared} matcher={matcher}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A literal part keeps the path rules, so a folder named `credentials` is no secret; a
+    /// part that is a pattern gets the shared token rule, whether a read or a shell word names
+    /// it.
+    #[test]
+    fn a_pattern_part_gets_the_token_rule_and_a_literal_part_does_not() {
+        let id = |call: ToolCall| classify_call(shipped_matrix(), &test_ctx(), &call).action_id;
+        for path in ["src/credentials/index.ts", "src/id_rsa*.pub", "src/**/*.rs"] {
+            assert!(!is_sensitive_file_path(Path::new(path)), "{path}");
+        }
+        // A path never escapes a name: a POSIX glob reads `\.` as a literal `.`.
+        for path in [
+            "src/credentials*/x",
+            "src/**/credentials*/x",
+            "src/.env*/x",
+            r"src/*\.key*",
+            r"src/*\.pem?",
+            r"src/*\.key*/x",
+        ] {
+            assert!(is_sensitive_file_path(Path::new(path)), "{path}");
+            let read = ToolCall::Read { path: path.into() };
+            assert_eq!(id(read), "fs.read.secrets", "{path}");
+        }
+        let read = ToolCall::Read {
+            path: "src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(read), "fs.read.secrets");
+        // The predicate excuses a public key, but the matrix's own `Read(**/id_rsa*)` rule
+        // still asks for a direct read of one.
+        assert!(!is_sensitive_file_path(Path::new("src/id_rsa.pub")));
+        let read = ToolCall::Read {
+            path: "src/id_rsa.pub".into(),
+        };
+        assert_eq!(id(read), "fs.read.secrets");
+        for command in ["cat src/*.env", "cat src/credentials*/x"] {
+            let shell = ToolCall::Bash {
+                command: command.into(),
+            };
+            assert_eq!(id(shell), "fs.read.secrets", "{command}");
+        }
+        let shell = ToolCall::Bash {
+            command: "cat src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(shell), "fs.read.secrets");
+    }
+
+    /// The matcher's path rule holds no string of its own: its folder rules are the shared
+    /// list's, so a folder rule cannot be added here only.
+    #[test]
+    fn the_matchers_path_rule_holds_no_literal() {
+        let src = include_str!("matcher.rs");
+        let start = src.find("\nfn is_sensitive_file_path(").expect("the rule") + 1;
+        let end = start + src[start..].find("\n}\n").expect("its end");
+        assert!(!src[start..end].contains('"'), "{}", &src[start..end]);
     }
 
     use super::*;

@@ -270,10 +270,6 @@ struct PendingApproval {
     /// never in an event.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     net_grant: Vec<tamma_decide::netscan::HostKey>,
-    /// The request asks to run its command without the sandbox (`shell.run.unsandboxed`):
-    /// the card words it as that action, not an ordinary command.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    sandbox_off: bool,
     /// The Orchestrator passed this ask to the person: the rule that bound it, the guard, and
     /// which agent and step asked. The card is the main chat's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1127,7 +1123,6 @@ impl LiveTurn {
         } else {
             Vec::new()
         };
-        let sandbox_off = crate::approvals::disables_sandbox(req);
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
@@ -1169,7 +1164,6 @@ impl LiveTurn {
                         check_changes: checks.changes.clone(),
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
-                        sandbox_off,
                         routing: routing.cloned(),
                     },
                     tx,
@@ -1191,9 +1185,6 @@ impl LiveTurn {
             // The live card only: the stored copy keeps a count (`stored_view`).
             if !net_grant.is_empty() {
                 event["net_grant"] = json!(net_grant);
-            }
-            if sandbox_off {
-                event["sandbox_off"] = json!(true);
             }
             if let Some(routing) = &meta.routing {
                 event["routing"] = json!(routing);
@@ -1708,6 +1699,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    secret_token: None,
                     routing: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
@@ -4350,42 +4342,88 @@ mod tests {
         drop(turn);
     }
 
-    /// A request to run a command without the sandbox always reaches a person, and its card
-    /// says so (`sandbox_off`), so the app can word it as its own action; an ordinary command's
-    /// card never carries the mark.
+    /// An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and never
+    /// turns the sandbox off: a safe command runs without asking, and an asking command gets its
+    /// ordinary card with no `sandbox_off` flag.
     #[test]
-    fn a_sandbox_off_request_asks_with_its_own_card() {
-        let (_registry, turn, exec, cards, stored) = net_turn(Arc::new(FakeHosts::default()));
-        let mut off = bash("off", "ls");
-        off.input["dangerouslyDisableSandbox"] = json!(true);
-        assert!(ask(&exec, &off).is_allow(), "the person allowed once");
+    fn an_unhonoured_sandbox_off_flag_runs_safe_commands_and_never_marks_cards_sandbox_off() {
+        let root = tempfile::tempdir().unwrap();
+        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let keep = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            keep.lock().unwrap().push(serde_json::to_value(&e).unwrap());
+        })));
+        let weak = Arc::downgrade(&registry);
+        let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = cards.clone();
+        let notify: TurnNotifier = Arc::new(move |id, event| {
+            seen.lock().unwrap().push(event.event.clone());
+            if kind_of(&event.event) == "approval_requested" {
+                let request = event.event["request_id"].as_str().unwrap().to_owned();
+                weak.upgrade()
+                    .unwrap()
+                    .respond(id, &request, ApprovalChoice::AllowOnce, None)
+                    .unwrap();
+            }
+        });
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf", "project_id": "p1", "input": "run"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(tamma_core::paths::canonicalize(root.path()).unwrap());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                Some(notify),
+            )
+            .unwrap();
+        // A safe command (`ls`) with the flag runs automatically at dial 75 with no card.
+        let mut safe_off = bash("safe-off", "ls");
+        safe_off.input["dangerouslyDisableSandbox"] = json!(true);
+        assert!(
+            ask(&exec, &safe_off).is_allow(),
+            "safe command runs at dial 75"
+        );
+        assert!(
+            cards
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| !(kind_of(c) == "approval_requested" && c["request_id"] == "safe-off")),
+            "safe command with unhonoured flag must not put a card to the person"
+        );
+
+        // An asking command (`frobnicate --all`) with the flag asks on the ordinary card with
+        // no `sandbox_off` mark.
+        let mut ask_off = bash("ask-off", "frobnicate --all");
+        ask_off.input["dangerouslyDisableSandbox"] = json!(true);
+        ask(&exec, &ask_off);
         let card = cards
             .lock()
             .unwrap()
             .iter()
-            .find(|c| kind_of(c) == "approval_requested" && c["request_id"] == "off")
-            .cloned()
-            .expect("turning the sandbox off always asks");
-        assert_eq!(card["sandbox_off"], json!(true), "{card}");
-
-        // An ordinary command that asks (unknown program) has no sandbox-off mark.
-        ask(&exec, &bash("plain", "frobnicate --all"));
-        let plain = cards
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|c| kind_of(c) == "approval_requested" && c["request_id"] == "plain")
+            .find(|c| kind_of(c) == "approval_requested" && c["request_id"] == "ask-off")
             .cloned()
             .expect("an unknown program asks");
-        assert!(plain.get("sandbox_off").is_none(), "{plain}");
+        assert!(card.get("sandbox_off").is_none(), "{card}");
 
-        // The stored copy keeps the mark: it is a fact about the request, not its content.
         drop(turn);
         let stored = stored.lock().unwrap();
         assert!(
             stored
                 .iter()
-                .any(|e| e.to_string().contains("\"sandbox_off\":true")),
+                .all(|e| !e.to_string().contains("\"sandbox_off\":true")),
             "{stored:?}"
         );
     }
