@@ -1315,7 +1315,14 @@ fn a_single_word_or_a_path_with_a_trailing_dot_is_not_a_host() {
         &bash("frobnicate src/a.txt."),
         &list(&[&[("fs.read", &["src/a.txt."], &[])]]),
     );
-    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    // Windows drops a name's trailing dots, so there `src/a.txt.` is another spelling of
+    // `src/a.txt`: a write to it is never taken as plain (`writable`), and the person decides.
+    let want = if cfg!(windows) {
+        JudgeOutcome::Escalated
+    } else {
+        JudgeOutcome::Allowed
+    };
+    assert_eq!(mapped.outcome, want, "{mapped:?}");
 }
 
 /// An environment object under any key naming one (`env`, `environment`) assigns its keys;

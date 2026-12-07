@@ -2715,6 +2715,11 @@ struct State {
     dynamic: Option<&'static str>,
 }
 
+/// A folder named from a drive's root (`C:\dir`, `C:/dir`) or a share, on Windows.
+fn windows_absolute(dir: &str) -> bool {
+    cfg!(windows) && Path::new(dir).is_absolute()
+}
+
 impl State {
     fn push(&mut self, parts: &mut Vec<Part>, sep: &'static str, text: String) -> Option<()> {
         // A line break inside a word was written as `LINE_BREAK` (see `one_line`): a space in
@@ -2743,7 +2748,10 @@ impl State {
         if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
             self.cwd = match (dir, self.cwd.take()) {
-                (Some(d), _) if d.starts_with('/') => Some(d),
+                (Some(d), _) if d.starts_with('/') || windows_absolute(&d) => Some(d),
+                // On Windows a name with a drive but no root (`C:dir`) or a root but no drive
+                // (`\dir`) is not under the folder before it: unknown.
+                (Some(d), _) if cfg!(windows) && (d.contains(':') || d.starts_with('\\')) => None,
                 (Some(d), Some(cwd)) => Some(format!("{}/{d}", cwd.trim_end_matches('/'))),
                 _ => None,
             };

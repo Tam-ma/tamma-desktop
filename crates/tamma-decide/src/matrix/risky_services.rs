@@ -1756,7 +1756,14 @@ mod tests {
         );
         // Managed worktree inside state_root: run-owned socket inside worktree is Run,
         // while daemon socket directly under state_root stays Tamma (101 locked).
+        // On Windows the carve-out does not hold for the Unix spelling, so the socket stays
+        // under Tamma's state folder: Tamma's (101 locked).
         let managed_run = Path::new("/home/dev/.tamma/worktrees/wt-1");
+        let managed_run_owned = if cfg!(windows) {
+            (LocalServiceClass::Tamma, Some("tamma"))
+        } else {
+            (LocalServiceClass::Run, None)
+        };
         assert_eq!(
             classify_unix_socket(
                 "/home/dev/.tamma/worktrees/wt-1/app.sock",
@@ -1768,7 +1775,7 @@ mod tests {
                 &tamma,
                 true
             ),
-            (run_owned, None)
+            managed_run_owned
         );
         assert_eq!(
             classify_unix_socket(

@@ -189,11 +189,11 @@ fn a_tool_that_can_write_or_run_never_maps_to_a_read() {
             "{driver} `{name}` decides as `{id}`, which only reads"
         );
         // A shell tool keeps the command map's per-command answer for its command line.
-        if matches!(shape, Some(Shape::Shell(_))) {
+        if let Some(Shape::Shell(posix)) = shape {
             let q = tool(driver, &name, json!({"command": "touch b.txt"}));
-            // On Windows only Claude Code's `Bash` is read as POSIX; another shell tool asks
-            // (`generic_windows_shell_asks`).
-            let runs = !cfg!(windows) || q.tool_name == "Bash";
+            // On Windows only a tool that runs Claude Code's POSIX shell (`Bash`, `Monitor`) is
+            // read as POSIX; another shell tool asks (`generic_windows_shell_asks`).
+            let runs = !cfg!(windows) || posix;
             assert_eq!(
                 run.decide(&q),
                 (runs, "fs.write".into()),

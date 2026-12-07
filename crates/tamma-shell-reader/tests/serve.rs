@@ -477,7 +477,15 @@ fn a_real_folder_on_this_computer_changes_nothing() {
     std::fs::write(home.join(".curlrc"), "user = a:b\n").unwrap();
     // The same layout by name only: nothing there on this computer.
     let fake = format!("/nonexistent-{}/run", std::process::id());
+    // The contract takes only `/`-rooted paths. On Windows that is the folder on the current
+    // drive (the reader starts in the temp folder, on the same drive): still a real folder.
     let real = root.to_string_lossy().into_owned();
+    let real = if cfg!(windows) {
+        let rooted = real.split_once(':').map_or(real.as_str(), |(_, rest)| rest);
+        rooted.replace('\\', "/")
+    } else {
+        real
+    };
     let mut reader = start();
     let ask = |reader: &mut Reader, request: Value| {
         let mut answer = reader.ask(&request);

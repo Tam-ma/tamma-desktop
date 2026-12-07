@@ -736,7 +736,8 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
     // And each item every clear acted on is its own act event: what was done to which path
     // (relative to Tamma's folder), what that freed, and the action and decision behind it.
     let acts = fx.acts();
-    let shown = |rel: &str| rel.split('/').collect::<PathBuf>().display().to_string();
+    // Relative names are written with `/` on every system.
+    let shown = |rel: &str| rel.to_string();
     for a in &acts {
         let ty = tamma_core::act_events::STORAGE_CLEARED;
         assert!(

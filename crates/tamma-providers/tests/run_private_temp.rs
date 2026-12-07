@@ -394,10 +394,13 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     // Inside it the check's redirect into the run's own scratch folder (`$TMPDIR`, or its literal
     // path), then a read of it, runs. The shared `/tmp` never counts for that rule, even where the
     // private `/tmp` is mounted (supervisor's ruling on PR #579), so that line still asks.
+    // Only the macOS and Linux sandboxes are proven to keep a link the check makes from leading
+    // the read out of the run: elsewhere the floor stays (the matcher's `check_in_run`).
+    let spared = cfg!(any(target_os = "macos", target_os = "linux"));
     for sandboxed in [&sandboxed_no_mount, &sandboxed_mounted] {
         assert!(!allows(sandboxed, &cmd21_tmp));
-        assert!(allows(sandboxed, &cmd21_tmpdir));
-        assert!(allows(sandboxed, &cmd21_literal));
+        assert_eq!(allows(sandboxed, &cmd21_tmpdir), spared, "{cmd21_tmpdir}");
+        assert_eq!(allows(sandboxed, &cmd21_literal), spared, "{cmd21_literal}");
     }
 
     // Separate test redirect without trailing file-opening read:

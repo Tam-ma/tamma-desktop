@@ -3526,7 +3526,7 @@ mod tests {
             request(
                 "outside",
                 "Read",
-                json!({"file_path": home.join("private-notes/plan.txt")}),
+                json!({"file_path": home.join("private-notes").join("plan.txt")}),
             ),
             // An ACP harness's free-text title, and one holding a token: never a name.
             request("titled", "Run the build for the release", json!({})),
@@ -3587,7 +3587,12 @@ mod tests {
         assert_eq!(write["paths"], json!(["src/lib.rs"]));
         let outside = of("outside");
         assert_eq!(outside["kind"], "file_read", "{outside}");
-        assert_eq!(outside["paths"], json!(["~/private-notes/plan.txt"]));
+        // A path outside the run keeps its system's separators, with the home shown as `~`.
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            outside["paths"],
+            json!([format!("~{sep}private-notes{sep}plan.txt")])
+        );
         for id in ["titled", "token-titled"] {
             let titled = of(id);
             assert!(titled.get("toolName").is_none(), "{titled}");

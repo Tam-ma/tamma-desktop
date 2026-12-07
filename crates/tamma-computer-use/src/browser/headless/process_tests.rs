@@ -59,7 +59,11 @@ fn silent_browser() -> (PathBuf, Vec<String>) {
             .unwrap_or_default()
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         // The pipe switch Tamma appends lands in the trailing comment.
-        let script = "[Console]::Error.Write('silent-mark'); Start-Sleep 30; #";
+        // Straight to the stderr handle: PowerShell's `[Console]::Error` writer may hold the
+        // text until the process exits, and this one keeps running.
+        let script = "$e = [Console]::OpenStandardError(); \
+                      $b = [Text.Encoding]::ASCII.GetBytes('silent-mark'); \
+                      $e.Write($b, 0, $b.Length); $e.Flush(); Start-Sleep 30; #";
         let args = ["-NoProfile", "-NonInteractive", "-Command", script];
         (powershell, args.map(String::from).to_vec())
     }

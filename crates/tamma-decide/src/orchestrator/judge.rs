@@ -539,6 +539,20 @@ pub fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                     if shell && top && k.as_str() == "description" {
                         continue;
                     }
+                    // The working folder is a path, not shell text: on Windows its `\` is a
+                    // separator, not an escape ([`runs_elsewhere`] places the folder itself).
+                    if let Some(dir) = x
+                        .as_str()
+                        .filter(|_| top && FOLDER_KEYS.contains(&k.as_str()))
+                    {
+                        let dir = if cfg!(windows) {
+                            std::borrow::Cow::Owned(dir.replace('\\', "/"))
+                        } else {
+                            std::borrow::Cow::Borrowed(dir)
+                        };
+                        words(&dir, shell, out);
+                        continue;
+                    }
                     // An environment object (`"env": {"LD_PRELOAD": …}`) assigns its keys.
                     if let Some(vars) = x
                         .as_object()

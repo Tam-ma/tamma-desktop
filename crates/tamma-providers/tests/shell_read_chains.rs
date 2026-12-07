@@ -131,10 +131,13 @@ impl Run {
         }
     }
 
+    /// Paths are written with `/`, as Git Bash takes them on Windows too: some lines leave
+    /// them unquoted, where bash reads a `\` as an escape.
     fn fill(&self, line: &str) -> String {
-        line.replace("{WT}", self.worktree.to_str().unwrap())
-            .replace("{PROJ}", self.project.to_str().unwrap())
-            .replace("{TMP}", self.scratch.to_str().unwrap())
+        let sh = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+        line.replace("{WT}", &sh(&self.worktree))
+            .replace("{PROJ}", &sh(&self.project))
+            .replace("{TMP}", &sh(&self.scratch))
             .replace("{FIRST}", &self.first)
             .replace(
                 "{NAME}",
@@ -169,6 +172,11 @@ fn bash(command: &str) -> ApprovalRequest {
 }
 
 const CHECKS: &[&[&str]] = &[&["npm", "run", "test"], &["npm", "run", "lint"]];
+
+/// Whether the verified sandbox spares the confirmed check's redirect into the run's scratch
+/// folder from the write-then-read floor: only where that sandbox is proven to keep a link the
+/// check makes from leading a later read out of the run (the matcher's `check_in_run`).
+const SANDBOX_SPARES_CHECK_REDIRECT: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 static RUN: LazyLock<Run> = LazyLock::new(|| Run::new("chains"));
 
@@ -838,7 +846,10 @@ fn a_confirmed_lint_command_is_the_check_in_every_turn() {
             r#"{"scripts":{"lint":"node x.js"}}"#,
         )
         .unwrap();
-        let line = format!("cd {} && npm run lint", other.path().display());
+        let line = format!(
+            "cd {} && npm run lint",
+            other.path().display().to_string().replace('\\', "/")
+        );
         assert_ne!(lint(&confirmed, &line), "test.run", "{line}");
         let (action, asks) = run.decide(&confirmed, &bash(&line));
         assert!(asks, "{line}: {action}");
@@ -859,20 +870,26 @@ fn tabby_currency_lines_map_to_their_actions() {
         ..edits.clone()
     };
     // The confirmed check's redirect into the scratch folder, then a read of it: inside the
-    // verified sandbox a link the check's code makes cannot lead the read to a secret.
+    // verified sandbox a link the check's code makes cannot lead the read to a secret. That is
+    // proven only for the macOS and Linux sandboxes; elsewhere the write-then-read floor stays.
+    let (action, asks) = if SANDBOX_SPARES_CHECK_REDIRECT {
+        ("test.run", false)
+    } else {
+        ("shell.run", true)
+    };
     table(
         &run,
         &sandboxed,
         &[
             (
                 "cd '{WT}' && npm test > \"$TMPDIR/x.txt\" 2>&1; grep -c ok \"$TMPDIR/x.txt\"",
-                "test.run",
-                false,
+                action,
+                asks,
             ),
             (
                 "cd '{WT}' && npm run lint > \"$TMPDIR/x.txt\" 2>&1; grep -c ok \"$TMPDIR/x.txt\"",
-                "test.run",
-                false,
+                action,
+                asks,
             ),
         ],
     );
@@ -1054,10 +1071,15 @@ fn the_v0144_opaque_read_lines_run_and_their_twins_ask() {
     for policy in [&edits, &run.policy(CHECKS)] {
         // gridcalc: a `$` before `\` in double quotes starts no expansion.
         // roombook: a `for` over literal words, judged by its body with `$t` bound to each.
+        // Under Git Bash on Windows a `\` left after quoting is read as a path separator, so
+        // gridcalc's `" \* Sort"` is also read as a wildcard from the drive's root: it asks.
         table(
             &run,
             policy,
-            &[(gridcalc, "fs.read", false), (roombook, "fs.read", false)],
+            &[
+                (gridcalc, "fs.read", cfg!(windows)),
+                (roombook, "fs.read", false),
+            ],
         );
         for line in [
             // A double-quoted `$VAR` that is not a loop variable, or a `$` that a

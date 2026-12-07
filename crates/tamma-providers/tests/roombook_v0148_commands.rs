@@ -176,9 +176,12 @@ impl Run {
         }
     }
 
+    /// Paths are written with `/`, as Git Bash takes them on Windows too: the lines leave them
+    /// unquoted, where bash reads a `\` as an escape.
     fn fill(&self, line: &str) -> String {
-        line.replace("{TMP}", self.scratch.to_str().unwrap())
-            .replace("{STATE}", STATE.to_str().unwrap())
+        let sh = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+        line.replace("{TMP}", &sh(&self.scratch))
+            .replace("{STATE}", &sh(&STATE))
     }
 
     fn decide(&self, edits: bool, line: &str) -> Verdict {
@@ -456,7 +459,11 @@ fn the_recorded_flagged_npm_test_commands_are_the_command_they_carry() {
             (plain.action.as_str(), plain.level, plain.asks),
             "{line}"
         );
-        assert!(!flagged.asks && flagged.level < 101, "{line}: {flagged:?}");
+        // The redirect then read is spared the write-then-read floor only where the sandbox is
+        // proven to contain the check (macOS and Linux, the matcher's `check_in_run`).
+        let floored = line.contains("grep") && !cfg!(any(target_os = "macos", target_os = "linux"));
+        assert_eq!(flagged.asks, floored, "{line}: {flagged:?}");
+        assert!(flagged.level < 101, "{line}: {flagged:?}");
         assert_ne!(flagged.action, "shell.run.unsandboxed", "{line}");
     }
 }

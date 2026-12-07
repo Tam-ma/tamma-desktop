@@ -35,6 +35,8 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Dev"]);
     git(dir, &["config", "user.email", "dev@example.invalid"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
+    // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+    git(dir, &["config", "core.autocrlf", "false"]);
 }
 
 fn commit_all(dir: &Path, msg: &str) {
