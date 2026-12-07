@@ -242,3 +242,53 @@ fn a_judge_turn_cancelled_before_it_starts_does_not_run_on() {
     assert!(recorded.0.lock().unwrap().is_empty());
     assert!(!turns.is_driving(&key));
 }
+
+/// A judge turn is one turn on a key of its own: when it ends, answered or not, the hub keeps
+/// no route or lineage for its key (as for help, peer, wake-up and background-agent keys),
+/// while the project chat's own route stays.
+#[test]
+fn a_judge_turn_leaves_no_route_behind() {
+    let (_dir, factory, hub, chat, turns) = hub();
+    let judge = ChatJudge::new(Arc::new(chat.clone()), turns.clone());
+    let main = ChatRequest {
+        approval_policy: Default::default(),
+        cwd: None,
+        message_id: "m-1".into(),
+        project_id: "shop".into(),
+        prompt: "hello".into(),
+        text: "hello".into(),
+        allowed_tools: Some(Vec::new()),
+        workflow_id: None,
+        run_id: None,
+        model: None,
+        options: None,
+        strict_pin: false,
+    };
+    chat.reply(&main).unwrap();
+    let answered = judge_key();
+    judge.judge(&judge_request(&answered), &|| false).unwrap();
+    factory.account("first").next_interactive_turn(
+        tamma_providers::drivers::scripted::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        },
+    );
+    let cancelled = judge_key();
+    let reply = judge.judge(&judge_request(&cancelled), &|| {
+        judge.cancel(&cancelled);
+        false
+    });
+    assert!(reply.is_err(), "{reply:?}");
+    assert!(hub.lineage("orc-shop").is_some());
+    for key in [answered, cancelled] {
+        assert!(hub.lineage(&key).is_none(), "{key} kept a lineage");
+    }
+}
+
+/// A judge turn is never the person's own chat with the Orchestrator, so it never takes the
+/// live-turn slots kept for the person's messages.
+#[test]
+fn a_judge_key_is_not_the_person_s_chat() {
+    assert!(tamma_providers::hub::is_person_chat_key("orc-shop"));
+    assert!(!tamma_providers::hub::is_person_chat_key(&judge_key()));
+}

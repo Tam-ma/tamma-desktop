@@ -1001,14 +1001,18 @@ pub const WAKE_KEY: &str = ":wake:";
 pub const HELP_KEY_PREFIX: &str = "orc-help-";
 /// Prefix of the key a peer-message reply is written on.
 pub const PEER_KEY_PREFIX: &str = "orc-peer-";
+/// Prefix of the key the Orchestrator's model judges an unclear agent ask on
+/// ([`crate::orchestrator_judge::judge_key`]).
+pub const JUDGE_KEY_PREFIX: &str = "orc-judge-";
 
 /// A key the person's own messages to the Orchestrator run on: the project's chat key, or a
-/// message's own key when the chat key is busy. Background agents, wake-ups, help replies and
-/// peer replies run on keys of their own.
+/// message's own key when the chat key is busy. Background agents, wake-ups, help replies,
+/// peer replies and judge turns run on keys of their own.
 pub fn is_person_chat_key(key: &str) -> bool {
     key.starts_with("orc-")
         && !key.starts_with(HELP_KEY_PREFIX)
         && !key.starts_with(PEER_KEY_PREFIX)
+        && !key.starts_with(JUDGE_KEY_PREFIX)
         && !key.contains(QUEST_KEY)
         && !key.contains(WAKE_KEY)
 }

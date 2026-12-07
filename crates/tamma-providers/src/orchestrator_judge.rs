@@ -122,7 +122,11 @@ impl std::fmt::Debug for Attached {
 /// A fresh turn key for one judge turn: `orc-judge-<uuid>`. Never the Orchestrator's chat key
 /// (`orc-<project>`), and never the key of another ask.
 pub fn judge_key() -> String {
-    format!("orc-judge-{}", uuid::Uuid::now_v7().simple())
+    format!(
+        "{}{}",
+        crate::hub::JUDGE_KEY_PREFIX,
+        uuid::Uuid::now_v7().simple()
+    )
 }
 
 /// The parts of `ask` the model maps, numbered from 1 as the prompt lists them: the parts the
