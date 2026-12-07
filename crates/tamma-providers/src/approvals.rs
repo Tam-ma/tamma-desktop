@@ -6403,14 +6403,21 @@ mod tests {
             worktree_edits: true,
             ..ReadPolicy::default()
         };
-        // The shell reader reads a process substitution as a pipe the program opens by its
-        // path, outside the project: never remembered either.
+        // The shell reader reads a process substitution as the pipe path `/dev/fd/63`, which
+        // the program opens: outside the project on macOS (`OutsideProject`), and on Linux,
+        // where `/dev/fd` links to `/proc/self/fd`, under `/proc`, which always asks
+        // (`AlwaysAsk`). Never remembered either way.
+        const PIPE: NotRememberable = if cfg!(target_os = "linux") {
+            NotRememberable::AlwaysAsk
+        } else {
+            NotRememberable::OutsideProject
+        };
         for (c, why) in [
             ("eval \"$x\"", NotRememberable::AlwaysAsk),
             ("sh -c \"$X\"", NotRememberable::AlwaysAsk),
             ("$CMD a", NotRememberable::AlwaysAsk),
             ("cat <(ls) > /tmp/x", NotRememberable::AlwaysAsk),
-            ("diff <(ls) <(ls a)", NotRememberable::OutsideProject),
+            ("diff <(ls) <(ls a)", PIPE),
             ("ls `pwd`", NotRememberable::AlwaysAsk),
         ] {
             let r = ApprovalRequest {
