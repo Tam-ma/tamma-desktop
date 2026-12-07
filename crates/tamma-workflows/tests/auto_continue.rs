@@ -238,6 +238,84 @@ fn no_account_for_the_step_stops_at_once_and_says_why() {
     assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
 }
 
+/// Only a much weaker model is left for the step (#540): the run stops at once and the person
+/// is asked. Tamma never continues it by itself, and the Orchestrator may not resume it.
+#[test]
+fn only_a_weaker_model_left_stops_at_once_and_asks_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let woken = recording_waker(&wf);
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some(tamma_workflows::ports::WEAKER_MODEL_ONLY),
+            "Only a much weaker model is left in chain `c`.",
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0].contains("Only a much weaker model is left for the"),
+        "{}",
+        stopped[0]
+    );
+    let wakes = failed_wakes(&h);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["must_ask"], true, "{}", wakes[0]);
+    // The Orchestrator's wake-up turn may not resume the run: the person decides.
+    let wake = woken.lock().unwrap()[0].1.clone();
+    h.chat.push(reply(
+        "Resuming it.",
+        &[(
+            "workflow.resume",
+            json!({"workflow_id": run["workflow_id"]}),
+        )],
+    ));
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
+    assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
+}
+
+/// The step's prompt fits no available model's window (#540): the run stops at once with the
+/// hub's words (tokens needed, the largest window, what to do), never continued by Tamma and
+/// never with reset-credit advice.
+#[test]
+fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(Some(tamma_workflows::ports::CONTEXT_TOO_SMALL), words),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0].contains("Tamma stopped the run at the"),
+        "{}",
+        stopped[0]
+    );
+    assert!(
+        stopped[0].contains("needs about 20000 tokens"),
+        "{}",
+        stopped[0]
+    );
+    assert!(!stopped[0].contains("Redeem"), "{}", stopped[0]);
+    assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
+}
+
 /// Failures running the step again would not fix go to the Orchestrator as before: a turn
 /// that failed for one account's usage (the hub already failed over), and an error about the
 /// request itself.
