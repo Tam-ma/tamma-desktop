@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 385 | 375 |
-| network | 100 | 100 |
+| fs_write | 392 | 382 |
+| network | 97 | 97 |
 | durable_state | 599 | 235 |
-| **all** | **1087** | **710** |
+| **all** | **1091** | **714** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -83,6 +83,14 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `sandbox.rs` | `drop`: 6 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 10 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+
+## Approval journal: records journaled before the answer, under the state root
+
+`crates/tamma-providers/src/turns/store_writer.rs`. **Event after:** gap: no act event yet: approval journal under the state root, internal record keeping (the records it holds are the store events themselves), not an agent act.
+
+| File | Function: sites | Event today |
+|---|---|---|
+| `turns/store_writer.rs` | `open`: 2 fs_write; `open_append`: 1 fs_write; `restrict`: 1 fs_write; `temp_for`: 2 fs_write; `tidy_with`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
@@ -204,7 +212,7 @@ acts **Tamma itself** performs outside a turn.
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
 | `tutorial.rs` | `seed_finished`: 2 durable_state, 1 fs_write; `store`: 1 durable_state | none |
-| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `drop`: 1 network; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network; `start_static_server`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
+| `visual_verify.rs` | `accept_visual_findings`: 1 durable_state; `capture_and_save`: 1 fs_write; `ensure_safe_artifacts_dir`: 1 fs_write; `probe_loopback_ready`: 1 network | (event via helper) [VISUAL_VERIFY.ARTIFACTS.INSIDE_REPO, WORKFLOW.VISUAL_VERIFY.COMPLETED] |
 | `watch.rs` | `github_nudge`: 1 durable_state; `wake_project`: 4 durable_state; `watch_cancel_for`: 1 durable_state; `watch_create`: 1 durable_state; `watch_recover`: 1 durable_state | (event via helper), ORC.TRIGGER.INTERRUPTED, ORC.TRIGGER.RECEIVED, ORC.WATCH.CANCELLED, ORC.WATCH.CREATED |
 
 ## Threads: tree, prompts, transfer
@@ -235,7 +243,7 @@ acts **Tamma itself** performs outside a turn.
 | `db.rs` | `open`: 4 durable_state, 2 fs_write | none |
 | `events.rs` | `emit`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) [CONNECTOR.SYNC.STARTED] |
 | `http/https.rs` | `<module>`: 2 network; `builder`: 1 network; `loopback_fixture`: 2 network | none |
-| `juice/oauth.rs` | `<module>`: 1 network; `bind_loopback`: 1 network; `form`: 1 network | none |
+| `juice/oauth.rs` | `<module>`: 1 network; `form`: 1 network | none |
 | `juice/outcome.rs` | `is_juice_https`: 1 network | none |
 | `service/accounts.rs` | `account_bind`: 3 durable_state; `account_remove`: 4 durable_state | CONNECTOR.ACCOUNT.CHANGED |
 | `service/forge.rs` | `create_one_pr`: 2 durable_state; `ingest_checks`: 1 durable_state; `merge_one`: 1 durable_state; `reconcile_outbox_row`: 6 durable_state; `upsert_pr`: 1 durable_state | (event via helper), PR.LINK.CHANGED, PR.MERGE.SETTLED, PR.READINESS.CHANGED [CI.ATTEMPT.CHANGED, CI.RERUN.REQUESTED, CONNECTOR.SYNC.COMMITTED, PR.REPLY.POSTED, PR.REVIEW.POSTED] |

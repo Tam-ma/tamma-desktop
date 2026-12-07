@@ -11,8 +11,8 @@ use tamma_decide::{
     decision::{
         AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent,
         AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
-        DecisionModule, DecisionReason, DecisionRequest, LocalContext, ReasonCode, RulesDecider,
-        ALWAYS_HUMAN,
+        DecisionModule, DecisionReason, DecisionRequest, LocalContext, OrchestratorAnswer,
+        ReasonCode, RulesDecider, ALWAYS_HUMAN,
     },
     matrix::{
         classify_call, classify_call_with_map, classify_step,
@@ -69,10 +69,6 @@ pub enum AskReason {
     AccessFloor,
     /// The project is past its monthly spend limit.
     SpendOverLimit,
-    /// Fast decisions tightened a call the rules would run.
-    FastDecisions,
-    /// The decision model escalated a call the rules would run.
-    DeciderEscalated,
 }
 
 impl AskReason {
@@ -96,10 +92,28 @@ impl AskReason {
             Self::CheckChanged => "check_changed",
             Self::AccessFloor => "access_floor",
             Self::SpendOverLimit => "spend_over_limit",
-            Self::FastDecisions => "fast_decisions",
-            Self::DeciderEscalated => "decider_escalated",
         }
     }
+}
+
+/// A request as the rules classified it ([`ReadPolicy::classify`]).
+#[derive(Debug, Clone)]
+pub struct Classified {
+    pub request: DecisionRequest,
+    /// Why the rules ask, when they do.
+    pub reason: Option<AskReason>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLASSIFIER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a request has been classified on this thread (tests count the classifier
+/// runs one approval makes).
+#[cfg(test)]
+pub(crate) fn classifier_runs() -> usize {
+    CLASSIFIER_RUNS.with(std::cell::Cell::get)
 }
 
 /// What the rules do with a tool call before any decider: run it, or ask and why.
@@ -217,6 +231,10 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
+    /// turn, so one approval does not start `git` for each place that asks it.
+    #[serde(default, skip)]
+    pub checkout_memo: crate::project_checks::CheckoutMemo,
 }
 
 impl ReadPolicy {
@@ -269,13 +287,31 @@ impl ReadPolicy {
 
     /// Whether the rules run the request within the dial, or ask, and which guard asked.
     pub fn baseline(&self, root: Option<&Path>, req: &ApprovalRequest) -> Baseline {
-        let (decision_req, reason) = self.classify_decision_inner("", "", root, req);
-        let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
+        self.baseline_of(&self.classify("", "", root, req))
+    }
+
+    /// [`Self::baseline`] of a request already classified.
+    pub fn baseline_of(&self, classified: &Classified) -> Baseline {
+        let decision = DecisionModule::with_rules(self.dial).decide(&classified.request);
         if decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once()) {
             Baseline::Run
         } else {
-            Baseline::Ask(reason)
+            Baseline::Ask(classified.reason)
         }
+    }
+
+    /// One classification of `req` ([`Self::classify_decision`]) and, when the rules ask, why.
+    /// The approval path classifies a request once and reads its baseline and its audit from
+    /// this.
+    pub fn classify(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Classified {
+        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
+        Classified { request, reason }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -345,6 +381,8 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> (DecisionRequest, Option<AskReason>) {
+        #[cfg(test)]
+        CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
@@ -1356,6 +1394,120 @@ impl ReadPolicy {
         self.scope_kind(root, req) != ScopeKind::OutOfScope
     }
 
+    /// The Orchestrator's answer when the read-only step is the only thing that keeps `req`
+    /// out of scope: the same request would be in scope for a step that may edit. `None` when
+    /// the step may edit, or when some other guard (a path outside the run, a changed check, a
+    /// revision the run does not own) also holds.
+    ///
+    /// A write that lands only in the run's temp folder, or a local run that writes nothing
+    /// outside it, fits a read-only step. A write to a project file does not.
+    pub fn read_only_step_answer(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<OrchestratorAnswer> {
+        if self.worktree_edits {
+            return None;
+        }
+        let req = &*crate::tool_actions::canonical(req);
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        if editing.scope_kind(root, req) != ScopeKind::Mutating {
+            return None;
+        }
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => scoped_path(&root, &root, s)?,
+            None => root.clone(),
+        };
+        let scratch = self.validated_scratch(&root);
+        let in_scratch = |p: &str| {
+            scratch.as_deref().is_some_and(|s| writable(s, &cwd, p))
+                || (self.sandbox_verified
+                    && self.private_tmp_mounted
+                    && looks_like_tmp_path(p)
+                    && !targets_known_root(p, Some(&root), scratch.as_deref(), &[])
+                    && writable_sandboxed_tmp(scratch.as_deref(), p))
+        };
+        let project_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" => {
+                !req.input["file_path"].as_str().is_some_and(in_scratch)
+            }
+            "apply_patch" => req.input["changes"].as_array().is_none_or(|changes| {
+                changes.iter().any(|change| {
+                    let outside =
+                        |v: &serde_json::Value| !v.is_null() && !v.as_str().is_some_and(in_scratch);
+                    outside(&change["path"])
+                        || ["move_path", "movePath"]
+                            .iter()
+                            .any(|key| outside(&change["kind"][*key]))
+                })
+            }),
+            // Only the shell is left: `scope_kind` is `Mutating` for nothing else.
+            _ => {
+                let command = req.input["command"].as_str()?;
+                self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
+            }
+        };
+        // A shell line that writes nothing outside the temp folder and runs nothing (its parts
+        // are file actions, none executes) only writes scratch files.
+        let scratch_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" | "apply_patch" => true,
+            _ => {
+                let parts = editing.classify_decision("", "", Some(&root), req);
+                let actions: Option<Vec<_>> = parts
+                    .action
+                    .all_entries()
+                    .map(|e| shipped_matrix().action_by_id(&e.action_id))
+                    .collect();
+                actions.is_some_and(|actions| {
+                    let verbs = || actions.iter().flat_map(|a| a.verb.iter());
+                    verbs().all(|v| *v != ActionVerb::Execute)
+                        && verbs().any(|v| matches!(v, ActionVerb::Write | ActionVerb::Delete))
+                })
+            }
+        };
+        Some(if project_write {
+            OrchestratorAnswer::ProjectWrite
+        } else if scratch_write {
+            OrchestratorAnswer::ScratchWrite
+        } else {
+            OrchestratorAnswer::LocalRun
+        })
+    }
+
+    /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
+    /// classified again as if the temp folder were the whole run, so a write into the checkout
+    /// lands outside it. With no temp folder, any write counts.
+    fn shell_writes_outside_scratch(
+        &self,
+        cwd: &Path,
+        scratch: Option<&Path>,
+        command: &str,
+        editing: &ReadPolicy,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+            .with_cwd(cwd)
+            .with_sandbox_verified(editing.effective_sandbox_verified(req))
+            .with_net(self.net.policy());
+        if let Some(raw) = run {
+            ctx = ctx.with_scratch_root(raw);
+        }
+        let cls = self.classify_shell(&ctx, command);
+        shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix().action_by_id(id).is_none_or(|a| {
+                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                        && (run.is_none() || *w != ActionWhere::In)
+                })
+            })
+        })
+    }
+
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
         let Some(raw_root) = root else {
             return ScopeKind::OutOfScope;
@@ -1495,14 +1647,13 @@ impl ReadPolicy {
         let Some(base_oid) = checks.base_oid.as_deref() else {
             return false;
         };
-        if let Some(reviewed) = checks.reviewed_checkout.as_ref() {
-            return reviewed.matches(root);
-        }
-        crate::project_checks::worktree_clean_at_base(
-            root,
-            base_oid,
-            checks.ignored_baseline.as_ref(),
-        )
+        let reviewed = checks.reviewed_checkout.as_deref();
+        let baseline = checks.ignored_baseline.as_ref();
+        self.checkout_memo
+            .clean(root, base_oid, baseline, reviewed, || match reviewed {
+                Some(reviewed) => reviewed.matches(root),
+                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+            })
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
@@ -1559,9 +1710,10 @@ impl ReadPolicy {
     }
 
     /// The run's validated scratch folder relative to a canonical run `root`: never a folder
-    /// that holds `root`.
+    /// that holds `root`, nor one inside it (that is project files).
     fn validated_scratch(&self, root: &Path) -> Option<PathBuf> {
-        self.scratch().filter(|s| !root.starts_with(s))
+        self.scratch()
+            .filter(|s| !root.starts_with(s) && !s.starts_with(root))
     }
 
     /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto
@@ -8644,6 +8796,8 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+#[cfg(test)]
+mod read_only_step_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -9228,8 +9382,6 @@ mod ask_reasons {
             AskReason::CheckChanged,
             AskReason::AccessFloor,
             AskReason::SpendOverLimit,
-            AskReason::FastDecisions,
-            AskReason::DeciderEscalated,
         ];
         let codes: BTreeSet<&str> = all.iter().map(|r| r.code()).collect();
         assert_eq!(codes.len(), all.len());

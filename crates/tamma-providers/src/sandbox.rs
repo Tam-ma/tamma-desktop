@@ -833,6 +833,12 @@ impl TurnSandboxController {
         self.latched_failed.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_for_tests(&self) {
+        self.active.store(true, Ordering::SeqCst);
+        self.wrapper_seen.store(true, Ordering::SeqCst);
+    }
+
     pub fn receipt(&self) -> Option<Confined> {
         if !self.is_verified() {
             return None;
