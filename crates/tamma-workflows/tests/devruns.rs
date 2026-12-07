@@ -30,6 +30,8 @@ use tamma_workflows::Workflows;
 struct TextRunner {
     queue: Mutex<VecDeque<(Option<i32>, String)>>,
     calls: Mutex<Vec<Vec<String>>>,
+    /// Where each run ran, and whether red's test file was there then.
+    cwds: Mutex<Vec<(PathBuf, bool)>>,
 }
 
 impl TextRunner {
@@ -37,6 +39,7 @@ impl TextRunner {
         Arc::new(TextRunner {
             queue: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
+            cwds: Mutex::new(Vec::new()),
         })
     }
 
@@ -54,8 +57,12 @@ impl TextRunner {
 }
 
 impl CommandRunner for TextRunner {
-    fn run(&self, _cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
+    fn run(&self, cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
         self.calls.lock().unwrap().push(argv.to_vec());
+        self.cwds
+            .lock()
+            .unwrap()
+            .push((cwd.to_path_buf(), cwd.join("tests/greet_test.rs").exists()));
         let (code, text) = self.queue.lock().unwrap().pop_front().unwrap_or((
             Some(0),
             "test result: ok. 6 passed; 0 failed; 0 ignored".into(),
@@ -4211,11 +4218,70 @@ fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
     assert_eq!(e["baselineRerun"]["environmentFailureCount"], 1, "{e}");
     assert!(e.get("refused").is_none(), "{e}");
     assert_eq!(e["reason"], "assertion", "{e}");
+    // The re-run (the third run: before red, red, then the re-run) ran in a checkout of the
+    // base commit, not the worktree: red's new test file is not there.
+    let cwds = f.runner.cwds.lock().unwrap().clone();
+    assert!(cwds.len() >= 3, "{cwds:?}");
+    let (worktree, red_file) = &cwds[1];
+    assert!(*red_file, "red's run sees its test file: {cwds:?}");
+    let (baseline, red_file) = &cwds[2];
+    assert_ne!(baseline, worktree, "{cwds:?}");
+    assert!(!baseline.starts_with(worktree), "{cwds:?}");
+    assert!(!*red_file, "the base commit has no red test file: {cwds:?}");
+    assert!(
+        baseline
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("baseline-")),
+        "{cwds:?}"
+    );
     // The scratch clone is gone.
     let leftover = walk_names(&f.h.config().dir)
         .into_iter()
         .any(|n| n.starts_with("baseline-"));
     assert!(!leftover, "the baseline checkout was left behind");
+}
+
+/// The worktree had changes before red that the base commit does not hold: a failure at
+/// baseline would not be the environment's, so the re-run is skipped and red is judged as
+/// before.
+#[test]
+fn no_baseline_rerun_when_the_worktree_changed_before_red() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    std::fs::write(f.repo.join("NOTES.md"), "uncommitted before red\n").unwrap();
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED_BROKE_OLD);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    let _ = wf.devrun_drive(&id);
+    let red: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["measuredStage"] == coding::RED)
+            .collect();
+    assert!(!red.is_empty(), "no measured red run");
+    let e = &red[0];
+    assert_eq!(e["baselineRerun"]["ran"], false, "{e}");
+    assert_eq!(
+        e["baselineRerun"]["skippedReason"], "changed_before_red",
+        "{e}"
+    );
+    assert_eq!(e["refused"], "old_test_broke", "{e}");
+    // No run happened outside the worktree.
+    let cwds = f.runner.cwds.lock().unwrap().clone();
+    assert!(cwds.iter().all(|(cwd, _)| *cwd == cwds[0].0), "{cwds:?}");
 }
 
 fn walk_names(dir: &Path) -> Vec<String> {

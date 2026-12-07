@@ -3774,4 +3774,84 @@ mod tests {
         );
         assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
     }
+
+    /// The baseline checkout gets the worktree's dependency folders, through a relative root
+    /// and a symlinked folder too; a folder the base commit already has is kept.
+    #[test]
+    fn dependency_folders_reach_the_baseline_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let real = tmp.path().join("real-venv");
+        std::fs::create_dir_all(root.join("node_modules/left-pad")).unwrap();
+        std::fs::write(root.join("node_modules/left-pad/index.js"), "pad").unwrap();
+        std::fs::create_dir_all(real.join("bin")).unwrap();
+        std::fs::write(real.join("bin/python"), "py").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, root.join(".venv")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        // The base commit tracks its own `venv`: it is kept as it is.
+        std::fs::create_dir_all(scratch.join("venv")).unwrap();
+        std::fs::write(scratch.join("venv/tracked"), "base").unwrap();
+        std::fs::create_dir_all(root.join("venv")).unwrap();
+        std::fs::write(root.join("venv/worktree"), "work").unwrap();
+
+        // A relative root: the links must still point at the real folders.
+        let cwd = std::env::current_dir().unwrap();
+        let relative = pathdiff_like(&root, &cwd);
+        link_dependency_folders(&relative, &scratch).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("node_modules/left-pad/index.js")).unwrap(),
+            "pad"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_to_string(scratch.join(".venv/bin/python")).unwrap(),
+            "py"
+        );
+        assert!(scratch.join("venv/tracked").exists());
+        assert!(!scratch.join("venv/worktree").exists());
+        // A link, if one was made, is absolute.
+        for name in DEPENDENCY_FOLDERS {
+            if let Ok(target) = std::fs::read_link(scratch.join(name)) {
+                assert!(target.is_absolute(), "{name} -> {}", target.display());
+            }
+        }
+        // Removing the checkout leaves the worktree's folders in place.
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(root.join("node_modules/left-pad/index.js").exists());
+        assert!(real.join("bin/python").exists());
+    }
+
+    /// Names and details kept in the run's data have secrets and local paths redacted.
+    #[test]
+    fn kept_names_are_redacted() {
+        let names = vec![
+            "api_key=sk-live-0123456789abcdef in the fixture".to_owned(),
+            "reads /etc/tamma/secret.conf".to_owned(),
+        ];
+        let kept = redacted_names(&names).join("\n");
+        assert!(!kept.contains("sk-live-0123456789abcdef"), "{kept}");
+        assert!(!kept.contains("/etc/tamma/secret.conf"), "{kept}");
+        assert!(kept.contains("in the fixture"), "{kept}");
+    }
+
+    /// `path` relative to `base` (`../..` up to their common ancestor), for the test above.
+    fn pathdiff_like(path: &Path, base: &Path) -> PathBuf {
+        let path = std::fs::canonicalize(path).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        let common = path
+            .components()
+            .zip(base.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut out = PathBuf::new();
+        for _ in base.components().skip(common) {
+            out.push("..");
+        }
+        for c in path.components().skip(common) {
+            out.push(c);
+        }
+        out
+    }
 }

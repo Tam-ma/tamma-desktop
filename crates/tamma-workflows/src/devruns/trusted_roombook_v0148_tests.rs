@@ -278,3 +278,175 @@ fn a_guard_failing_after_green_is_named() {
     assert!(failing_guards_note(&names).contains("ac34_npm_test_and_lint_pass"));
     assert!(failing_guards(&BTreeSet::new(), &failing).is_empty());
 }
+
+/// Red's counts for 2 new tests (`ac1_sorts` failing, `ac2_keeps_order` passing) and the guard
+/// `ac27_files_unchanged`, written as `guard_text` (and named as `baseline_ran` and `after_ran`
+/// give). The runner counts only the 2 real new tests.
+fn guard_case(
+    guard_text: &str,
+    baseline_ran: &BTreeSet<String>,
+    after_ran: Option<&BTreeSet<String>>,
+) -> (RedCounts, Option<RedRefusal>) {
+    let guards = BTreeSet::from(["ac27_files_unchanged".to_owned()]);
+    let text = format!(
+        "test('ac1_sorts', () => {{\n  assert.ok(sort());\n}});\ntest('ac2_keeps_order', () => {{\n  assert.ok(true);\n}});\n{guard_text}"
+    );
+    let failing = BTreeSet::from(["ac1_sorts".to_owned()]);
+    let none = BTreeSet::new();
+    let total_before = u32::try_from(baseline_ran.len()).unwrap();
+    let rc = red_counts(&RedInput {
+        baseline: &RunCounts {
+            passed: true,
+            total: Some(total_before),
+            failed: Some(0),
+            ..RunCounts::default()
+        },
+        after: &RunCounts {
+            passed: false,
+            total: Some(total_before + 2),
+            failed: Some(1),
+            ..RunCounts::default()
+        },
+        baseline_failing: Some(&none),
+        baseline_ran: Some(baseline_ran),
+        after_failing: &failing,
+        added_markers: 3,
+        added_text: &text,
+        before_text: "",
+        after_text: &text,
+        only_tests_changed: true,
+        output_names_red_file: false,
+        baseline_rerun: None,
+        guards: &guards,
+        after_ran,
+    });
+    let refusal = red_refusal(&rc, true, true);
+    (rc, refusal)
+}
+
+fn ten_old() -> BTreeSet<String> {
+    (1..=10).map(|i| format!("old test {i}")).collect()
+}
+
+const ONE_OF_TWO_PASS: Option<RedRefusal> = Some(RedRefusal::TestsAlreadyPass {
+    passing: 1,
+    written: 2,
+});
+
+/// A guard only in a comment is not a test the run counted: it must not hide `ac2_keeps_order`,
+/// a new test that already passes.
+#[test]
+fn a_commented_guard_does_not_hide_a_passing_test() {
+    let (rc, refusal) = guard_case(
+        "// test('ac27_files_unchanged', () => {});\n",
+        &ten_old(),
+        None,
+    );
+    assert_eq!(refusal, ONE_OF_TWO_PASS, "{rc:?}");
+}
+
+/// A helper function named like the guard is not a test.
+#[test]
+fn a_helper_named_like_a_guard_does_not_hide_a_passing_test() {
+    let (rc, refusal) = guard_case("fn ac27_files_unchanged() {}\n", &ten_old(), None);
+    assert_eq!(refusal, ONE_OF_TWO_PASS, "{rc:?}");
+}
+
+/// A guard that ran before red, under its suite's name, is an old test red declared again: it
+/// is not one red wrote.
+#[test]
+fn a_guard_that_ran_before_red_under_a_suite_name_is_not_written_by_red() {
+    let mut ran = ten_old();
+    ran.insert("acceptance > ac27_files_unchanged".to_owned());
+    let (rc, refusal) = guard_case(
+        "test('ac27_files_unchanged', () => {\n  assert.ok(same());\n});\n",
+        &ran,
+        None,
+    );
+    assert_eq!(refusal, ONE_OF_TWO_PASS, "{rc:?}");
+}
+
+/// When red's run names each test it ran, a declared guard it did not run is not written.
+#[test]
+fn a_guard_red_s_run_did_not_run_is_not_written() {
+    let after: BTreeSet<String> = ten_old()
+        .into_iter()
+        .chain(["ac1_sorts".to_owned(), "ac2_keeps_order".to_owned()])
+        .collect();
+    let (rc, refusal) = guard_case(
+        "test('ac27_files_unchanged', () => {\n  assert.ok(same());\n});\n",
+        &ten_old(),
+        Some(&after),
+    );
+    assert_eq!(refusal, ONE_OF_TWO_PASS, "{rc:?}");
+}
+
+/// A guard red wrote that its run ran is taken out of the tests red wrote: 2 written, 1 passing.
+#[test]
+fn a_guard_red_wrote_and_ran_is_not_counted() {
+    let text = "test('ac27_files_unchanged', () => {\n  assert.ok(same());\n});\n";
+    let guards = BTreeSet::from(["ac27_files_unchanged".to_owned()]);
+    let full = format!(
+        "test('ac1_sorts', () => {{\n  assert.ok(sort());\n}});\ntest('ac2_keeps_order', () => {{\n  assert.ok(true);\n}});\n{text}"
+    );
+    let failing = BTreeSet::from(["ac1_sorts".to_owned()]);
+    let none = BTreeSet::new();
+    let old = ten_old();
+    let after: BTreeSet<String> = old
+        .iter()
+        .cloned()
+        .chain(
+            [
+                "ac1_sorts",
+                "ac2_keeps_order",
+                "acceptance > ac27_files_unchanged",
+            ]
+            .map(str::to_owned),
+        )
+        .collect();
+    let rc = red_counts(&RedInput {
+        baseline: &RunCounts {
+            passed: true,
+            total: Some(10),
+            failed: Some(0),
+            ..RunCounts::default()
+        },
+        after: &RunCounts {
+            passed: false,
+            total: Some(13),
+            failed: Some(1),
+            ..RunCounts::default()
+        },
+        baseline_failing: Some(&none),
+        baseline_ran: Some(&old),
+        after_failing: &failing,
+        added_markers: 3,
+        added_text: &full,
+        before_text: "",
+        after_text: &full,
+        only_tests_changed: true,
+        output_names_red_file: false,
+        baseline_rerun: None,
+        guards: &guards,
+        after_ran: Some(&after),
+    });
+    assert_eq!(red_refusal(&rc, true, true), ONE_OF_TWO_PASS, "{rc:?}");
+}
+
+/// A re-run that hit its time limit did not finish: skipped, not read as passing.
+#[test]
+fn a_timed_out_baseline_rerun_is_skipped() {
+    let out = crate::ports::CommandOutcome {
+        exit_code: None,
+        timed_out: true,
+        output_tail: "test result: ok. 3 passed; 0 failed; 0 ignored\n".into(),
+        full_output: None,
+    };
+    assert_eq!(
+        BaselineRerun::from_outcome(&out),
+        BaselineRerun::Skipped {
+            reason: "timed_out",
+            detail: "the run at baseline hit its time limit".into(),
+        }
+    );
+}
