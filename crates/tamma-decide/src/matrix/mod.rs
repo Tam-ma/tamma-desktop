@@ -966,7 +966,8 @@ mod tests {
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 58);
+        // 59 since #587: shell.run.elevated (supervisor's ruling).
+        assert_eq!(always_ask_count, 59);
 
         let locked: Vec<&str> = m
             .actions
@@ -979,6 +980,7 @@ mod tests {
             vec![
                 "net.request.local.tamma",
                 "net.request.tamma_token",
+                "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "shell.run.unsandboxed",

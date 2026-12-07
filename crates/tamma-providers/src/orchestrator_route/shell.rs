@@ -4,9 +4,15 @@
 use crate::driver::ApprovalRequest;
 use std::collections::BTreeSet;
 
-/// The programs that raise privilege. Always-ask wherever they appear (supervisor's ruling):
-/// alone, behind a wrapper, in a script, in a function.
-const ELEVATING: &[&str] = &["sudo", "doas", "su"];
+/// The programs whose job is to change the user or the privileges a command runs with.
+/// Always-ask at every dial wherever they appear (supervisor's ruling): alone, behind a
+/// wrapper, in a script, in a function, in any case (a macOS volume is case-insensitive, and
+/// Windows names are), with or without `.exe`. PowerShell's `Start-Process -Verb RunAs` names
+/// `runas`.
+const ELEVATING: &[&str] = &[
+    "sudo", "sudoedit", "doas", "su", "pkexec", "runas", "run0", "gosu", "su-exec", "setpriv",
+    "chroot", "nsenter", "unshare", "capsh",
+];
 
 /// Every string in a tool input, at any depth.
 fn collect_strings<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
@@ -18,21 +24,50 @@ fn collect_strings<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
     }
 }
 
-/// A word's program name: `/usr/bin/sudo` is `sudo`.
+/// A word's program name as a case-insensitive volume reads it: `/usr/bin/SUDO` is `sudo`,
+/// `C:\Windows\System32\RUNAS.EXE` is `runas`.
+fn elevating_name(word: &str, separators: &[char]) -> String {
+    let name = word
+        .rsplit(separators)
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    match name.strip_suffix(".exe") {
+        Some(stem) => stem.to_owned(),
+        None => name,
+    }
+}
+
+/// A word's program name: `/usr/bin/env` is `env`.
 fn program(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-/// Whether any word in the call is `sudo`, `doas` or `su`, read as a shell reads it: quotes
-/// and backslashes joined away (`s""udo`, `s\udo`), at any position.
+/// Whether the call changes the user or the privileges anywhere, read as a shell reads its
+/// words: quotes and backslashes joined away (`s""udo`, `s\udo`), or a backslash read as a
+/// Windows folder separator; by path; at any position. AppleScript's `with administrator
+/// privileges` counts too, however it is run.
 pub(crate) fn elevates(req: &ApprovalRequest) -> bool {
+    let split = |c: char| c.is_whitespace() || ";|&(){}<>`:".contains(c);
     let mut strings = Vec::new();
     collect_strings(&req.input, &mut strings);
     strings.iter().any(|s| {
         let joined = s.replace(['\'', '"', '\\'], "");
-        joined
-            .split(|c: char| c.is_whitespace() || ";|&(){}<>`".contains(c))
-            .any(|w| ELEVATING.contains(&program(w)))
+        let windows = s.replace(['\'', '"'], "");
+        let words = joined
+            .split(split)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        words
+            .iter()
+            .any(|w| ELEVATING.contains(&elevating_name(w, &['/']).as_str()))
+            || windows
+                .split(split)
+                .any(|w| ELEVATING.contains(&elevating_name(w, &['/', '\\']).as_str()))
+            || words.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case("administrator")
+                    && pair[1].eq_ignore_ascii_case("privileges")
+            })
     })
 }
 
@@ -355,5 +390,99 @@ mod tests {
         for command in ["echo pseudo", "ls sugar", "echo sudoku"] {
             assert!(!elevates(&bash(command)), "{command}");
         }
+    }
+
+    /// Review of #587 (r3): a macOS volume is case-insensitive, so `SUDO ls` runs `sudo`.
+    #[test]
+    fn elevation_is_found_whatever_the_case() {
+        for command in ["SUDO ls", "Sudo ls", "/usr/bin/DOAS ls", "SU -c ls"] {
+            assert!(elevates(&bash(command)), "{command}");
+        }
+    }
+
+    /// Every program whose job is to change the user or the privileges (supervisor's ruling),
+    /// bare, in upper case, and behind a wrapper or by full path; and the two phrases that do it
+    /// on macOS and Windows.
+    #[test]
+    fn every_program_that_changes_the_user_or_privileges_is_found() {
+        let programs = [
+            ("sudo", "sudo ls", "SUDO ls", "env X=1 sudo ls"),
+            (
+                "sudoedit",
+                "sudoedit /etc/hosts",
+                "SUDOEDIT /etc/hosts",
+                "/usr/bin/sudoedit /etc/hosts",
+            ),
+            ("doas", "doas ls", "DOAS ls", "bash -c 'doas ls'"),
+            ("su", "su -c ls", "SU -c ls", "/bin/su -c ls"),
+            ("pkexec", "pkexec ls", "PKEXEC ls", "env X=1 pkexec ls"),
+            (
+                "runas",
+                "runas /user:x cmd",
+                "RUNAS /user:x cmd",
+                r"C:\Windows\System32\runas.exe /user:x cmd",
+            ),
+            ("run0", "run0 ls", "RUN0 ls", "nohup run0 ls"),
+            ("gosu", "gosu app ls", "GOSU app ls", "env X=1 gosu app ls"),
+            (
+                "su-exec",
+                "su-exec app ls",
+                "SU-EXEC app ls",
+                "/sbin/su-exec app ls",
+            ),
+            (
+                "setpriv",
+                "setpriv --reuid=0 ls",
+                "SETPRIV --reuid=0 ls",
+                "bash -c 'setpriv --reuid=0 ls'",
+            ),
+            (
+                "chroot",
+                "chroot /mnt ls",
+                "CHROOT /mnt ls",
+                "/usr/sbin/chroot /mnt ls",
+            ),
+            (
+                "nsenter",
+                "nsenter -t 1 -m ls",
+                "NSENTER -t 1 -m ls",
+                "env X=1 nsenter -t 1 -m ls",
+            ),
+            (
+                "unshare",
+                "unshare -r ls",
+                "UNSHARE -r ls",
+                "bash -c 'unshare -r ls'",
+            ),
+            (
+                "capsh",
+                "capsh --caps=x -- -c ls",
+                "CAPSH --caps=x -- -c ls",
+                "/sbin/capsh -- -c ls",
+            ),
+        ];
+        let phrases = [
+            (
+                "osascript",
+                r#"osascript -e 'do shell script "ls" with administrator privileges'"#,
+                r#"OSASCRIPT -e 'do shell script "ls" WITH ADMINISTRATOR PRIVILEGES'"#,
+                r#"bash -c "osascript -e 'do shell script \"ls\" with administrator privileges'""#,
+            ),
+            (
+                "Start-Process -Verb RunAs",
+                "Start-Process cmd -Verb RunAs",
+                "START-PROCESS cmd -VERB RUNAS",
+                "powershell -Command \"Start-Process cmd -Verb:RunAs\"",
+            ),
+        ];
+        let mut missed = Vec::new();
+        for (name, bare, upper, wrapped) in programs.into_iter().chain(phrases) {
+            for command in [bare, upper, wrapped] {
+                if !elevates(&bash(command)) {
+                    missed.push((name, command));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
     }
 }

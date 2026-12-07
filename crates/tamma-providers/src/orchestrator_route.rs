@@ -23,9 +23,11 @@
 //!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine
 //!   reads above the dial itself (`ssh host ls` inside a `case`, behind `env`) is a known
 //!   escalation, and goes to the person as always-ask, with no model call.
-//! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]), and so
-//!   does any shell call with `sudo`, `doas` or `su` in it, wherever it stands (supervisor's
-//!   ruling).
+//! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
+//!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
+//!   every dial, and goes to the person as a guard, with no model call
+//!   ([`RouteRule::GuardNeedsPerson`]).
 //! - The agent's question to the person (`agent.ask.person`: Claude's AskUserQuestion) is not
 //!   a risk the rules can weigh; it is its own kind ([`RouteRule::AgentQuestion`]), neither
 //!   unclear nor always-ask, and the person answers it with no judge (supervisor's ruling). The
@@ -43,7 +45,7 @@
 //! rules, so a remembered decision never answers an always-ask action or an unclear ask.
 mod shell;
 
-pub(crate) use shell::{segments, Segment};
+pub(crate) use shell::{elevates, segments, Segment};
 
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
@@ -118,9 +120,10 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     if ask.rules.action_id == ASK_PERSON_ACTION {
         return routing(RouteTo::Person, RouteRule::AgentQuestion, None);
     }
-    // Raising privilege is always-ask wherever it stands.
+    // Changing the user or the privileges asks at every dial, and the model is not asked: the
+    // rules hold it as `shell.run.elevated` (101), and the person answers.
     if is_shell(ask.req) && shell::elevates(ask.req) {
-        return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
+        return routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None);
     }
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.

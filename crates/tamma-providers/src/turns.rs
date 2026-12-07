@@ -421,6 +421,19 @@ struct ReviewSlot {
     consumed: bool,
 }
 
+impl ReviewSlot {
+    /// The gate's metadata for the ask, with the routing it was asked under: the recheck's when
+    /// the Orchestrator's allow no longer held at dispatch time.
+    fn asked_meta(&self) -> Option<DecisionMeta> {
+        let (_, meta, _) = self.review.get()?;
+        let mut meta = meta.clone();
+        if let Some(routing) = &self.rechecked {
+            meta.routing = Some(routing.clone());
+        }
+        Some(meta)
+    }
+}
+
 struct TurnState {
     reviews: HashMap<String, ReviewSlot>,
     /// Per-turn aggregation of auto-allowed read-only tool calls:
@@ -782,8 +795,21 @@ impl LiveTurn {
             } else {
                 routing.to = RouteTo::Person;
             }
-            if record.outcome == JudgeOutcome::UnseeableValue {
-                routing.kind = Some(tamma_decide::decision::RouteKind::UnseeableValue);
+            // `unclear` is only for an ask the model was asked. One it never was is
+            // always-ask (owner's ruling: 0 model calls), unless no one can see its value.
+            use tamma_decide::decision::RouteKind;
+            match record.outcome {
+                JudgeOutcome::UnseeableValue => routing.kind = Some(RouteKind::UnseeableValue),
+                JudgeOutcome::Unavailable
+                | JudgeOutcome::Busy
+                | JudgeOutcome::TooLarge
+                | JudgeOutcome::Withheld => routing.kind = Some(RouteKind::AlwaysAsk),
+                JudgeOutcome::Allowed
+                | JudgeOutcome::Escalated
+                | JudgeOutcome::Unmapped
+                | JudgeOutcome::Unreadable
+                | JudgeOutcome::TimedOut
+                | JudgeOutcome::Failed => {}
             }
             routing.judge = Some(record);
         }
@@ -1808,8 +1834,7 @@ impl ApprovalHandler for RegistryApprovals {
             let meta = st
                 .reviews
                 .get(&req.request_id)
-                .and_then(|s| s.review.get())
-                .map(|(_, m, _)| m.clone());
+                .and_then(ReviewSlot::asked_meta);
             (removed, meta)
         };
         // An operator answer already recorded its own resolution event in `respond`.
@@ -1820,20 +1845,22 @@ impl ApprovalHandler for RegistryApprovals {
                     "cancelled" => ReasonCode::TurnCancelled,
                     _ => ReasonCode::ChannelClosed,
                 };
-                let (action_id, action_label, level) = meta
-                    .map(|m| (m.action_id, m.action_label, m.level))
+                let (action_id, action_label, level, routing) = meta
+                    .map(|m| (m.action_id, m.action_label, m.level, m.routing))
                     .unwrap_or_else(|| {
                         (
                             "tool:unknown".to_owned(),
                             "Run tool".to_owned(),
                             ALWAYS_HUMAN,
+                            None,
                         )
                     });
                 let shape = ActionShape::for_action(&action_id, &[]);
+                // The ask's routing, as the person's answer carries it (shepherd's call).
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
-                    routing: None,
+                    routing: routing.map(|r| Routing { judge: None, ..r }),
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),
@@ -2616,11 +2643,7 @@ impl ActiveTurnRegistry {
         let mut decision = decision;
         let (tx, meta) = {
             let mut st = turn.lock();
-            let meta = st
-                .reviews
-                .get(request_id)
-                .and_then(|s| s.review.get())
-                .map(|(_, m, _)| m.clone());
+            let meta = st.reviews.get(request_id).and_then(ReviewSlot::asked_meta);
             let pending = st.pending.remove(request_id);
             let tx = pending.map(|(approval, tx)| {
                 // "Allow once" on a changed check confirms that version for the rest of the

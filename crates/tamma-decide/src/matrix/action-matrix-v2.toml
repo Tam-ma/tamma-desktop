@@ -23,7 +23,7 @@ session_grant   = "none"          # decision 15: there is no "allow for this ses
 unattended      = "queue"         # decision 9: scheduled work above the level waits in Needs you
 approve_from    = ["needs_you.computer", "needs_you.phone"]   # decision 11: both may approve anything, 101 included
 lawh_approves_actions = false     # decision 12: a Lawh decision answers a question, never approves an action
-elevation       = "classify-inner"  # decision 1: `sudo x` is classified as `x`, with the `elevated` flag
+elevation       = "always-ask"      # supervisor's ruling (#587), replacing decision 1: a call that changes the user or the privileges is shell.run.elevated (101) whatever runs under it
 remembered      = ["vendor.first_use", "net.request.lan.approved", "net.request.secret.unknown"]   # decision 14 and owner exceptions for LAN and secret hosts per project
 requires_tutorial = true          # decision 19: nothing runs by itself until the tutorial is finished
 
@@ -92,7 +92,7 @@ unknown    = "cannot be told; treated as the worst case"
 
 [wrappers]
 strip   = ["timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "env", "exec"]   # removed before matching
-elevate = ["sudo", "doas", "runas", "pkexec", "su -c"]   # removed before matching; sets the `elevated` flag
+elevate = ["sudo", "doas", "runas", "pkexec", "run0", "su -c"]   # removed before matching; sets the `elevated` flag, which is level 101
 opaque  = ["sh -c", "bash -c", "eval", "xargs", "npx", "docker exec", "ssh"]   # the part is the Bash fallback at least
 
 [overrides]                       # decision 18: per-account level overrides
@@ -102,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token", "shell.run.unsandboxed"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token", "shell.run.unsandboxed", "shell.run.elevated"]   # owner answer v2-1: always ask, can never be overridden (shell.run.elevated: supervisor's ruling, #587)
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -4347,8 +4347,8 @@ note     = "New. Above plan settle accept_protected (90) and aligned with forge.
 
 [[action]]
 id       = "shell.run.elevated"
-level    = 95
-about    = "An administrator command (`sudo`, `doas`, `runas`) that no specific rule recognises."
+level    = 101
+about    = "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...)."
 examples = ["sudo ./setup.sh"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
@@ -4357,7 +4357,8 @@ app      = "shell"
 verb     = ["execute"]
 where    = ["any"]
 renamed_from = "system.privilege"       # id in the v1 proposal
-note     = "Decision 1: sudo is not always-ask. A recognised command under sudo keeps its own level. This is only the unknown case."
+locked   = true                 # cannot be overridden
+note     = "Supervisor's ruling (#587), replacing decision 1 (sudo kept the level of the command under it; it was not labelled an owner answer): every call that changes the user or the privileges asks at every dial, whatever command it carries. The programs: sudo, sudoedit, doas, su, pkexec, runas, run0, gosu, su-exec, setpriv, chroot, nsenter, unshare, capsh; and AppleScript's `with administrator privileges` and PowerShell's `Start-Process -Verb RunAs`, in any case, behind any wrapper. A command under one that the engine already places at 101 may keep its own id; either way it asks."
 
 [[action]]
 id       = "tracker.iteration.delete"
@@ -4796,7 +4797,7 @@ traits   = { group = "code-write", scope = "machine", undo = "none", affects = "
 app      = "fs"
 verb     = ["write"]
 where    = ["out"]
-note     = "Decision 1. Fallback for edits. Moved up from 90."
+note     = "Fallback for edits. Moved up from 90 (the action-levels v2 write-up's decision 1)."
 
 [[action]]
 id       = "shell.run.unsandboxed"

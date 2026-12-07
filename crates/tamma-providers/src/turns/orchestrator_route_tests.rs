@@ -119,6 +119,18 @@ impl Run {
         edits: bool,
         commands: Vec<Vec<String>>,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        self.step_at(workflow, stage, edits, commands, 75)
+    }
+
+    /// [`Self::step_with`] at `dial`.
+    fn step_at(
+        &self,
+        workflow: &str,
+        stage: &str,
+        edits: bool,
+        commands: Vec<Vec<String>>,
+        dial: u8,
+    ) -> (Arc<LiveTurn>, TurnExecutionContext) {
         let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
             "workflow_id": workflow, "project_id": "proj", "input": "step",
         }))
@@ -129,7 +141,7 @@ impl Run {
         spec.phase = Some(stage.into());
         spec.cwd = Some(self.root.path().to_path_buf());
         spec.approval_policy = crate::approvals::ReadPolicy {
-            dial: 75,
+            dial,
             worktree_edits: edits,
             scratch_dir: Some(self.scratch.path().to_path_buf()),
             commands,

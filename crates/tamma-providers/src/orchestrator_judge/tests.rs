@@ -120,6 +120,10 @@ impl Fixture {
             &audit,
             AskedBy::default(),
         );
+        // As [`run`] does: a call with a value the model cannot see is not shown it.
+        if cannot_place(&ask) {
+            return Mapped::new(JudgeOutcome::UnseeableValue, "not shown the model");
+        }
         map_reply(&ask, reply)
     }
 }
@@ -644,16 +648,42 @@ fn a_list_too_long_to_check_goes_to_the_person() {
 #[test]
 fn words_the_engine_cannot_resolve_go_to_the_person() {
     let f = Fixture::new();
-    for (command, path) in [
-        ("frobnicate $HOME/x src/a.txt", "$HOME/x"),
-        ("frobnicate ${HOME}/x src/a.txt", "${HOME}/x"),
-        ("frobnicate `ls` src/a.txt", "src/a.txt"),
-        ("cd /tmp && frobnicate src/a.txt", "src/a.txt"),
-        ("pushd /tmp; frobnicate src/a.txt", "src/a.txt"),
-        ("frobnicate ~/.ssh/id src/a.txt", "~/.ssh/id"),
-        ("frobnicate ../other/a.txt src/a.txt", "../other/a.txt"),
+    // A value the model cannot see is not shown it; a home or parent path it names is one the
+    // engine will not place.
+    let unseeable = JudgeOutcome::UnseeableValue;
+    for (command, path, want) in [
+        ("frobnicate $HOME/x src/a.txt", "$HOME/x", unseeable),
+        ("frobnicate ${HOME}/x src/a.txt", "${HOME}/x", unseeable),
+        // A bounded read: shown the model, whose list needs a project glob for it.
+        (
+            "frobnicate `ls` src/a.txt",
+            "src/a.txt",
+            JudgeOutcome::Unmapped,
+        ),
+        ("cd /tmp && frobnicate src/a.txt", "src/a.txt", unseeable),
+        ("pushd /tmp; frobnicate src/a.txt", "src/a.txt", unseeable),
+        (
+            "frobnicate ~/.ssh/id src/a.txt",
+            "~/.ssh/id",
+            JudgeOutcome::Unmapped,
+        ),
+        (
+            "frobnicate ../other/a.txt src/a.txt",
+            "../other/a.txt",
+            JudgeOutcome::Unmapped,
+        ),
     ] {
         let reply = list(&[&[READ_A, ("fs.read", &[path], &[])]]);
+        let mapped = f.map(&bash(command), &reply);
+        assert_eq!(mapped.outcome, want, "{command}: {mapped:?}");
+    }
+    // A substitution's output is a value the model cannot see unless the engine bounds it as a
+    // read, and then the list needs a project glob for it; arithmetic is not one.
+    for command in [
+        "frobnicate $(ls src) src/a.txt",
+        "frobnicate $(cat list.txt) src/a.txt",
+    ] {
+        let reply = list(&[&[READ_A, ("fs.read", &["list.txt", "/tmp"], &[])]]);
         let mapped = f.map(&bash(command), &reply);
         assert_eq!(
             mapped.outcome,
@@ -661,10 +691,8 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
             "{command}: {mapped:?}"
         );
     }
-    // A substitution's output is a value the model cannot see; arithmetic is not.
     for command in [
-        "frobnicate $(ls src) src/a.txt",
-        "frobnicate $(cat list.txt) src/a.txt",
+        "frobnicate $(cat /etc/list) src/a.txt",
         "c''d /tmp; frobnicate src/a.txt",
         r"\cd /tmp; frobnicate src/a.txt",
         "git -C /tmp frobnicate src/a.txt",
@@ -675,14 +703,12 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
         let mapped = f.map(&bash(command), &reply);
         assert_eq!(
             mapped.outcome,
-            JudgeOutcome::Unmapped,
+            JudgeOutcome::UnseeableValue,
             "{command}: {mapped:?}"
         );
     }
     let words = |c: &str| targets_in(&json!({ "command": c }), true);
-    assert!(!words("echo $((1 + 1))")
-        .targets
-        .contains(&Target::Unresolvable));
+    assert!(!words("echo $((1 + 1))").unresolvable);
     for c in [
         "echo $X",
         "echo ${X}",
@@ -690,7 +716,7 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
         "echo $(ls",
         "echo `ls",
     ] {
-        assert!(words(c).targets.contains(&Target::Unresolvable), "{c}");
+        assert!(words(c).unresolvable, "{c}");
     }
     // A substitution is set apart for the engine to classify, not scanned as words.
     assert_eq!(words("cat $(ls src) `ls lib`").inner, ["ls src", "ls lib"]);
@@ -882,7 +908,7 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
         let req = bash(command);
         assert_eq!(
             f.map(&req, &glob("src/**")).outcome,
-            JudgeOutcome::Unmapped,
+            JudgeOutcome::UnseeableValue,
             "{command}"
         );
         let audit = rules(&f.policy, f.root.path(), &req);
@@ -925,7 +951,7 @@ fn routed(f: &Fixture, command: &str) -> tamma_decide::decision::RouteTo {
     crate::orchestrator_route::route(&ask).to
 }
 
-/// Finding 1. `shell.run.elevated` (95, above the dial 75) is policy. The matcher records the
+/// Finding 1. `shell.run.elevated` (101 since #587; 95 then, above the dial 75) is policy. The matcher records the
 /// elevated wrapper as a `map.structural_disqualifier` part with `raised_by: elevated`, and the
 /// router counts every structural disqualifier as "unproven", so `sudo` reaches the model and
 /// runs on a list that never mentions it.
@@ -1282,7 +1308,7 @@ fn an_environment_object_assigns_only_what_it_names() {
     let hidden = req(json!({"cmd": "src/a.txt", "environment": {"LD_PRELOAD": "src/a.txt"}}));
     assert_eq!(
         f.map(&hidden, &list(&[&[READ_A]])).outcome,
-        JudgeOutcome::Unmapped
+        JudgeOutcome::UnseeableValue
     );
     let inert = req(json!({"cmd": "src/a.txt", "env": {"NODE_ENV": "test"}}));
     assert_eq!(
@@ -1631,4 +1657,60 @@ fn a_fetch_that_names_no_host_is_not_cleared() {
         }
     }
     assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+// ---- Review of #587 (r3): each test below is checked against 95d847a2c. ----
+
+/// Supervisor: "the list is recorded". A list the engine cannot map (here it leaves out a path
+/// the call names) is still the model's list, and the card the person answers should show what
+/// the model said. Only `Escalated` keeps its actions today.
+#[test]
+fn a_list_the_engine_could_not_map_is_still_recorded() {
+    let f = Fixture::new();
+    let mapped = f.map(&bash("frobnicate src/a.txt out/b.txt"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    let named = mapped
+        .actions
+        .iter()
+        .map(|a| (a.part, a.action.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(named, [(1, "fs.read")], "the list was dropped: {mapped:?}");
+}
+
+/// An unmapped list is recorded as the model named it: the paths and hosts the engine can
+/// class, an action the map lacks by its printable id at 101 (or "an action"), and no more
+/// actions or targets than the engine reads.
+#[test]
+fn an_unmapped_list_records_its_targets_and_the_actions_the_map_lacks() {
+    let f = Fixture::new();
+    let mapped = f.map(&bash("frobnicate src/a.txt out/b.txt"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    let targets = mapped.actions[0]
+        .targets
+        .iter()
+        .map(|t| (t.kind.as_str(), t.target.as_str(), t.action.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(targets, [("path", "src/a.txt", "fs.read")], "{mapped:?}");
+
+    let req = bash("frobnicate src/a.txt");
+    for (named, recorded) in [("frob.zap", "frob.zap"), ("Frob Zap!", "an action")] {
+        let mapped = f.map(&req, &list(&[&[READ_A, (named, &[], &["example.com"])]]));
+        assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+        let unknown = &mapped.actions[1];
+        assert_eq!(
+            (unknown.action.as_str(), unknown.level),
+            (recorded, 101),
+            "{mapped:?}"
+        );
+        assert_eq!(unknown.targets[0].target, "example.com", "{mapped:?}");
+    }
+
+    let many = vec![READ_A; MAX_ACTIONS + 1];
+    let mapped = f.map(&req, &list(&[&many]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    assert_eq!(mapped.actions.len(), MAX_ACTIONS);
+    let paths = vec!["src/a.txt"; MAX_TARGETS + 1];
+    let mapped = f.map(&req, &list(&[&[("fs.read", &paths, &[])]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    assert_eq!(mapped.actions[0].targets.len(), MAX_TARGETS);
 }

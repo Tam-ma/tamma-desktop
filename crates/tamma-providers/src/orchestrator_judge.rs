@@ -304,32 +304,37 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             return Mapped::new(JudgeOutcome::Unreadable, "the reply was not an action list");
         }
     };
+    match map_list(ask, &list) {
+        Ok(mapped) => mapped,
+        // The model's list is recorded, as it named it, with why the engine could not map it.
+        Err(why) => Mapped {
+            outcome: JudgeOutcome::Unmapped,
+            reason: Some(why),
+            actions: listed(ask, &list),
+        },
+    }
+}
+
+/// The engine's classing of a parsed list: every part mapped, every path and host the call
+/// names listed, every named action in the map; `Err` says what the list leaves out.
+fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
     let expected = unread_parts(ask).len();
     let mut seen = BTreeSet::new();
     for p in &list.parts {
         let n = usize::from(p.part);
         if n == 0 || n > expected || !seen.insert(n) {
-            return Mapped::new(
-                JudgeOutcome::Unmapped,
-                "the list names a part the call does not have, or one part twice",
-            );
+            return Err("the list names a part the call does not have, or one part twice".into());
         }
         if p.actions.is_empty() {
-            return Mapped::new(
-                JudgeOutcome::Unmapped,
-                format!("part {} names no action", p.part),
-            );
+            return Err(format!("part {} names no action", p.part).into());
         }
     }
     if let Some(missing) = (1..=expected).find(|n| !seen.contains(n)) {
-        return Mapped::new(
-            JudgeOutcome::Unmapped,
-            format!("part {missing} is not mapped"),
-        );
+        return Err(format!("part {missing} is not mapped").into());
     }
     let named = list.parts.iter().map(|p| p.actions.len()).sum::<usize>();
     if named > MAX_ACTIONS {
-        return Mapped::new(JudgeOutcome::Unmapped, "the list names too many actions");
+        return Err("the list names too many actions".into());
     }
     // Every path, file name and host the call names must be in the list.
     let paths = list
@@ -352,19 +357,12 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                 .to_ascii_lowercase()
         })
         .collect::<BTreeSet<_>>();
+    // A call with a word the engine cannot place, or a substitution that is not a bounded
+    // read, never reaches the model ([`cannot_place`]).
     let words = targets_in(&ask.req.input, crate::orchestrator_route::is_shell(ask.req));
-    if words.inner.iter().any(|inner| !inner_bounded(ask, inner)) {
-        return Mapped::new(
-            JudgeOutcome::Unmapped,
-            "a substitution is not a read inside the project",
-        );
-    }
     // A substitution's output is bounded only by a glob the engine checks.
     if !words.inner.is_empty() && !paths.iter().any(|p| is_glob(p)) {
-        return Mapped::new(
-            JudgeOutcome::Unmapped,
-            "a substitution's output needs a project glob",
-        );
+        return Err("a substitution's output needs a project glob".into());
     }
     let named_in_call = words.targets;
     // A dotted name the list gives only as a host is classed as a path too.
@@ -387,16 +385,14 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                     .root
                     .is_some_and(|root| root.join(w).symlink_metadata().is_ok())
         }
-        Target::Unresolvable => true,
     }) {
         let why = match left_out {
-            Target::Unresolvable => "the call has a word the engine cannot place",
             Target::Host(_) => "the list leaves out a host the call names",
             Target::Path(_) | Target::Either(_) | Target::Bare(_) => {
                 "the list leaves out a path the call names"
             }
         };
-        return Mapped::new(JudgeOutcome::Unmapped, why);
+        return Err(why.into());
     }
     let matrix = shipped_matrix();
     let dial = ask.rules.dial;
@@ -407,9 +403,8 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             let Some((entry, (level, _))) =
                 found.and_then(|e| Some((e, matrix.effective_level(&e.id)?)))
             else {
-                return Mapped::new(
-                    JudgeOutcome::Unmapped,
-                    format!("{} is not in the action map", printable_id(&named.action)),
+                return Err(
+                    format!("{} is not in the action map", printable_id(&named.action)).into(),
                 );
             };
             // A write or delete with no target, or a network action with no host, leaves
@@ -424,24 +419,21 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             if (network && named.hosts.is_empty())
                 || (mutates && named.paths.is_empty() && named.hosts.is_empty())
             {
-                return Mapped::new(
-                    JudgeOutcome::Unmapped,
-                    format!("{} names no path or host", entry.id),
-                );
+                return Err(format!("{} names no path or host", entry.id).into());
             }
             if named.paths.len() + named.hosts.len() > MAX_TARGETS {
-                return Mapped::new(JudgeOutcome::Unmapped, "an action lists too many targets");
+                return Err("an action lists too many targets".into());
             }
             let mut targets = Vec::new();
             for path in &named.paths {
                 let Some(call) = path_call(entry.verb.as_slice(), path, ask.root) else {
-                    return Mapped::new(JudgeOutcome::Unmapped, "a path the engine cannot read");
+                    return Err("a path the engine cannot read".into());
                 };
                 targets.push(classify_target(ask, "path", path, &call));
             }
             for host in &named.hosts {
                 let Some(call) = host_call(host) else {
-                    return Mapped::new(JudgeOutcome::Unmapped, "a host the engine cannot read");
+                    return Err("a host the engine cannot read".into());
                 };
                 targets.push(classify_target(ask, "host", host, &call));
                 let name = host
@@ -498,11 +490,45 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             .join(", ");
         format!("{named}, each within the dial {dial}")
     });
-    Mapped {
+    Ok(Mapped {
         outcome,
         reason: Some(reason),
         actions,
-    }
+    })
+}
+
+/// The model's list as it named it, for the record: each action by its map id (as written,
+/// made printable, when the map does not have it) at the engine's level (101 when unknown),
+/// with the paths and hosts the engine can class.
+fn listed(ask: &Ask<'_>, list: &ActionList) -> Vec<JudgedAction> {
+    let matrix = shipped_matrix();
+    list.parts
+        .iter()
+        .flat_map(|p| p.actions.iter().map(move |named| (p.part, named)))
+        .take(MAX_ACTIONS)
+        .map(|(part, named)| {
+            let entry = matrix.resolve_action(named.action.trim());
+            let level = entry
+                .and_then(|e| matrix.effective_level(&e.id))
+                .map_or(ALWAYS_HUMAN, |(level, _)| level);
+            let verbs = entry.map_or(&[][..], |e| e.verb.as_slice());
+            let paths = named.paths.iter().filter_map(|path| {
+                let call = path_call(verbs, path, ask.root)?;
+                Some(classify_target(ask, "path", path, &call))
+            });
+            let hosts = named.hosts.iter().filter_map(|host| {
+                let call = host_call(host)?;
+                Some(classify_target(ask, "host", host, &call))
+            });
+            JudgedAction {
+                part,
+                action: entry
+                    .map_or_else(|| printable_id(&named.action).to_owned(), |e| e.id.clone()),
+                level,
+                targets: paths.chain(hosts).take(MAX_TARGETS).collect(),
+            }
+        })
+        .collect()
 }
 
 /// A path or host the call names, which the list must name too.
@@ -516,9 +542,6 @@ enum Target {
     Either(String),
     /// Any other word (`build`): a path when the project has a file or folder by that name.
     Bare(String),
-    /// A word the engine cannot place: an expansion (`$HOME`, `${X}`), a backtick
-    /// substitution, or a change of folder (`cd`) that moves every relative path after it.
-    Unresolvable,
 }
 
 /// `p` without trailing slashes, unless it is the root.
@@ -552,7 +575,7 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                         .filter(|_| k.to_ascii_lowercase().contains("env"))
                     {
                         if vars.keys().any(|name| !INERT_VARS.contains(&name.as_str())) {
-                            out.targets.push(Target::Unresolvable);
+                            out.unresolvable = true;
                         }
                     }
                     walk(x, false, out);
@@ -563,7 +586,7 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
     }
     fn words(s: &str, out: &mut Words) {
         let Some((outer, inner)) = substitutions(s) else {
-            out.targets.push(Target::Unresolvable);
+            out.unresolvable = true;
             return;
         };
         out.inner.extend(inner);
@@ -578,21 +601,21 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
             raw.trim_matches(edge).contains(['\'', '"'])
         });
         if expands || quoted_inside || loads_code(&outer) {
-            out.targets.push(Target::Unresolvable);
+            out.unresolvable = true;
         }
         let split = |c: char| c.is_whitespace() || ";|&<>()'\"`$=,{}[]".contains(c);
         for w in outer.split(split).filter(|w| !w.is_empty()) {
             if changes_folder(w) {
-                out.targets.push(Target::Unresolvable);
+                out.unresolvable = true;
             } else if let Some(long) = w.strip_prefix("--") {
                 // A long flag's value is glued with `=` (split above) or is the next word.
                 if let Some(i) = long.find('/') {
                     out.targets.push(Target::Path(long[i..].to_owned()));
                 }
             } else if let Some(flag) = w.strip_prefix('-') {
-                short_flag(flag, &mut out.targets);
+                short_flag(flag, out);
             } else {
-                place(w, &mut out.targets);
+                place(w, out);
             }
         }
     }
@@ -644,6 +667,10 @@ fn substitutions(s: &str) -> Option<(String, Vec<String>)> {
 struct Words {
     targets: Vec<Target>,
     inner: Vec<String>,
+    /// A word the engine cannot place: an expansion (`$HOME`, `${X}`), a backtick
+    /// substitution, a change of folder (`cd`) that moves every relative path after it, or an
+    /// environment object that assigns what it names.
+    unresolvable: bool,
 }
 
 /// Whether the engine itself classes substitution `inner` a plain read inside the project
@@ -677,45 +704,45 @@ fn changes_folder(w: &str) -> bool {
             .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
 }
 
-/// What a word that is not a flag names, pushed onto `out`.
-fn place(w: &str, out: &mut Vec<Target>) {
+/// What a word that is not a flag names, added to `words`.
+fn place(w: &str, words: &mut Words) {
     if w.is_empty() {
         return;
     }
     if let Some((_, rest)) = w.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or("");
-        out.push(Target::Host(host_name(host)));
+        words.targets.push(Target::Host(host_name(host)));
     } else if let Some((left, rest)) = w.split_once(':') {
         // `host:port` or `[user@]host:path` (a host alias needs no dot): the host, and the
         // path after the colon. Any other word with a colon (an IPv6 address, `a/b:c`) the
         // engine cannot place.
         let host = left.rsplit('@').next().unwrap_or(left);
         if host_like(host) {
-            out.push(Target::Host(host.to_ascii_lowercase()));
+            words.targets.push(Target::Host(host.to_ascii_lowercase()));
             // A port is a bare number, which names no project file.
-            place(rest, out);
+            place(rest, words);
         } else {
-            out.push(Target::Unresolvable);
+            words.unresolvable = true;
         }
     } else if let Some((_, host)) = w.rsplit_once('@').filter(|(_, h)| host_like(h)) {
         // `user@host`.
-        out.push(Target::Host(host.to_ascii_lowercase()));
+        words.targets.push(Target::Host(host.to_ascii_lowercase()));
     } else if w.eq_ignore_ascii_case("localhost") || numeric_address(w) == Numeric::Address {
-        out.push(Target::Host(w.to_ascii_lowercase()));
+        words.targets.push(Target::Host(w.to_ascii_lowercase()));
     } else if numeric_address(w) == Numeric::Malformed {
-        out.push(Target::Unresolvable);
+        words.unresolvable = true;
     } else if let Some(host) = trailing_dot_host(w) {
-        out.push(Target::Host(host));
+        words.targets.push(Target::Host(host));
     } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-        out.push(Target::Path(w.to_owned()));
+        words.targets.push(Target::Path(w.to_owned()));
     } else if w
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
     {
-        out.push(Target::Either(w.to_owned()));
+        words.targets.push(Target::Either(w.to_owned()));
     } else {
-        out.push(Target::Bare(w.to_owned()));
+        words.targets.push(Target::Bare(w.to_owned()));
     }
 }
 
@@ -733,7 +760,7 @@ fn trailing_dot_host(w: &str) -> Option<String> {
 /// placed as any word. A cluster with a path or file name later in it (`-xo/etc/x`,
 /// `-xonotes.md`: is it `onotes.md`, or `notes.md` for `-o`?) the engine cannot place, nor a
 /// flag that does not start with a letter yet names one.
-fn short_flag(flag: &str, out: &mut Vec<Target>) {
+fn short_flag(flag: &str, out: &mut Words) {
     let pathy = |c: char| matches!(c, '/' | '~' | '.');
     let mut chars = flag.chars();
     let letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
@@ -741,7 +768,7 @@ fn short_flag(flag: &str, out: &mut Vec<Target>) {
     if letter && rest.starts_with(pathy) {
         place(rest, out);
     } else if flag.contains(pathy) {
-        out.push(Target::Unresolvable);
+        out.unresolvable = true;
     } else if letter {
         place(rest, out);
     }
@@ -839,13 +866,13 @@ fn loads_code(s: &str) -> bool {
         })
 }
 
-/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]), a
+/// Whether the call names a word the engine cannot place ([`Words::unresolvable`]), a
 /// substitution it cannot bound, or a wrapper whose program the router cannot tell (`env -S`):
 /// the model could not map a value it cannot see, so it is not asked.
 fn cannot_place(ask: &Ask<'_>) -> bool {
     let shell = crate::orchestrator_route::is_shell(ask.req);
     let words = targets_in(&ask.req.input, shell);
-    words.targets.contains(&Target::Unresolvable)
+    words.unresolvable
         || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
         || (shell
             && crate::orchestrator_route::segments(ask.req)

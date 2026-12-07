@@ -30,7 +30,7 @@
   import type { ApprovalDecisionWire } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
   import { formatCountdown } from "../../usage/limits";
-  import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
+  import { routeLineKey, type NetGrantHost, type PendingApproval } from "../../usage/provider-setup";
   import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
   import { approvalAnchor } from "../../approvals/anchor";
@@ -198,9 +198,9 @@
   </div>
   {#if approval.routing}
     {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
-    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule}>
+    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind}>
       {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
-      · {i18n.t(`approval.route.${approval.routing.rule}`)}
+      · {i18n.t(routeLineKey(approval.routing))}
     </p>
   {/if}
   {#if editPreview}

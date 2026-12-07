@@ -976,6 +976,23 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
+                // Changing the user or the privileges anywhere in the call is
+                // `shell.run.elevated` (101, locked) whatever the command under it, so no dial
+                // runs it (supervisor's ruling, replacing the matrix's "classify-inner").
+                if crate::orchestrator_route::elevates(req) {
+                    let elevated = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: ELEVATED_ACTION.into(),
+                        },
+                    );
+                    if elevated.level > cls.level {
+                        cls.action_id = elevated.action_id;
+                        cls.about = elevated.about;
+                        cls.level = elevated.level;
+                    }
+                }
                 // Turning the sandbox off is its own action whatever the command is: the card
                 // and the audit name it, and no rule for the ordinary command answers it. The
                 // command's own parts stay in the shape.
@@ -2756,6 +2773,10 @@ pub fn local_server_action() -> (u8, String) {
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
+
+/// The action a shell call that changes the user or the privileges is, whatever command it
+/// carries ([`crate::orchestrator_route::elevates`]).
+pub const ELEVATED_ACTION: &str = "shell.run.elevated";
 
 /// The action a request to run a command without the sandbox is, whatever command it carries.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";

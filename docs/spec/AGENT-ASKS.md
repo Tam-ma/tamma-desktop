@@ -17,7 +17,7 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
 | 0 | `agent_question` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the person, with no judge (`routing.kind: agent_question`) |
-| 0a | `always_ask` | a shell call with `sudo`, `doas` or `su` anywhere in it: alone, by path, behind a wrapper (`xargs sudo`, `env -i sudo`), in a script (`bash -c 'sudo …'`, `eval sudo …`), in a function, or after a command the engine could not read | the person |
+| 0a | `guard_needs_person` | a shell call that changes the user or the privileges anywhere in it (`sudo`, `sudoedit`, `doas`, `su`, `pkexec`, `runas`, `run0`, `gosu`, `su-exec`, `setpriv`, `chroot`, `nsenter`, `unshare`, `capsh`, AppleScript's `with administrator privileges`, PowerShell's `Start-Process -Verb RunAs`): alone, by path, in any case, behind a wrapper (`xargs sudo`, `env -i sudo`), in a script (`bash -c 'sudo …'`, `eval sudo …`), in a function, or after a command the engine could not read | the person, at every dial, with no model call |
 | 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person; a known escalation inside it (below) goes to the person as `always_ask` with no model call |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
 | 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | as rule 1 |
@@ -32,19 +32,30 @@ own kind, `agent_question`, neither `unclear` (only an ask the model was asked i
 person or not, in main chat not agent chat". Until that path lands it is shown to the person,
 recorded as `routing.kind: agent_question` with the person answering.
 
-Rule 0a is the supervisor's ruling on #587: raising privilege is always-ask wherever it stands.
-The router reads the call's words as a shell reads them (quotes and backslashes joined away:
-`s""udo`, `s\udo`), by program name (`/usr/bin/sudo`). A word that only contains one (`pseudo`)
-is not one. Only a shell call is read so; another tool's text holds no commands. The action map
-still says (its "Decision 1") that a recognised command under `sudo` keeps its own level, so a dial
-of 95 or more lets the rules run `sudo ls` before any ask reaches the router; that conflict is
-for the supervisor.
+Rule 0a is the supervisor's ruling on #587: every program whose job is to change the user or the
+privileges asks at every dial, with no model call, recorded as `guard_needs_person`. The rules
+hold such a call as `shell.run.elevated` (101, locked: no override lowers it) whatever command it
+carries, so the highest dial asks too; a command under it that is 101 already may keep its own id.
+The router then names the guard. Both read the call's words as a shell reads them (quotes and
+backslashes joined away: `s""udo`, `s\udo`; or a backslash as a Windows folder separator), by
+program name (`/usr/bin/sudo`, `C:\Windows\System32\runas.exe`), in any case (`SUDO`: a macOS
+volume is case-insensitive). A word that only contains one (`pseudo`) is not one. Only a shell call
+is read so; another tool's text holds no commands. This replaces the action map's "Decision 1"
+(a recognised command under `sudo` kept its own level, so a dial of 95 or more ran `sudo ls`). That
+decision was not labelled an owner answer, and the write-up it came from (`action-levels-v2.md`)
+is not in the repo; the supervisor's ruling stands unless the owner made that call.
+
+A ruled ask nobody answers, or that ends unanswered (`approval_timeout`, `turn_cancelled`,
+`channel_closed`), ends with an audit of its own. It carries the ask's routing, its rule and
+kind, as the person's answer does (shepherd's call), without `routing.judge`.
 
 Every ask records why it asked: exactly one of a `routing.kind` (`always_ask`, `unclear`,
 `unseeable_value`, `agent_question`) or its rule (`above_dial`, `guard_needs_person`,
 `read_only_step`), never both and never neither (shepherd's condition; the owner's rule "record
 every approval and why it asked"). `unclear` is recorded only for an ask the model was asked
-(supervisor's ruling); one that holds a value nobody can see is `unseeable_value` instead.
+(supervisor's ruling); one that holds a value nobody can see is `unseeable_value` instead, and one
+it never was for any other reason (no judge attached, as many judge turns running as allowed, an
+input too large or withheld) is `always_ask` (owner's ruling: 0 model calls is always-ask).
 
 Rule 5 answers by rule. The Orchestrator:
 
@@ -110,7 +121,7 @@ escalated it because they could not read the act, not by policy (rules 1 and 3).
 unclear and never reaches the model: a managed refusal (never an ask), turning the sandbox off
 (`shell.run.unsandboxed`, 101), a known level-101 action, an always-ask rule, a part whose own
 action is above the dial, and an ask that is also out of scope. A structural disqualifier the
-engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 95; a
+engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 101; a
 remote host, a protected path, a secret) is policy too: only a disqualifier nothing raised
 (`nohup`) is unclear.
 
@@ -196,7 +207,7 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   project read. A link that leads nowhere, or a folder of more than 10,000 entries, refuses the
   glob. "Inside the project" with no
   glob is unbounded. An inner command that is not such a read, a nested or unclosed
-  substitution: `unmapped`, with no model call. `$((…))` arithmetic is not a substitution.
+  substitution: `unseeable_value`, with no model call. `$((…))` arithmetic is not a substitution.
 - **The engine's literal evaluation comes first.** A literal the engine reads itself
   (`eval '…'`, `bash -c '…'`) is decided by the rules and never reaches the judge. #585 adds
   literal `printf`/`echo` and pure filters to that evaluation, so the six `$(printf …)` replay
@@ -233,7 +244,7 @@ wrote it, with secrets redacted as commands are (the event store is local and re
 but secrets), beside the engine's classification. `reason` is always the engine's words, never the
 model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
 `escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `busy`,
-`unseeable_value`, `too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it.
+`unseeable_value`, `too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it. An `unmapped` list is still recorded as the model named it (shepherd's call): each action by its map id (made printable, at 101, when the map lacks it), with the paths and hosts the engine can class. An `unreadable` reply, or one that says the model could not map the call, has no list: `actions` is empty and the reason says so.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The answer's own audit (`decider: "user"`) carries the ask's routing too, so it says why
@@ -244,7 +255,9 @@ it was asked (`routing.kind: agent_question` for the agent's question, as #578 w
 ## Where it shows
 
 - **Main chat** (`OrcThread`, the strip marked `data-chat-approvals`): the one card with Allow and
-  Deny. It says which agent and step asked ("@tester asked in the verify step") and why (the rule).
+  Deny. It says which agent and step asked ("@tester asked in the verify step") and why: the kind
+  when the ask has one, else the rule. Only `unclear` says that what the model said it does needs
+  the person; an ask the model was never asked does not.
 - **The agent's thread** (the sub-agent dock): "@tester is waiting on Tamma (Bash)", with a link
   that brings the main chat's card into focus. No buttons.
 - **Decisions panel**: lists the same pending asks.

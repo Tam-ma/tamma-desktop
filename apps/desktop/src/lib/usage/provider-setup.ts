@@ -167,11 +167,24 @@ function netGrant(value: unknown): NetGrantHost[] {
 export type RouteRule = "above_dial" | "always_ask" | "guard_needs_person" | "unclear" | "agent_question";
 const ROUTE_RULES: readonly RouteRule[] = ["above_dial", "always_ask", "guard_needs_person", "unclear", "agent_question"];
 
-/** Which agent and step asked, and the rule that sent the ask to the person. */
+/** What kind of ask it is, when the Orchestrator tells it apart by that rather than by the rule. */
+export type RouteKind = "always_ask" | "unclear" | "unseeable_value" | "agent_question";
+const ROUTE_KINDS: readonly RouteKind[] = ["always_ask", "unclear", "unseeable_value", "agent_question"];
+
+/** Which agent and step asked, and the rule (and kind, when it has one) that sent the ask to the person. */
 export interface ApprovalRouting {
   rule: RouteRule;
+  kind: RouteKind | null;
   role: string | null;
   stage: string | null;
+}
+
+/**
+ * The card's line for why it asks: the kind when the ask has one, else the rule. Only an ask the
+ * model was asked is `unclear`; one it never was (no judge, too large) is `always_ask`.
+ */
+export function routeLineKey(routing: ApprovalRouting): `approval.route.${RouteRule | RouteKind}` {
+  return `approval.route.${routing.kind ?? routing.rule}`;
 }
 
 function approvalRouting(value: unknown): ApprovalRouting | null {
@@ -184,7 +197,8 @@ function approvalRouting(value: unknown): ApprovalRouting | null {
     const t = s(x).trim();
     return t && t.length <= 64 && /^[A-Za-z0-9_.:-]+$/.test(t) ? t : null;
   };
-  return { rule, role: word(by["role"]), stage: word(by["stageId"]) ?? word(by["phase"]) };
+  const kind = ROUTE_KINDS.find((x) => x === r["kind"]) ?? null;
+  return { rule, kind, role: word(by["role"]), stage: word(by["stageId"]) ?? word(by["phase"]) };
 }
 
 export interface PendingApproval {

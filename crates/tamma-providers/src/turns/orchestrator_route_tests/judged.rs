@@ -97,7 +97,19 @@ fn ask_in(
     edits: bool,
     req: &ApprovalRequest,
 ) -> (Arc<LiveTurn>, ApprovalDecision, Value) {
-    let (turn, exec) = run.step(workflow, stage, edits);
+    ask_at(run, workflow, stage, edits, req, 75)
+}
+
+/// [`ask_in`] at `dial`.
+fn ask_at(
+    run: &Run,
+    workflow: &str,
+    stage: &str,
+    edits: bool,
+    req: &ApprovalRequest,
+    dial: u8,
+) -> (Arc<LiveTurn>, ApprovalDecision, Value) {
+    let (turn, exec) = run.step_at(workflow, stage, edits, Vec::new(), dial);
     let before = run.audits().len();
     let decision = std::thread::scope(|s| {
         let asked = s.spawn(|| exec.decide(req));
@@ -632,11 +644,12 @@ fn a_literal_the_engine_reads_itself_never_reaches_the_judge() {
 const READ_CLI: &str =
     r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["src/cli.js"]}]}]}"#;
 
-/// `sudo`, `doas` and `su` are always-ask wherever they appear: alone, behind a wrapper, in a
-/// script, in a function, after a command the engine could not read (supervisor's ruling). The
-/// person answers, and the model is never asked.
+/// `sudo`, `doas` and `su` are held for the person wherever they appear: alone, behind a
+/// wrapper, in a script, in a function, after a command the engine could not read
+/// (supervisor's ruling). The person answers, the model is never asked, and the ask is
+/// recorded as `guard_needs_person`.
 #[test]
-fn sudo_doas_and_su_are_always_ask_wherever_they_appear() {
+fn sudo_doas_and_su_are_held_for_the_person_wherever_they_appear() {
     let mut wrong = Vec::new();
     for (i, command) in [
         "sudo ls src",
@@ -660,8 +673,8 @@ fn sudo_doas_and_su_are_always_ask_wherever_they_appear() {
         let (_, decision, a) = ask_in(&run, &format!("wf-sudo-{i}"), "implement", true, &req);
         if decision.is_allow()
             || judge.calls() != 0
-            || a["routing"]["rule"] != "always_ask"
-            || a["routing"]["kind"] != "always_ask"
+            || a["routing"]["rule"] != "guard_needs_person"
+            || !a["routing"]["kind"].is_null()
         {
             wrong.push((command, a["decider"].clone(), a["routing"].clone()));
         }
@@ -829,14 +842,21 @@ struct AskPath {
     want: &'static str,
 }
 
+/// Whether a routing says exactly one reason it asked: a kind, or an ask-reason rule.
+fn one_reason(routing: &Value) -> bool {
+    const KINDS: &[&str] = &["always_ask", "unclear", "unseeable_value", "agent_question"];
+    const REASONS: &[&str] = &["above_dial", "guard_needs_person", "read_only_step"];
+    let kind = routing["kind"].as_str();
+    let rule = routing["rule"].as_str().unwrap_or_default();
+    kind.is_some_and(|k| KINDS.contains(&k)) != REASONS.contains(&rule)
+}
+
 /// The owner's rule: record every approval and why it asked. Every ask records exactly one of
 /// a routing kind (`always_ask`, `unclear`, `unseeable_value`, `agent_question`) or its ask
 /// reason (`above_dial`, `guard_needs_person`, `read_only_step`), never both and never neither
 /// (shepherd's condition, kinds as the supervisor ruled). Walks every ask path.
 #[test]
 fn every_ask_records_one_reason_it_asked() {
-    const KINDS: &[&str] = &["always_ask", "unclear", "unseeable_value", "agent_question"];
-    const REASONS: &[&str] = &["above_dial", "guard_needs_person", "read_only_step"];
     const ESCALATING: &str =
         r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["/etc/hosts"]}]}]}"#;
     let path = |what, req, stage, edits, reply, want| AskPath {
@@ -869,7 +889,11 @@ fn every_ask_records_one_reason_it_asked() {
             },
             "always_ask",
         ),
-        implement("sudo", |_| bash("sudo", "sudo ls src"), "always_ask"),
+        implement(
+            "sudo",
+            |_| bash("sudo", "sudo ls src"),
+            "guard_needs_person",
+        ),
         implement(
             "engine escalation",
             |_| bash("case", "case x in x) ssh host ls;; esac"),
@@ -917,13 +941,14 @@ fn every_ask_records_one_reason_it_asked() {
             Some("no"),
             "unclear",
         ),
+        // No model call: always-ask (owner's ruling).
         path(
             "no judge",
             |_| bash("frob-none", UNKNOWN_PROGRAM),
             "implement",
             true,
             None,
-            "unclear",
+            "always_ask",
         ),
         implement(
             "unseeable",
@@ -946,11 +971,238 @@ fn every_ask_records_one_reason_it_asked() {
         );
         let kind = a["routing"]["kind"].as_str();
         let rule = a["routing"]["rule"].as_str().unwrap_or_default();
-        let one = kind.is_some_and(|k| KINDS.contains(&k)) != REASONS.contains(&rule);
         let named = kind == Some(p.want) || (kind.is_none() && rule == p.want);
-        if !one || !named {
+        if !one_reason(&a["routing"]) || !named {
             wrong.push((p.what, a["routing"].clone()));
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---- Review of #587 (r3): each test below is checked against 95d847a2c. ----
+
+/// Asks `command` in an implement step with a judge that would map it as a plain read, and
+/// says what went wrong: the ask was allowed, or the model was called.
+fn privileged_goes_unmapped(id: &str, command: &str) -> Vec<(String, usize, Value)> {
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash(id, command);
+    let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+    if decision.is_allow() || judge.calls() != 0 {
+        vec![(command.to_owned(), judge.calls(), a["routing"].clone())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `sudo`, `doas` and `su` are always-ask wherever they appear, however the shell is made to
+/// spell them: on a case-insensitive volume (macOS's default) `SUDO` runs `sudo`. (Brace
+/// expansion, `{sudo,ls}` and `s{u,}do`, was tried too: the model is not asked for those.)
+#[test]
+fn sudo_in_another_case_is_never_mapped_by_the_model() {
+    let mut wrong = Vec::new();
+    for (i, command) in [
+        "SUDO ls src",
+        "Sudo ls src",
+        "DOAS ls src",
+        "/usr/bin/SU -c 'ls src'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        wrong.extend(privileged_goes_unmapped(&format!("spelled-{i}"), command));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `run0` (systemd's `sudo`) raises privilege like the three the ruling names, and the rules do
+/// not know it: it is a program the command map lacks, so the model is asked and a plain-read
+/// list runs it. (`pkexec`, which the engine's own elevation list has, is not asked: it passes.)
+#[test]
+fn run0_is_always_ask_like_sudo() {
+    let wrong = privileged_goes_unmapped("run0", "run0 cat src/cli.js");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Supervisor: `unclear` is recorded only for an ask the model was asked, and an engine
+/// escalation with 0 model calls is `always_ask`. With no judge attached, or an input too large
+/// to show, the model is never called, yet the ask is recorded `unclear`.
+#[test]
+fn unclear_is_not_recorded_for_an_ask_the_model_was_never_called_on() {
+    let mut wrong = Vec::new();
+    // No judge attached.
+    let run = Run::new();
+    let (_, decision, a) = ask_in(
+        &run,
+        "wf-nojudge-kind",
+        "implement",
+        true,
+        &bash("nj", UNKNOWN_PROGRAM),
+    );
+    assert!(!decision.is_allow(), "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
+    if a["routing"]["kind"] == "unclear" {
+        wrong.push(("unavailable", a["routing"].clone()));
+    }
+    // An input too large to show the model whole.
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let big = format!("frobnicate {}", "a".repeat(20_000));
+    let (_, _, a) = ask_in(&run, "wf-big-kind", "implement", true, &bash("big", &big));
+    assert_eq!(judge.calls(), 0, "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "too_large", "{a}");
+    if a["routing"]["kind"] == "unclear" {
+        wrong.push(("too_large", a["routing"].clone()));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A routed ask nobody answers in time, or whose turn is cancelled, ends with an audit of its
+/// own. It carries the ask's routing, its rule and kind, as the person's answer does
+/// (shepherd's call).
+#[test]
+fn an_ask_closed_by_timeout_or_cancel_still_records_why_it_was_asked() {
+    let mut wrong = Vec::new();
+    for how in ["timeout", "cancelled"] {
+        let run = Run::new();
+        let workflow = format!("wf-closed-{how}");
+        let (turn, exec) = run.step(&workflow, "implement", true);
+        let req = bash(&format!("closed-{how}"), "sudo ls src");
+        let decision = std::thread::scope(|s| {
+            let asked = s.spawn(|| exec.decide(&req));
+            if how == "cancelled" {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while !carded(&turn, &req.request_id) {
+                    assert!(std::time::Instant::now() < until, "never carded");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                run.registry.cancel_workflow(&workflow);
+            }
+            asked.join().unwrap()
+        });
+        assert!(!decision.is_allow(), "{how}");
+        let audits = run.audits();
+        assert_eq!(
+            audits[0]["routing"]["rule"], "guard_needs_person",
+            "{how}: {audits:#?}"
+        );
+        let closed = audits.last().unwrap();
+        assert!(audits.len() >= 2, "{how}: {audits:#?}");
+        let asked = &audits[0]["routing"];
+        if closed["routing"]["rule"] != asked["rule"]
+            || closed["routing"]["kind"] != asked["kind"]
+            || !one_reason(&closed["routing"])
+        {
+            wrong.push((how, closed.clone()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The ask the supervisor's ruling names: asked at dials 95, 99 and 100, with no model call,
+/// recorded as `guard_needs_person`, and refused here (the person says no).
+fn held_for_the_person(id: &str, command: &str, dial: u8) -> Option<(String, u8, Value)> {
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash(id, command);
+    let (_, decision, a) = ask_at(&run, &format!("wf-{id}"), "implement", true, &req, dial);
+    let held = !decision.is_allow()
+        && judge.calls() == 0
+        && a["routing"]["to"] == "person"
+        && a["routing"]["rule"] == "guard_needs_person"
+        && a["routing"]["kind"].is_null();
+    (!held).then(|| (command.to_owned(), dial, a))
+}
+
+/// Supervisor's ruling: `sudo`, `doas`, `su`, `pkexec` and `runas` ask at every dial, the
+/// highest included, with no model call, recorded as `guard_needs_person`.
+#[test]
+fn raising_privilege_asks_at_every_dial() {
+    let mut wrong = Vec::new();
+    for dial in [95, 99, 100] {
+        for (i, command) in [
+            "sudo ls",
+            "env sudo ls",
+            "doas ls",
+            "su -c ls",
+            "pkexec ls",
+            "runas /user:x cmd",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wrong.extend(held_for_the_person(
+                &format!("dial{dial}-{i}"),
+                command,
+                dial,
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Supervisor's ruling: every program whose job is to change the user or the privileges asks
+/// at the highest dial: bare, in upper case, and behind a wrapper or by full path.
+#[test]
+fn every_program_that_changes_the_user_or_privileges_asks_at_dial_100() {
+    let mut wrong = Vec::new();
+    for (i, command) in [
+        "sudo ls src",
+        "SUDO ls src",
+        "env X=1 sudo ls src",
+        "sudoedit src/cli.js",
+        "SUDOEDIT src/cli.js",
+        "/usr/bin/sudoedit src/cli.js",
+        "doas ls src",
+        "DOAS ls src",
+        "bash -c 'doas ls src'",
+        "su -c 'ls src'",
+        "SU -c 'ls src'",
+        "/bin/su -c 'ls src'",
+        "pkexec ls src",
+        "PKEXEC ls src",
+        "env X=1 pkexec ls src",
+        "runas /user:x cmd",
+        "RUNAS /user:x cmd",
+        r"C:\Windows\System32\runas.exe /user:x cmd",
+        "run0 ls src",
+        "RUN0 ls src",
+        "nohup run0 ls src",
+        "gosu app ls src",
+        "GOSU app ls src",
+        "env X=1 gosu app ls src",
+        "su-exec app ls src",
+        "SU-EXEC app ls src",
+        "/sbin/su-exec app ls src",
+        "setpriv --reuid=0 ls src",
+        "SETPRIV --reuid=0 ls src",
+        "bash -c 'setpriv --reuid=0 ls src'",
+        "chroot / ls src",
+        "CHROOT / ls src",
+        "/usr/sbin/chroot / ls src",
+        "nsenter -t 1 -m ls src",
+        "NSENTER -t 1 -m ls src",
+        "env X=1 nsenter -t 1 -m ls src",
+        "unshare -r ls src",
+        "UNSHARE -r ls src",
+        "bash -c 'unshare -r ls src'",
+        "capsh -- -c 'ls src'",
+        "CAPSH -- -c 'ls src'",
+        "/sbin/capsh -- -c 'ls src'",
+        r#"osascript -e 'do shell script "ls src" with administrator privileges'"#,
+        r#"OSASCRIPT -e 'do shell script "ls src" WITH ADMINISTRATOR PRIVILEGES'"#,
+        r#"bash -c "osascript -e 'do shell script \"ls\" with administrator privileges'""#,
+        "Start-Process cmd -Verb RunAs",
+        "START-PROCESS cmd -VERB RUNAS",
+        "powershell -Command \"Start-Process cmd -Verb:RunAs\"",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        wrong.extend(held_for_the_person(&format!("priv-{i}"), command, 100));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
