@@ -2161,3 +2161,57 @@ fn a_turn_names_the_cli_its_session_start_recorded_and_an_older_turn_has_none() 
     assert!(!t.turns.is_empty());
     assert!(t.turns.iter().all(|turn| turn.cli.is_none()));
 }
+
+/// Each run of the tests with one asked exact string changed is listed with what it cost, and
+/// another run's mutations are not.
+#[test]
+fn each_exact_string_mutation_run_is_listed_with_its_cost() {
+    let mutated = |seq, wf: &str, point: &str, caught: bool, ms: u64| {
+        at(
+            seq,
+            "WORKFLOW.EXACT_STRING.MUTATED",
+            30_000,
+            json!({"workflow_id": wf, "origin": "ASK-28", "occurrence": 1, "point": point,
+                   "caught": caught, "failed_tests": u64::from(caught), "duration_ms": ms}),
+            &[("workflowId", wf)],
+        )
+    };
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        mutated(2, "wf-x", "first", true, 4_000),
+        mutated(3, "wf-x", "last", false, 3_500),
+        mutated(4, "wf-other", "inner", true, 9_000),
+        ev(
+            5,
+            "WORKFLOW.RUN.COMPLETED",
+            60,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(
+        t.mutations,
+        [
+            Mutation {
+                recorded_at_ms: t.started_at_ms + 30_000,
+                origin: "ASK-28".into(),
+                occurrence: 1,
+                point: "first".into(),
+                caught: true,
+                failed_tests: 1,
+                ms: 4_000,
+            },
+            Mutation {
+                recorded_at_ms: t.started_at_ms + 30_000,
+                origin: "ASK-28".into(),
+                occurrence: 1,
+                point: "last".into(),
+                caught: false,
+                failed_tests: 0,
+                ms: 3_500,
+            },
+        ]
+    );
+    assert_eq!(t.buckets.total(), t.wall_ms);
+    assert_eq!(t.truncated.mutations, 0);
+}
