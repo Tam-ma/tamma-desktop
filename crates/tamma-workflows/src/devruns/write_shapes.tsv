@@ -6,9 +6,10 @@
 # `trusted::names_a_write`, after these.
 a database call	\b(?:db|database|conn|connection|client|pool|stmt|statement|tx|txn|cursor|knex)\.(?:run|exec|query|insert\w*|update\w*|delete\w*|create\w*|upsert\w*)\(
 a database call	\.collection\([^)]*\)\.(?:add|set|update|delete)\(
-a file write	\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bopen\([^)]*['\x22][wax]b?\+?['\x22]
+a file write	\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bf?open\([^)]*['\x22][wax]b?\+?['\x22]
 a file write	\bshutil\.(?:copy\w*|move|rmtree)\(|\b(?:json|pickle|marshal)\.dump\(|\bos\.(?:remove|replace|makedirs)\(
 fs::	\bfs::(?:write|create_dir\w*|remove_\w+|rename|copy|hard_link|set_permissions)\(
+a file write	\bnew\s+File(?:Writer|OutputStream)\(|\.append\(true\)
 panic!	\bpanic!
 bail!	\bbail!
 throw	\bthrow\s
@@ -23,4 +24,6 @@ an error value	\bnew \w*Error\(|\bPromise\.reject\(|\bfmt\.Errorf\(|\berrors\.Ne
 a Go error path	\berr\s*!=\s*nil|\breturn\b.*,\s*err\s*$
 unwrap	\.unwrap\(\)|\.expect\(
 exit	\b(?:process\.exit|os\.Exit|sys\.exit)\(|process::exit\(
-SQL write	\b(?:UPDATE|INSERT|DELETE)\b|(?i:\binsert\s+into\b|\bdelete\s+from\b|\bupdate\s+\S+\s+set\b)
+SQL write	\b(?:UPDATE|INSERT|DELETE)\b|(?i:\binsert\s+into\b|\bdelete\s+from\b|\bupdate\s+\S+\s+set\b|\b(?:alter|create|drop)\s+table\b|\btruncate\s+\w)
+a schema change	(?i)\b(?:add|drop|rename|remove|change|create)_?(?:column|table|index)\b
+an HTTP write	(?i)\bmethod\s*:\s*['\x22\x60](?:post|put|patch|delete)['\x22\x60]|\.request\(\s*['\x22](?:post|put|patch|delete)['\x22]

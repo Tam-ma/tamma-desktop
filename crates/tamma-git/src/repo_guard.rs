@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
-use crate::runner::{split_nul, Git};
+use crate::runner::{split_nul, Git, EMPTY_ENV};
 
 /// `-c` options for every guarded command: only the usual transports (no `ext::`, no
 /// `<helper>::` remote helpers), no alternate-refs command, no file-system monitor program,
@@ -246,16 +246,14 @@ fn filters_off(git: &Git, checkout: &Path) -> Result<Vec<String>> {
         .collect();
     drivers.sort();
     drivers.dedup();
+    // `--config-env` cuts at the last `=` (`-c` at the first), so a driver named `a=b` is
+    // switched off as well. Each setting is emptied; an empty `required` is false.
     let mut args = Vec::new();
     for driver in drivers {
-        for (setting, value) in [
-            ("clean", ""),
-            ("smudge", ""),
-            ("process", ""),
-            ("required", "false"),
-        ] {
-            args.push("-c".to_owned());
-            args.push(format!("filter.{driver}.{setting}={value}"));
+        for setting in ["clean", "smudge", "process", "required"] {
+            args.push(format!(
+                "--config-env=filter.{driver}.{setting}={EMPTY_ENV}"
+            ));
         }
     }
     Ok(args)
@@ -354,7 +352,30 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
 
 #[cfg(test)]
 mod tests {
-    use super::{guarded, harmless};
+    use super::{filters_off, guarded, harmless};
+    use crate::runner::{Git, EMPTY_ENV};
+
+    /// Every setting of every filter driver is emptied, `clean` included: today an empty
+    /// `process` alone also stops git running `clean`, but that is not what keeps it off.
+    #[test]
+    fn every_setting_of_every_filter_driver_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system().unwrap();
+        let run = |args: &[&str]| {
+            git.cmd(dir.path()).args(args).run().unwrap();
+        };
+        run(&["init", "-q"]);
+        run(&["config", "filter.hide.clean", "cat"]);
+        run(&["config", "filter.a=b.smudge", "cat"]);
+        let want: Vec<String> = ["a=b", "hide"]
+            .iter()
+            .flat_map(|d| {
+                ["clean", "smudge", "process", "required"]
+                    .map(|s| format!("--config-env=filter.{d}.{s}={EMPTY_ENV}"))
+            })
+            .collect();
+        assert_eq!(filters_off(&git, dir.path()).unwrap(), want);
+    }
 
     #[test]
     fn settings_that_switch_something_off_are_harmless() {

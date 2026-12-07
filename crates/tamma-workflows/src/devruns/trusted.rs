@@ -1326,6 +1326,10 @@ pub struct NaRepo<'a> {
     git: tamma_git::Git,
     root: &'a Path,
     base: &'a str,
+    /// A private index read from the base commit (`index`), and the hooks folder every command
+    /// is pointed at (`hooks`, never made): writing that index runs none of the checkout's
+    /// hooks.
+    scratch: tempfile::TempDir,
 }
 
 impl<'a> NaRepo<'a> {
@@ -1334,8 +1338,21 @@ impl<'a> NaRepo<'a> {
     /// from a promisor remote (which runs programs its settings name), or git's work tree is
     /// not `root` (`core.worktree` could point the checks at a clean copy).
     pub fn new(git: &tamma_git::Git, root: &'a Path, base: &'a str) -> Option<Self> {
-        let git = tamma_git::repo_guard::for_checks(git, root, false).ok()?;
-        let repo = NaRepo { git, root, base };
+        let scratch = tempfile::tempdir().ok()?;
+        // Never made: no hook is found there.
+        let hooks = scratch.path().join("hooks");
+        let git = tamma_git::repo_guard::for_checks(git, root, false)
+            .ok()?
+            .with_defaults([
+                "-c".to_owned(),
+                format!("core.hooksPath={}", hooks.display()),
+            ]);
+        let repo = NaRepo {
+            git,
+            root,
+            base,
+            scratch,
+        };
         let promisor = repo
             .cmd()
             .args([
@@ -1367,6 +1384,19 @@ impl<'a> NaRepo<'a> {
         self.cmd().args(args).run().ok().map(|o| o.stdout)
     }
 
+    /// A command on the private index read from the base commit. Its entries hold no file
+    /// times or sizes, so git compares every file by content: nothing in the checkout's own
+    /// index (or its `core.trustctime` and `core.checkStat` settings) can make a rewritten
+    /// file read as unchanged.
+    fn base_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.cmd()
+            .index_file(&self.scratch.path().join("index"))
+            .args(args)
+            .run()
+            .ok()
+            .map(|o| o.stdout)
+    }
+
     /// The run's change against the base commit (new files included). Any git command that
     /// fails, or a path that is not UTF-8, makes the change unreadable, never empty.
     pub fn change(&self) -> RunChange {
@@ -1384,8 +1414,7 @@ impl<'a> NaRepo<'a> {
             .filter(|e| !e.is_empty())
             .collect();
         // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
-        // Such a change is refused whatever else it holds (and `git add` refuses a skip-worktree
-        // path), so it is not read further.
+        // Such a change is refused whatever else it holds, so it is not read further.
         if entries
             .iter()
             .any(|e| e[0].is_ascii_lowercase() || e[0] == b'S')
@@ -1400,19 +1429,10 @@ impl<'a> NaRepo<'a> {
         if entries.iter().any(|e| e.get(2..8) == Some(b"160000")) {
             return None;
         }
-        // New files show in the diff once they are known to the index (intent to add only);
-        // if git cannot add them, the change is not the whole change. Only untracked paths are
-        // added: `git add -- .` would refresh a tracked nested repository by running
-        // `git status` in it, with its own settings and ours dropped.
-        let untracked = self.git_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
-        self.cmd()
-            .args(["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"])
-            .stdin(untracked)
-            .run()
-            .ok()?;
+        self.base_out(&["read-tree", self.base])?;
         // `--ignore-submodules=dirty`: a nested repository is never status-checked (that
         // `git status` would run with its own settings, ours dropped).
-        let raw = self.git_out(&[
+        let raw = self.base_out(&[
             "diff",
             "--raw",
             "-z",
@@ -1441,6 +1461,14 @@ impl<'a> NaRepo<'a> {
             let lines = self.changed_lines(&path)?;
             files.push((path, lines));
         }
+        // Files the base commit does not hold and the checkout does not ignore, read as they
+        // are on disk: nothing is added to an index, and nothing in git runs for them.
+        let new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        for path in new.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let path = String::from_utf8(path.to_vec()).ok()?;
+            let lines = self.new_file_lines(&path)?;
+            files.push((path, lines));
+        }
         Some(RunChange {
             files,
             hidden: false,
@@ -1451,7 +1479,7 @@ impl<'a> NaRepo<'a> {
     /// The lines a diff of one path adds or removes, forced to text. (Every pathspec is
     /// literal: `tamma_git` sets `GIT_LITERAL_PATHSPECS`.)
     fn changed_lines(&self, path: &str) -> Option<Vec<String>> {
-        let out = self.git_out(&[
+        let out = self.base_out(&[
             "diff",
             "--text",
             "--no-textconv",
@@ -1472,6 +1500,26 @@ impl<'a> NaRepo<'a> {
                 .map(str::to_owned)
                 .collect(),
         )
+    }
+
+    /// Every line of a new file: a regular file's text, or a link's target as git would record
+    /// it (the link is never followed). The only other thing `ls-files -o` lists is a nested
+    /// repository (`vendor/sub/`), a folder: reading it fails, so the change is unreadable.
+    fn new_file_lines(&self, path: &str) -> Option<Vec<String>> {
+        let full = self.root.join(path);
+        let text = if std::fs::symlink_metadata(&full)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            std::fs::read_link(&full)
+                .ok()?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::from_utf8_lossy(&std::fs::read(&full).ok()?).into_owned()
+        };
+        Some(text.lines().map(str::to_owned).collect())
     }
 
     /// A regular file tracked at the base commit, as text: no link, no folder, no file over
@@ -1642,49 +1690,74 @@ fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
     (ext == "rs" && rust_try.is_match(line)).then_some("?")
 }
 
-/// Shell that writes files: a file command (`rm`, `cp`, `mv`, `mkdir`, `touch`, `sed -i`, …), a
-/// redirect into a file (not `2>&1`, not `/dev/null`), or `tee`. A comparison inside `(( ))` or
-/// `[[ ]]` is not a redirect.
+/// Shell that writes: a file command (`rm`, `cp`, `rsync`, `sed -i`, `find -delete`, `dd of=`,
+/// one run by `xargs` or a `trap`, …), `curl` sending a write, a redirect into a file (`>`,
+/// `>>`, `>|`, `&>`, `>&`; not `2>&1`, not `/dev/null`, `/dev/stdout` or `/dev/stderr`), or
+/// `tee`. A `>` inside quotes, escaped, in `$(( ))`, or in a `(( ))` or `[[ ]]` test is not a
+/// redirect.
 fn shell_write(line: &str) -> Option<&'static str> {
     use regex::Regex;
     use std::sync::OnceLock;
     static COMMAND: OnceLock<Regex> = OnceLock::new();
     let command = COMMAND.get_or_init(|| {
-        Regex::new(
-            r"(?:^|[;&|(]|\bthen\b|\bdo\b|\belse\b)\s*(?:sudo\s+)?(?:rm|cp|mv|mkdir|rmdir|touch|ln|chmod|chown|install|truncate)\s|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i",
-        )
+        Regex::new(concat!(
+            r"(?:^|[;&|(]|\bthen\b|\bdo\b|\belse\b|\bxargs\s+(?:-\S+\s+)*|\btrap\s+['\x22])\s*(?:sudo\s+)?",
+            r"(?:rm|cp|mv|mkdir|rmdir|touch|ln|chmod|chown|install|truncate|rsync)(?:\s|$)",
+            r"|\bg?sed\s(?:[^|;&]*\s)?-[a-zA-Z]*i|\bfind\s[^|;&]*\s-delete\b|\bdd\s[^|;&]*\bof="
+        ))
         .expect("a valid literal pattern")
     });
     if command.is_match(line) {
         return Some("a shell file command");
     }
+    // `-X DELETE` is found first, as a SQL write (`write_shapes.tsv`).
+    static CURL: OnceLock<Regex> = OnceLock::new();
+    let curl = CURL.get_or_init(|| {
+        Regex::new(r"\bcurl\s[^|;&]*-X\s*(?:POST|PUT|PATCH)\b").expect("a valid literal pattern")
+    });
+    if curl.is_match(line) {
+        return Some("an HTTP write");
+    }
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| {
+        Regex::new(r#"\$\(\(.*?\)\)|'[^']*'|"(?:[^"\\]|\\.)*""#).expect("a valid literal pattern")
+    });
     static COMPARISON: OnceLock<Regex> = OnceLock::new();
-    // Only a test at command position: line start, after `;`, `&&`, `||` or `!`, or after
-    // `if`, `elif`, `while`, `until`, `then` or `do` (not `echo "[[" > out "]]"`).
+    // Only a test at command position: line start, after `;`, `&&`, `||`, `!`, `(`, `$(`, `)`
+    // (a `case` pattern) or `{`, or after `if`, `elif`, `while`, `until`, `then`, `do` or
+    // `else`.
     let comparison = COMPARISON.get_or_init(|| {
-        Regex::new(r"(?:^|[;&|!]|\b(?:if|elif|while|until|then|do)\b)\s*(\(\(.*?\)\)|\[\[.*?\]\])")
-            .expect("a valid literal pattern")
+        Regex::new(
+            r"(?:^|[;&|!(){]|\b(?:if|elif|while|until|then|do|else)\b)\s*(\(\(.*?\)\)|\[\[.*?\]\])",
+        )
+        .expect("a valid literal pattern")
     });
     static REDIRECT: OnceLock<Regex> = OnceLock::new();
     let redirect = REDIRECT.get_or_init(|| {
-        Regex::new(r"(?:^|[^<>=&0-9-])[0-9]?>>?\s*([^\s&|;<>()]+)|\btee\b()")
+        Regex::new(r"(?:^|[^<>=&0-9\\-])(?:[0-9]|&)?(?:>&|>>|>\||>)\s*([^\s&|;<>()]+)|\btee\b()")
             .expect("a valid literal pattern")
     });
-    let line = comparison.replace_all(line, |c: &regex::Captures| c[0].replace(&c[1], " "));
+    // Quoted text and `$(( ))` arithmetic go first: what is left of them can't start a test.
+    let line = quoted.replace_all(line, "''");
+    let line = comparison.replace_all(&line, |c: &regex::Captures| c[0].replace(&c[1], " "));
     redirect
         .captures_iter(&line)
         .any(|c| {
-            c.get(1)
-                .is_none_or(|target| !target.as_str().starts_with("/dev/"))
+            c.get(1).is_none_or(|target| {
+                let t = target.as_str();
+                // `2>&1`, `>&2`: one stream into another.
+                !(t.bytes().all(|b| b.is_ascii_digit())
+                    || matches!(t, "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+            })
         })
         .then_some("a shell redirect")
 }
 
 /// Verbs that write wherever they appear in a call's name, in any case (`SaveChangesAsync`,
-/// `WriteAllText`, `db.Exec`'s `execute` kin, `user.destroy`).
+/// `WriteAllText`, `db.Exec`'s `execute` kin, `user.destroy`, `file.mkdirs`).
 const WRITE_VERBS: &[&str] = &[
-    "write", "save", "persist", "upsert", "unlink", "rmdir", "mkdir", "mkdtemp", "rename",
-    "commit", "rollback", "destroy", "execute",
+    "write", "save", "persist", "upsert", "unlink", "rmdir", "mkdir", "mkdirs", "mkdtemp",
+    "rename", "commit", "rollback", "destroy", "execute",
 ];
 
 /// Verbs that also name in-memory work (`seen.delete(id)`, `hash.update(chunk)`,
@@ -1709,6 +1782,7 @@ const DB_RECEIVERS: &[&str] = &[
     "cursor",
     "knex",
     "prisma",
+    "supabase",
     "repo",
     "repository",
     "session",
@@ -1723,7 +1797,8 @@ const DB_RECEIVERS: &[&str] = &[
     "dao",
 ];
 
-/// Receivers that are the file system, whose `remove` writes (`fs.remove`, `FileUtils.remove`).
+/// Receivers that are the file system, whose copy, move, create, delete, append and remove
+/// calls write (`fs.remove`, `Files.copy`, `File.AppendAllText`, `Directory.CreateDirectory`).
 const FS_RECEIVERS: &[&str] = &[
     "fs",
     "fsp",
@@ -1735,7 +1810,7 @@ const FS_RECEIVERS: &[&str] = &[
     "shutil",
 ];
 
-/// HTTP clients, whose `put` sends a write (`axios.put`, `requests.put`).
+/// HTTP clients, whose `put` and `delete` send a write (`axios.put`, `requests.delete`).
 const HTTP_CLIENTS: &[&str] = &[
     "axios",
     "http",
@@ -1811,32 +1886,91 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
+/// A capitalised receiver that is not a builtin type: a model (`User`, `Session`).
+fn is_model(receiver: &str) -> bool {
+    receiver.starts_with(|c: char| c.is_ascii_uppercase()) && !BUILTIN_TYPES.contains(&receiver)
+}
+
+/// The first name of the chain that ends just before byte `end` of `line`, stepping back over
+/// calls and `.` (`knex('t').where({ id })` → `knex`).
+fn chain_root(line: &str, end: usize) -> &str {
+    let b = line.as_bytes();
+    let mut i = end;
+    let mut root = "";
+    loop {
+        if i > 0 && b[i - 1] == b')' {
+            let mut depth = 0;
+            while i > 0 {
+                i -= 1;
+                match b[i] {
+                    b')' => depth += 1,
+                    b'(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let name_end = i;
+        while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            i -= 1;
+        }
+        if i == name_end {
+            return root;
+        }
+        root = &line[i..name_end];
+        if i == 0 || b[i - 1] != b'.' {
+            return root;
+        }
+        i -= 1;
+    }
+}
+
 /// Whether a line calls something whose name is a write, keyed on the verb in the name, with
-/// or without parentheses in Ruby (`user.save`, `File.write path, text`).
+/// or without parentheses in Ruby (`user.save`, `File.write path, text`), or on the result of
+/// a query that starts at a database handle or a model (`knex('t').where(w).update(row)`).
 fn names_a_write(ext: &str, line: &str) -> bool {
     use regex::Regex;
     use std::sync::OnceLock;
     static CALL: OnceLock<Regex> = OnceLock::new();
     let call = CALL.get_or_init(|| {
-        Regex::new(r"((?:[A-Za-z_$@][\w$]*\??(?:\.|::))*)([A-Za-z_$][\w$]*)\s*\(")
+        Regex::new(r"((?:[A-Za-z_$@][\w$]*\??(?:\.|::))*)([A-Za-z_$][\w$]*)(!?)\s*\(")
             .expect("a valid literal pattern")
     });
     static BARE: OnceLock<Regex> = OnceLock::new();
     let bare = BARE.get_or_init(|| {
-        Regex::new(r#"((?:[A-Za-z_@][\w]*(?:\.|::))+)([a-z_]\w*)[!?]?(?:\s+[\w"':@\[]|\s*$)"#)
+        Regex::new(r#"((?:[A-Za-z_@][\w]*(?:\.|::))+)([a-z_]\w*)(!?)\??(?:\s+[\w"':@\[]|\s*$)"#)
             .expect("a valid literal pattern")
     });
+    static ON_RESULT: OnceLock<Regex> = OnceLock::new();
+    let on_result = ON_RESULT
+        .get_or_init(|| Regex::new(r"\)\.([A-Za-z_]\w*)").expect("a valid literal pattern"));
     let bare_calls = (ext == "rb")
         .then(|| bare.captures_iter(line))
         .into_iter()
         .flatten();
-    call.captures_iter(line)
-        .chain(bare_calls)
-        .any(|c| call_writes(c.get(1).map_or("", |m| m.as_str()), &c[2]))
+    let named = call.captures_iter(line).chain(bare_calls).any(|c| {
+        let chain = c.get(1).map_or("", |m| m.as_str());
+        let after = &line[c.get(0).map_or(0, |m| m.end())..];
+        call_writes(chain, &c[2], !c[3].is_empty(), after)
+    });
+    named
+        || on_result.captures_iter(line).any(|c| {
+            let root = chain_root(line, c.get(0).map_or(0, |m| m.start()) + 1);
+            let verb = name_words(&c[1]);
+            matches!(
+                verb.first().map(String::as_str),
+                Some("insert" | "update" | "delete" | "del")
+            ) && (DB_RECEIVERS.contains(&root) || is_model(root))
+        })
 }
 
-/// Whether a call of `name` on `chain` (`prisma.user.`, `File.`, ``) writes.
-fn call_writes(chain: &str, name: &str) -> bool {
+/// Whether a call of `name` on `chain` (`prisma.user.`, `File.`, ``) writes; `bang` is Ruby's
+/// `!` after the name, and `after` is the line after the opening parenthesis.
+fn call_writes(chain: &str, name: &str, bang: bool, after: &str) -> bool {
     let mut segs: Vec<&str> = chain
         .split(['.', ':'])
         .map(|s| s.trim_end_matches('?'))
@@ -1848,15 +1982,44 @@ fn call_writes(chain: &str, name: &str) -> bool {
     let receiver = segs.last().copied().unwrap_or("");
     let words = name_words(name);
     let has = |w: &str| words.iter().any(|x| x == w);
-    // Key-value stores' writes.
+    let first = words.first().map_or("", String::as_str);
+    // Key-value and document stores' writes, and C's and PHP's file writes.
     if matches!(
         name,
-        "setItem" | "removeItem" | "setex" | "sadd" | "lpush" | "rpush" | "zadd"
+        "setItem"
+            | "removeItem"
+            | "setex"
+            | "sadd"
+            | "lpush"
+            | "rpush"
+            | "zadd"
+            | "setDoc"
+            | "addDoc"
+            | "updateDoc"
+            | "deleteDoc"
+            | "fwrite"
+            | "file_put_contents"
     ) || name.starts_with("hset")
     {
         return true;
     }
-    if words.iter().any(|w| WRITE_VERBS.contains(&w.as_str())) {
+    // C's stream writes, unless to the console.
+    if matches!(name, "fputs" | "fprintf") {
+        return !(after.contains("stderr") || after.contains("stdout"));
+    }
+    if receiver.ends_with("redis") && matches!(first, "set" | "del" | "incr" | "decr" | "expire") {
+        return true;
+    }
+    // A unit of work's own writes (`session.add`, `em.merge`, `session.flush`).
+    if DB_RECEIVERS.contains(&receiver) && matches!(first, "add" | "flush" | "merge") {
+        return true;
+    }
+    // `buf.Write(chunk)`, `sb.WriteString(s)`: memory.
+    let lower = receiver.to_ascii_lowercase();
+    let buffer = matches!(lower.as_str(), "buf" | "sb")
+        || lower.ends_with("buffer")
+        || lower.ends_with("builder");
+    if !buffer && words.iter().any(|w| WRITE_VERBS.contains(&w.as_str())) {
         return true;
     }
     // `rm`, `cp`, `mv`, `touch`, alone or as `cpSync`, `rm_rf`.
@@ -1869,31 +2032,69 @@ fn call_writes(chain: &str, name: &str) -> bool {
             return true;
         }
     }
-    if (has("copy") || has("append")) && has("file") {
+    if (has("copy") || has("append"))
+        && (has("file") || name_words(receiver).contains(&"file".into()))
+    {
         return true;
     }
-    // An HTTP request that sends data (`axios.post`); not a route defined for one
-    // (`app.post('/x', handler)`).
-    if matches!(name, "post" | "patch")
-        && !matches!(receiver, "app" | "router" | "server" | "route")
+    // The file system's own calls (`Files.copy`, `shutil.move`; an append names a file and is
+    // found above); not a read
+    // (`fs.createReadStream`).
+    if FS_RECEIVERS.contains(&receiver)
+        && matches!(first, "copy" | "move" | "create" | "delete" | "remove")
+        && !has("read")
     {
+        return true;
+    }
+    if http_send(&words, receiver, after) {
         return true;
     }
     // `db.Exec`, `db.ExecContext`, `conn.exec`; not a regular expression's `re.exec(text)`.
-    if words.first().is_some_and(|w| w == "exec")
-        && (name.starts_with('E') || DB_RECEIVERS.contains(&receiver))
-    {
+    if first == "exec" && (name.starts_with('E') || DB_RECEIVERS.contains(&receiver)) {
         return true;
     }
-    ambiguous_write(&words, &segs, receiver)
+    ambiguous_write(&words, &segs, receiver, bang, after)
+}
+
+/// An HTTP request that sends data: `post` or `patch` (`axios.post`, `http.Post`,
+/// `client.PostAsync`), or `put` on an HTTP client or database handle (`axios.put`,
+/// `client.PutAsJsonAsync`). Not a route defined for one: a path as the first argument
+/// (`router.post('/users', handler)`) on anything but an HTTP client.
+fn http_send(words: &[String], receiver: &str, after: &str) -> bool {
+    let Some((verb, rest)) = words.split_first() else {
+        return false;
+    };
+    if !rest
+        .iter()
+        .all(|w| matches!(w.as_str(), "async" | "as" | "json"))
+    {
+        return false;
+    }
+    let client = HTTP_CLIENTS.contains(&receiver);
+    let path = after.trim_start();
+    let route = !client
+        && path.starts_with(['\'', '"', '`'])
+        && path.get(1..).is_some_and(|p| p.starts_with('/'));
+    match verb.as_str() {
+        "post" | "patch" => !route,
+        "put" => client || DB_RECEIVERS.contains(&receiver),
+        _ => false,
+    }
 }
 
 /// A verb that also names in-memory work writes in a bulk or chained form (`deleteMany`,
 /// `insertOne`, `putObject`, `bulkCreate`, `findByIdAndUpdate`, `findOrCreate`), or alone on
 /// a database handle, a model (`User.create`), a repository or service (`userRepository.delete`),
-/// or a chain two deep
-/// (`prisma.user.update`).
-fn ambiguous_write(words: &[String], segs: &[&str], receiver: &str) -> bool {
+/// or a chain two deep (`prisma.user.update`). An instance's own writes count too: Ruby's
+/// `update!` or `update(name: n)`, and `delete()` with no arguments (`obj.delete()`); and so
+/// does `delete` on an HTTP client.
+fn ambiguous_write(
+    words: &[String],
+    segs: &[&str],
+    receiver: &str,
+    bang: bool,
+    after: &str,
+) -> bool {
     let Some(at) = words
         .iter()
         .position(|w| AMBIGUOUS_VERBS.contains(&w.as_str()))
@@ -1910,6 +2111,8 @@ fn ambiguous_write(words: &[String], segs: &[&str], receiver: &str) -> bool {
     let bulk = match verb {
         "remove" => false,
         "put" => matches!(tail[..], ["object" | "item" | "record" | "records"]),
+        // `replaceAll` is string work.
+        "replace" => matches!(tail[..], ["one" | "many"]),
         _ => matches!(tail[..], ["one" | "many" | "all" | "batch"]),
     };
     let chained = head == ["bulk"] || head.last().is_some_and(|w| w == "and" || w == "or");
@@ -1919,22 +2122,25 @@ fn ambiguous_write(words: &[String], segs: &[&str], receiver: &str) -> bool {
     if !(head.is_empty() && tail.is_empty()) {
         return false;
     }
-    let model = receiver.starts_with(|c: char| c.is_ascii_uppercase())
-        && !BUILTIN_TYPES.contains(&receiver);
+    static KEYWORDS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let keywords = KEYWORDS
+        .get_or_init(|| regex::Regex::new(r"^\s*[a-z_]\w*:\s").expect("a valid literal pattern"));
+    let instance = !receiver.is_empty()
+        && (bang || keywords.is_match(after) || (verb == "delete" && after.starts_with(')')));
     match verb {
         // `users.create(row)`, `axios.create(config)`: any receiver but a builtin type.
         "create" => !receiver.is_empty() && !BUILTIN_TYPES.contains(&receiver),
         "update" | "delete" | "insert" => {
             let lower = receiver.to_ascii_lowercase();
-            DB_RECEIVERS.contains(&receiver)
-                || model
+            instance
+                || DB_RECEIVERS.contains(&receiver)
+                || is_model(receiver)
                 || segs.len() >= 2
+                || (verb == "delete" && HTTP_CLIENTS.contains(&receiver))
                 || ["repository", "repo", "model", "dao", "service"]
                     .iter()
                     .any(|end| lower.ends_with(end))
         }
-        "remove" => FS_RECEIVERS.contains(&receiver),
-        "put" => DB_RECEIVERS.contains(&receiver) || HTTP_CLIENTS.contains(&receiver),
         _ => false,
     }
 }
@@ -3299,13 +3505,22 @@ mod tests {
         );
     }
 
-    /// New files reach the diff through `git add -N`; if git cannot add them (here the index
-    /// is locked), the change is not the whole change.
+    /// New files are read from disk; one Tamma cannot read (here its mode is 000) makes the
+    /// change not the whole change. A locked index stops nothing: no index of the checkout's
+    /// is written.
+    #[cfg(unix)]
     #[test]
-    fn review_a_new_file_git_could_not_add_is_not_an_empty_change() {
+    fn review_a_new_file_tamma_could_not_read_is_not_an_empty_change() {
+        use std::os::unix::fs::PermissionsExt;
         let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
-        repo.write("src/new.js", "db.save(sheet);\n");
         std::fs::write(repo.dir.path().join(".git/index.lock"), "").unwrap();
+        repo.write("src/new.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/new.js` changes a line with a write call.",
+        );
+        let new = repo.dir.path().join("src/new.js");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o000)).unwrap();
         refused(
             repo.verdict(&untouched("data")),
             "Tamma could not read the whole change from git",
@@ -3448,6 +3663,40 @@ mod tests {
             .unwrap();
         repo.git(&["commit", "-q", "-m", "latin-1 name"]);
         // The name is in the base commit and not on disk: the run deleted it.
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new link is read as its target text, as git would record it (never followed).
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_is_read_as_its_target_text() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        std::os::unix::fs::symlink("db.save(sheet);", repo.dir.path().join("src/link.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/link.js` changes a line with a write call.",
+        );
+    }
+
+    /// A new file whose name is not UTF-8 is never read under a near name (`caf\u{FFFD}.js`,
+    /// which may hold other text): the change is unreadable. Skipped where the file system
+    /// refuses such a name (APFS).
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_named_in_latin1_makes_the_change_unreadable() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let latin1 = repo
+            .dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"src/caf\xe9.js"));
+        if std::fs::write(&latin1, "db.save(sheet);\n").is_err() {
+            return;
+        }
+        repo.write("src/caf\u{FFFD}.js", "module.exports = 2;\n");
         refused(
             repo.verdict(&untouched("data")),
             "Tamma could not read the whole change from git",
@@ -3901,6 +4150,13 @@ mod tests {
             ),
             ("src/a.js", "await db.put(doc);", "a write call"),
             ("src/a.js", "await axios.post(url, body);", "a write call"),
+            ("src/a.js", "await axios.patch(url, body);", "a write call"),
+            ("src/a.js", "await queue.post(n/total);", "a write call"),
+            (
+                "src/a.js",
+                "await fetch(url, { method: 'delete' });",
+                "an HTTP write",
+            ),
             ("src/a.js", "stmt.executeUpdate();", "a write call"),
             ("src/a.py", "cursor.execute(query)", "a write call"),
             ("src/a.js", "store.save(sheet);", "a write call"),
@@ -4299,6 +4555,7 @@ mod tests {
             git: tamma_git::repo_guard::for_checks(&repo.git, repo.dir.path(), false).unwrap(),
             root: repo.dir.path(),
             base: "HEAD",
+            scratch: tempfile::tempdir().unwrap(),
         };
         assert_eq!(r.base_file("docs/RULES.md"), None);
         assert!(!ran.exists(), "a missing object was fetched");
@@ -4582,6 +4839,400 @@ mod tests {
         not_found(&[
             ("scripts/a.sh", "if (( n > 3 )); then"),
             ("scripts/a.sh", "if [[ \"$a\" > \"$b\" ]]; then"),
+        ]);
+    }
+
+    // ---- Review round 3 (PR 575 @ f1f13c17): each test reproduces one finding. ----
+
+    /// `git add -N` writes the index, and git then runs the checkout's `post-index-change` hook:
+    /// a program the checkout names, started by an n/a read.
+    #[cfg(unix)]
+    #[test]
+    fn review3_adding_new_files_to_the_index_runs_no_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let ran = keep.path().join("ran");
+        let hook = repo.dir.path().join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho post-index-change >> '{}'\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.write("src/new.js", "module.exports = 2;\n");
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "the checkout's own `post-index-change` hook ran during an n/a check"
+        );
+    }
+
+    /// `for_checks` switches a filter off with `-c filter.<name>.clean=`; git cuts a `-c` option
+    /// at its first `=`, so a driver whose name holds one (`[filter "a=b"]`) stays on.
+    #[cfg(unix)]
+    #[test]
+    fn review3_a_filter_driver_with_an_equals_sign_in_its_name_is_switched_off() {
+        let repo = Repo::new(&[("notes.txt", "one\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let (clean, ran) = marker_program(keep.path(), "clean", "cat");
+        let cfg = repo.dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!(
+            "[filter \"a=b\"]\n\tclean = {}\n",
+            clean.display()
+        ));
+        std::fs::write(&cfg, text).unwrap();
+        std::fs::write(
+            repo.dir.path().join(".git/info/attributes"),
+            "* filter=a=b\n",
+        )
+        .unwrap();
+        repo.write("notes.txt", "two, and longer\n");
+        let _ = repo.verdict(&untouched("data"));
+        assert!(
+            !ran.exists(),
+            "a filter driver named `a=b` ran during an n/a check"
+        );
+    }
+
+    /// `core.trustctime=false` and `core.checkStat=minimal` (settings the checkout may hold)
+    /// make git trust an index entry whose size and mtime match, so a file rewritten to the same
+    /// length with its old mtime reads as unchanged: `git diff <base>` shows nothing.
+    #[test]
+    fn review3_a_stat_cache_cannot_hide_a_rewritten_file() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let path = repo.dir.path().join("src/a.js");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mtime = |t| {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime(old);
+        repo.git(&["update-index", "--really-refresh"]);
+        repo.git(&["config", "core.trustctime", "false"]);
+        repo.git(&["config", "core.checkstat", "minimal"]);
+        // Same 20 bytes, the old mtime.
+        std::fs::write(&path, format!("{:<19}\n", "db.save(sheet);")).unwrap();
+        set_mtime(old);
+        assert!(
+            repo.verdict(&untouched("data")).is_some(),
+            "the n/a was accepted for a run that rewrote `src/a.js` to `db.save(sheet);`"
+        );
+    }
+
+    /// A call on the result of another call (`knex('t').insert(row)`) has no receiver the
+    /// verb rules can read.
+    #[test]
+    fn review3_a_write_called_on_the_result_of_a_call_is_found() {
+        found(&[
+            ("src/a.js", "await knex('t').insert(row);"),
+            ("src/a.js", "await knex('t').where({ id }).update(row);"),
+            ("src/a.js", "await knex('t').where({ id }).del();"),
+            ("src/a.ts", "await supabase.from('t').insert(row);"),
+            (
+                "src/a.ts",
+                "await supabase.from('t').update(row).eq('id', id);",
+            ),
+            (
+                "src/a.ts",
+                "await supabase.from('t').delete().eq('id', id);",
+            ),
+            ("src/a.py", "User.objects.filter(id=1).update(name=n)"),
+            ("src/a.py", "Model.objects.filter(id=1).delete()"),
+            ("src/a.go", "db.Where(\"id = ?\", 1).Delete(&User{})"),
+            ("app/a.rb", "Session.where(expired: true).delete_all"),
+        ]);
+    }
+
+    /// `post`, `put` and `patch` are HTTP writes; `delete` is not, and a request's method named
+    /// in an options object, a string or a capitalised Go or C# name is not read.
+    #[test]
+    fn review3_http_deletes_and_posts_named_by_method_are_found() {
+        found(&[
+            ("src/a.js", "await axios.delete(`/users/${id}`);"),
+            ("src/a.py", "requests.delete(url, timeout=5)"),
+            ("src/a.py", "httpx.delete(url)"),
+            ("src/a.js", "await fetch(url, { method: 'POST', body });"),
+            ("src/a.js", "await fetch(url, { method: 'PUT', body });"),
+            ("src/a.js", "await axios({ method: 'post', url, data });"),
+            ("src/a.py", "requests.request('POST', url, json=body)"),
+            ("src/a.go", "http.Post(url, \"application/json\", body)"),
+            ("src/A.cs", "await client.PostAsync(url, content);"),
+            ("src/A.cs", "await client.PutAsJsonAsync(url, body);"),
+        ]);
+    }
+
+    /// Rails' bang methods with arguments (`create!(`), and an instance's `update` and
+    /// `delete()`, are the commonest model writes.
+    #[test]
+    fn review3_model_instance_writes_are_found() {
+        found(&[
+            ("app/models/a.rb", "User.create!(name: name)"),
+            ("app/models/a.rb", "user.update(name: name)"),
+            ("app/models/a.rb", "@user.update!(name: name)"),
+            ("src/a.py", "obj.delete()"),
+            ("src/a.py", "queryset.delete()"),
+            ("src/a.py", "session.add(obj)"),
+            ("src/a.py", "session.add_all(objs)"),
+            ("src/a.py", "session.flush()"),
+            ("src/A.java", "em.merge(entity);"),
+            ("src/A.java", "em.flush();"),
+        ]);
+    }
+
+    /// The `data` item names migrations and data-shape changes; a schema change is not a write
+    /// to the gate.
+    #[test]
+    fn review3_a_schema_change_is_a_write() {
+        found(&[
+            (
+                "db/migrations/0002_add_email.sql",
+                "ALTER TABLE users ADD COLUMN email text;",
+            ),
+            (
+                "db/migrations/0003_sessions.sql",
+                "CREATE TABLE sessions (id integer PRIMARY KEY);",
+            ),
+            ("db/migrations/0004_drop.sql", "DROP TABLE sessions;"),
+            ("db/migrations/0005_trim.sql", "TRUNCATE sessions;"),
+            (
+                "migrations/versions/0006_add_email.py",
+                "op.add_column('users', sa.Column('email', sa.String()))",
+            ),
+            (
+                "migrations/versions/0007_users.py",
+                "op.create_table('users', sa.Column('id', sa.Integer()))",
+            ),
+            (
+                "db/migrate/0008_add_email.rb",
+                "add_column :users, :email, :string",
+            ),
+            ("db/migrate/0009_users.rb", "create_table :users do |t|"),
+            (
+                "migrations/0010_users.js",
+                "await knex.schema.createTable('users', (t) => {",
+            ),
+        ]);
+    }
+
+    /// Key-value and document stores: `setex` and `hset` are listed, `set`, `del` and the
+    /// modular Firestore calls are not.
+    #[test]
+    fn review3_key_value_and_document_store_writes_are_found() {
+        found(&[
+            ("src/a.js", "await redis.set(key, value);"),
+            ("src/a.js", "await redis.del(key);"),
+            ("src/a.js", "await redis.incr(key);"),
+            ("src/a.js", "await redis.expire(key, 60);"),
+            ("src/a.ts", "await setDoc(doc(db, 'users', id), data);"),
+            ("src/a.ts", "await addDoc(collection(db, 'users'), data);"),
+            ("src/a.ts", "await updateDoc(ref, data);"),
+            ("src/a.ts", "await deleteDoc(ref);"),
+        ]);
+    }
+
+    /// File calls of the JVM and .NET: `File.WriteAllText` is found, its neighbours are not.
+    #[test]
+    fn review3_jvm_and_dotnet_file_calls_are_writes() {
+        found(&[
+            ("src/A.java", "Files.copy(from, to);"),
+            ("src/A.java", "Files.move(from, to);"),
+            ("src/A.java", "Files.createFile(path);"),
+            ("src/A.java", "Files.createDirectories(dir);"),
+            ("src/A.java", "Files.deleteIfExists(path);"),
+            ("src/A.java", "var out = new FileWriter(path);"),
+            ("src/A.java", "var out = new FileOutputStream(path);"),
+            ("src/A.java", "file.mkdirs();"),
+            ("src/A.cs", "File.AppendAllText(path, line);"),
+            ("src/A.cs", "File.Copy(from, to);"),
+            ("src/A.cs", "File.Move(from, to);"),
+            ("src/A.cs", "Directory.CreateDirectory(dir);"),
+            ("src/a.kt", "file.appendText(line)"),
+        ]);
+    }
+
+    /// C's stdio, PHP's file functions and Rust's `OpenOptions` append.
+    #[test]
+    fn review3_c_php_and_rust_file_writes_are_found() {
+        found(&[
+            ("src/a.c", "FILE *f = fopen(path, \"w\");"),
+            ("src/a.c", "fwrite(buf, 1, n, f);"),
+            ("src/a.c", "fputs(line, f);"),
+            ("src/a.c", "fprintf(f, \"%d\\n\", n);"),
+            ("src/a.php", "file_put_contents($path, $data);"),
+            ("src/a.php", "fwrite($handle, $data);"),
+            (
+                "src/a.rs",
+                "let f = OpenOptions::new().create(true).append(true).open(path);",
+            ),
+        ]);
+    }
+
+    /// Redirect forms and file commands the shell patterns do not read.
+    #[test]
+    fn review3_more_shell_redirects_and_file_commands_are_writes() {
+        found(&[
+            ("scripts/a.sh", "echo \"$x\" >| \"$out\""),
+            ("scripts/a.sh", "make &> build.log"),
+            ("scripts/a.sh", "make &>> build.log"),
+            ("scripts/a.sh", "make >& build.log"),
+            ("scripts/a.sh", "echo x > /dev/shm/out"),
+            ("scripts/a.sh", "dd if=/dev/zero of=\"$img\" bs=1M count=1"),
+            ("scripts/a.sh", "sed -e 's/a/b/' -i \"$f\""),
+            ("scripts/a.sh", "gsed -i 's/a/b/' \"$f\""),
+            ("scripts/a.sh", "find \"$dir\" -type f -delete"),
+            ("scripts/a.sh", "ls \"$dir\" | xargs rm"),
+            ("scripts/a.sh", "trap 'rm -rf \"$tmp\"' EXIT"),
+            ("scripts/a.sh", "rsync -a \"$src/\" \"$dst/\""),
+            ("scripts/a.sh", "curl -X POST \"$url\""),
+        ]);
+    }
+
+    /// `(( ))` and `[[ ]]` are read as a comparison at "command position" only after a
+    /// fixed list of words; after `$(`, `{`, `else` and a `case` pattern's `)` they are not,
+    /// and `$(( ))` arithmetic is not either.
+    #[test]
+    fn review3_a_comparison_after_a_substitution_brace_or_else_is_not_a_redirect() {
+        not_found(&[
+            ("scripts/a.sh", "x=$( [[ \"$a\" > \"$b\" ]] && echo y )"),
+            ("scripts/a.sh", "bigger() { [[ \"$1\" > \"$2\" ]]; }"),
+            ("scripts/a.sh", "else [[ \"$a\" > \"$b\" ]] && x=1"),
+            ("scripts/a.sh", "case $x in a) (( n > m )) ;; esac"),
+            (
+                "scripts/a.sh",
+                "case $x in a) [[ \"$a\" > \"$b\" ]] ;; esac",
+            ),
+            ("scripts/a.sh", "x=$(( a > b ? a : b ))"),
+            ("scripts/a.sh", "echo $((n>3))"),
+        ]);
+    }
+
+    /// A `>` inside quotes, escaped, or in an awk program is not a redirect.
+    #[test]
+    fn review3_a_quoted_or_escaped_greater_than_is_not_a_redirect() {
+        not_found(&[
+            ("scripts/a.sh", "echo \"usage: a > b\""),
+            ("scripts/a.sh", "[ \"$a\" \\> \"$b\" ]"),
+            ("scripts/a.sh", "awk '$3 > 100 { print $1 }' \"$f\""),
+            ("scripts/a.sh", "echo 'usage: a > b'"),
+        ]);
+    }
+
+    /// `replaceAll` is string work, and `Write` on a `bytes.Buffer` or `strings.Builder` is
+    /// memory: the same kind of in-memory call the PR lists as not caught (`sb.append`).
+    #[test]
+    fn review3_string_replace_all_and_buffer_writes_are_not_data_writes() {
+        not_found(&[
+            ("src/a.js", "const slug = title.replaceAll(' ', '-');"),
+            (
+                "src/A.java",
+                "String slug = title.replaceAll(\" \", \"-\");",
+            ),
+            ("src/a.go", "buf.Write(chunk)"),
+            ("src/a.go", "sb.WriteString(name)"),
+        ]);
+    }
+
+    /// Only `app`, `router`, `server` and `route` are exempt as a route's receiver.
+    #[test]
+    fn review3_a_route_defined_on_any_router_is_not_a_write() {
+        not_found(&[
+            ("src/a.js", "userRouter.post('/', createUser);"),
+            ("src/a.js", "fastify.post('/users', handler);"),
+            ("src/a.js", "adminRouter.patch('/:id', updateUser);"),
+        ]);
+    }
+
+    /// Rows of `write_shapes.tsv` that no test reads (deleting each leaves every test green):
+    /// Python's `raise`, `try:` and `except`, and Rust's `Err(`. These pass on f1f13c17; they
+    /// fail when the row is deleted.
+    #[test]
+    fn review3_python_failure_paths_and_rust_err_are_found() {
+        found(&[
+            ("src/a.py", "raise ValueError(message)"),
+            ("src/a.py", "    try:"),
+            ("src/a.py", "except KeyError:"),
+            ("src/a.rs", "return Err(Error::Missing);"),
+        ]);
+    }
+
+    /// Entries that no test reads: a database call named for what it writes
+    /// (`db.insertUser(`), the one-segment receivers `manager`, `orm`, `table` and `objects` (`dao` only for `put`; its `update`/`delete` are found by the name suffix) and
+    /// `objects`, and the HTTP clients `superagent`, `https` and `request`. These pass on
+    /// f1f13c17; each fails when its entry is deleted.
+    #[test]
+    fn review3_listed_receivers_and_named_database_calls_are_found() {
+        found(&[
+            ("src/a.js", "await db.insertUser(user);"),
+            ("src/a.js", "await db.updateUser(user);"),
+            ("src/a.js", "await db.deleteUser(id);"),
+            ("src/a.js", "await db.createUser(user);"),
+            ("src/a.java", "manager.update(entity);"),
+            ("src/a.java", "orm.delete(entity);"),
+            ("src/a.js", "table.insert(row);"),
+            ("src/a.java", "dao.put(item);"),
+            ("src/a.py", "objects.update(name=n)"),
+            ("src/a.js", "superagent.put(url, body);"),
+            ("src/a.js", "https.put(options, body);"),
+            ("src/a.js", "request.put(url, body);"),
+        ]);
+    }
+
+    /// The edges of this round's rules: each line writes, or each does not.
+    #[test]
+    fn review3_fix_edges() {
+        found(&[
+            ("scripts/a.sh", "curl -X PUT \"$url\""),
+            ("scripts/a.sh", "curl -X PATCH \"$url\""),
+            ("scripts/a.sh", "curl -X DELETE \"$url\""),
+            (
+                "db/migrations/1.sql",
+                "alter table users add column email text;",
+            ),
+            ("db/migrations/2.sql", "create table sessions (id integer);"),
+            ("db/migrations/3.sql", "drop table sessions;"),
+            ("db/migrations/4.sql", "truncate sessions;"),
+            ("db/migrate/5.rb", "drop_table :users"),
+            ("db/migrate/6.rb", "rename_column :users, :a, :b"),
+            ("db/migrate/7.rb", "remove_column :users, :email"),
+            ("db/migrate/8.rb", "change_column :users, :email, :text"),
+            ("db/migrate/9.rb", "add_index :users, :email"),
+            ("src/a.js", "await fetch(url, { method: 'PATCH', body });"),
+            ("src/a.js", "await fetch(url, { method: 'DELETE' });"),
+            ("src/a.py", "requests.request('PUT', url, json=body)"),
+            ("src/a.js", "await redis.decr(key);"),
+            (
+                "src/a.rs",
+                "let f = OpenOptions::new().write(true).open(path);",
+            ),
+            ("src/a.js", "await axios.post('/api/users', body);"),
+            ("src/a.js", "await queue.post('jobs', job);"),
+            ("app/models/a.rb", "@user.update!(attrs)"),
+            ("src/a.js", "await users.replaceOne({ id }, doc);"),
+        ]);
+        not_found(&[
+            ("scripts/a.sh", "echo \"$msg\" >/dev/stderr"),
+            ("scripts/a.sh", "echo \"$msg\" >/dev/stdout"),
+            ("scripts/a.sh", "echo \"a \\\" > b\""),
+            ("src/a.js", "const v = await redis.get(key);"),
+            ("src/a.c", "fprintf(stderr, \"%s\\n\", msg);"),
+            ("src/a.c", "fputs(msg, stdout);"),
+            ("src/a.go", "outBuffer.Write(chunk)"),
+            ("src/a.go", "nameBuilder.WriteString(name)"),
+            ("src/a.js", "const s = fs.createReadStream(path);"),
+            (
+                "src/a.js",
+                "const h = crypto.createHash('sha256').update(data).digest('hex');",
+            ),
+            ("src/a.js", "chart.update();"),
+            ("src/a.ts", "  update(name: string): void {"),
+            ("src/a.js", "window.postMessage(data, '*');"),
         ]);
     }
 }
