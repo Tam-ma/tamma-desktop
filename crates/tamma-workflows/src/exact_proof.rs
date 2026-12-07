@@ -417,9 +417,11 @@ fn is_test_data_or_helper(path: &str) -> bool {
                 | "testhelpers"
                 | "testsupport"
         ) || (bare.starts_with("test")
-            && ["util", "helper", "support", "data"]
-                .iter()
-                .any(|w| bare.contains(w)))
+            && [
+                "util", "helper", "support", "data", "fixture", "mock", "stub", "fake",
+            ]
+            .iter()
+            .any(|w| bare.contains(w)))
     });
     const DATA: &[&str] = &[
         ".json", ".jsonc", ".json5", ".csv", ".tsv", ".txt", ".yaml", ".yml", ".toml", ".xml",
@@ -1143,6 +1145,8 @@ mod tests {
             "test/data/sheet.test.js",
             "test/testutils/sheet.js",
             "src/__fixtures__/sheet.test.js",
+            "test/test_fixtures/sheet.test.js",
+            "test/test_mocks/sheet.test.js",
         ] {
             let body = "it('d', () => {\n  assert.equal(out, \"=B2*C2\");\n});\n";
             let p = prove_files(&[("src/ops.js", ENGINE_JS), (path, body)], "=B2*C2");

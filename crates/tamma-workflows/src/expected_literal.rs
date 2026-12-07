@@ -454,6 +454,79 @@ fn py_in(text: &str, lx: &Lexed, pairs: &[Pair], from: usize, to: usize) -> Opti
     None
 }
 
+/// Whether the code between `from` and `to` compares at its top level (`==`, `!=`, `<`,
+/// `>`, Python ` in `): an expected value that is itself a comparison is a boolean.
+fn compares(text: &str, lx: &Lexed, pairs: &[Pair], from: usize, to: usize) -> bool {
+    let b = text.as_bytes();
+    let mut i = from;
+    while i < to {
+        if lx.class[i] == Class::Code {
+            // A call's arguments are its own; a grouping `( … )` is still this expression.
+            if let Some(&(_, close, kind)) = pairs.iter().find(|(o, _, _)| *o == i) {
+                if kind != b'(' || callee(text, lx, i).is_some() {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            let next = b.get(i + 1).copied();
+            let hit = match b[i] {
+                b'=' | b'!' => next == Some(b'='),
+                b'<' => true,
+                // Not an arrow `=>` or `->`.
+                b'>' => i == 0 || !b"=-".contains(&b[i - 1]),
+                _ => b[i..to].starts_with(b" in "),
+            };
+            if hit {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The clause of a boolean expression between `from` and `to` that holds `at`: the part
+/// between top-level `&&` / `||` (and Python ` and ` / ` or `).
+fn clause(
+    text: &str,
+    lx: &Lexed,
+    pairs: &[Pair],
+    (from, to): (usize, usize),
+    at: usize,
+    lang: Lang,
+) -> (usize, usize) {
+    let b = text.as_bytes();
+    let (mut start, mut i) = (from, from);
+    while i < to {
+        if lx.class[i] == Class::Code {
+            if let Some((_, close, _)) = pairs.iter().find(|(o, _, _)| *o == i) {
+                i = *close + 1;
+                continue;
+            }
+            let rest = &b[i..to];
+            let len = if rest.starts_with(b"&&") || rest.starts_with(b"||") {
+                2
+            } else if lang == Lang::Python && rest.starts_with(b" and ") {
+                5
+            } else if lang == Lang::Python && rest.starts_with(b" or ") {
+                4
+            } else {
+                0
+            };
+            if len > 0 {
+                if at < i {
+                    return (start, i);
+                }
+                start = i + len;
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (start, to)
+}
+
 /// Where a string literal stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pos {
@@ -479,10 +552,12 @@ fn position(text: &str, lx: &Lexed, pairs: &[Pair], lit: &StrLit, lang: Lang) ->
         let name = last(&path);
         let bare = path.trim_start_matches('.');
         // The title of a test or a group: the first argument.
+        // Only a string written straight in: `it.each(["…"])` is a table of inputs.
         if TITLED.contains(&first(&path)) && !path.starts_with('.') {
             let a = args(text, lx, pairs, open + 1, close);
+            let direct = k == 0 && !matches!(name, "each" | "for");
             return match a.first() {
-                Some(&(s, e)) if s <= lit.start && lit.end <= e => Pos::Title,
+                Some(&(s, e)) if direct && s <= lit.start && lit.end <= e => Pos::Title,
                 _ => Pos::Other,
             };
         }
@@ -496,7 +571,9 @@ fn position(text: &str, lx: &Lexed, pairs: &[Pair], lit: &StrLit, lang: Lang) ->
                 .iter()
                 .find(|(_, c, kind)| *kind == b'(' && *c + 1 == r);
             if let Some(&(ro, rc, _)) = receiver {
-                if callee(text, lx, ro).is_some_and(|(p, _)| last(&p) == "expect") {
+                if callee(text, lx, ro).is_some_and(|(p, _)| last(&p) == "expect")
+                    && !compares(text, lx, pairs, open + 1, close)
+                {
                     return Pos::Expected(ro + 1, rc);
                 }
             }
@@ -515,23 +592,38 @@ fn position(text: &str, lx: &Lexed, pairs: &[Pair], lit: &StrLit, lang: Lang) ->
             let want = usize::from(name != "assertIn");
             let (ws, we) = a[want];
             let (os, oe) = a[1 - want];
-            return if ws <= lit.start && lit.end <= we {
+            return if ws <= lit.start && lit.end <= we && !compares(text, lx, pairs, ws, we) {
                 Pos::Expected(os, oe)
             } else {
                 Pos::Other
             };
         }
         // `assert(actual === expected)`, `assert.ok(…)`, `assert!(…)`.
+        // Only the first argument (a message may follow), and only the `&&` / `||` clause
+        // that holds the literal.
         if BOOLEAN.contains(&bare) {
-            return match equals(text, lx, pairs, open + 1, close) {
-                Some((at, len)) if lit.start >= at + len => Pos::Expected(open + 1, at),
+            let Some(&first_arg) = args(text, lx, pairs, open + 1, close).first() else {
+                return Pos::Other;
+            };
+            if lit.start >= first_arg.1 {
+                return Pos::Other;
+            }
+            let (cs, ce) = clause(text, lx, pairs, first_arg, lit.start, lang);
+            return match equals(text, lx, pairs, cs, ce) {
+                Some((at, len))
+                    if lit.start >= at + len && !compares(text, lx, pairs, at + len, ce) =>
+                {
+                    Pos::Expected(cs, at)
+                }
                 _ => Pos::Other,
             };
         }
         // `assert.ok(out.includes("…"))`, `assert!(out.contains("…"))`.
         if path.len() > name.len() && matches!(name, "includes" | "contains") {
             if let Some(&(oo, _, _)) = rings[k + 1..].iter().find(|(_, _, kind)| *kind == b'(') {
-                if callee(text, lx, oo).is_some_and(|(p, _)| BOOLEAN.contains(&p.as_str())) {
+                if callee(text, lx, oo).is_some_and(|(p, _)| BOOLEAN.contains(&p.as_str()))
+                    && !compares(text, lx, pairs, open + 1, close)
+                {
                     return Pos::Expected(oo + 1, open);
                 }
             }
@@ -557,15 +649,20 @@ fn position(text: &str, lx: &Lexed, pairs: &[Pair], lit: &StrLit, lang: Lang) ->
             let to = args(text, lx, pairs, from, line_end)
                 .first()
                 .map_or(line_end, |(_, e)| *e);
+            if lit.start >= to {
+                return Pos::Other;
+            }
+            // Only the `and` / `or` clause that holds the literal.
+            let (from, to) = clause(text, lx, pairs, (from, to), lit.start, lang);
             if let Some((at, len)) = equals(text, lx, pairs, from, to) {
-                return if lit.start >= at + len {
+                return if lit.start >= at + len && !compares(text, lx, pairs, at + len, to) {
                     Pos::Expected(from, at)
                 } else {
                     Pos::Other
                 };
             }
             if let Some(at) = py_in(text, lx, pairs, from, to) {
-                return if lit.end <= at {
+                return if lit.end <= at && !compares(text, lx, pairs, from, at) {
                     Pos::Expected(at, to)
                 } else {
                     Pos::Other
@@ -589,7 +686,9 @@ fn test_scope(text: &str, lx: &Lexed, pairs: &[Pair], at: usize, lang: Lang) -> 
             let prev = line_start(pos - 1);
             let line = &text[prev..pos];
             let trimmed = line.trim_start();
-            if !trimmed.is_empty() && indent(line) < depth {
+            // A comment or a line of a string is not code, wherever it starts.
+            let code = lx.class.get(prev + indent(line)) == Some(&Class::Code);
+            if code && !trimmed.is_empty() && indent(line) < depth {
                 depth = indent(line);
                 let def = trimmed
                     .strip_prefix("async ")
@@ -658,7 +757,11 @@ pub(crate) fn expected_places(text: &str, lang: Lang, exact: &str) -> Vec<usize>
     let mut out = Vec::new();
     for s in expected {
         let scope = test_scope(text, &lx, &ps, s.start, lang);
-        if tainting.iter().any(|t| t.is_none() || *t == scope) {
+        // Outside every test (a helper's assertion), any other place taints it.
+        if tainting
+            .iter()
+            .any(|t| t.is_none() || scope.is_none() || *t == scope)
+        {
             continue;
         }
         let (from, to) = s.inner;
@@ -707,6 +810,8 @@ mod tests {
             "it('t', () => {\n  expect(got).toEqual({ formula: \"=SUM(A1:A4)\" });\n});\n",
             "it('t', () => {\n  assert.ok(out.includes(\"=SUM(A1:A4)\"));\n});\n",
             "it('t', () => {\n  assert(after.A6 === \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  assert(ok && after.A6 === \"=SUM(A1:A4)\", 'msg');\n});\n",
+            "it.each([[1, 2]])('t', (a, b) => {\n  expect(after.A6).toBe(\"=SUM(A1:A4)\");\n});\n",
             // A title that quotes it neither counts nor taints.
             "it('updates A6 to \"=SUM(A1:A4)\"', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n",
             // A sibling test that feeds it in is its own.
@@ -729,6 +834,17 @@ mod tests {
             "it('t', () => {\n  const fake = { a: \"=SUM(A1:A4)\" };\n  assert.equal(fake.a, \"=SUM(A1:A4)\");\n});\n",
             "function stub() { return \"=SUM(A1:A4)\"; }\nit('t', () => {\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
             "describe('d', () => {\n  beforeEach(() => { sheet.set('A6', \"=SUM(A1:A4)\"); });\n  it('t', () => {\n    assert.equal(after.A6, \"=SUM(A1:A4)\");\n  });\n});\n",
+            // Review round 4: a table of inputs is not a title.
+            "it.each([\"=SUM(A1:A4)\"])('t', (f) => expect(f).toBe(\"=SUM(A1:A4)\"));\n",
+            "test.each([[\"=SUM(A1:A4)\"]])('t', (f) => {\n  expect(f).toBe(\"=SUM(A1:A4)\");\n});\n",
+            // A helper's assertion fed by a test.
+            "function check(got) { assert.equal(got, \"=SUM(A1:A4)\"); }\nit('t', () => check(\"=SUM(A1:A4)\"));\n",
+            // A compound or a comparison in the expected place.
+            "it('t', () => {\n  assert(x === 1 && \"=SUM(A1:A4)\" === \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  assert.ok(x === 1 || \"=SUM(A1:A4)\" === \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  expect(true).toBe(\"=SUM(A1:A4)\" === \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  assert.equal(true, \"=SUM(A1:A4)\" == after.A6);\n});\n",
+            "it('t', () => {\n  assert(after.A6 === \"=SUM(A1:A4)\" == true);\n});\n",
         ] {
             assert_eq!(js(bad), 0, "{bad}");
         }
@@ -760,6 +876,30 @@ mod tests {
         assert_eq!(
             py("def test_t():\n    # \"=SUM(A1:A4)\"\n    assert x == 1\n"),
             0
+        );
+        // Review round 4: a compound assert, a comparison as the expected value.
+        assert_eq!(
+            py("def test_t():\n    assert x == 1 and \"=SUM(A1:A4)\" == \"=SUM(A1:A4)\"\n"),
+            0
+        );
+        assert_eq!(
+            py("def test_t():\n    assert got == (\"=SUM(A1:A4)\" == \"=SUM(A1:A4)\")\n"),
+            0
+        );
+        assert_eq!(
+            py("def test_t():\n    assert ok and after['A6'] == \"=SUM(A1:A4)\"\n"),
+            1
+        );
+        // A comment or a docstring line at column 0 inside the test is not where it ends.
+        for body in [
+            "def test_t():\n    sheet.set('A6', \"=SUM(A1:A4)\")\n# a note\n    assert after['A6'] == \"=SUM(A1:A4)\"\n",
+            "def test_t():\n    sheet.set('A6', \"=SUM(A1:A4)\")\n    doc = '''\nfirst\n'''\n    assert after['A6'] == \"=SUM(A1:A4)\"\n",
+        ] {
+            assert_eq!(py(body), 0, "{body}");
+        }
+        assert_eq!(
+            py("def test_t():\n    x = 1\n# a note\n    assert after['A6'] == \"=SUM(A1:A4)\"\n"),
+            1
         );
         // A sibling test is its own; a helper outside every test taints.
         assert_eq!(
