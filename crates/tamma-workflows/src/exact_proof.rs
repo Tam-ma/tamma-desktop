@@ -764,6 +764,13 @@ mod tests {
         let link = format!("diff --git a/src/a b/src/a\nindex 0000000..1111111 120000\n--- a/src/a\n+++ b/src/a\n{added}");
         assert!(added_lines(&link).is_empty());
         assert!(checkout_file(dir.path(), "src/row.js").is_some());
+        // A symlink is refused even when it points inside the checkout.
+        std::os::unix::fs::symlink(
+            dir.path().join("src/row.js"),
+            dir.path().join("src/alias.js"),
+        )
+        .unwrap();
+        assert!(checkout_file(dir.path(), "src/alias.js").is_none());
         for bad in [
             "",
             "/etc/passwd",
