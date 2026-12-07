@@ -442,13 +442,33 @@ fn the_recorded_flagged_npm_test_commands_are_the_command_they_carry() {
 // ---------------------------------------------------------------------------------------------
 
 impl Run {
-    /// The decision record of a request the floor refuses: its trigger, as JSON.
+    /// The decision record of a request the floor refuses as a change to Tamma's own state
+    /// (`governance.change`): its trigger, as JSON.
     fn trigger(&self, line: &str) -> serde_json::Value {
-        self.tool_trigger("Bash", json!({ "command": self.fill(line) }))
+        self.tool_trigger(
+            "Bash",
+            json!({ "command": self.fill(line) }),
+            "governance.change",
+        )
     }
 
-    /// [`Run::trigger`] for any tool's input.
-    fn tool_trigger(&self, tool: &str, input: serde_json::Value) -> serde_json::Value {
+    /// [`Run::trigger`] for a command that only reads Tamma's own state: refused the same way,
+    /// labelled as the read it is (`fs.read.outside`), never `governance.change`.
+    fn read_trigger(&self, line: &str) -> serde_json::Value {
+        self.tool_trigger(
+            "Bash",
+            json!({ "command": self.fill(line) }),
+            "fs.read.outside",
+        )
+    }
+
+    /// [`Run::trigger`] for any tool's input, refused as `action`.
+    fn tool_trigger(
+        &self,
+        tool: &str,
+        input: serde_json::Value,
+        action: &str,
+    ) -> serde_json::Value {
         let line = input.to_string();
         let req = ApprovalRequest {
             request_id: "roombook".into(),
@@ -462,7 +482,8 @@ impl Run {
             .policy(false)
             .classify_decision("", "", Some(&self.worktree), &req);
         let (_, audit) = DecisionModule::with_rules(75).decide_with_audit(&d);
-        assert_eq!(audit.action_id, "governance.change", "{line}");
+        assert_eq!(audit.action_id, action, "{line}");
+        assert_eq!(audit.level, 101, "{line}");
         // What the store keeps of the decision.
         let payload = audit.to_payload();
         let record = payload.to_string();
@@ -489,29 +510,37 @@ fn the_state_root_refusal_records_which_trigger_fired() {
         json!({"kind": "path_word", "entry": {"kind": "file", "name": "tamma.db"}, "part": 1})
     );
     assert_eq!(
-        run.trigger("cat {STATE}/worktrees/elsewhere/x"),
+        run.read_trigger("cat {STATE}/worktrees/elsewhere/x"),
         json!({"kind": "path_word", "entry": {"kind": "dir", "name": "worktrees"}, "part": 0})
     );
     // A name only the command spells is not kept.
     assert_eq!(
-        run.trigger("cat {STATE}/zz-not-an-entry"),
+        run.read_trigger("cat {STATE}/zz-not-an-entry"),
         json!({"kind": "path_word", "entry": {"kind": "other"}, "part": 0})
     );
     // No word spells the path: the `cat` opens it from the folder the `cd` moved to.
     assert_eq!(
-        run.trigger("ls ; cd {STATE}/.. && cat state/tamma.db"),
+        run.read_trigger("ls ; cd {STATE}/.. && cat state/tamma.db"),
         json!({"kind": "opened_path", "entry": {"kind": "file", "name": "tamma.db"}, "part": 2})
     );
     // The labels file, by its own name.
     let labels = STATE.join(env_floor::LABELS_FILE);
     assert_eq!(
-        run.tool_trigger("Read", json!({ "file_path": labels.to_str().unwrap() })),
+        run.tool_trigger(
+            "Read",
+            json!({ "file_path": labels.to_str().unwrap() }),
+            "fs.read.outside"
+        ),
         json!({"kind": "opened_path", "entry": {"kind": "labels_file", "name": env_floor::LABELS_FILE}})
     );
     // A tool, not a shell, opens it: no part.
     let db = STATE.join("tamma.db");
     assert_eq!(
-        run.tool_trigger("Read", json!({ "file_path": db.to_str().unwrap() })),
+        run.tool_trigger(
+            "Read",
+            json!({ "file_path": db.to_str().unwrap() }),
+            "fs.read.outside"
+        ),
         json!({"kind": "opened_path", "entry": {"kind": "file", "name": "tamma.db"}})
     );
 }
