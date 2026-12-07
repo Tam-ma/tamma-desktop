@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 392 | 382 |
 | network | 97 | 97 |
-| durable_state | 599 | 235 |
-| **all** | **1091** | **714** |
+| durable_state | 603 | 236 |
+| **all** | **1095** | **715** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -164,7 +164,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none |
+| `db.rs` | `backup_once`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -198,9 +198,10 @@ acts **Tamma itself** performs outside a turn.
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |
 | `net_hosts.rs` | `governance_hosts_clear`: 1 durable_state; `governance_hosts_grant`: 1 durable_state; `governance_hosts_revoke`: 1 durable_state; `open`: 1 durable_state; `record_caller_ask`: 3 durable_state | NET.CALLER_INFO.ASKED, NET.CALLER_INFO.CLEARED, NET.HOST.GRANTED, NET.HOST.REVOKED |
-| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 1 durable_state; `orc_wake`: 3 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.STATE.TERMINAL] |
+| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.STATE.TERMINAL] |
 | `orc/agent.rs` | `record`: 1 durable_state | none |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
+| `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 | `policy.rs` | `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |

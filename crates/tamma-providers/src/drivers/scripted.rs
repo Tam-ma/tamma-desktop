@@ -41,6 +41,8 @@ pub struct InteractiveTurn {
     pub usage_so_far: Vec<TokenUsage>,
     /// Fail with this error after the approval (and any steer) instead of finishing.
     pub fail: Option<ErrorKind>,
+    /// The harness whose tool the approval names (`None`: a tool of Tamma's own shapes).
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 #[derive(Debug, Clone)]
@@ -685,7 +687,7 @@ impl ScriptedDriver {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
-                tool_set: None,
+                tool_set: script.tool_set,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
@@ -693,7 +695,7 @@ impl ScriptedDriver {
                 input,
                 tool_use_id: Some(call_id.clone()),
                 suggestions: None,
-                tool_set: None,
+                tool_set: script.tool_set,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
             let decision = if req.tool_permitted(tool) {
