@@ -2036,6 +2036,7 @@ impl Workflows {
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
+                na_claims: Vec::new(),
             }
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
@@ -2068,6 +2069,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
+                &parsed.na_claims,
             )?,
             Kind::Debug => self.measure_debug(
                 work.as_ref(),
@@ -2244,7 +2246,29 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
+        na_claims: &[coding::NaClaim],
     ) -> Result<()> {
+        // An n/a on error handling, logging or data holds only with a reason Tamma checked
+        // here; one that does not is recorded as failed, and the note says why.
+        if !na_claims.is_empty() {
+            let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+            let repo = git.and_then(|git| trusted::NaRepo::new(git, root, &base));
+            // Design changes no files: there is no change to check yet.
+            let change = match &repo {
+                Some(r) if stage != coding::DESIGN => Some(r.change()),
+                _ => None,
+            };
+            let mut notes = Vec::new();
+            for claim in na_claims {
+                if let Some(note) = trusted::na_refusal(claim, change.as_ref(), repo.as_ref()) {
+                    stages::set_check(receipt, facts, stage, &claim.id, false, &note);
+                    notes.push(note);
+                }
+            }
+            if !notes.is_empty() {
+                facts.notes = Some(clip(&notes.join("\n"), coding::MAX_NOTES_CHARS));
+            }
+        }
         let red_hash = |facts: &Facts| red_hash(root, facts);
         // After Tamma's own lint run rewrote the guarded tests, a step that left them as the
         // linter did reports verify's hash (`Facts::lint_red_hash`).
@@ -2415,10 +2439,15 @@ impl Workflows {
                 };
                 c.tests_written = rc.tests_written();
                 c.tests_failed = rc.tests_failed();
-                // The receipt's reasons are a closed set; a refusal's own reason reaches the
-                // next attempt as a note.
+                // The receipt's reasons are a closed set; a refusal's own reason, and the
+                // tests the run names for it, reach the next attempt as a note.
                 c.fail_reason = Some(rc.receipt_reason().into());
-                if let Some(note) = trusted::refusal_note(&rc) {
+                let after_skipped = after
+                    .as_ref()
+                    .map(trusted::skipped_tests)
+                    .unwrap_or_default();
+                let ran_after = after_ran.clone().unwrap_or_default();
+                if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
                     facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);

@@ -15,6 +15,9 @@
 //! green (or a verify failure sent back to green) fails 3 times → WAIT needs_debug:
 //!   retry (with the root cause) → green | abort → escalate. At most 2 debug rounds.
 //! A commit that needs approval or is denied escalates (action_needs_approval / action_denied).
+//! An n/a on error_handling, logging, logs or data needs a reason Desktop checks
+//! (no_write_or_fail_path against the diff, or repo_rule against the repository); one it
+//! cannot check is recorded as failed, so the step runs again with a note that says why.
 //! ```
 //!
 //! This computer runs the root form on protocol v2: a spent green budget pauses with
@@ -155,6 +158,33 @@ fn already_passing_note(passing: u32, written: u32, names: Option<&[String]>) ->
     }
 }
 
+/// Items whose `n/a` needs a reason Tamma checks ([`NaReason`]): error handling, logging and
+/// data safety. A free-text reason ("lint forbids console") is not enough.
+pub fn na_needs_check(id: &str) -> bool {
+    matches!(id, "error_handling" | "logging" | "logs" | "data")
+}
+
+/// The reply's name for each [`NaReason`] kind.
+pub const NA_NO_WRITE_OR_FAIL_PATH: &str = "no_write_or_fail_path";
+pub const NA_REPO_RULE: &str = "repo_rule";
+
+/// Why an item is `n/a`, in a form Tamma checks against the change and the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NaReason {
+    /// The change touches no code path that writes or fails (checked against the run's diff).
+    NoWriteOrFailPath,
+    /// A repository rule rules the item out: `quote` is the rule's text in `file`.
+    RepoRule { file: String, quote: String },
+}
+
+/// An `n/a` on an item [`na_needs_check`] names, with the reason the reply gave (`None`: no
+/// reason Tamma can check).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaClaim {
+    pub id: String,
+    pub reason: Option<NaReason>,
+}
+
 /// What each checklist item asks for (shown in the step brief).
 pub fn check_text(stage: &str, id: &str) -> &'static str {
     match (stage, id) {
@@ -162,9 +192,9 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (DESIGN, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
         (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
         (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
-        (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility",
+        (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
         (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
-        (RED, "edge_cases") => "tests for the edge cases named in the design notes",
+        (RED, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
         (RED, "invalid_input") => "tests for invalid input",
         (RED, "failure_paths") => "tests that the error handling works: each expected failure gives the designed result",
         (RED, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
@@ -177,11 +207,11 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (VERIFY, "run") => "the change was run and its real output checked, not only the tests",
         (VERIFY, "logs") => "the logs it produces were read: no noise, no secrets, errors logged once with context",
         (VERIFY, "traces") => "the traces or metrics it adds show up",
-        (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one",
+        (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one; a write made to fail leaves no change visible, because state changes only after the write succeeds (nothing in memory or a cache is updated before the write is done)",
         (SELF_REVIEW, "error_handling") => "error handling matches the design notes, in the new code and in the existing code the change edits or relies on; no swallowed errors on those paths",
         (SELF_REVIEW, "logging") => "logging matches the design notes: each failure on the existing paths the change edits or relies on is reported where a person or an operator sees it; no secrets or personal data",
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
-        (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes",
+        (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
         (SELF_REVIEW, "docs") => "docs and comments are updated where behaviour or usage changed",
         (SELF_REVIEW, "config") => "config and environment changes are documented and have safe defaults",
@@ -351,6 +381,8 @@ pub struct State {
     now_ms: i64,
 }
 
+/// How an `n/a` on error handling, logging or data is given (shown in the step brief).
+pub const NA_RULE: &str = "An n/a on error_handling, logging, logs or data needs a reason Tamma can check, in the item's `na`: {\"kind\": \"no_write_or_fail_path\"} when the change touches no code that writes or fails (Tamma reads the run's change from git), or {\"kind\": \"repo_rule\", \"file\": \"a document, config file or linter config the repository tracks at the run's base, unchanged by this run\", \"quote\": \"the rule's own words in that file\"}. The quote must forbid something (never, must not, do not, forbid, or a linter's no-… rule) and name what it is about (console, log or print for logging; throw, catch, error or exception for error handling; write, store, persist, save or database for data). Code that already logs disproves a logging rule; for error handling and data, a touched line that writes or fails means the item applies. At design there is no change yet: mark the item done with the plan, or cite a repo_rule. An n/a Tamma cannot check is sent back.";
 pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs (the root cause is given below). Fix that cause; do not edit the red tests.";
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
@@ -1367,6 +1399,10 @@ impl State {
         let checks = required_checks(&self.stage);
         if !checks.is_empty() {
             b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Evidence is the commands you ran and a short summary of their output; for n/a it is the reason. A receipt without evidence is sent back.\n\n");
+            if checks.iter().any(|id| na_needs_check(id)) {
+                b.push_str(NA_RULE);
+                b.push_str("\n\n");
+            }
             for id in checks {
                 b.push_str(&format!("- `{id}`: {}", check_text(&self.stage, id)));
                 if must_be_done(&self.stage, id) {
@@ -1690,6 +1726,23 @@ mod tests {
         );
         assert_eq!(s.stage, GREEN);
         assert_eq!(s.failures[SELF_REVIEW], ["red_tests_edited"]);
+    }
+
+    /// Roombook-move: a series move checked each moved booking against the others it left
+    /// alone, never against each other, and red had no test for it. Red's brief asks for one.
+    #[test]
+    fn the_red_brief_asks_for_tests_where_items_changed_together_conflict() {
+        let red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        assert_eq!(red.stage, RED);
+        let brief = red.brief();
+        assert!(
+            brief.contains("items changed by the same operation conflicting with each other"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("a series move whose moved bookings overlap each other"),
+            "{brief}"
+        );
     }
 
     #[test]
@@ -2419,6 +2472,29 @@ mod tests {
             }
         }
         assert_eq!(evidence_gaps(VERIFY, v.coding.as_ref()), ["tests"]);
+    }
+
+    /// The data checks ask for state that changes only after the write succeeds, and the steps
+    /// with an error handling, logging or data item say how an n/a on them is given.
+    #[test]
+    fn data_checks_ask_for_write_then_state_and_na_needs_a_checkable_reason() {
+        for stage in [DESIGN, VERIFY, SELF_REVIEW] {
+            assert!(
+                check_text(stage, "data").contains("state changes only after the write succeeds"),
+                "{stage}"
+            );
+            let b = State::initial(&[], DEFAULT_WAIT_SECS).go(stage).brief();
+            assert!(b.contains(NA_RULE), "{stage}");
+        }
+        assert!(check_text(DESIGN, "data").contains("a write that fails leaves no change visible"));
+        for stage in [RED, GREEN, REFACTOR] {
+            let b = State::initial(&[], DEFAULT_WAIT_SECS).go(stage).brief();
+            assert!(!b.contains(NA_RULE), "{stage}");
+        }
+        assert!(["error_handling", "logging", "logs", "data"]
+            .into_iter()
+            .all(na_needs_check));
+        assert!(!na_needs_check("traces") && !na_needs_check("lint"));
     }
 
     #[test]
