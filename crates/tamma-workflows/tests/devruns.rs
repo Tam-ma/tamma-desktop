@@ -1395,6 +1395,26 @@ struct FakeBrain {
     /// The next `next_step` / `cancel` waits here until the test lets it go on.
     next_hold: Mutex<Option<Gate>>,
     cancel_hold: Mutex<Option<Gate>>,
+    /// What `/workflows/active` answers.
+    active: Mutex<Active>,
+    /// The thread each `/workflows/active` call asked for.
+    active_calls: Mutex<Vec<Option<String>>>,
+}
+
+/// What the fake `/workflows/active` answers.
+#[derive(Debug)]
+enum Active {
+    /// Not supported (the default, like a backend without the call).
+    Unsupported,
+    /// The server is unreachable.
+    Fail,
+    /// The server's open runs.
+    List(Vec<tamma_workflows::requirements::ActiveRun>),
+    /// A bounded device-wide list, and what a thread's own list holds.
+    Split {
+        device: Vec<tamma_workflows::requirements::ActiveRun>,
+        thread: Vec<tamma_workflows::requirements::ActiveRun>,
+    },
 }
 
 /// Where a fake call stops: it says it arrived, then waits to be let go.
@@ -1453,6 +1473,8 @@ impl FakeBrain {
                 cancel_answer: Mutex::new(None),
                 next_hold: Mutex::new(None),
                 cancel_hold: Mutex::new(None),
+                active: Mutex::new(Active::Unsupported),
+                active_calls: Mutex::new(Vec::new()),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1573,6 +1595,26 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             ));
         }
         self.local.cancel(token).map(Self::mark)
+    }
+    fn active(
+        &self,
+        thread_id: Option<&str>,
+    ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>> {
+        self.active_calls
+            .lock()
+            .unwrap()
+            .push(thread_id.map(str::to_owned));
+        match &*self.active.lock().unwrap() {
+            Active::Unsupported => Ok(None),
+            Active::Fail => Err(tamma_workflows::WorkflowError::conflict(
+                "Tamma AI unreachable",
+            )),
+            Active::List(runs) => Ok(Some(runs.clone())),
+            Active::Split { device, thread } => Ok(Some(match thread_id {
+                None => device.clone(),
+                Some(_) => thread.clone(),
+            })),
+        }
     }
 }
 
@@ -1703,6 +1745,186 @@ fn on_tamma_ai_a_debug_hunt_runs_here_and_sends_only_closed_values() {
             BRIEF_MARKER,
         ],
     );
+}
+
+/// A debug run on Tamma AI that waits for the person, and the restarted service holding it.
+fn waiting_debug_on_brain(f: &Fx, brains: &[Arc<FakeBrain>]) -> (Workflows, String) {
+    let wf = f.open_on_brain(brains);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    f.start(
+        &wf,
+        "Fix crash on export",
+        json!({"labels": [tamma_workflows::devruns::CAUSE_UNKNOWN_LABEL, "tamma:backend-bug"]}),
+    );
+    let run = run_of(&wf, "debug");
+    assert_eq!(run["engine"], "brain", "{run}");
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    drop(wf);
+    (f.open_on_brain(brains), id)
+}
+
+/// The server's entry for the run `run` (as this computer holds it), at `round`.
+fn server_entry(run: &Value, round: u32) -> tamma_workflows::requirements::ActiveRun {
+    tamma_workflows::requirements::ActiveRun {
+        remote_run_id: "srv-run".into(),
+        workflow_id: Kind::Debug.brain_workflow_id().into(),
+        stage_id: run["stage"].as_str().unwrap().into(),
+        stage_label: run["stage"].as_str().unwrap().into(),
+        waiting_for: "human".into(),
+        wait: Some(serde_json::from_value(run["wait"].clone()).unwrap()),
+        round,
+        thread_id: None,
+        updated_at_ms: 0,
+    }
+}
+
+#[test]
+fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    *brains[0].active.lock().unwrap() = Active::List(vec![server_entry(&before, 2)]);
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    // Asked the server once, device-wide: the run is still open there, on the same wait.
+    assert_eq!(*brains[0].active_calls.lock().unwrap(), vec![None]);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
+    assert_eq!(r["round"], 2, "{r}");
+    assert!(r["last_error"].is_null(), "{r}");
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+
+    // A server that moved past the wait this computer holds is not adopted: the run says so.
+    let mut moved = server_entry(&before, 2);
+    moved.wait.as_mut().unwrap().wait_id = "w-elsewhere".into();
+    *brains[0].active.lock().unwrap() = Active::List(vec![moved]);
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
+    assert!(
+        r["last_error"].as_str().unwrap().contains("out of step"),
+        "{r}"
+    );
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_tamma_ai_already_ended_is_settled_on_resume_once() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    // The server no longer lists the run (its own thread neither): it ended there.
+    *brains[0].active.lock().unwrap() = Active::List(Vec::new());
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    // Device-wide first, then the run's own thread before ending it.
+    let calls = brains[0].active_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], None);
+    assert!(calls[1].is_some());
+    // The server's own answer said how it ended; nothing is sent again on the next resume.
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn a_run_tamma_ai_finished_takes_the_servers_end() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    *brains[0].active.lock().unwrap() = Active::List(Vec::new());
+    // The run ended on the server (e.g. answered on another device and escalated there).
+    *brains[0].cancel_answer.lock().unwrap() = Some(DevDecision::Escalate {
+        stage_id: debug::INTAKE.into(),
+        reason_code: "rounds_spent".into(),
+        message: String::new(),
+    });
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(r["outcome_code"], "rounds_spent", "{r}");
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_run_missing_from_the_device_list_but_open_on_its_thread_is_kept() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    // A bounded device-wide list left it out; its own thread lists it, so nothing ends.
+    *brains[0].active.lock().unwrap() = Active::Split {
+        device: Vec::new(),
+        thread: vec![server_entry(&before, 0)],
+    };
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(brains[0].active_calls.lock().unwrap().len(), 2);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+#[test]
+fn offline_or_without_tamma_ai_a_resume_keeps_the_runs_stored_here() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+
+    // The server is unreachable: nothing changes, nothing is cancelled.
+    *brains[0].active.lock().unwrap() = Active::Fail;
+    let list = wf.devruns_resume(json!({})).unwrap();
+    assert!(list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["run_id"] == id.as_str()));
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"], before["wait"]);
+    assert!(r["last_error"].is_null(), "{r}");
+
+    // Signed out (the backend lists nothing): the same.
+    *brains[0].active.lock().unwrap() = Active::Unsupported;
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+
+    // Tamma AI not connected at all: the run still resumes from what is stored here.
+    drop(wf);
+    let wf = f.open();
+    let list = wf.devruns_resume(json!({})).unwrap();
+    assert!(list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["run_id"] == id.as_str()));
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"], before["wait"]);
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
 
 #[test]
