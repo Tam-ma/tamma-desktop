@@ -1074,13 +1074,25 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     assert!(followup
         .prompt
         .contains(tamma_workflows::issues::UNTRUSTED_NOTE));
-    // (The project's recent events are fenced too, so the issue is in one of several blocks.)
-    assert!(followup
-        .prompt
-        .split("<untrusted_issue_data>\n")
-        .skip(1)
-        .filter_map(|rest| rest.split("</untrusted_issue_data>").next())
-        .any(|fenced| fenced.contains("Crash when saving an empty file")));
+    // Strip every properly closed fenced block; the issue text must not appear outside them.
+    let (mut outside, mut rest) = (String::new(), followup.prompt.as_str());
+    while let Some(open) = rest.find("<untrusted_issue_data>") {
+        outside.push_str(&rest[..open]);
+        let after_open = &rest[open + "<untrusted_issue_data>".len()..];
+        let close = after_open
+            .find("</untrusted_issue_data>")
+            .expect("every untrusted fence is closed");
+        rest = &after_open[close + "</untrusted_issue_data>".len()..];
+    }
+    outside.push_str(rest);
+    assert!(
+        !outside.contains("Crash when saving an empty file"),
+        "issue title appeared outside a fence: {outside}"
+    );
+    assert!(
+        !outside.contains(BODY_CANARY),
+        "issue body appeared outside a fence: {outside}"
+    );
     let tools = wf.orc_tools().unwrap();
     assert!(tools["tools"]
         .as_array()

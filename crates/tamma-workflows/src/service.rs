@@ -898,6 +898,7 @@ impl Workflows {
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
         let help_answered = self.recover_help_answers()?;
+        let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
         let requirements = if self.cfg.resume_on_recover {
@@ -957,6 +958,7 @@ impl Workflows {
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,
+            "side_quests_interrupted": side_quests_interrupted,
             "wakes_redelivered": wakes,
             "resumed": resumed,
             "requirements_open": requirements,

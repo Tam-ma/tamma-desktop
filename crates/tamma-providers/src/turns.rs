@@ -49,6 +49,9 @@ use crate::hub::{ProviderHub, TurnSpec};
 pub const MAX_BUFFERED_EVENTS: usize = 10_000;
 /// Concurrently running streaming turns per daemon.
 pub const MAX_RUNNING_TURNS: usize = 16;
+/// Live-turn slots beyond [`MAX_RUNNING_TURNS`] only the person's messages to the Orchestrator
+/// may take ([`crate::hub::is_person_chat_key`]).
+pub const ORCHESTRATOR_RESERVE: usize = 2;
 /// Finished turns kept for late `events` / `status` reads.
 const MAX_FINISHED_TURNS: usize = 64;
 /// Longest `provider.turn.events` long-poll.
@@ -1870,7 +1873,16 @@ impl ActiveTurnRegistry {
             ))
             .with_data(json!({"reason": crate::hub::ROUTE_BUSY})));
         }
-        if running.len() >= MAX_RUNNING_TURNS {
+        // The person's own messages to the Orchestrator keep a reserve: background agents,
+        // wake-ups and step agents filling every slot never leave the person unanswered.
+        let limit = if spec.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
+            && crate::hub::is_person_chat_key(&spec.workflow_id)
+        {
+            MAX_RUNNING_TURNS + ORCHESTRATOR_RESERVE
+        } else {
+            MAX_RUNNING_TURNS
+        };
+        if running.len() >= limit {
             return Err(HubError::new(
                 tamma_core::ErrorCode::Overloaded,
                 "too many live provider turns",

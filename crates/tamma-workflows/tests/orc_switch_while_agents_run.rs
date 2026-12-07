@@ -209,7 +209,6 @@ fn a_model_then_provider_switch_on_the_orchestrator_does_not_wait_for_a_running_
         let step = s.spawn(|| agent.run(&plan_step()));
         started.recv_timeout(Duration::from_secs(30)).unwrap();
 
-        let at = Instant::now();
         let model_switch = chat
             .reply(&chat_request("use n", Some(("first", "n"))))
             .unwrap();
@@ -222,7 +221,6 @@ fn a_model_then_provider_switch_on_the_orchestrator_does_not_wait_for_a_running_
             provider_switch.provider_instance_id.as_deref(),
             Some("second")
         );
-        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
         // A route switch takes effect for the next Orchestrator turn: nothing is in flight on
         // the Orchestrator's route, though the step still is on its own.
         let switched = rig.hub.switch_route(orc_switch("first", "n")).unwrap();
@@ -268,13 +266,19 @@ fn a_switch_message_takes_effect_at_once_while_the_orchestrators_own_turn_is_liv
         let running = s.spawn(|| chat.reply(&chat_request("long reply", None)));
         started.recv_timeout(Duration::from_secs(30)).unwrap();
 
-        let at = Instant::now();
         let switched = chat.reply(&chat_request("use second", Some(("second", "m"))));
-        let took = at.elapsed();
+        let earlier_still_running = rig.turns.list()["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["workflow_id"] == "orc-shop" && t["status"] == "running");
         // Released before any assertion, so a failure never leaves the earlier turn waiting.
         release.send(()).unwrap();
         let switched = switched.expect("never refused while the earlier turn runs");
-        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(
+            earlier_still_running,
+            "the switch answered while the earlier turn was still running"
+        );
         assert_eq!(switched.provider_instance_id.as_deref(), Some("second"));
         let done = running.join().unwrap().unwrap();
         assert_eq!(done.provider_instance_id.as_deref(), Some("first"));
@@ -747,17 +751,31 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
         Some(format!("orc-proj:wake:{trigger}").as_str())
     );
     assert!(
-        // What it brought back is fenced as untrusted data.
         wake.prompt.contains(&format!(
-            "Background thread \"chat.history\" ({quest}) finished: completed. Result: <untrusted_issue_data>\n"
+            "Background thread \"chat.history\" ({quest}) finished: completed. Its result is in the Sub-agents section."
         )),
         "{}",
         wake.prompt
     );
+    assert!(
+        // What it brought back is fenced as untrusted data in the Sub-agents section.
+        wake.prompt.contains(&format!(
+            "- background thread {quest} (chat.history, \"chat.history\"): finished (completed); started by orc-proj; result: <untrusted_issue_data>\n"
+        )),
+        "{}",
+        wake.prompt
+    );
+    assert!(
+        h.chat
+            .forgotten()
+            .iter()
+            .any(|r| r.workflow_id.as_deref() == Some(format!("orc-proj:wake:{trigger}").as_str())),
+        "wake-up turn reports its ephemeral key for pruning"
+    );
 }
 
 /// Without a background runner (a host that installs none), a side task runs inside the turn,
-/// as before, and a background agent's turn runs on a key of its own.
+/// as before, and `background_agent` is neither offered nor allowed inline.
 #[test]
 fn without_a_background_runner_a_side_task_runs_in_the_turn() {
     let (h, repo) = common::Harness::new().with_git();
@@ -770,10 +788,8 @@ fn without_a_background_runner_a_side_task_runs_in_the_turn() {
                 "background_agent",
                 json!({"title": "Look", "task": "Read the README."}),
             ),
-            ("background_agent", json!({"title": "Empty"})),
         ],
     ));
-    h.chat.push(reply("The agent is done.", &[]));
     h.chat.push(reply("Done.", &[]));
     let out = wf
         .orc_project_chat(
@@ -785,15 +801,12 @@ fn without_a_background_runner_a_side_task_runs_in_the_turn() {
     let results = out["tool_results"].as_array().unwrap();
     assert_eq!(results[0]["status"], "completed", "{out}");
     assert!(results[0]["result"]["side_quest_id"].is_null(), "{out}");
-    assert_eq!(results[1]["result"], "The agent is done.", "{out}");
-    assert_eq!(results[2]["status"], "failed");
-    assert_eq!(results[2]["reason"], "A background agent needs a task.");
-    let agent = &h.chat.calls()[1];
-    assert_eq!(
-        agent.workflow_id.as_deref(),
-        Some(format!("orc-proj:agent:{}", out["message_id"].as_str().unwrap()).as_str())
+    assert_eq!(results[1]["status"], "denied", "{out}");
+    assert_eq!(results[1]["reason"], "not in the orchestrator toolset");
+    assert!(
+        !h.chat.calls()[0].prompt.contains("- background_agent:"),
+        "background_agent is not offered without a runner"
     );
-    assert_eq!(agent.allowed_tools, Some(Vec::new()));
     assert!(stored(&h, "ORC.SIDE_QUEST.STARTED").is_empty());
 }
 
@@ -872,12 +885,17 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
         let docs = s.spawn(|| wf.run_side_quest("proj", &ids[0]));
         let key = started.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(key, format!("orc-proj:quest:{}", ids[0]));
-        let at = Instant::now();
         let switched = say("Carry on with second", Some(("second", "m")));
-        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        let still_running = stored(&h, "ORC.SIDE_QUEST.FINISHED").is_empty();
         assert_eq!(switched["reply"], "Acknowledged: Carry on with second");
         // The new Orchestrator read both threads, their state and their full task.
         let prompt = h.chat.calls().last().unwrap().prompt.clone();
+        release.send(()).unwrap();
+        let done = docs.join().unwrap().unwrap();
+        assert!(
+            still_running,
+            "the switch answered while the background agent was still running"
+        );
         for (id, title, task) in [
             (&ids[0], "Docs", "Summarise the docs folder."),
             (
@@ -895,8 +913,6 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
                 "{prompt}"
             );
         }
-        release.send(()).unwrap();
-        let done = docs.join().unwrap().unwrap();
         assert_eq!(done["status"], "completed", "{done}");
     });
     // The second agent starts after the switch, still on the model it was started with.
@@ -918,20 +934,27 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
             "{payload}"
         );
     }
-    // Each result wakes the Orchestrator the person has now, on a key of its own.
+    // Both finishing threads coalesce into one pending wake-up for the Orchestrator the person
+    // has now, on a key of its own.
     let woken = wakes.lock().unwrap().clone();
     assert_eq!(woken.len(), 2);
-    for (project, trigger) in &woken {
-        wf.orc_wake(project, trigger).unwrap();
-        let wake = h.chat.calls().last().cloned().unwrap();
-        assert_eq!(wake.model, pin("second", "m"));
-        assert_eq!(
-            wake.workflow_id.as_deref(),
-            Some(format!("orc-proj:wake:{trigger}").as_str())
-        );
-    }
-    // The question the second agent raised reached the new Orchestrator with its thread id.
+    assert_eq!(
+        woken[0].1, woken[1].1,
+        "finishing background threads coalesce into one pending wake-up"
+    );
+    let first_wake = wf.orc_wake(&woken[0].0, &woken[0].1).unwrap();
+    assert!(first_wake["reply"].is_string(), "{first_wake}");
+    let duplicate_wake = wf.orc_wake(&woken[1].0, &woken[1].1).unwrap();
+    assert_eq!(
+        duplicate_wake["state"], "already_handled",
+        "{duplicate_wake}"
+    );
     let wake = h.chat.calls().last().cloned().unwrap();
+    assert_eq!(wake.model, pin("second", "m"));
+    assert_eq!(
+        wake.workflow_id.as_deref(),
+        Some(format!("orc-proj:wake:{}", woken[0].1).as_str())
+    );
     // The new Orchestrator reads each finished thread's result, fenced as untrusted data.
     assert!(
         wake.prompt.contains(&format!(
@@ -1000,16 +1023,23 @@ fn a_switch_while_a_wake_up_turn_runs_is_answered_at_once() {
             chat.reply(&req)
         });
         started.recv_timeout(Duration::from_secs(30)).unwrap();
-        let at = Instant::now();
         let switched = chat
             .reply(&chat_request("use second", Some(("second", "m"))))
             .unwrap();
-        assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
-        assert_eq!(switched.provider_instance_id.as_deref(), Some("second"));
+        let wake_still_running = rig.turns.list()["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["workflow_id"] == "orc-shop:wake:trigger-1" && t["status"] == "running");
         // Nothing is live on the chat key, so the route switch is not deferred.
         let route = rig.hub.switch_route(orc_switch("second", "m")).unwrap();
-        assert_eq!(route["scheduled_for_next_turn"], false, "{route}");
         release.send(()).unwrap();
+        assert!(
+            wake_still_running,
+            "the switch answered while the wake-up turn was still running"
+        );
+        assert_eq!(switched.provider_instance_id.as_deref(), Some("second"));
+        assert_eq!(route["scheduled_for_next_turn"], false, "{route}");
         let woke = wake.join().unwrap().unwrap();
         assert_eq!(woke.provider_instance_id.as_deref(), Some("first"));
     });
@@ -1065,5 +1095,486 @@ fn a_background_agents_turn_has_its_own_thread_and_never_defers_a_switch() {
         threads,
         ["orc-shop".to_owned(), "orc-shop:quest:sq-1".to_owned()].into(),
         "{threads:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review round 1 (#596) tests.
+// ---------------------------------------------------------------------------------------------
+
+/// The Orchestrator stays answerable (the owner's ruling: its key is never blocked). Background
+/// agents, wake-ups and busy-key messages each take a live-turn slot of the hub, which holds
+/// `MAX_RUNNING_TURNS` in all, so enough background agents must never leave the person's
+/// message refused with "too many live provider turns".
+#[test]
+fn the_person_is_answered_while_background_agents_hold_every_other_live_turn_slot() {
+    let rig = Rig::new();
+    let chat = rig.chat();
+    let mut releases = Vec::new();
+    std::thread::scope(|s| {
+        let mut quests = Vec::new();
+        for i in 0..tamma_providers::turns::MAX_RUNNING_TURNS {
+            let (started, release) = rig.hold_next_turn("first");
+            let chat = &chat;
+            quests.push(s.spawn(move || {
+                let mut req = chat_request(&format!("research {i}"), Some(("first", "m")));
+                req.workflow_id = Some(format!("orc-shop:quest:sq-{i}"));
+                chat.reply(&req)
+            }));
+            started.recv_timeout(Duration::from_secs(30)).unwrap();
+            releases.push(release);
+        }
+        let person = chat.reply(&chat_request("are you there?", None));
+        // Released before any assertion, so a failure never leaves the agents waiting.
+        drop(releases);
+        for quest in quests {
+            quest.join().unwrap().unwrap();
+        }
+        let person = person.expect("the Orchestrator answers the person while agents run");
+        assert!(person.provider_instance_id.is_some());
+    });
+}
+
+/// A route switch scheduled while the Orchestrator's turn runs belongs to the next Orchestrator
+/// turn. When that turn runs on a key of its own (the chat key being busy), it carries the
+/// switch: the person who switched to `second` is answered by `second`.
+#[test]
+fn a_route_switch_made_while_a_turn_runs_reaches_the_next_message_on_its_own_key() {
+    let rig = Rig::new();
+    let chat = rig.chat();
+    chat.reply(&chat_request("hello", None)).unwrap();
+    let (started, release) = rig.hold_next_turn("first");
+    std::thread::scope(|s| {
+        let running = s.spawn(|| chat.reply(&chat_request("long reply", None)));
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        let switched = rig.hub.switch_route(orc_switch("second", "m")).unwrap();
+        assert_eq!(switched["scheduled_for_next_turn"], true, "{switched}");
+        let next = chat.reply(&chat_request("next message", None));
+        release.send(()).unwrap();
+        running.join().unwrap().unwrap();
+        let next = next.unwrap();
+        assert_eq!(
+            next.provider_instance_id.as_deref(),
+            Some("second"),
+            "the message after the switch runs on the account switched to"
+        );
+    });
+}
+
+/// A wake-up is pinned to the account that answered last. When that account has been removed
+/// (the usual reason to switch), the wake-up follows the configured order: it never fails, which
+/// would lose the background thread's result.
+#[test]
+fn a_wake_up_pinned_to_an_account_since_removed_fails_over_instead_of_failing() {
+    let rig = Rig::new();
+    let chat = rig.chat();
+    let answered = chat
+        .reply(&chat_request("hello", Some(("second", "m"))))
+        .unwrap();
+    assert_eq!(answered.provider_instance_id.as_deref(), Some("second"));
+    rig.hub.remove("second", None).unwrap();
+    let mut wake = chat_request("Wake-up: thread finished", Some(("second", "m")));
+    wake.workflow_id = Some("orc-shop:wake:trigger-1".into());
+    let woke = chat
+        .reply(&wake)
+        .expect("a wake-up never stalls on the account that answered last");
+    assert_eq!(woke.provider_instance_id.as_deref(), Some("first"));
+}
+
+/// A help reply pinned to a removed account also fails over through the chain, and picks up a
+/// pending project route switch when one is waiting.
+#[test]
+fn a_help_reply_pinned_to_a_removed_account_fails_over_and_follows_switches() {
+    let rig = Rig::new();
+    let chat = rig.chat();
+    chat.reply(&chat_request("hello", None)).unwrap();
+    // While the chat turn is running, a route switch to `second` reaches a help reply too.
+    let (started, release) = rig.hold_next_turn("first");
+    std::thread::scope(|s| {
+        let running = s.spawn(|| chat.reply(&chat_request("long reply", None)));
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        rig.hub.switch_route(orc_switch("second", "m")).unwrap();
+        let mut help = chat_request("Which retry count?", Some(("first", "m")));
+        help.workflow_id = Some("orc-help-shop-1".into());
+        let answered = chat.reply(&help);
+        release.send(()).unwrap();
+        running.join().unwrap().unwrap();
+        let answered = answered.unwrap();
+        assert_eq!(answered.provider_instance_id.as_deref(), Some("second"));
+    });
+    // Removing `second` makes a help reply pinned to `second` fail over to `first`.
+    rig.hub.remove("second", None).unwrap();
+    let mut help = chat_request("Which retry count?", Some(("second", "m")));
+    help.workflow_id = Some("orc-help-shop-2".into());
+    let answered = chat.reply(&help).expect("help reply fails over");
+    assert_eq!(answered.provider_instance_id.as_deref(), Some("first"));
+}
+
+/// Holds each wake-up turn (a request on a `…:wake:…` key) until released.
+#[derive(Debug)]
+struct HeldWakes {
+    inner: Arc<ScriptedChat>,
+    started: Mutex<mpsc::Sender<String>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ChatModel for HeldWakes {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req
+            .workflow_id
+            .as_deref()
+            .is_some_and(|key| key.contains(":wake:"))
+        {
+            self.started
+                .lock()
+                .unwrap()
+                .send(req.workflow_id.clone().unwrap())
+                .unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        self.inner.reply(req)
+    }
+}
+
+/// A wake-up that started on the old Orchestrator and finishes after the person switched must
+/// not make the old Orchestrator the one "the person has now": the next wake-up carries on with
+/// the model the person switched to.
+#[test]
+fn a_wake_up_that_finishes_after_a_switch_does_not_put_the_old_orchestrator_back() {
+    let (h, repo) = common::Harness::new().with_git();
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let mut cfg = h.config();
+    cfg.ports.chat = Arc::new(HeldWakes {
+        inner: h.chat.clone(),
+        started: Mutex::new(started_tx),
+        release: Mutex::new(release_rx),
+    });
+    let sink = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::events::WorkflowEvent| {
+            sink.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let _ = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    let say = |text: &str, model: (&str, &str)| {
+        let args = json!({"project_id": "proj", "text": text,
+            "model": {"instance_id": model.0, "model": model.1}});
+        wf.orc_project_chat(args, "local:test", root.clone())
+            .unwrap()
+    };
+    // Two background threads started on `first:m`.
+    let mut quest_ids = Vec::new();
+    for n in 0..2 {
+        h.chat
+            .push(reply("Looking.", &[("chat.history", json!({}))]));
+        h.chat.push(reply("I am looking it up.", &[]));
+        let out = say(&format!("look {n}"), ("first", "m"));
+        quest_ids.push(
+            out["tool_results"][0]["result"]["side_quest_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let trigger0 = wf.run_side_quest("proj", &quest_ids[0]).unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::scope(|s| {
+        let held = s.spawn(|| wf.orc_wake("proj", &trigger0));
+        started.recv_timeout(Duration::from_secs(60)).unwrap();
+        // The person switches while that wake-up (on `first:m`) is still running.
+        say("Carry on with second", ("second", "m"));
+        // Released before any assertion, and once more for the second wake-up.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        held.join().unwrap().unwrap();
+    });
+    // The second background thread finishes after the switch, producing a fresh wake-up.
+    let trigger1 = wf.run_side_quest("proj", &quest_ids[1]).unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(trigger1, trigger0);
+    wf.orc_wake("proj", &trigger1).unwrap();
+    assert_eq!(
+        h.chat.calls().last().unwrap().model,
+        pin("second", "m"),
+        "the next wake-up carries on with the Orchestrator the person has now"
+    );
+}
+
+/// Each project caps live background threads at `MAX_LIVE_SIDE_QUESTS`, refusing one more with a
+/// clear tool answer, and restart recovery marks interrupted background threads finished so the
+/// slots are freed on reboot.
+#[test]
+fn background_threads_are_capped_per_project_and_freed_on_recovery() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let (quests, _) = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    let cap = tamma_workflows::orc::subthreads::MAX_LIVE_SIDE_QUESTS;
+    let first_batch: Vec<(&str, Value)> = (0..cap)
+        .map(|i| {
+            (
+                "background_agent",
+                json!({"title": format!("Task {i}"), "task": format!("Check item {i}")}),
+            )
+        })
+        .collect();
+    h.chat.push(reply("Starting.", &first_batch));
+    h.chat.push(reply("Started four.", &[]));
+    let out = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Check everything"}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    let results = out["tool_results"].as_array().unwrap();
+    assert_eq!(results.len(), cap, "{out}");
+    for r in results {
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["result"]["state"], "running", "{r}");
+    }
+    assert_eq!(quests.lock().unwrap().len(), cap);
+
+    // One more background thread is refused with a clear tool answer, and an empty task fails.
+    h.chat.push(reply(
+        "Starting more.",
+        &[
+            (
+                "background_agent",
+                json!({"title": "Over cap", "task": "Check one more item"}),
+            ),
+            ("background_agent", json!({"title": "Empty"})),
+        ],
+    ));
+    h.chat.push(reply("Waiting for a slot.", &[]));
+    let over = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Start one more"}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    let over_results = over["tool_results"].as_array().unwrap();
+    assert_eq!(over_results[0]["status"], "denied", "{over}");
+    assert!(
+        over_results[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{cap} background threads")),
+        "{}",
+        over_results[0]
+    );
+    assert_eq!(over_results[1]["status"], "failed", "{over}");
+    assert_eq!(
+        over_results[1]["reason"],
+        "A background agent needs a task."
+    );
+    assert_eq!(quests.lock().unwrap().len(), cap);
+
+    // Restart recovery marks interrupted background threads finished so new ones can start.
+    let recovered = wf.recover().unwrap();
+    assert_eq!(recovered["side_quests_interrupted"], cap, "{recovered}");
+    h.chat.push(reply(
+        "Starting after restart.",
+        &[(
+            "background_agent",
+            json!({"title": "Fresh", "task": "Check after restart"}),
+        )],
+    ));
+    h.chat.push(reply("Started.", &[]));
+    let after = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Check again"}),
+            "local:test",
+            root,
+        )
+        .unwrap();
+    assert_eq!(after["tool_results"][0]["status"], "completed", "{after}");
+    assert_eq!(after["tool_results"][0]["result"]["state"], "running");
+    let fresh_id = after["tool_results"][0]["result"]["side_quest_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.run_side_quest("proj", &fresh_id).unwrap();
+    assert!(
+        h.chat.forgotten().iter().any(
+            |r| r.workflow_id.as_deref() == Some(format!("orc-proj:quest:{fresh_id}").as_str())
+        ),
+        "background agent turn reports its ephemeral key for pruning"
+    );
+}
+
+/// A wake-up whose turn cannot reach a model is kept in `retry`, re-dispatched on the next
+/// watcher tick, and marked `handled` once a retry succeeds (never lost and never looping).
+#[test]
+fn an_unanswered_wake_up_is_retried_and_not_lost() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let (_, wakes) = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    h.chat
+        .push(reply("Looking.", &[("chat.history", json!({}))]));
+    h.chat.push(reply("Looking it up.", &[]));
+    let out = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Check history"}),
+            "local:test",
+            root,
+        )
+        .unwrap();
+    let quest = out["tool_results"][0]["result"]["side_quest_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let trigger = wf.run_side_quest("proj", &quest).unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wakes.lock().unwrap().clear();
+
+    // First attempt cannot reach the model: the wake-up stays pending for retry.
+    h.chat.push_failure();
+    wf.orc_wake("proj", &trigger).unwrap();
+
+    // Next watcher tick re-dispatches the pending retry.
+    wf.watch_tick().unwrap();
+    assert_eq!(
+        *wakes.lock().unwrap(),
+        [("proj".to_owned(), trigger.clone())]
+    );
+
+    // Retry succeeds and marks the wake-up handled so it runs no more.
+    let retried = wf.orc_wake("proj", &trigger).unwrap();
+    assert!(retried["reply"].is_string(), "{retried}");
+    assert_eq!(
+        wf.orc_wake("proj", &trigger).unwrap()["state"],
+        "already_handled"
+    );
+    wakes.lock().unwrap().clear();
+    wf.watch_tick().unwrap();
+    assert!(wakes.lock().unwrap().is_empty());
+}
+
+/// Ephemeral turn keys (busy-message, wake-up, background-agent, help-reply and peer-reply keys)
+/// are pruned from the hub's persisted routes and lineages when their turns end, while the
+/// project's own chat route stays.
+#[test]
+fn ephemeral_turn_routes_are_pruned_when_their_turns_finish() {
+    let rig = Rig::new();
+    let chat = rig.chat();
+    let main_req = chat_request("hello", None);
+    chat.reply(&main_req).unwrap();
+    chat.forget_turn(&main_req);
+
+    let (started, release) = rig.hold_next_turn("first");
+    std::thread::scope(|s| {
+        let running = s.spawn(|| chat.reply(&chat_request("long", None)));
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        let busy = chat_request("interrupt", Some(("second", "m")));
+        chat.reply(&busy).unwrap();
+        chat.forget_turn(&busy);
+        release.send(()).unwrap();
+        running.join().unwrap().unwrap();
+    });
+
+    let ephemeral_keys = [
+        "orc-shop:wake:trigger-1",
+        "orc-shop:quest:sq-1",
+        "orc-help-shop-1",
+        "orc-peer-1",
+    ];
+    for key in ephemeral_keys {
+        let mut req = chat_request("side work", None);
+        req.workflow_id = Some(key.into());
+        chat.reply(&req).unwrap();
+        chat.forget_turn(&req);
+    }
+
+    assert!(rig.hub.lineage("orc-shop").is_some());
+    for key in ephemeral_keys
+        .into_iter()
+        .chain(std::iter::once("orc-shop:msg-interrupt"))
+    {
+        assert!(
+            rig.hub.lineage(key).is_none(),
+            "ephemeral key {key} should be pruned from lineages"
+        );
+    }
+    let persisted: Value = serde_json::from_slice(
+        &std::fs::read(rig._dir.path().join("providers/state.json")).unwrap(),
+    )
+    .unwrap();
+    let routes: Vec<&str> = persisted["routes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let lineages: Vec<&str> = persisted["lineages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(routes, ["orc-shop"]);
+    assert_eq!(lineages, ["orc-shop"]);
+}
+
+/// An unpinned turn sizes its reading for the model that will answer once the route resolves
+/// (`ChatModel::next_model`), not for the last pin that answered earlier.
+#[test]
+fn the_reading_is_sized_to_the_resolved_route_not_the_last_pin() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    let long = "word ".repeat(1_000);
+    for i in 0..20 {
+        wf.orc_project_chat(
+            json!({"project_id": "proj", "text": format!("note {i:02} {long}"),
+                   "model": {"instance_id": "first", "model": "claude-opus-4-7"}}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    }
+    // The route now resolves to a smaller-window model without the message pinning one.
+    h.chat.set_route(pin("second", "gpt-4o"));
+    wf.orc_project_chat(
+        json!({"project_id": "proj", "text": "Summarise on the resolved route"}),
+        "local:test",
+        root,
+    )
+    .unwrap();
+    let prompt = h.chat.calls().last().unwrap().prompt.clone();
+    let kept = (0..20)
+        .filter(|i| prompt.contains(&format!("[chat/user] note {i:02} ")))
+        .count();
+    assert!(
+        kept > 0 && kept < 20,
+        "expected reading sized to gpt-4o, kept {kept} of 20 notes"
+    );
+
+    // On the real hub, `next_model` follows a pending switch and skips removed accounts.
+    let rig = Rig::new();
+    let chat = rig.chat();
+    chat.reply(&chat_request("hi", None)).unwrap();
+    rig.hub.switch_route(orc_switch("second", "m")).unwrap();
+    assert_eq!(
+        chat.next_model(&chat_request("next", None)),
+        pin("second", "m")
+    );
+    rig.hub.remove("second", None).unwrap();
+    assert_eq!(
+        chat.next_model(&chat_request("after removal", Some(("second", "m")))),
+        pin("first", "m")
     );
 }

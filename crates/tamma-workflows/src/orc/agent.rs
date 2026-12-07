@@ -1304,7 +1304,9 @@ impl Workflows {
                 options: None,
                 strict_pin: false,
             };
-            match self.cfg.ports.chat.reply(&req) {
+            let reply = self.cfg.ports.chat.reply(&req);
+            self.cfg.ports.chat.forget_turn(&req);
+            match reply {
                 Ok(r) if !r.text.trim().is_empty() => (
                     tamma_core::redact::sanitize_history_text(r.text.trim(), MAX_REPLY_CHARS),
                     "model",

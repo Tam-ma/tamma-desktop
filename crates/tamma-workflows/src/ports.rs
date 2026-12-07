@@ -1954,6 +1954,15 @@ pub struct ChatReply {
 /// The orchestrator's model.
 pub trait ChatModel: Send + Sync + Debug {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError>;
+
+    /// The account and model `req` will be answered by, as far as known before it runs: what
+    /// the reading of a turn is sized to.
+    fn next_model(&self, req: &ChatRequest) -> Option<tamma_providers::hub::ModelPin> {
+        req.model.clone()
+    }
+
+    /// The turn `req` belongs to is over: drop what was kept for keys used only by it.
+    fn forget_turn(&self, _req: &ChatRequest) {}
 }
 
 /// Provider-backed chat: one `tamma-providers` turn with role `orchestrator`. A reply line that
@@ -1978,6 +1987,33 @@ pub(crate) fn chat_route(project_id: &str) -> String {
 }
 
 impl ChatModel for HubChat {
+    fn next_model(&self, req: &ChatRequest) -> Option<tamma_providers::hub::ModelPin> {
+        let key = req
+            .workflow_id
+            .clone()
+            .unwrap_or_else(|| chat_route(&req.project_id));
+        self.pin_for(req, &key).or_else(|| {
+            self.hub.next_turn_pin(tamma_providers::hub::RouteSpec {
+                workflow_id: Some(key),
+                project_id: Some(req.project_id.clone()),
+                role: Some(tamma_providers::hub::ORCHESTRATOR_ROLE.into()),
+                task_type: Some("chat".into()),
+                phase: Some("chat".into()),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn forget_turn(&self, req: &ChatRequest) {
+        let keys = [req.workflow_id.clone(), Some(busy_message_key(req))];
+        for key in keys.into_iter().flatten() {
+            if single_turn_key(&req.project_id, &key) {
+                // Best effort: a route left behind costs a little state, never a wrong answer.
+                let _ = self.hub.forget_route(&key);
+            }
+        }
+    }
+
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
@@ -1996,7 +2032,7 @@ impl ChatModel for HubChat {
         if req.run_id.is_some() {
             spec.run_id = req.run_id.clone();
         }
-        spec.model = req.model.clone();
+        spec.model = self.pin_for(req, &spec.workflow_id);
         spec.options = req.options.clone();
         spec.strict_pin = req.strict_pin;
         // The chat never moves to another account on its own when its account runs out: it
@@ -2014,7 +2050,8 @@ impl ChatModel for HubChat {
                     && e.data.as_ref().and_then(|d| d["reason"].as_str())
                         == Some(tamma_providers::hub::ROUTE_BUSY) =>
             {
-                spec.workflow_id = format!("{}:{}", spec.workflow_id, req.message_id);
+                spec.workflow_id = busy_message_key(req);
+                spec.model = self.pin_for(req, &spec.workflow_id);
                 self.turns.run_owned(&self.hub, spec, None, None)
             }
             other => other,
@@ -2091,11 +2128,62 @@ impl ChatModel for LocalChat {
     }
 }
 
+/// The key a person's message runs on when the project's chat key is busy.
+fn busy_message_key(req: &ChatRequest) -> String {
+    format!("{}:{}", chat_route(&req.project_id), req.message_id)
+}
+
+/// A key used by one turn only: a background agent's, a wake-up's, a help reply's, a peer
+/// reply's or a busy message's own key (never the project's chat key).
+fn single_turn_key(project_id: &str, key: &str) -> bool {
+    let chat = chat_route(project_id);
+    key != chat
+        && (key.starts_with(tamma_providers::hub::HELP_KEY_PREFIX)
+            || key.starts_with(tamma_providers::hub::PEER_KEY_PREFIX)
+            || key
+                .strip_prefix(&chat)
+                .is_some_and(|rest| rest.starts_with(':')))
+}
+
+impl HubChat {
+    /// The account and model a turn on `key` runs on:
+    /// - an account since removed, or a model it no longer offers, is dropped unless the pin
+    ///   is strict, so the turn follows the ranking instead of failing;
+    /// - a wake-up, a help reply, or a message on a key of its own carries a switch of the
+    ///   project's chat route that is still waiting (a route switch is the project's, not one
+    ///   key's); a wake-up or help reply takes it over its own pin, a message only when it names
+    ///   no model itself.
+    fn pin_for(&self, req: &ChatRequest, key: &str) -> Option<tamma_providers::hub::ModelPin> {
+        let pin = req
+            .model
+            .clone()
+            .filter(|pin| req.strict_pin || self.hub.serves(pin));
+        if req.strict_pin {
+            return pin;
+        }
+        let chat = chat_route(&req.project_id);
+        let wake = key.contains(tamma_providers::hub::WAKE_KEY);
+        let help = key.starts_with(tamma_providers::hub::HELP_KEY_PREFIX);
+        let own_message_key = key == busy_message_key(req);
+        let take_switch =
+            help || (key.starts_with(&chat) && (wake || (own_message_key && pin.is_none())));
+        let switched = take_switch
+            .then(|| self.hub.pending_switch(&chat))
+            .flatten()
+            .filter(|s| self.hub.serves(s));
+        switched.or(pin)
+    }
+}
+
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
     queue: Mutex<VecDeque<Result<ChatReply, PortError>>>,
     calls: Mutex<Vec<ChatRequest>>,
+    /// Where an unpinned turn will go ([`ChatModel::next_model`]); `None` says nothing.
+    route: Mutex<Option<tamma_providers::hub::ModelPin>>,
+    /// Requests whose turn was reported over ([`ChatModel::forget_turn`]).
+    forgotten: Mutex<Vec<ChatRequest>>,
 }
 
 impl ScriptedChat {
@@ -2117,9 +2205,27 @@ impl ScriptedChat {
     pub fn calls(&self) -> Vec<ChatRequest> {
         lock(&self.calls).clone()
     }
+
+    /// Unpinned turns are said to go to `pin` ([`ChatModel::next_model`]).
+    pub fn set_route(&self, pin: Option<tamma_providers::hub::ModelPin>) {
+        *lock(&self.route) = pin;
+    }
+
+    /// Requests whose turn was reported over, in order.
+    pub fn forgotten(&self) -> Vec<ChatRequest> {
+        lock(&self.forgotten).clone()
+    }
 }
 
 impl ChatModel for ScriptedChat {
+    fn next_model(&self, req: &ChatRequest) -> Option<tamma_providers::hub::ModelPin> {
+        req.model.clone().or_else(|| lock(&self.route).clone())
+    }
+
+    fn forget_turn(&self, req: &ChatRequest) {
+        lock(&self.forgotten).push(req.clone());
+    }
+
     /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say where
     /// it was routed went to the pinned account and model, else to `scripted` /
     /// `scripted-chat`: that is the model asked for (resolved). The model that ran is only what
