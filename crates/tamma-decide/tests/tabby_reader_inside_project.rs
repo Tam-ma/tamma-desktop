@@ -733,6 +733,7 @@ fn every_part_that_may_change_what_a_listing_reads_is_seen() {
         // `sort` running a program.
         "sort --compress-program=x package.json; cat $(ls package.json)",
         "sort -T /tmp package.json; cat $(ls package.json)",
+        "sort --temporary-directory=/tmp package.json; cat $(ls package.json)",
         // `time` as a program, with its own output file.
         "command time --output=foo echo hi; cat $(ls package.json)",
         // An assignment after `time`, or before a program.
@@ -749,6 +750,7 @@ fn every_part_that_may_change_what_a_listing_reads_is_seen() {
         // A folder spelled with `..`.
         "cd src/.. && cat $(ls package.json)",
         "cd src && cat $(ls ../package.json)",
+        "cat $(ls src/../package.json)",
     ] {
         assert_not_inside(&ctx, cmd);
     }
