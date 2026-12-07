@@ -1017,7 +1017,8 @@ export class DaemonStore {
     }
   }
 
-  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
+  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
   callerInfo = $state<CallerInfoNotice[]>([]);
 
@@ -1026,7 +1027,7 @@ export class DaemonStore {
       if (!e.netCallerInfo) continue;
       const id = `${turn}/${e.seq}`;
       if (this.callerInfo.some((n) => n.id === id)) continue;
-      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo }];
+      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo, at: Date.now() }];
     }
   }
 
@@ -1111,14 +1112,14 @@ export class DaemonStore {
         if (!stopped) {
           const now = Date.now();
           const current = new Map<string, number>();
-          this.approvals = pages.flat().filter(approval => {
+          this.approvals = pages.flat().flatMap(approval => {
             const key = JSON.stringify([approval.turnId, approval.requestId]);
             const since = firstSeen.get(key) ?? now;
             current.set(key, since);
             const remaining = since + graceMs - now;
-            if (remaining <= 0) return true;
+            if (remaining <= 0) return [{ ...approval, seenAt: since }];
             nextApprovalCheck = Math.min(nextApprovalCheck, remaining);
-            return false;
+            return [];
           });
           firstSeen = current;
         }

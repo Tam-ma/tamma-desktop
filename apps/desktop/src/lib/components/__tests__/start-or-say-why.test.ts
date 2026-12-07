@@ -13,7 +13,11 @@ import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState, type Effect } from "../../stores/reducer";
 import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
 import { ui } from "../../stores/ui.svelte";
-import { itemAwaitsPerson, orderForPerson } from "../../workflows/completion";
+import { itemAwaitsPerson } from "../../workflows/completion";
+import { placeCards, rowAwaitsPerson, waitingRows } from "../../workflows/chat-cards";
+
+/** The row the chat brings into view when every waiting row arrives at once: the newest. */
+const newestWaiting = (rows: Parameters<typeof waitingRows>[0]) => waitingRows(rows).at(-1)?.id ?? null;
 import OrcRow from "../canvas/OrcRow.svelte";
 import RightPane from "../right/RightPane.svelte";
 
@@ -107,20 +111,24 @@ afterEach(() => {
 });
 
 describe("a start waiting on the person", () => {
-  it("ends the thread, below Tamma's later reply, and only the newest one waits", () => {
+  it("stays where it arrived, above Tamma's later reply, and the chat brings it into view", () => {
     const state = initialDaemonState();
     const effects: Effect[] = [];
     applyStoredEvents(state, benchmark(), false, effects);
-    const shown = orderForPerson(state.threads["default"]!, []);
-    const last = shown.at(-1)!;
-    expect(last).toMatchObject({ kind: "activity", proposalId: LAST_PROPOSAL, label: "Ready to start" });
-    expect(itemAwaitsPerson(last)).toBe(true);
-    // Tamma's reply that arrived after it sits above it.
-    expect(shown.at(-2)).toMatchObject({ kind: "message", text: expect.stringContaining("I'll tell you as soon as") });
+    const shown = placeCards(state.threads["default"]!, []);
+    // In time order: nothing is moved to the end to stay the newest thing.
+    expect(shown.map((i) => i.id)).toEqual(state.threads["default"]!.map((i) => i.id));
+    const waiting = shown.find((i) => i.id === LAST_PROPOSAL)!;
+    expect(waiting).toMatchObject({ kind: "activity", proposalId: LAST_PROPOSAL, label: "Ready to start" });
+    expect(rowAwaitsPerson(waiting)).toBe(true);
+    // Tamma's reply that arrived after it sits below it, as it happened.
+    expect(shown.at(-1)).toMatchObject({ kind: "message", text: expect.stringContaining("I'll tell you as soon as") });
+    // The chat scrolls to the waiting card, not to the tail.
+    expect(newestWaiting(shown)).toBe(LAST_PROPOSAL);
     // The older proposals were replaced: they no longer wait.
     const older = shown.filter((i) => i.kind === "activity" && i.label === "Superseded by a newer proposal");
     expect(older).toHaveLength(2);
-    expect(shown.filter(itemAwaitsPerson)).toHaveLength(1);
+    expect(shown.filter(rowAwaitsPerson)).toHaveLength(1);
     // It asks for the Decisions pane, like any decision.
     expect(effects).toContainEqual({ type: "attention", tab: "lawh" });
   });
@@ -159,7 +167,7 @@ describe("a start waiting on the person", () => {
     ], false, []);
     await waitFor(() => expect(screen.queryByTestId("right-pane-starts")).toBeNull());
     expect(screen.getByText("No decision is waiting.")).toBeInTheDocument();
-    expect(orderForPerson(daemon.state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
+    expect(daemon.state.threads["default"]!.filter(itemAwaitsPerson)).toEqual([]);
   });
 
   it("approves with the commands as the person edited them, and only those it changed", async () => {
@@ -251,7 +259,7 @@ describe("a start waiting on the person", () => {
     await waitFor(() => expect(screen.queryByTestId("right-pane-starts")).toBeNull());
     expect(screen.queryByTestId("right-tab-lawh-count")?.textContent ?? "").not.toContain("1");
     expect(lastStartRow()).toMatchObject({ proposalId: null, label: "Dismissed. This work will not start." });
-    expect(orderForPerson(daemon.state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
+    expect(daemon.state.threads["default"]!.filter(itemAwaitsPerson)).toEqual([]);
   });
 
   it("lists the open project's start first", async () => {
@@ -282,7 +290,7 @@ describe("a start waiting on the person", () => {
     ], false, []);
     const thread = state.threads["default"]!;
     expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ proposalId: null, label: "Superseded by a newer proposal" });
-    expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toEqual([]);
+    expect(thread.filter(itemAwaitsPerson)).toEqual([]);
   });
 
   it("keeps waiting after a dry run, which lands nothing", () => {
@@ -293,7 +301,7 @@ describe("a start waiting on the person", () => {
     ], false, []);
     const thread = state.threads["default"]!;
     expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ proposalId: LAST_PROPOSAL, label: "Ready to start" });
-    expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toHaveLength(1);
+    expect(thread.filter(itemAwaitsPerson)).toHaveLength(1);
     // It says it only checked: never "Tamma started work".
     expect(thread.at(-1)).toMatchObject({ kind: "activity", label: "Tamma checked what starting would need. Nothing started." });
     expect(thread.some((i) => i.kind === "activity" && i.label === "Tamma started work")).toBe(false);

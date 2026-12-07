@@ -15,7 +15,7 @@ import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
 import { normalizeTurnPage } from "../../usage/provider-setup";
-import Approvals from "../canvas/Approvals.svelte";
+import Approvals from "../../../test/components/ProjectApprovals.svelte";
 import CenterCanvas from "../canvas/CenterCanvas.svelte";
 import SubThreadDock from "../dock/SubThreadDock.svelte";
 
@@ -96,7 +96,7 @@ describe("the card is in the main chat, not the agent's thread", () => {
   it("the main chat's card says which agent and step asked, and why", () => {
     seedAgentAsk();
     const chat = document.createElement("div");
-    chat.setAttribute("data-chat-approvals", "");
+    chat.setAttribute("data-chat-thread", "");
     document.body.appendChild(chat);
     render(Approvals, { target: chat, props: { projectId: "p" } });
     const card = within(chat).getByTestId("approval-card");
@@ -110,7 +110,7 @@ describe("the card is in the main chat, not the agent's thread", () => {
   it("the dock's link brings the main chat's card into focus", async () => {
     seedAgentAsk();
     const chat = document.createElement("div");
-    chat.setAttribute("data-chat-approvals", "");
+    chat.setAttribute("data-chat-thread", "");
     document.body.appendChild(chat);
     Element.prototype.scrollIntoView ??= () => {};
     render(Approvals, { target: chat, props: { projectId: "p" } });

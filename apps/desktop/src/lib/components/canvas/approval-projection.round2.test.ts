@@ -6,7 +6,7 @@ import { ui } from "../../stores/ui.svelte";
 import RightPane from "../right/RightPane.svelte";
 import ReadingRoom from "../views/ReadingRoom.svelte";
 import ApprovalCard from "./ApprovalCard.svelte";
-import Approvals from "./Approvals.svelte";
+import Approvals from "../../../test/components/ProjectApprovals.svelte";
 
 const item = {
   turnId: "one",
