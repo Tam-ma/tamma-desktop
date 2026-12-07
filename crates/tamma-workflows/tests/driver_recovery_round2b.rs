@@ -781,3 +781,81 @@ fn a_failed_dependency_recheck_keeps_the_step_for_recovery_before_calling_the_ag
     assert!(recovered["last_error_code"].is_null(), "{recovered}");
     assert_eq!(recovered["wait"]["wait_id"], "ask-debug");
 }
+
+/// A run saved before this build, at red again (red review sent it back), is measured by
+/// this build: the red hash it records is this build's way, so a green that changes the
+/// production code above the inline tests is not an edit of the tests.
+#[test]
+fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
+    use std::{path::Path, time::Duration};
+    use tamma_workflows::{
+        devruns::coding,
+        ports::{CommandOutcome, CommandRunner},
+    };
+    #[derive(Debug)]
+    struct Runner;
+    impl CommandRunner for Runner {
+        fn run(&self, _: &Path, _: &[String], _: Duration) -> CommandOutcome {
+            CommandOutcome {
+                exit_code: Some(101),
+                timed_out: false,
+                output_tail:
+                    "error[E0425]: cannot find function `cents` in this scope\n --> src/lib.rs:4:18"
+                        .into(),
+                full_output: None,
+            }
+        }
+    }
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(Arc::new(Runner));
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> u8 { 1 }\n").unwrap();
+    common::git(&repo, &["add", "src/lib.rs"]);
+    common::git(&repo, &["commit", "-qm", "lib"]);
+    let wf = h.open();
+    let backend = Waiting::new(Kind::Coding);
+    wf.set_dev_brain(backend.clone());
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let id = "saved-pre-upgrade";
+    let base = common::git(&repo, &["rev-parse", "HEAD"]);
+    db.execute("INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,work_stage,project_id,
+        thread_id,wire_thread_id,origin,status,phase,stage,waiting_for,step_seq,bookmark_token,started_at_ms,updated_at_ms)
+        VALUES(?1,'coding','desktop-coding','brain','invoice-work','implement','shop','billing','wire','issue','active','step',?2,'step',5,'old-token',0,0)",
+        rusqlite::params![id, coding::RED]).unwrap();
+    // Saved by the build before this one: red files recorded, no guarded files.
+    db.execute("INSERT INTO dev_run_data(run_id,request,worktree,facts) VALUES(?1,'Export in cents',?2,?3)",
+        rusqlite::params![id, repo.to_str(), json!({"test_command":["cargo","test"],"baseline":{"passed":true,"total":1,"failed":0},
+            "baseline_failing":[],"base_oid":base,"red_files":["src/lib.rs"],"red_tests_sha256":"ab"}).to_string()]).unwrap();
+    let design = "Invoice totals use integer cents.";
+    db.execute(
+        "INSERT INTO dev_run_docs(run_id,stage,step_seq,kind,sha256,byte_len,body,created_at_ms)
+        VALUES (?1,?2,1,'plan',?3,?4,?5,0)",
+        rusqlite::params![
+            id,
+            coding::DESIGN,
+            tamma_workflows::requirements::stages::sha256_hex(design.as_bytes()),
+            design.len(),
+            design
+        ],
+    )
+    .unwrap();
+    let inline = "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn cents() { assert_eq!(super::cents(), 1); }\n}\n";
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status":"succeeded","document":"A test."}),
+        &[("src/lib.rs", inline)],
+    );
+    wf.devrun_drive(id).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let facts: serde_json::Value = serde_json::from_str(&facts).unwrap();
+    assert_eq!(facts["whole_file_red_hash"], false, "{facts}");
+}

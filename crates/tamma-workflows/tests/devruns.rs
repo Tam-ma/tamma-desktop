@@ -312,8 +312,8 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     assert_eq!(run["summary"]["tests_written"], 2);
     assert_eq!(run["summary"]["tests_failed"], 2);
     assert_eq!(run["summary"]["tests_passed"], true);
-    // The red tests' hash is the files' own: path then content, sorted by path.
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    // The red tests' hash is the files' own: path, then `1` and the content, sorted by path.
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(run["summary"]["red_tests_sha256"], sha256_hex(&buf));
@@ -3807,6 +3807,60 @@ fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
     }
 }
 
+/// v0.1.44 gridcalc-sort: the agent hashed the red files itself with printf/cat loops, which
+/// cost 4 approvals. Tamma hashes them: a reply without a hash is accepted, a hash the agent
+/// reports anyway is ignored, and the run records Tamma's own.
+#[test]
+fn tamma_hashes_the_red_tests_and_ignores_a_hash_the_agent_reports() {
+    let f = fx();
+    let wf = f.open();
+    let bogus = "f".repeat(64);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "red_tests_sha256": bogus, "coding": {"red_tests_sha256": bogus},
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    // Green reports another hash: had it been compared, green would be sent back as an edit.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "coding": {"red_tests_sha256": "e".repeat(64)}, "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n")],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
+    buf.extend_from_slice(RED_TEST.as_bytes());
+    buf.push(0);
+    assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(
+        stages.iter().filter(|s| *s == "green").count(),
+        1,
+        "{stages:?}"
+    );
+    assert!(!stages.contains(&"red_review".to_owned()), "{stages:?}");
+    for call in f.agent.calls() {
+        assert!(
+            !call.prompt.contains("red_tests_sha256"),
+            "{} asks for the hash",
+            call.stage
+        );
+    }
+}
+
 /// v0.1.44 benchmark (gridcalc-sort): the design notes scoped error handling to the new sort
 /// code and marked logging n/a because "the project has no logger", so the page's `load()`
 /// in a file the change edited kept swallowing an unreadable saved sheet. The design and
@@ -3883,6 +3937,170 @@ fn the_coding_summary_names_the_lint_command_the_run_checked_with() {
         assert_eq!(r["summary"]["lint_passed"], passed, "{r}");
         assert_eq!(r["summary"]["lint_ran"], lint.is_some(), "{r}");
     }
+}
+
+fn verify_reply() -> Value {
+    json!({"status": "succeeded", "checks": [
+        {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+        {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+        {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+        {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+        {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+        {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+    ]})
+}
+
+/// A reviewer's probe: verify replaced the red test with a weakened copy and the run still
+/// completed, showing the original hash. Tamma now hashes the red tests after verify and
+/// self-review too, and sends the run back to green when they changed.
+#[test]
+fn a_verify_that_weakens_a_red_test_goes_back_to_green() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    let code = [(
+        "src/greet.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )];
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &code,
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        &[("tests/greet_test.rs", "#[test]\nfn greets() {}\n")],
+    );
+    // Green puts the red test back; the rest of the run goes as usual.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(greens.len(), 2, "verify's edit sent the run back to green");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        "{}",
+        greens[1]
+    );
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
+    buf.extend_from_slice(RED_TEST.as_bytes());
+    buf.push(0);
+    assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
+}
+
+/// A revision whose findings change no behaviour writes no red tests: the existing tests are
+/// its acceptance evidence, so Tamma hashes them, and a green that edits one is sent back.
+#[test]
+fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/greet_test.rs"), RED_TEST).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "tests"]);
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", "#[test]\nfn greets() {}\n")],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    let mut spec = coding_spec(&f);
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(greens.len(), 2, "the edited existing test sent green back");
+    assert!(
+        greens[1].contains("The red tests were edited"),
+        "{}",
+        greens[1]
+    );
+}
+
+/// Verify's test runner could not start: green is told the tests could not run, not that
+/// the red tests changed (review of #553: the hash was left unset on that path, so it never
+/// matched the accepted one).
+#[test]
+fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    f.runner
+        .push_unstarted("spawn failed: operation not permitted");
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert!(greens.len() >= 2, "verify sent the run back to green");
+    assert!(
+        greens[1].contains("could not run the project's tests"),
+        "{}",
+        greens[1]
+    );
+    assert!(
+        !greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        "{}",
+        greens[1]
+    );
 }
 
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
@@ -4404,6 +4622,18 @@ fn a_red_step_that_changes_no_file_is_told_what_the_card_says() {
 fn a_revision_that_adds_no_tests_leaves_no_red_refusal_behind() {
     let f = fx();
     let wf = f.open();
+    // The existing test is what the revision keeps unchanged.
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(
+        f.repo.join("tests/greet_test.rs"),
+        "#[test]\nfn greets() {}\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "before the run"],
+    );
     design_ok(&f.agent);
     f.agent.on(
         Kind::Coding,
@@ -4844,6 +5074,440 @@ fn coding_turns_record_the_role_that_does_each_step() {
             .all(|(r, _)| r != "implementer" && r != "planner"),
         "{recorded:?}"
     );
+}
+
+fn self_review_reply() -> Value {
+    json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.",
+        "checks": ok_checks_coding(coding::SELF_REVIEW)})
+}
+
+/// A run where `edit_stage` (verify or self-review) rewrites `path` to `edited`, then green puts
+/// back `original`. `committed` files are in the repo before the run. A revision run's red adds
+/// no tests; another run's red writes the usual red test. Returns the green prompts and the run.
+fn late_edit_run(
+    committed: &[(&str, &str)],
+    revision: bool,
+    edit_stage: &str,
+    (path, original, edited): (&str, &str, &str),
+) -> (Vec<String>, Value) {
+    let f = fx();
+    let wf = f.open();
+    for (p, text) in committed {
+        let at = f.repo.join(p);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    if !committed.is_empty() {
+        git(&f.repo, &["add", "-A"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "before the run"],
+        );
+    }
+    if revision {
+        design_ok(&f.agent);
+        f.agent.on(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+        );
+    } else {
+        script_coding_design_red(&f.agent);
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    let edit: &[(&str, &str)] = &[(path, edited)];
+    let none: &[(&str, &str)] = &[];
+    let at = |stage: &str| if stage == edit_stage { edit } else { none };
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        at(coding::VERIFY),
+    );
+    if edit_stage == coding::SELF_REVIEW {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::SELF_REVIEW,
+            self_review_reply(),
+            at(coding::SELF_REVIEW),
+        );
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(path, original)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    if revision {
+        f.runner.push(0, PASS4);
+    } else {
+        f.runner.push(101, RED2);
+    }
+    let mut spec = coding_spec(&f);
+    if revision {
+        spec.labels = vec![coding::REVISION_LABEL.into()];
+    }
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    (greens, get(&wf, &id))
+}
+
+fn assert_sent_back_to_green(greens: &[String], r: &Value) {
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(greens.len(), 2, "the late edit sent the run back to green");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        "{}",
+        greens[1]
+    );
+}
+
+const INLINE_RUST: &str = "pub fn greet() -> &'static str { \"hi\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::greet(), \"hi\");\n    }\n}\n";
+
+/// Reviewer's probe: a revision in a project with inline Rust tests only (no test path) had no
+/// hash, and a verify that weakened an inline test completed. The inline tests are guarded now,
+/// and green's change to the code above them is not counted as an edit to them.
+#[test]
+fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
+    let weakened = INLINE_RUST.replace("assert_eq!(super::greet(), \"hi\");", "");
+    let (greens, r) = late_edit_run(
+        &[("src/lib.rs", INLINE_RUST)],
+        true,
+        coding::VERIFY,
+        ("src/lib.rs", INLINE_RUST, &weakened),
+    );
+    assert_sent_back_to_green(&greens, &r);
+    // Green may change the code above the tests.
+    let recoded = INLINE_RUST.replace("\"hi\" }", "\"hey\" }");
+    let (greens, r) = late_edit_run(
+        &[("src/lib.rs", INLINE_RUST)],
+        true,
+        coding::VERIFY,
+        ("src/lib.rs", &recoded, &weakened),
+    );
+    assert_sent_back_to_green(&greens, &r);
+}
+
+/// red writes a test file (`tests/greet_test.rs`) and a new module with inline unit
+/// tests (`src/extra.rs`, not tracked yet). A verify that weakens the inline tests goes back to
+/// green: both are red's tests.
+#[test]
+fn a_new_inline_test_file_beside_a_red_test_file_is_guarded() {
+    const EXTRA: &str = "pub fn extra() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_is_two() {\n        assert_eq!(super::extra(), 2);\n    }\n}\n";
+    let weakened = EXTRA.replace("assert_eq!(super::extra(), 2);", "");
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet, one for extra.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST), ("src/extra.rs", EXTRA)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        &[("src/extra.rs", &weakened)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/extra.rs", EXTRA)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    assert_sent_back_to_green(&greens, &get(&wf, &id));
+}
+
+/// red writes inline tests (`src/invoice.rs`) and a stub for the code they call
+/// (`src/stub.rs`, no test line). Green implements the stub: that is not an edit of red's tests.
+#[test]
+fn green_may_implement_a_file_red_only_stubbed() {
+    run_red_stub(true);
+}
+
+#[test]
+fn green_may_change_code_red_tests_when_red_wrote_no_stub() {
+    run_red_stub(false);
+}
+
+fn run_red_stub(with_stub: bool) {
+    const INLINE: &str = "pub fn a() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::a(), 2);\n    }\n}\n";
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "One test.", "checks": ok_checks_coding(coding::RED)}),
+        &if with_stub {
+            vec![
+                ("src/invoice.rs", INLINE),
+                ("src/stub.rs", "pub fn cents() -> u32 { 0 }\n"),
+            ]
+        } else {
+            vec![("src/invoice.rs", INLINE)]
+        },
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/stub.rs", "pub fn cents() -> u32 { 100 }\n")],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(
+        101,
+        "failures:\n    invoice::tests::greets\n\ntest result: FAILED. 4 passed; 1 failed; 0 ignored",
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    let edited = greens
+        .iter()
+        .any(|g| g.contains("The red tests were edited without a stated reason"));
+    assert!(
+        !edited,
+        "green was told it edited the red tests for implementing the stub"
+    );
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// Ruby `spec/*_spec.rb`: a self-review in a revision run that edits a spec goes back to green.
+#[test]
+fn a_revision_guards_ruby_specs_from_self_review() {
+    let spec =
+        "describe \"greet\" do\n  it \"says hi\" do\n    expect(greet).to eq(\"hi\")\n  end\nend\n";
+    let (greens, r) = late_edit_run(
+        &[("spec/greet_spec.rb", spec)],
+        true,
+        coding::SELF_REVIEW,
+        ("spec/greet_spec.rb", spec, "describe \"greet\" do\nend\n"),
+    );
+    assert_sent_back_to_green(&greens, &r);
+}
+
+/// A .NET `Greet.Tests/` project: a verify in a revision run that edits a test goes back.
+#[test]
+fn a_revision_guards_dotnet_test_projects_from_verify() {
+    let tests = "public class GreetTests {\n    [Fact]\n    public void SaysHi() { Assert.Equal(\"hi\", Greet.Hi()); }\n}\n";
+    let (greens, r) = late_edit_run(
+        &[("Greet.Tests/GreetTests.cs", tests)],
+        true,
+        coding::VERIFY,
+        (
+            "Greet.Tests/GreetTests.cs",
+            tests,
+            "public class GreetTests {}\n",
+        ),
+    );
+    assert_sent_back_to_green(&greens, &r);
+}
+
+/// A test helper committed before the run is guarded too, not only the files red changed.
+#[test]
+fn a_verify_that_edits_a_committed_test_helper_goes_back_to_green() {
+    let helper = "pub fn setup() -> u32 { 4 }\n";
+    let (greens, r) = late_edit_run(
+        &[("tests/common/mod.rs", helper)],
+        false,
+        coding::VERIFY,
+        (
+            "tests/common/mod.rs",
+            helper,
+            "pub fn setup() -> u32 { 0 }\n",
+        ),
+    );
+    assert_sent_back_to_green(&greens, &r);
+}
+
+/// Self-review that weakens a red test goes back to green.
+#[test]
+fn a_self_review_that_weakens_a_red_test_goes_back_to_green() {
+    let (greens, r) = late_edit_run(
+        &[],
+        false,
+        coding::SELF_REVIEW,
+        ("tests/greet_test.rs", RED_TEST, "#[test]\nfn greets() {}\n"),
+    );
+    assert_sent_back_to_green(&greens, &r);
+}
+
+/// A revision that adds no tests, in a project with no test file to keep: red is sent back to
+/// write one instead of the run going on unchecked.
+#[test]
+fn a_revision_with_no_test_file_to_keep_is_sent_back_to_red() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(reds.len(), 2);
+    assert!(
+        reds[1].contains(coding::NO_TESTS_TO_KEEP_NOTE),
+        "{}",
+        reds[1]
+    );
+    assert!(r["summary"]["red_tests_sha256"].is_string(), "{r}");
+}
+
+/// A lint command that rewrites files (prettier) and so rewrites the red test.
+#[derive(Debug)]
+struct FixingLint {
+    inner: Arc<TextRunner>,
+}
+
+impl CommandRunner for FixingLint {
+    fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        if argv.first().map(String::as_str) == Some("prettier") {
+            let p = cwd.join("tests/greet_test.rs");
+            let text = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(
+                &p,
+                text.replace(
+                    "assert_eq!(greet(), \"hi\");",
+                    "assert_eq!(greet(), \"hi\",);",
+                ),
+            )
+            .unwrap();
+        }
+        self.inner.run(cwd, argv, timeout)
+    }
+}
+
+/// Tamma's own lint run after verify reformatted the red test: that is not the agent's edit, so
+/// self-review is not sent back for it.
+#[test]
+fn a_fixing_lint_run_does_not_send_self_review_back() {
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    let runner = TextRunner::new();
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(Arc::new(FixingLint {
+        inner: runner.clone(),
+    }));
+    let f = Fx {
+        h,
+        repo,
+        agent,
+        runner,
+    };
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["prettier".into(), "--write".into(), ".".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let text = std::fs::read_to_string(f.repo.join("tests/greet_test.rs"));
+    let reviews = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::SELF_REVIEW)
+        .count();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .count();
+    assert_eq!((greens, reviews), (1, 1), "{text:?}");
 }
 
 /// Stop at the missing-program question ends the run there, as Stop at any of the person's

@@ -23,6 +23,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shlex = "2.0"
+# Reads Rust source to find its test code (devruns::trusted); span-locations gives byte ranges.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+quote = { version = "1.0", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
