@@ -375,10 +375,8 @@ fn elapsed_ms(since: Instant) -> u64 {
 /// The Orchestrator's own answer to a routed ask: `None` when it passed the ask to the person.
 fn orchestrator_disposition(routing: &Routing) -> Option<Disposition> {
     match (routing.to, routing.answer) {
-        (RouteTo::Orchestrator, Some(OrchestratorAnswer::ProjectWrite)) => {
-            Some(Disposition::Refuse)
-        }
-        (RouteTo::Orchestrator, Some(_)) => Some(Disposition::Run),
+        (RouteTo::Orchestrator, Some(answer)) if answer.allows() => Some(Disposition::Run),
+        (RouteTo::Orchestrator, Some(_)) => Some(Disposition::Refuse),
         _ => None,
     }
 }
@@ -713,7 +711,12 @@ impl LiveTurn {
         answered_in: Option<u64>,
     ) -> ProviderEvent {
         let mut payload = audit.to_payload();
-        if let Some(delay_ms) = answered_in.filter(|_| audit.decider != DeciderKind::LlmJudged) {
+        // An answer that waited on the Orchestrator's model (an unclear ask it mapped, a soft
+        // guard it triaged) counts its delay in `routing.judge.delayMs` only: it is the model
+        // path's, not a slow automatic approval.
+        let judged = audit.decider == DeciderKind::LlmJudged
+            || audit.routing.as_ref().is_some_and(|r| r.judge.is_some());
+        if let Some(delay_ms) = answered_in.filter(|_| !judged) {
             payload["delayMs"] = json!(delay_ms);
             if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
                 payload["delayReason"] = json!(tamma_decide::decision::SLOW_AUTO_APPROVAL);
@@ -834,6 +837,11 @@ impl LiveTurn {
     /// The model names the actions; when the engine classes every one within the dial, the ask
     /// is recorded as `decider: llm_judged` with the model, the engine's reason and the named
     /// actions. Anything else goes to the person, with `routing.judge` saying how it went.
+    ///
+    /// An ask held only by a soft scope guard below the dial is triaged by the same model
+    /// ([`crate::orchestrator_judge::triage`]): it refuses with guidance for the agent
+    /// (`decider: orchestrator`, `answer: guard_triaged`), or the person answers it as
+    /// `guard_needs_person`. It is never allowed.
     fn route_to_orchestrator(
         &self,
         policy: &crate::approvals::ReadPolicy,
@@ -857,38 +865,31 @@ impl LiveTurn {
             } else {
                 self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone()
             };
-            let record = crate::orchestrator_judge::run(
-                judge.as_deref(),
-                &ask,
-                self.project_id.as_deref().unwrap_or(""),
-                &|| self.control.is_cancelled() || self.lock().status != LiveTurnStatus::Running,
-            );
-            if record.outcome == JudgeOutcome::Allowed {
-                routing.to = RouteTo::Orchestrator;
-                routing.answer = Some(OrchestratorAnswer::Judged);
+            let project_id = self.project_id.as_deref().unwrap_or("");
+            let cancelled =
+                || self.control.is_cancelled() || self.lock().status != LiveTurnStatus::Running;
+            if routing.rule == RouteRule::GuardTriage {
+                let record = crate::orchestrator_judge::triage::run(
+                    judge.as_deref(),
+                    &ask,
+                    project_id,
+                    &cancelled,
+                );
+                if record.outcome == JudgeOutcome::Denied {
+                    routing.to = RouteTo::Orchestrator;
+                    routing.answer = Some(OrchestratorAnswer::GuardTriaged);
+                } else {
+                    // Escalated, or anything the triage could not settle: the guard's card.
+                    routing.to = RouteTo::Person;
+                    routing.rule = RouteRule::GuardNeedsPerson;
+                }
+                routing.judge = Some(record);
             } else {
-                routing.to = RouteTo::Person;
+                self.judged(&mut routing, judge.as_deref(), &ask, project_id, &cancelled);
             }
-            // `unclear` is only for an ask the model was asked. One it never was is
-            // always-ask (owner's ruling: 0 model calls), unless no one can see its value.
-            use tamma_decide::decision::RouteKind;
-            match record.outcome {
-                JudgeOutcome::UnseeableValue => routing.kind = Some(RouteKind::UnseeableValue),
-                JudgeOutcome::Unavailable
-                | JudgeOutcome::Busy
-                | JudgeOutcome::TooLarge
-                | JudgeOutcome::Withheld => routing.kind = Some(RouteKind::AlwaysAsk),
-                JudgeOutcome::Allowed
-                | JudgeOutcome::Escalated
-                | JudgeOutcome::Unmapped
-                | JudgeOutcome::Unreadable
-                | JudgeOutcome::TimedOut
-                | JudgeOutcome::Failed => {}
-            }
-            routing.judge = Some(record);
         }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
-            let allow = answer != OrchestratorAnswer::ProjectWrite;
+            let allow = answer.allows();
             audit.decider = if answer == OrchestratorAnswer::Judged {
                 DeciderKind::LlmJudged
             } else {
@@ -912,6 +913,44 @@ impl LiveTurn {
         }
         audit.routing = Some(routing.clone());
         (audit, routing)
+    }
+
+    /// The Orchestrator's model maps an unclear ask ([`crate::orchestrator_judge::run`]); the
+    /// engine decides by the levels of the actions it names. `routing` says who answers and how
+    /// the model judged it.
+    fn judged(
+        &self,
+        routing: &mut Routing,
+        judge: Option<&crate::orchestrator_judge::Attached>,
+        ask: &crate::orchestrator_route::Ask<'_>,
+        project_id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
+        if record.outcome == JudgeOutcome::Allowed {
+            routing.to = RouteTo::Orchestrator;
+            routing.answer = Some(OrchestratorAnswer::Judged);
+        } else {
+            routing.to = RouteTo::Person;
+        }
+        // `unclear` is only for an ask the model was asked. One it never was is
+        // always-ask (owner's ruling: 0 model calls), unless no one can see its value.
+        use tamma_decide::decision::RouteKind;
+        match record.outcome {
+            JudgeOutcome::UnseeableValue => routing.kind = Some(RouteKind::UnseeableValue),
+            JudgeOutcome::Unavailable
+            | JudgeOutcome::Busy
+            | JudgeOutcome::TooLarge
+            | JudgeOutcome::Withheld => routing.kind = Some(RouteKind::AlwaysAsk),
+            JudgeOutcome::Allowed
+            | JudgeOutcome::Escalated
+            | JudgeOutcome::Unmapped
+            | JudgeOutcome::Unreadable
+            | JudgeOutcome::TimedOut
+            | JudgeOutcome::Failed
+            | JudgeOutcome::Denied => {}
+        }
+        routing.judge = Some(record);
     }
 
     /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
@@ -982,8 +1021,20 @@ impl LiveTurn {
             None => slot.review.get()?.1.routing.as_ref()?,
         };
         let answer = routing.answer?;
-        (orchestrator_disposition(routing)? == Disposition::Refuse)
-            .then(|| DecisionReason::orchestrator(answer).message().to_owned())
+        if orchestrator_disposition(routing)? != Disposition::Refuse {
+            return None;
+        }
+        let refusal = DecisionReason::orchestrator(answer).message().to_owned();
+        // The Orchestrator's model's guidance, when it refused a soft guard's ask: checked
+        // when read, and sent to the agent only, never to the audit.
+        Some(
+            match routing.judge.as_ref().and_then(|j| j.guidance.as_deref()) {
+                Some(guidance) if answer == OrchestratorAnswer::GuardTriaged => {
+                    format!("{refusal}. {guidance}")
+                }
+                _ => refusal,
+            },
+        )
     }
 
     /// Records that a tool call's approval card was put to a person: the start of the wait

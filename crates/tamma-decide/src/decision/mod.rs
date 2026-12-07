@@ -351,6 +351,13 @@ impl DecisionReason {
                 ReasonCode::LlmJudgedAllowed,
                 "the rules allowed it once the Orchestrator's model named its actions",
             ),
+            OrchestratorAnswer::HostProcessList => {
+                (ReasonCode::OrchestratorRefused, HOST_PROCESS_LIST_REFUSAL)
+            }
+            OrchestratorAnswer::GuardTriaged => (
+                ReasonCode::OrchestratorRefused,
+                "the Orchestrator refused it: the act is outside what this step may touch",
+            ),
         };
         Self {
             code,
@@ -1325,6 +1332,14 @@ impl PlanForecast {
     }
 }
 
+/// The Orchestrator's refusal of a list of every process on the machine (`ps`), as the agent
+/// reads it: how to check its own server instead. The sandbox blocks `/bin/ps`, so an allow
+/// would only fail (supervisor's ruling).
+pub const HOST_PROCESS_LIST_REFUSAL: &str = "the Orchestrator refused it: a list of every \
+     process on the machine is outside this step's sandbox, and the sandbox blocks ps. To see \
+     whether your server is up, check your server by requesting its port, e.g. curl \
+     localhost:<port>, or use the pid your own command started";
+
 /// What the Orchestrator answered when it answered an agent's ask itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1338,6 +1353,23 @@ pub enum OrchestratorAnswer {
     /// Allowed: the rules could not read it all; the Orchestrator's model named its actions
     /// and the engine classed each within the dial.
     Judged,
+    /// Refused by rule: a list of every process on the machine (`ps`), above the dial only for
+    /// that. The agent is told how to check its own server instead
+    /// ([`HOST_PROCESS_LIST_REFUSAL`]).
+    HostProcessList,
+    /// Refused: a soft scope guard below the dial held the call, and the Orchestrator's model
+    /// refused it with guidance for the agent ([`RouteRule::GuardTriage`]).
+    GuardTriaged,
+}
+
+impl OrchestratorAnswer {
+    /// Whether the Orchestrator lets the call run with this answer; otherwise it refuses it.
+    pub const fn allows(self) -> bool {
+        match self {
+            Self::ScratchWrite | Self::LocalRun | Self::Judged => true,
+            Self::ProjectWrite | Self::HostProcessList | Self::GuardTriaged => false,
+        }
+    }
 }
 
 /// The rule that bound the Orchestrator's routing of an agent's ask.
@@ -1365,6 +1397,18 @@ pub enum RouteRule {
     /// the agent asks the Orchestrator, which decides whether a person is needed and asks in
     /// the main chat (a follow-up); until then, the person answers (supervisor's ruling).
     AgentQuestion,
+    /// Above the dial only for a list of every process on the machine (`ps`, `fs.read.outside`):
+    /// the Orchestrator refuses it by rule, with how to check the agent's own server instead,
+    /// and the person is never asked (supervisor's ruling: the sandbox blocks `/bin/ps`).
+    HostProcessList,
+    /// At or below the dial, only a soft scope guard held the call (a folder outside the
+    /// checkout, a revision the run does not own, no checkout, a shell Tamma cannot split, a
+    /// read-only step's guard the rules could not answer). The
+    /// Orchestrator's model either refuses it with guidance for the agent or passes it to the
+    /// person ([`RouteRule::GuardNeedsPerson`]); it can never allow it. Policy and hard guards
+    /// (a managed rule, the access floor, the spend limit, extra grants, a changed check, a
+    /// protected dependency, a change of user) never come here.
+    GuardTriage,
 }
 
 /// Who answers an agent's ask.
@@ -1373,8 +1417,9 @@ pub enum RouteRule {
 pub enum RouteTo {
     Orchestrator,
     Person,
-    /// The Orchestrator's model maps it ([`RouteRule::Unclear`]). [`Routing::judge`] records
-    /// how that went, and the routing then names who answered.
+    /// The Orchestrator's model maps it ([`RouteRule::Unclear`]), or triages a soft guard
+    /// ([`RouteRule::GuardTriage`]). [`Routing::judge`] records how that went, and the routing
+    /// then names who answered.
     Judge,
 }
 
@@ -1412,6 +1457,10 @@ pub enum JudgeOutcome {
     /// The tool input holds a secret or hidden (control or direction) characters, so the
     /// model would not see what runs: the person answers.
     Withheld,
+    /// A soft guard's ask ([`RouteRule::GuardTriage`]) the model refused, with guidance for the
+    /// agent: the call does not run, and no person is asked. The model is never offered an
+    /// allow.
+    Denied,
 }
 
 /// One path or host a named action touches, and the action and level the engine classed it at.
@@ -1460,6 +1509,11 @@ pub struct JudgeRecord {
     /// How long the asking turn waited on the judge: the LLM path's delay, kept apart from the
     /// rules' own (which decide within milliseconds and record none).
     pub delay_ms: u64,
+    /// For a soft guard's ask the model refused ([`JudgeOutcome::Denied`]): its guidance to the
+    /// agent, checked (one line, bounded, no secret or hidden characters). Sent to the agent
+    /// with the refusal; never written to the audit, which holds only the engine's words.
+    #[serde(skip)]
+    pub guidance: Option<String>,
 }
 
 /// Which agent and step asked: role names and ids only.
@@ -1481,7 +1535,7 @@ pub struct AskedBy {
 ///
 /// Every ask records why it asked: a `kind` ([`RouteKind`]) for the kinds the router tells
 /// apart by what an ask is, or else its `rule` (`above_dial`, `guard_needs_person`,
-/// `read_only_step`), never both and never neither.
+/// `read_only_step`, `host_process_list`, `guard_triage`), never both and never neither.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Routing {
@@ -1915,6 +1969,8 @@ mod routing_tests {
             (RouteRule::Unclear, Some(RouteKind::Unclear)),
             (RouteRule::Unclear, Some(RouteKind::UnseeableValue)),
             (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
+            (RouteRule::HostProcessList, None),
+            (RouteRule::GuardTriage, None),
         ] {
             let routing = Routing {
                 to: RouteTo::Person,

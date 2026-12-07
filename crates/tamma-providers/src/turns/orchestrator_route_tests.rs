@@ -598,9 +598,9 @@ fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
     assert!(run.audits().iter().all(|a| a.get("routing").is_none()));
 }
 
-/// A guard other than the read-only step below the dial (here a changed project check would
-/// be one; a cwd outside the run is the simplest) goes to the person, as
-/// `guard_needs_person` with no kind.
+/// A soft scope guard below the dial (a cwd outside the run) goes to the Orchestrator's model
+/// first (`guard_triage`). With no model attached, the person answers it, as
+/// `guard_needs_person` with no kind, and the triage's record says why.
 #[test]
 fn another_guard_below_the_dial_needs_the_person() {
     let run = Run::new();
@@ -618,9 +618,9 @@ fn another_guard_below_the_dial_needs_the_person() {
     assert!(carded(&turn, "cwd-out"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["routing"]["to"], "person", "{a}");
-    // A policy or scope guard: no model judges it, and it is not one of the kinds.
+    // A soft scope guard: no model is attached to triage it, and it is not one of the kinds.
     assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
-    assert_eq!(a["routing"].get("judge"), None, "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
     assert!(a["routing"].get("kind").is_none(), "{a}");
     assert_eq!(a["guard"], "out_of_scope", "{a}");
 }
@@ -943,6 +943,7 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
 }
 
+mod guard_triage_tests;
 mod judged_tests;
 
 /// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),
