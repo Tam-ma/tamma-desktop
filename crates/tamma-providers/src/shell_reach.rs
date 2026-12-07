@@ -1076,7 +1076,7 @@ fn runs_more(program: &str, args: &[String]) -> bool {
 /// Whether a wildcard segment can match a name. On POSIX shells a `*` or `?` skips names that
 /// start with `.` (only a pattern that starts with one matches them); on Windows it doesn't.
 /// A class counts as matching anything.
-fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
     let dot_rule = !windows && name.starts_with('.') && !pattern.starts_with('.');
     if pattern.contains(['[', '{']) {
         return !dot_rule;
@@ -1084,13 +1084,32 @@ fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
     if dot_rule {
         return false;
     }
+    // Two pointers and the last `*` to fall back to: linear in the pattern for each name
+    // position, never a split of the name tried for every `*` (`*****…x`).
     fn go(p: &[char], n: &[char]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some(('*', rest)) => (0..=n.len()).any(|k| go(rest, &n[k..])),
-            Some(('?', rest)) => !n.is_empty() && go(rest, &n[1..]),
-            Some((c, rest)) => n.first() == Some(&unliteral_char(*c)) && go(rest, &n[1..]),
+        let (mut pi, mut ni) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while ni < n.len() {
+            match p.get(pi) {
+                Some('*') => {
+                    star = Some((pi, ni));
+                    pi += 1;
+                }
+                Some(c) if *c == '?' || unliteral_char(*c) == n[ni] => {
+                    pi += 1;
+                    ni += 1;
+                }
+                _ => match star {
+                    Some((sp, sn)) => {
+                        star = Some((sp, sn + 1));
+                        pi = sp + 1;
+                        ni = sn + 1;
+                    }
+                    None => return false,
+                },
+            }
         }
+        p[pi..].iter().all(|c| *c == '*')
     }
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let n: Vec<char> = name.chars().collect();
@@ -2443,6 +2462,20 @@ pub(crate) fn reach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `?` takes one character, `*` any run, and a trailing `*` may match nothing; no
+    /// pattern makes the match try every split of the name.
+    #[test]
+    fn a_wildcard_segment_matches_as_a_glob() {
+        assert!(glob_match("secrets.?ml", "secrets.yml", true));
+        assert!(glob_match("secrets.yml*", "secrets.yml", true));
+        assert!(!glob_match("secrets.yml*x", "secrets.yml", true));
+        assert!(!glob_match(
+            &format!("c{}q", "*".repeat(40)),
+            "credentials.json",
+            true
+        ));
+    }
 
     const WT: &str = "/home/u/.tamma/worktrees/r1";
     const PROJECT: &str = "/home/u/code/p";

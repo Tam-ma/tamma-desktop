@@ -738,6 +738,38 @@ pub struct ModelPin {
     pub model: String,
 }
 
+/// Standing sandbox instruction added to every tool-capable turn with a working directory.
+/// Claude's allow reply carries no message field (and a deny stops the command), so the turn
+/// starts knowing the sandbox stays on and `dangerouslyDisableSandbox` is ignored.
+pub const SANDBOX_STANDING_LINE_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, dangerouslyDisableSandbox does nothing, and listening on loopback is allowed.";
+/// Standing sandbox instruction when the person has turned local servers off.
+pub const SANDBOX_STANDING_LINE_NO_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, and dangerouslyDisableSandbox does nothing.";
+
+fn turn_request_input(
+    cwd: Option<&std::path::Path>,
+    tools_enabled: bool,
+    local_servers: bool,
+    input: &str,
+) -> String {
+    match cwd {
+        None => input.to_owned(),
+        Some(p) if tools_enabled => {
+            let sandbox_line = if local_servers {
+                SANDBOX_STANDING_LINE_LOOPBACK
+            } else {
+                SANDBOX_STANDING_LINE_NO_LOOPBACK
+            };
+            format!(
+                "Project working directory: {}\n{sandbox_line}\n{input}",
+                p.display()
+            )
+        }
+        Some(p) => format!("Project working directory: {}\n{input}", p.display()),
+    }
+}
+
 /// What a turn routes by. A turn without a role is Chat work: it follows the Chat ranking.
 fn turn_request(spec: &TurnSpec) -> RoutingRequest {
     RoutingRequest {
@@ -8008,13 +8040,17 @@ impl ProviderHub {
                 if let Some(payload) = &explanation {
                     e.explain_model(&mut events, payload.clone());
                 }
+                let local_server = self.local_test_server_enabled();
+                let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
                     model: selection.model.clone(),
-                    input: cwd.as_ref().map_or_else(
-                        || spec.input.clone(),
-                        |p| format!("Project working directory: {}\n{}", p.display(), spec.input),
+                    input: turn_request_input(
+                        cwd.as_deref(),
+                        tools_enabled,
+                        local_server,
+                        &spec.input,
                     ),
                     native_thread_id: handoff.target_native_thread_id.clone(),
                     handoff: handoff.has_prompt().then_some(handoff),
@@ -10687,6 +10723,98 @@ mod account_reuse_tests {
         assert!(!hub.local_test_server_enabled());
         hub.set_local_test_server(true).unwrap();
         assert!(hub.local_test_server_enabled());
+    }
+
+    #[test]
+    fn tool_turns_carry_the_standing_sandbox_instruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_loopback = turn_request_input(Some(dir.path()), true, true, "Run the tests.");
+        assert!(
+            with_loopback.contains("sandbox stays on"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("listening on loopback is allowed"),
+            "{with_loopback}"
+        );
+        assert!(with_loopback.ends_with("Run the tests."));
+
+        let without_loopback = turn_request_input(Some(dir.path()), true, false, "Run the tests.");
+        assert!(
+            without_loopback.contains("sandbox stays on"),
+            "{without_loopback}"
+        );
+        assert!(
+            without_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{without_loopback}"
+        );
+        assert!(
+            !without_loopback.contains("listening on loopback is allowed"),
+            "{without_loopback}"
+        );
+
+        // Tool-less turns and turns without a checkout do not get shell/sandbox instructions.
+        let toolless = turn_request_input(Some(dir.path()), false, true, "Vote.");
+        assert!(
+            !toolless.contains("dangerouslyDisableSandbox"),
+            "{toolless}"
+        );
+        let no_cwd = turn_request_input(None, true, true, "Review the diff.");
+        assert_eq!(no_cwd, "Review the diff.");
+
+        // End-to-end through `ProviderHub::run_turn`: the driver receives the standing line
+        // when `cwd` is set and tools are enabled, and updates when local servers are toggled.
+        let factory = crate::drivers::ScriptedFactory::new();
+        let hub = hub_with(dir.path(), factory.clone());
+        let reg: RegisterSpec = serde_json::from_value(json!({
+            "instance_id": "claude-main",
+            "driver": "claude",
+            "account": "dev@example.com",
+            "account_home": "isolated",
+            "display_name": "Claude",
+            "models": ["m"],
+        }))
+        .unwrap();
+        hub.register(reg).unwrap();
+        let chain: ChainSetSpec = serde_json::from_value(json!({
+            "chain": {
+                "id": "coding",
+                "scope": { "role": "implementer" },
+                "entries": [{ "instance_id": "claude-main", "model": "m" }],
+            }
+        }))
+        .unwrap();
+        hub.set_chain(chain).unwrap();
+        let canonical = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let mut s1: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": "wf-sb", "role": "implementer", "input": "Run tests."
+        }))
+        .unwrap();
+        s1.cwd = Some(canonical);
+        hub.run_turn(s1.clone()).unwrap();
+        hub.set_local_test_server(false).unwrap();
+        hub.run_turn(s1).unwrap();
+        let reqs = factory.account("claude-main").requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].input.contains(SANDBOX_STANDING_LINE_LOOPBACK),
+            "{}",
+            reqs[0].input
+        );
+        assert!(
+            reqs[1].input.contains(SANDBOX_STANDING_LINE_NO_LOOPBACK),
+            "{}",
+            reqs[1].input
+        );
+        assert!(
+            !reqs[1].input.contains("listening on loopback is allowed"),
+            "{}",
+            reqs[1].input
+        );
     }
 
     #[test]
