@@ -13,6 +13,8 @@ pub const WAIT: Duration = Duration::from_secs(5);
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub root: StateRoot,
+    /// This home's stand-in keychain for the Saqr root key, kept across daemon restarts.
+    pub saqr_vault: std::sync::Arc<tamma_connectors::vault::MemoryVault>,
 }
 
 impl Drop for Home {
@@ -48,7 +50,11 @@ impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
-        let home = Home { dir, root };
+        let home = Home {
+            dir,
+            root,
+            saqr_vault: Default::default(),
+        };
         home.seed_finished_tutorial();
         home
     }
@@ -57,7 +63,11 @@ impl Home {
     pub fn before_tutorial() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
-        Home { dir, root }
+        Home {
+            dir,
+            root,
+            saqr_vault: Default::default(),
+        }
     }
 
     /// Records the automation tutorial as finished, so automation follows the level the test
@@ -85,6 +95,7 @@ impl Home {
         config.decision_vault = Some(std::sync::Arc::new(
             tamma_connectors::vault::MemoryVault::new(),
         ));
+        config.saqr_vault = Some(self.saqr_vault.clone());
         config.providers.env_secrets =
             std::sync::Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
         config.providers.sign_in_keychain =

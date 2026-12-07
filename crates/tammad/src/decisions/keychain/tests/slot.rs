@@ -3,8 +3,8 @@ use crate::os_store::{get, memory, StoreError};
 #[test]
 fn staged_keys_are_read_only_in_their_scope_and_pruned_by_generation() {
     memory::install();
-    let vault = Keychain("project-a".into());
-    let other = Keychain("project-b".into());
+    let vault = Keychain::jev("project-a".into());
+    let other = Keychain::jev("project-b".into());
     let first = Secret::new("fixture-one").unwrap();
     let second = Secret::new("fixture-two").unwrap();
     assert_eq!(
@@ -81,7 +81,7 @@ fn staged_keys_are_read_only_in_their_scope_and_pruned_by_generation() {
 #[test]
 fn unavailable_store_preserves_the_prior_key_and_reports_a_sanitized_error() {
     memory::install();
-    let vault = Keychain("project".into());
+    let vault = Keychain::jev("project".into());
     let first = Secret::new("first-fixture").unwrap();
     let reference = vault.stage("jev", 1, &first).unwrap();
     memory::fail_with(Some(StoreError::Unavailable));
@@ -99,5 +99,48 @@ fn unavailable_store_preserves_the_prior_key_and_reports_a_sanitized_error() {
     assert_eq!(
         vault.resolve("jev", &reference).unwrap().expose(),
         first.expose()
+    );
+}
+#[test]
+fn the_saqr_slot_is_its_own_keychain_item_beside_the_jev_key() {
+    memory::install();
+    let scope = scope(std::path::Path::new("/state/root"));
+    assert_eq!(scope.len(), 64);
+    assert!(!scope.contains("state"));
+    let jev = Keychain::jev(scope.clone());
+    let saqr = Keychain::saqr(scope.clone());
+    let jev_key = Secret::new("jev-fixture").unwrap();
+    let root_key = Secret::new("saqr-fixture").unwrap();
+    assert_eq!(
+        saqr.stage("jev", 1, &root_key).unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+    assert_eq!(
+        jev.stage(crate::saqr_key::SLOT, 1, &jev_key)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
+    let jev_ref = jev.stage("jev", 1, &jev_key).unwrap();
+    let saqr_ref = saqr.stage(crate::saqr_key::SLOT, 1, &root_key).unwrap();
+    assert_eq!(saqr_ref.account_id, crate::saqr_key::SLOT);
+    assert_eq!(
+        get(SAQR_SERVICE, &scope).unwrap().unwrap().as_str(),
+        root_key.expose()
+    );
+    assert_eq!(
+        get(SERVICE, &scope).unwrap().unwrap().as_str(),
+        jev_key.expose()
+    );
+    saqr.prune(crate::saqr_key::SLOT, None).unwrap();
+    assert_eq!(
+        saqr.resolve(crate::saqr_key::SLOT, &saqr_ref)
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        jev.resolve("jev", &jev_ref).unwrap().expose(),
+        jev_key.expose()
     );
 }

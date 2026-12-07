@@ -568,10 +568,18 @@ pub struct SaqrHost {
     cfg: tamma_saqr::SaqrConfig,
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
+    /// Serializes the open (held across the root-key read, which may wait on a keychain
+    /// prompt) and holds the runtime once open.
     slot: Mutex<Option<Arc<Saqr>>>,
+    /// The runtime once open, readable without waiting on an open in progress
+    /// ([`Self::opened`], used by the drain).
+    published: std::sync::OnceLock<Arc<Saqr>>,
     /// The relay origin while the relay is turned on; peer messages fall back to it.
     relay_base: Mutex<Option<String>>,
     pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
+    /// The start-up open running in the background (the root key is read from the OS
+    /// keychain, which may wait on a prompt); the drain waits for it before the store closes.
+    warming: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -591,8 +599,36 @@ impl SaqrHost {
             store,
             state: Arc::default(),
             slot: Mutex::new(None),
+            published: std::sync::OnceLock::new(),
             relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
+            warming: Mutex::new(None),
+        }
+    }
+
+    /// Opens the runtime on a blocking thread without holding up the caller, so a keychain
+    /// prompt (or a locked keychain) never delays daemon start-up. A failure is logged without
+    /// a path and the next call tries again; remote access stays off meanwhile.
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
+        let host = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            if let Err(e) = host.runtime() {
+                tracing::warn!(code = e.code, "saqr deferred: state failed to open");
+            }
+        });
+        if let Ok(mut warming) = self.warming.lock() {
+            *warming = Some(task);
+        }
+    }
+
+    /// Waits (at most `limit`) for a background start-up open, so it never writes the store
+    /// after the drain has closed it.
+    pub(crate) async fn wait_warm(&self, limit: std::time::Duration) {
+        let task = self.warming.lock().ok().and_then(|mut w| w.take());
+        if let Some(task) = task {
+            if tokio::time::timeout(limit, task).await.is_err() {
+                tracing::warn!("saqr start-up open still running at shutdown");
+            }
         }
     }
 
@@ -660,12 +696,14 @@ impl SaqrHost {
         svc.flush()?;
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
+        let _ = self.published.set(svc.clone());
         Ok(svc)
     }
 
-    /// The runtime if it is already open (never creates state).
+    /// The runtime if it is already open (never creates state). Never waits: an open still in
+    /// progress (a keychain prompt left open at shutdown) reads as not open.
     pub(crate) fn opened(&self) -> Option<Arc<Saqr>> {
-        self.slot.lock().ok().and_then(|s| s.clone())
+        self.published.get().cloned()
     }
 }
 
@@ -1638,6 +1676,69 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The start-up open in the background: the drain's wait leaves the runtime open (or the
+    /// open given up), and a call during it waits on the same open instead of a second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_start_up_open_is_waited_for_and_shared() {
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let cfg = crate::DaemonConfig::new(root).saqr_config();
+        let first = std::sync::Arc::new(super::SaqrHost::new(cfg.clone(), store.clone()));
+        let id = first
+            .runtime()
+            .expect("provision")
+            .host_id()
+            .expect("host id");
+        drop(first);
+
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        assert!(host.provisioned());
+        host.warm_in_background();
+        let early = host.clone();
+        let called = tokio::task::spawn_blocking(move || early.runtime().and_then(|s| s.host_id()));
+        host.wait_warm(std::time::Duration::from_secs(10)).await;
+        let opened = host.opened().expect("the background open finished");
+        assert_eq!(opened.host_id().unwrap(), id);
+        assert_eq!(called.await.unwrap().unwrap(), id);
+        assert!(std::sync::Arc::ptr_eq(&opened, &host.runtime().unwrap()));
+        // Nothing left to wait for.
+        host.wait_warm(std::time::Duration::from_millis(1)).await;
+        store.shutdown();
+    }
+
+    /// A start-up open stuck on the keychain (a prompt left open) never holds up the drain:
+    /// the wait gives up after its limit and `opened` answers at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_up_open_stuck_on_the_keychain_never_hangs_the_drain() {
+        /// Answers only once the prompt closes (the sender drops).
+        struct Stuck(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl tamma_saqr::RootKeyStore for Stuck {
+            fn load(&self) -> tamma_saqr::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+                let _ = self.0.lock().map(|prompt| prompt.recv());
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+            fn save(&self, _: &[u8]) -> tamma_saqr::Result<()> {
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+        }
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let (open_prompt, answer) = std::sync::mpsc::channel::<()>();
+        let prompt = std::sync::Arc::new(Stuck(std::sync::Mutex::new(answer)));
+        let mut cfg = crate::DaemonConfig::new(root).saqr_config();
+        cfg.root_key = Some(prompt.clone());
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        host.warm_in_background();
+        let started = std::time::Instant::now();
+        host.wait_warm(std::time::Duration::from_millis(200)).await;
+        assert!(host.opened().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(open_prompt);
+        store.shutdown();
+    }
+
     #[test]
     fn closed_store_does_not_acknowledge_a_saqr_event() {
         let dir = tempfile::tempdir().expect("create Saqr fixture");

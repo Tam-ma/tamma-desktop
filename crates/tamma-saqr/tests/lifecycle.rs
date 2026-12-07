@@ -15,7 +15,10 @@ use tamma_saqr::client::{open_session, PairingClient, SessionClient};
 use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
 use tamma_saqr::util::{b64url, b64url_decode, random_id};
-use tamma_saqr::{codes, CommandExecutor, RemoteCommand, Saqr, SaqrConfig, SaqrEvent};
+use tamma_saqr::{
+    codes, CommandExecutor, MemoryRootKeyStore, RemoteCommand, RootKeyStore, Saqr, SaqrConfig,
+    SaqrEvent,
+};
 
 const T0: u64 = 1_800_000_000_000;
 
@@ -83,6 +86,21 @@ struct Host {
     events: Arc<Mutex<Vec<SaqrEvent>>>,
 }
 
+type Keychains = std::collections::HashMap<std::path::PathBuf, Arc<MemoryRootKeyStore>>;
+
+/// One in-memory keychain per state directory, so a restarted host finds its root key.
+fn keychains() -> std::sync::MutexGuard<'static, Keychains> {
+    static KEYCHAINS: std::sync::OnceLock<Mutex<Keychains>> = std::sync::OnceLock::new();
+    KEYCHAINS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn keychain_for(dir: &std::path::Path) -> Arc<MemoryRootKeyStore> {
+    keychains().entry(dir.to_owned()).or_default().clone()
+}
+
 fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
     host_with(dir, clock, |_| {})
 }
@@ -93,6 +111,7 @@ fn host_with(
     tweak: impl FnOnce(&mut SaqrConfig),
 ) -> Host {
     let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(keychain_for(dir));
     tweak(&mut cfg);
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
@@ -530,6 +549,49 @@ fn revocation_and_identity_survive_restart() {
         h.send(&mut s, "orc.prompt", &cid()).is_ok(),
         "approved devices keep working after restart"
     );
+}
+
+#[test]
+fn a_key_file_from_an_older_build_moves_into_the_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(T0));
+    let phone = DeviceKeys::generate();
+    let host_id = {
+        let h = host_at(dir.path(), clock.clone());
+        h.pair(&phone);
+        h.saqr.host_id().unwrap()
+    };
+    // As an older build left it: the root key in `saqr.key`, nothing in the keychain.
+    let key = keychain_for(dir.path()).load().unwrap().unwrap();
+    let file = dir.path().join("saqr.key");
+    std::fs::write(&file, key.as_slice()).unwrap();
+    keychains().remove(dir.path());
+
+    let h = host_at(dir.path(), clock);
+    assert_eq!(h.saqr.host_id().unwrap(), host_id, "same identity");
+    assert!(
+        !file.exists(),
+        "the file is gone once the keychain holds the key"
+    );
+    assert_eq!(
+        keychain_for(dir.path()).load().unwrap().unwrap().as_slice(),
+        key.as_slice()
+    );
+    assert!(h.session(&phone).is_ok(), "paired devices keep working");
+}
+
+#[test]
+fn a_locked_keychain_keeps_remote_access_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryRootKeyStore::default());
+    keys.set_locked(true);
+    let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(keys.clone());
+    assert!(Saqr::open(cfg, tamma_saqr::null_sink()).is_err());
+    assert!(!dir.path().join("saqr.key").exists(), "no file fallback");
+
+    let no_keychain = SaqrConfig::new(dir.path());
+    assert!(Saqr::open(no_keychain, tamma_saqr::null_sink()).is_err());
 }
 
 #[test]

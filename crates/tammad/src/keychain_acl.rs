@@ -23,8 +23,8 @@
 //! back. Every operation on one account holds that account's lock, so a read never restores a
 //! copy another thread is still using.
 //!
-//! **At start**, a thread checks the daemon's own items (the Fast-decisions key and the provider
-//! accounts' secret variables; access lists only, no value). Every Tamma keychain read waits
+//! **At start**, a thread checks the daemon's own items (the Fast-decisions key, the Saqr root
+//! key and the provider accounts' secret variables; access lists only, no value). Every Tamma keychain read waits
 //! for it ([`wait_ready`]), at most [`WAIT_LIMIT`], and not past shutdown. An exposed item's
 //! value is read in-process from the item checked; the OS may ask the person, and that prompt
 //! is never bypassed. With no one to answer (an unattended run, no window session), or for the
@@ -820,6 +820,8 @@ pub(crate) struct Plan<'a> {
     pub jev: Option<(&'a str, bool)>,
     /// The provider accounts' secret variables (accounts `scope/…`).
     pub env: Option<(&'a str, bool)>,
+    /// The Saqr root key (account `scope`).
+    pub saqr: Option<(&'a str, bool)>,
 }
 
 /// Checks (and where needed replaces) one state root's items. Items that don't exist are not
@@ -832,6 +834,9 @@ pub(crate) fn sweep<S: Store>(
 ) -> Vec<(String, Result<Outcome, Failure>)> {
     let mut items: Vec<(&str, String, bool)> = Vec::new();
     if let Some((service, prompts)) = plan.jev {
+        items.push((service, scope.to_owned(), prompts));
+    }
+    if let Some((service, prompts)) = plan.saqr {
         items.push((service, scope.to_owned(), prompts));
     }
     if let Some((service, prompts)) = plan.env {
@@ -878,8 +883,9 @@ fn has_window_session() -> bool {
 }
 
 /// The start-up check on the person's login keychain. `jev` is `Some(consent)` when the
-/// Fast-decisions key is in the keychain. Logs name the service, never an account or a value.
-pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, env: bool, unattended: bool) {
+/// Fast-decisions key is in the keychain; `saqr` when the Saqr root key is. Logs name the
+/// service, never an account or a value.
+pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, saqr: bool, env: bool, unattended: bool) {
     tamma_core::os_keychain::forbid_in_tests("keychain access-list check");
     let keychain = match login() {
         Ok(keychain) => keychain,
@@ -892,6 +898,7 @@ pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, env: bool, unattended:
     let plan = Plan {
         jev: jev.map(|consent| (crate::decisions::keychain::SERVICE, prompts && consent)),
         env: env.then_some((crate::provider_keychain::SERVICE, prompts)),
+        saqr: saqr.then_some((crate::decisions::keychain::SAQR_SERVICE, prompts)),
     };
     for (service, outcome) in sweep(&keychain, scope, plan, &own_identity()) {
         match outcome {

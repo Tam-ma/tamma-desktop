@@ -74,6 +74,7 @@ fn gateway_routes_reach_invites_and_expired_invites_leave_relay_state() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(Arc::new(tamma_saqr::MemoryRootKeyStore::default()));
     cfg.clock = {
         let clock = clock.clone();
         Arc::new(move || clock.load(Ordering::SeqCst))
@@ -129,9 +130,9 @@ fn gateway_routes_reach_invites_and_expired_invites_leave_relay_state() {
 #[test]
 fn default_service_clock_issues_current_invites_and_unknown_methods_return_not_found() {
     use serde_json::json;
-    use tamma_saqr::{null_sink, qr::PairingQr, util::now_ms, ErrorKind, Saqr, SaqrConfig};
+    use tamma_saqr::{null_sink, qr::PairingQr, util::now_ms, ErrorKind, Saqr};
     let dir = tempfile::tempdir().unwrap();
-    let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let host = Saqr::open(memory_keyed(dir.path()), null_sink()).unwrap();
     assert!(Saqr::handles("device.pair.start"));
     let before = now_ms();
     let start = host
@@ -153,12 +154,21 @@ fn default_service_clock_issues_current_invites_and_unknown_methods_return_not_f
 #[test]
 fn invalid_configuration_batch_preserves_previous_routes() {
     use serde_json::json;
-    use tamma_saqr::{null_sink, ErrorKind, Saqr, SaqrConfig};
+    use tamma_saqr::{null_sink, ErrorKind, Saqr};
     let dir = tempfile::tempdir().unwrap();
-    let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let host = Saqr::open(memory_keyed(dir.path()), null_sink()).unwrap();
     let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
     let before = routes();
     let err=host.call("remote.route.select",json!({"configure":[{"kind":"relay","address":"fixture.invalid"},{"kind":"lan","address":""}]})).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Invalid);
     assert_eq!(routes(), before);
+}
+
+/// A config whose root key lives in memory, never the OS keychain.
+fn memory_keyed(dir: &std::path::Path) -> tamma_saqr::SaqrConfig {
+    let mut cfg = tamma_saqr::SaqrConfig::new(dir);
+    cfg.root_key = Some(std::sync::Arc::new(
+        tamma_saqr::MemoryRootKeyStore::default(),
+    ));
+    cfg
 }

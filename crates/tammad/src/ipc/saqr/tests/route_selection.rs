@@ -392,7 +392,7 @@ async fn incomplete_pairing_reports_recoverable_errors_and_removes_only_expired_
     let unavailable = dispatch(&state, "remote.status", None).await.unwrap_err();
     assert_eq!(unavailable.kind(), Some(ErrorCode::Internal));
     let host = Arc::new(SaqrHost::new(
-        crate::DaemonConfig::new(root).saqr,
+        crate::DaemonConfig::new(root).saqr_config(),
         store.clone(),
     ));
     Arc::get_mut(&mut state).unwrap().saqr = Some(host.clone());
@@ -543,7 +543,7 @@ async fn a_worker_failure_keeps_an_unsent_reply_out_of_the_delivery_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(dir.path()).unwrap();
     let store = tamma_store::Store::open(&root, Default::default()).unwrap();
-    let cfg = crate::DaemonConfig::new(root).saqr;
+    let cfg = crate::DaemonConfig::new(root).saqr_config();
     let host = std::sync::Arc::new(SaqrHost::new(cfg, store.clone()));
     let raw = json!({"pairingId":"pair-attempt","sas":"ABCD"});
     crate::test_support::poison(&host.pending_peer_pairs);
@@ -602,11 +602,11 @@ fn a_pairing_link_labels_an_unnamed_computer() {
 fn a_missing_relay_pairing_key_reaches_the_sender_as_a_repair_request() {
     use super::super::{relay_auth, saqr_failure, PeerWire};
     let dir = tempfile::tempdir().unwrap();
-    let saqr = tamma_saqr::Saqr::open(
-        tamma_saqr::SaqrConfig::new(dir.path()),
-        tamma_saqr::null_sink(),
-    )
-    .unwrap();
+    let mut cfg = tamma_saqr::SaqrConfig::new(dir.path());
+    cfg.root_key = Some(std::sync::Arc::new(
+        tamma_saqr::MemoryRootKeyStore::default(),
+    ));
+    let saqr = tamma_saqr::Saqr::open(cfg, tamma_saqr::null_sink()).unwrap();
     let failure = std::cell::RefCell::new(None);
     let transport =
         relay_auth(&saqr, "never-paired", "https://relay.invalid", &failure).unwrap_err();

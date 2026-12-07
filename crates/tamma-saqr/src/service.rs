@@ -112,8 +112,11 @@ pub trait CommandExecutor: Send + Sync {
 /// Saqr runtime settings.
 #[derive(Clone)]
 pub struct SaqrConfig {
-    /// State directory (`saqr.sqlite`, `saqr.key`).
+    /// State directory (`saqr.sqlite`).
     pub dir: PathBuf,
+    /// Where the root key lives (the OS keychain). `None`: [`Saqr::open`] refuses, since the
+    /// key is never kept in a file.
+    pub root_key: Option<Arc<dyn crate::root_key::RootKeyStore>>,
     /// Route hints advertised in pairing QRs and managed by the route selector.
     pub routes: Vec<RouteHint>,
     pub pairing_ttl_ms: u64,
@@ -146,6 +149,7 @@ impl SaqrConfig {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         SaqrConfig {
             dir: dir.into(),
+            root_key: None,
             routes: Vec::new(),
             pairing_ttl_ms: PAIRING_TTL_MS,
             max_attempts_per_invitation: 5,
@@ -639,7 +643,11 @@ impl Saqr {
     pub fn open(cfg: SaqrConfig, sink: EventSink) -> Result<Saqr> {
         std::fs::create_dir_all(&cfg.dir)?;
         restrict_dir(&cfg.dir);
-        let root = RootKey::load_or_create(&cfg.dir)?;
+        let keys = cfg
+            .root_key
+            .clone()
+            .ok_or_else(|| SaqrError::internal("no keychain for the Saqr root key"))?;
+        let root = RootKey::load(&cfg.dir, keys.as_ref())?;
         let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
         // Nothing runs yet in this process: every reservation is from one that stopped mid-run.
         settle_reservations(&conn, None)?;
@@ -929,7 +937,7 @@ impl Saqr {
         write_peer_route(&conn, device_id, cleaned.as_deref())
     }
 
-    /// Stores a shared per-device envelope secret (wrapped under `saqr.key`) for a paired desktop
+    /// Stores a shared per-device envelope secret (wrapped under the root key) for a paired desktop
     /// peer, allowing this computer to seal `Purpose::DesktopPeer` envelopes and open receipts
     /// from that peer.
     pub fn store_peer_envelope_secret(
@@ -3281,6 +3289,15 @@ fn restrict_dir(path: &std::path::Path) {
 #[cfg(not(unix))]
 fn restrict_dir(_path: &std::path::Path) {}
 
+/// A test config whose root key lives in a fresh in-memory store (never the OS keychain).
+/// Clone it to reopen the same host.
+#[cfg(test)]
+fn test_config(dir: impl Into<PathBuf>) -> SaqrConfig {
+    let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(Arc::new(crate::root_key::MemoryRootKeyStore::default()));
+    cfg
+}
+
 #[cfg(test)]
 mod digest_tests {
     use super::request_digest;
@@ -3373,7 +3390,7 @@ mod tests {
     #[test]
     fn rev580r4_packets_without_an_invitation_do_not_spend_the_pairing_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
         for _ in 0..40 {
             let _ = host.call(
                 "remote.pair.handshake",
@@ -3388,7 +3405,7 @@ mod tests {
     #[test]
     fn rev580r4_packets_without_a_paired_key_do_not_spend_the_session_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
         let phone = pair_and_open_session(&host);
         for _ in 0..130 {
             let _ = host.call("remote.session.open", json!({"message": b64url(&[0u8; 8])}));
@@ -3412,7 +3429,7 @@ mod tests {
     #[test]
     fn rejected_route_configure_batch_leaves_previous_routes_intact() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
         let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
 
         let initial = routes();
@@ -3495,7 +3512,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
         let sink_events = events.clone();
         let host = Saqr::open(
-            SaqrConfig::new(dir.path()),
+            test_config(dir.path()),
             Arc::new(move |ev| {
                 sink_events.lock().unwrap().push(ev.clone());
                 Ok(())
@@ -3588,7 +3605,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
         let sink_events = events.clone();
         let host = Saqr::open(
-            SaqrConfig::new(dir.path()),
+            test_config(dir.path()),
             Arc::new(move |ev| {
                 sink_events.lock().unwrap().push(ev.clone());
                 Ok(())

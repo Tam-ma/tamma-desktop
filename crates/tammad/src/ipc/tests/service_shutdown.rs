@@ -30,10 +30,11 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
         store.clone(),
     )));
     state.secret_hooks = Some(Arc::new(SecretHooks::new(dir.path(), None)));
+    let saqr = cfg.saqr_config();
     state.workflows = Some(Arc::new(
         tamma_workflows::Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap(),
     ));
-    state.saqr = Some(Arc::new(SaqrHost::new(cfg.saqr, store.clone())));
+    state.saqr = Some(Arc::new(SaqrHost::new(saqr, store.clone())));
     state.brain = Some(Arc::new(
         tamma_brain_client::service::BrainService::open(
             cfg.brain,

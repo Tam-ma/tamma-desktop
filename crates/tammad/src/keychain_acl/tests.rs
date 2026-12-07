@@ -395,6 +395,7 @@ fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
     let plan = Plan {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, false)),
+        saqr: None,
     };
     let swept = sweep(&store, "scope", plan, &Identity::default());
     assert_eq!(swept, vec![(SERVICE.to_owned(), Ok(Outcome::Clean))]);
@@ -610,6 +611,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
     let plan = Plan {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, true)),
+        saqr: None,
     };
     let swept = sweep(k, "scope", plan, &own);
     let resaved = (SERVICE.to_owned(), Ok(Outcome::Resaved));
@@ -628,7 +630,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
 #[test]
 #[should_panic(expected = "real OS keychain")]
 fn the_login_keychain_is_refused_in_tests() {
-    sweep_login("scope", Some(true), true, false);
+    sweep_login("scope", Some(true), true, true, false);
 }
 
 #[test]
@@ -661,6 +663,29 @@ fn a_failed_startup_check_still_releases_readers_and_keeps_later_saves_serialize
 }
 
 #[test]
+fn the_sweep_resaves_an_exposed_saqr_root_key_in_its_own_service() {
+    const SAQR: &str = "app.tamma.desktop.test-acl-saqr";
+    let store = Fake {
+        exposed_adds: true,
+        ..Fake::default()
+    };
+    store.add(SAQR, "scope", FAKE).unwrap();
+    store.add(SERVICE, "scope", FAKE).unwrap();
+    store.add(SAQR, "other", FAKE).unwrap();
+    let plan = Plan {
+        jev: None,
+        env: None,
+        saqr: Some((SAQR, false)),
+    };
+    let swept = sweep(&store, "scope", plan, &me());
+    assert_eq!(swept, vec![(SAQR.to_owned(), Ok(Outcome::Resaved))]);
+    assert_eq!(&get(&store, SAQR, "scope").unwrap().unwrap()[..], FAKE);
+    let removed = store.removed.lock().unwrap().clone();
+    assert!(removed.iter().all(|account| account.starts_with("scope")));
+    assert!(sweep(&store, "nobody", plan, &me()).is_empty());
+}
+
+#[test]
 fn a_refused_quiet_check_preserves_the_value_and_reports_the_inspection_failure() {
     let store = Fake {
         quiet_error: Some(-25293),
@@ -673,6 +698,7 @@ fn a_refused_quiet_check_preserves_the_value_and_reports_the_inspection_failure(
         Plan {
             jev: Some((SERVICE, false)),
             env: None,
+            saqr: None,
         },
         &me(),
     );

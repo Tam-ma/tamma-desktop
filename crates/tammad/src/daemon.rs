@@ -67,6 +67,10 @@ pub struct DaemonConfig {
     /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
     /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
     pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
+    /// Where the Saqr root key is kept when `saqr.root_key` is unset; `None`: the OS keychain.
+    /// Never a file: with no readable keychain, remote access stays off. A test binary gets an
+    /// in-memory store from [`DaemonConfig::new`].
+    pub saqr_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
@@ -170,6 +174,21 @@ pub fn resolve_consent_executable(
 }
 
 impl DaemonConfig {
+    /// The Saqr settings with the root-key store bound: `saqr.root_key` when set, else
+    /// `saqr_vault`, else the OS keychain scoped to this state root. Never a file.
+    pub(crate) fn saqr_config(&self) -> tamma_saqr::SaqrConfig {
+        let mut saqr = self.saqr.clone();
+        if saqr.root_key.is_none() {
+            let vault = self.saqr_vault.clone().unwrap_or_else(|| {
+                Arc::new(crate::decisions::keychain::Keychain::saqr(
+                    crate::decisions::keychain::scope(self.state_root.path()),
+                ))
+            });
+            saqr.root_key = Some(Arc::new(crate::saqr_key::VaultRootKey(vault)));
+        }
+        saqr
+    }
+
     /// Sets the consent-surface executable (canonicalized at start; a missing path disables
     /// human consent rather than failing startup).
     pub fn with_native_consent_executable(mut self, path: Option<PathBuf>) -> Self {
@@ -253,6 +272,10 @@ impl DaemonConfig {
             Arc::new(tamma_connectors::vault::MemoryVault::new())
                 as Arc<dyn tamma_connectors::vault::SecretVault>
         });
+        let saqr_vault = test_harness.then(|| {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        });
         DaemonConfig {
             decision_engine: None,
             store: StoreConfig::default(),
@@ -278,6 +301,7 @@ impl DaemonConfig {
             connectors,
             record_own_acts: !test_harness,
             decision_vault,
+            saqr_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
@@ -337,17 +361,13 @@ fn start_keychain_check(
 ) -> bool {
     let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
     let env = config.providers.env_secrets.backend() == "os-keychain";
-    if !(jev || env) {
+    let saqr = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
+    if !(jev || env || saqr) {
         return false;
     }
-    let scope = {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(
-            config.state_root.path().as_os_str().as_encoded_bytes(),
-        ))
-    };
+    let scope = crate::decisions::keychain::scope(config.state_root.path());
     let check = move || {
-        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), env, unattended);
+        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), saqr, env, unattended);
     };
     let then = move || {
         if let (true, Some(service)) = (load, decisions) {
@@ -944,6 +964,9 @@ async fn cleanup_failed_start(
     if let Some(l) = state.lawh.clone() {
         let _ = tokio::task::spawn_blocking(move || l.flush()).await;
     }
+    if let Some(host) = state.saqr.as_ref() {
+        host.wait_warm(drain_timeout).await;
+    }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
@@ -1481,15 +1504,23 @@ async fn open_connectors(
 }
 
 /// Binds the Saqr host to the store. When Saqr state already exists (remote access was used
-/// before) the runtime opens now so restart recovery and outbox redelivery run before any
-/// request; otherwise no identity is minted until the first Saqr call. A corrupt Saqr state
-/// is logged and retried on the next call instead of failing the daemon.
+/// before) the runtime opens at start so restart recovery and outbox redelivery run early: in
+/// the background when the root key is in the OS keychain (a prompt never holds up start-up;
+/// the first call waits on the same open), inline otherwise; otherwise no identity is minted until the first Saqr call. Opening reads the root
+/// key from the OS keychain (moving an older `saqr.key` file into it once). A corrupt Saqr state
+/// or a keychain that can't be read (locked, headless) is logged and retried on the next call
+/// instead of failing the daemon; remote access stays off meanwhile.
 async fn open_saqr(store: &Store, config: &DaemonConfig) -> Option<Arc<crate::ipc::SaqrHost>> {
     let host = Arc::new(crate::ipc::SaqrHost::new(
-        config.saqr.clone(),
+        config.saqr_config(),
         store.clone(),
     ));
-    if host.provisioned() {
+    // In the OS keychain the read may wait on the macOS access check or a prompt: open in
+    // the background, never holding up start-up (an early call waits on the same open).
+    let in_os_keychain = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
+    if host.provisioned() && in_os_keychain {
+        host.warm_in_background();
+    } else if host.provisioned() {
         let h = host.clone();
         match tokio::task::spawn_blocking(move || h.runtime().map(|_| ())).await {
             Ok(Ok(())) => {}
@@ -1965,6 +1996,9 @@ async fn serve(
     }
     if let Some(l) = state.lawh.clone() {
         let _ = tokio::task::spawn_blocking(move || l.flush()).await;
+    }
+    if let Some(host) = state.saqr.as_ref() {
+        host.wait_warm(config.drain_timeout).await;
     }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
