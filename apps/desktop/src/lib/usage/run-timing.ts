@@ -100,6 +100,17 @@ export interface TimingNote {
   detail: string;
 }
 
+/** One test run with one point of an asked exact string changed (its runtime evidence). */
+export interface TimingMutation {
+  recordedAtMs: number;
+  origin: string;
+  occurrence: number;
+  point: string;
+  caught: boolean;
+  failedTests: number;
+  ms: number;
+}
+
 export interface RunTiming {
   startedAtMs: number;
   endedAtMs: number;
@@ -120,6 +131,7 @@ export interface RunTiming {
   delays: TimingDelay[];
   turns: TimingTurn[];
   answers: TimingAnswer[];
+  mutations: TimingMutation[];
   notes: TimingNote[];
 }
 
@@ -238,6 +250,18 @@ export function parseRunTiming(raw: unknown): RunTiming {
         waitMs: n(a["wait_ms"]),
       };
     }),
+    mutations: arr(o["mutations"]).map((raw) => {
+      const m = obj(raw);
+      return {
+        recordedAtMs: n(m["recorded_at_ms"]),
+        origin: s(m["origin"]),
+        occurrence: n(m["occurrence"]),
+        point: s(m["point"]),
+        caught: b(m["caught"]),
+        failedTests: n(m["failed_tests"]),
+        ms: n(m["ms"]),
+      };
+    }),
     notes: arr(o["notes"]).map((raw) => {
       const x = obj(raw);
       return { code: s(x["code"]), detail: s(x["detail"]) };
@@ -339,6 +363,18 @@ const ANSWER_KEYS: Record<string, MessageKey> = {
   orchestrator: "runTiming.by.orchestrator",
   rules: "runTiming.by.rules",
 };
+
+const POINT_KEYS: Record<string, MessageKey> = {
+  first: "runTiming.point.first",
+  last: "runTiming.point.last",
+  inner: "runTiming.point.inner",
+};
+
+/** Which character of an asked exact string a mutation run changed; an unknown one shows as sent. */
+export function mutationPointLabel(point: string, t: (key: MessageKey) => string): string {
+  const key = POINT_KEYS[point];
+  return key ? t(key) : point;
+}
 
 /** Who answered, in words; an unknown answerer shows as sent. */
 export function answeredByLabel(by: string, t: (key: MessageKey) => string): string {

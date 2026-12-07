@@ -61,6 +61,7 @@ pub(crate) const TYPES: &[&str] = &[
     "WORKFLOW.VISUAL_VERIFY.COMPLETED",
     "WORKFLOW.PREMERGE.CHECKED",
     "WORKFLOW.COMPLETION.CHECKED",
+    "WORKFLOW.EXACT_STRING.MUTATED",
     "WORKFLOW.WORKTREE.CREATED",
     "TASK.GATE.OPENED",
     "TASK.GATE.RESOLVED",
@@ -137,6 +138,9 @@ pub struct RunTiming {
     pub delays: Vec<Delay>,
     pub turns: Vec<Turn>,
     pub answers: Vec<Answer>,
+    /// Each test run with one asked exact string changed (the completion check's runtime
+    /// evidence), with what it cost.
+    pub mutations: Vec<Mutation>,
     /// Rows left out of each list to keep the reply bounded.
     pub truncated: Truncated,
     /// What the events could not tell, and why.
@@ -150,6 +154,7 @@ pub struct Truncated {
     pub turns: u32,
     pub delays: u32,
     pub answers: u32,
+    pub mutations: u32,
     /// Steps, over all phases.
     pub steps: u32,
 }
@@ -346,6 +351,24 @@ pub struct Answer {
     pub answered_by: String,
     pub asked_at_ms: i64,
     pub wait_ms: i64,
+}
+
+/// One run of the confirmed test command with one point of an asked exact string changed
+/// (`WORKFLOW.EXACT_STRING.MUTATED`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Mutation {
+    /// When the completion check recorded it.
+    pub recorded_at_ms: i64,
+    /// The asked item or criterion that gave the string.
+    pub origin: String,
+    /// Which place of the string in the added code (1-based).
+    pub occurrence: u64,
+    /// `first`, `last` or `inner`.
+    pub point: String,
+    /// Whether a test that passed before failed with the change.
+    pub caught: bool,
+    pub failed_tests: u64,
+    pub ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1904,17 +1927,37 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     }
     // The reply stays bounded: the longest rows of each list, in time order, with a count of
     // those left out. The buckets above still count everything.
+    let mut mutations: Vec<Mutation> = evs
+        .iter()
+        .filter(|e| e.ty == "WORKFLOW.EXACT_STRING.MUTATED" && related(e))
+        .map(|e| Mutation {
+            recorded_at_ms: e.ms,
+            origin: clip(e.s("origin").unwrap_or_default()),
+            occurrence: u64_at(e.p, "occurrence").unwrap_or_default(),
+            point: clip(e.s("point").unwrap_or_default()),
+            caught: e.p["caught"] == true,
+            failed_tests: u64_at(e.p, "failed_tests").unwrap_or_default(),
+            ms: u64_at(e.p, "duration_ms")
+                .and_then(|d| i64::try_from(d).ok())
+                .unwrap_or_default(),
+        })
+        .collect();
     let mut truncated = Truncated {
         turns: keep_longest(&mut turns, MAX_ROWS, |t| t.ms, |t| t.started_at_ms),
         delays: keep_longest(&mut delays, MAX_ROWS, |d| d.ms, |d| d.started_at_ms),
         answers: keep_longest(&mut answers, MAX_ROWS, |a| a.wait_ms, |a| a.asked_at_ms),
+        mutations: keep_longest(&mut mutations, MAX_ROWS, |m| m.ms, |m| m.recorded_at_ms),
         steps: 0,
     };
     for p in &mut phases {
         truncated.steps +=
             keep_longest(&mut p.steps, MAX_STEPS, |s| s.wall_ms, |s| s.started_at_ms);
     }
-    let left_out = truncated.turns + truncated.delays + truncated.answers + truncated.steps;
+    let left_out = truncated.turns
+        + truncated.delays
+        + truncated.answers
+        + truncated.mutations
+        + truncated.steps;
     if left_out > 0 {
         notes.push(Note {
             code: "truncated",
@@ -1941,6 +1984,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         delays,
         turns,
         answers,
+        mutations,
         truncated,
         notes,
     })

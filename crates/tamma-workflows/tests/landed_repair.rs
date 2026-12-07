@@ -32,6 +32,45 @@ impl ChatModel for ConfirmDelivered {
     }
 }
 
+/// Runs `tests/ready.rs` against the checkout as cargo would: a test that compares
+/// `app::status()` with "ready: yes" needs every character of it in `src/lib.rs`; one that
+/// only checks it contains "ready" needs only that word. The scripted outcomes come first,
+/// and each call is recorded on the harness runner.
+#[derive(Debug)]
+struct ReadyRunner(Arc<tamma_workflows::ports::ScriptedRunner>);
+
+impl tamma_workflows::ports::CommandRunner for ReadyRunner {
+    fn run(
+        &self,
+        cwd: &std::path::Path,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> tamma_workflows::ports::CommandOutcome {
+        let scripted = self.0.run(cwd, argv, timeout);
+        let (Ok(test), true) = (
+            std::fs::read_to_string(cwd.join("tests/ready.rs")),
+            scripted.exit_code == Some(0),
+        ) else {
+            return scripted;
+        };
+        let code = std::fs::read_to_string(cwd.join("src/lib.rs")).unwrap_or_default();
+        let wants = if test.contains(".contains(") {
+            "ready"
+        } else {
+            "\"ready: yes\""
+        };
+        if !test.contains("status()") || code.contains(wants) {
+            return scripted;
+        }
+        tamma_workflows::ports::CommandOutcome {
+            exit_code: Some(101),
+            output_tail: "test ac1_ready ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed"
+                .into(),
+            ..scripted
+        }
+    }
+}
+
 fn readiness_project() -> (Harness, std::path::PathBuf) {
     let (h, repo) = Harness::new().with_git();
     std::fs::write(
@@ -122,10 +161,14 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
         "tests_kept",
         "test_count",
         "acceptance",
+        "exact_strings",
         "run_command",
     ];
     for gate in gates {
-        let (h, repo) = readiness_project();
+        let (mut h, repo) = readiness_project();
+        if gate == "exact_strings" {
+            h.test_runner = Some(Arc::new(ReadyRunner(h.runner.clone())));
+        }
         std::fs::create_dir(repo.join("tests")).unwrap();
         std::fs::write(repo.join("tests/old.rs"), OLD).unwrap();
         std::fs::write(
@@ -155,14 +198,36 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
             "test_count" => "Report readiness and add one test.",
             _ => "Report readiness.",
         };
-        let mut green = vec![("src/lib.rs", "pub fn ready() -> bool { true }\n")];
+        let mut green = vec![(
+            "src/lib.rs",
+            if gate == "exact_strings" {
+                "pub fn ready() -> bool { true }\npub fn status() -> String { \"ready: yes\".into() }\n"
+            } else {
+                "pub fn ready() -> bool { true }\n"
+            },
+        )];
         if gate == "tests_kept" {
             green.push(("tests/old.rs", "// removed\n"));
+        }
+        // The criterion's exact string, tested only for a part of it, so a change of its last
+        // character goes unnoticed; the fix round compares it literally.
+        const LOOSE: &str =
+            "#[test]\nfn ac1_ready() { assert!(app::status().contains(\"ready\")); }\n";
+        const EXACT: &str =
+            "#[test]\nfn ac1_ready() { assert_eq!(app::status(), \"ready: yes\"); }\n";
+        if gate == "exact_strings" {
+            green.push(("tests/ready.rs", LOOSE));
         }
         h.implementer.on(ImplementPhase::Green, &green);
         h.implementer.on(
             ImplementPhase::Fix,
-            &[("tests/ready.rs", NEW), ("tests/old.rs", OLD)],
+            &[
+                (
+                    "tests/ready.rs",
+                    if gate == "exact_strings" { EXACT } else { NEW },
+                ),
+                ("tests/old.rs", OLD),
+            ],
         );
         let outcomes: &[bool] = match gate {
             "tests_on_head" => &[false, true, false, true, true, true],
@@ -182,14 +247,23 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
             )
             .unwrap();
         let id = started["workflow_id"].as_str().unwrap();
-        if gate == "acceptance" {
+        if gate == "acceptance" || gate == "exact_strings" {
+            let criterion = if gate == "acceptance" {
+                "- AC-1: Reports readiness."
+            } else {
+                "- AC-1: Shows readiness as 'ready: yes'."
+            };
             let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
             db.execute_batch("INSERT INTO requirements_runs
                 (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin,
                  status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
                 VALUES ('req-fixture','adl.requirements','local','shop','thread','wire','chat','completed','done','approve','none',1,0,0);
-            INSERT INTO requirements_data (run_id,request,document) VALUES ('req-fixture','Report readiness','## Acceptance criteria
-- AC-1: Reports readiness.');").unwrap();
+            ").unwrap();
+            db.execute(
+                "INSERT INTO requirements_data (run_id,request,document) VALUES ('req-fixture','Report readiness',?1)",
+                [format!("## Acceptance criteria\n{criterion}")],
+            )
+            .unwrap();
             let accepted = json!({"state":"accepted","engine":"local","run_id":"req-fixture"});
             db.execute(
                 "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",
