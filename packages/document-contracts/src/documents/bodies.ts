@@ -160,7 +160,18 @@ export const PlanBody = z
     addressedComments: z.array(z.strictObject({ issueId: StableId, response: ShortText })).max(256).optional(),
     /** The test that covers each acceptance criterion of the approved requirements, named with
      *  the criterion's id (AC-1 → `ac1_…`). Desktop checks every criterion has one. */
-    acceptanceTests: z.array(z.strictObject({ criterion: StableId, test: Title })).max(256).optional(),
+    acceptanceTests: z
+      .array(
+        z.strictObject({
+          /** The criterion holds before the change too (files left unchanged, a lint that
+           *  passes): its test is a guard. Red does not make it fail, and it must pass at green. */
+          constraint: z.literal(true).optional(),
+          criterion: StableId,
+          test: Title,
+        }),
+      )
+      .max(256)
+      .optional(),
     summary: Text,
     tasks: z
       .array(
@@ -231,6 +242,7 @@ export const ReviewBody = z
           category: z.enum([
             "correctness",
             "security",
+            "safety",
             "performance",
             "maintainability",
             "style",

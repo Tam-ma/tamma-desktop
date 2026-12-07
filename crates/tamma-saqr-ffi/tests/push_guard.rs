@@ -1,4 +1,5 @@
 //! Content-free wakes and the zero-PTY guard.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tamma_saqr_ffi::*;

@@ -38,7 +38,7 @@ One JSON object per line. The full schema lives in [`src/protocol.ts`](./src/pro
 |---|---|---|
 | driver → bridge | `start` | Sent once, first: `protocol`, `prompt`, `model`, `resume`, `forkSession`, `mcpServers`, `cwd`, `claudeBinary`, `includePartialMessages` |
 | driver → bridge | `user` | Mid-turn steering text (accepted until the first `result`) |
-| driver → bridge | `approval` | `requestId`, `behavior` (`allow`/`deny`), `scope` (`once`/`session`), `message`, `updatedPermissions` |
+| driver → bridge | `approval` | `requestId`, `behavior` (`allow`/`deny`), `scope` (`once`/`session`), `message`, `updatedPermissions`, `updatedInput` (the input an allowed tool runs with; Tamma uses it to keep the sandbox on) |
 | driver → bridge | `interrupt` | Cooperative `query.interrupt()`, then abort after a 5 s grace |
 | bridge → driver | `ready` | `protocol`, `sdkVersion` |
 | bridge → driver | `sdk_message` | A raw SDK message (same shape as `claude --output-format stream-json`) |

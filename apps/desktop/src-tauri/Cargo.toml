@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.27"
+version = "0.1.54"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -36,6 +36,7 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
 command-group = "5"
+dunce = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -44,10 +45,12 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native folder picker that can list hidden account folders (the dialog plugin cannot).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols", "NSWorkspace"] }
+# NSUserDefaults: WebKit's text substitutions are turned off before the first web view (text_substitution.rs).
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSUserDefaults", "NSDictionary", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
+same-file = "1"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
@@ -56,6 +59,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
@@ -63,6 +67,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+tamma-store = { path = "../../../crates/tamma-store" }
 tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }
 tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["test-fixtures"] }
@@ -71,7 +76,8 @@ tamma-providers = { path = "../../../crates/tamma-providers" }
 tamma-workflows = { path = "../../../crates/tamma-workflows" }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Not on Windows: the mock runtime needs comctl32 v6 entry points the test harness can't load.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 tauri = { version = "~2.12", features = ["test"] }
 
 # Leaner dev/test builds: line tables only for our crates, no debug info for dependencies.

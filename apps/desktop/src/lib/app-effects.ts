@@ -3,7 +3,8 @@
  * deep links, notices) to the UI store. Kept separate from components so the
  * wiring is unit-testable and registered exactly once.
  */
-import { addProjectFromWindow } from "./shell/add-project";
+import { addProjectFromWindow } from "./shell/add-project-target.svelte";
+import { cloneProgress, openAddProject } from "./shell/new-project.svelte";
 import { usage } from "./stores/usage.svelte";
 import { updates } from "./stores/updates.svelte";
 import type { DaemonStore } from "./stores/daemon.svelte";
@@ -42,6 +43,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       announcer.announce(effect.family, effect.params);
       return;
     case "lawh.refresh":
+    case "tasks.refresh":
     case "peer.hydrate":
       return;
     case "requirements.refresh":
@@ -51,6 +53,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       void devruns.refresh();
       return;
     case "policy": {
+      if (effect.change.old !== null && effect.change.old === effect.change.new) return;
       const running = affectedWorkflows(daemon.state.projects);
       announcer.announce("policy", { old: effect.change.old ?? "—", new: effect.change.new, surface: effect.change.surface });
       // Mid-run toast only when a workflow is running: it re-reads policy at its next gate.
@@ -68,10 +71,14 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "project-drop":
       void (async () => { for (const token of effect.tokens) await addProjectFromWindow(token); })();
       return;
+    case "clone-progress":
+      cloneProgress.update(effect.requestId, effect.phase, effect.percent);
+      return;
     case "menu":
       switch (effect.action) {
         case "add_project":
-          void addProjectFromWindow();
+          // The Add project options, on Local folder (a dropped folder still adds directly).
+          openAddProject("folder");
           return;
         case "check_updates":
           ui.showSettings("updates");
@@ -115,8 +122,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           if (r.decisionId) ui.focusDecision = r.decisionId;
           return;
         case "decision":
-          ui.focusDecision = r.decisionId;
-          ui.openRight("lawh");
+          ui.openDecision(r.decisionId);
           return;
         case "settings":
           ui.showSettings(ui.settingsSection, ui.settingsPage);

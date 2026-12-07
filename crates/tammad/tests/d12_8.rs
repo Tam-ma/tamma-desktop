@@ -7,6 +7,7 @@
 //! 3. Keychain RPC lifecycle (`decision.key.set` / `check` / `clear`) with zero secret
 //!    echoing in responses, resolved config, or the event store, and zero outbound HTTP
 //!    requests when gates are closed or no evaluation is dispatched.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -229,7 +230,8 @@ async fn decision_key_rpc_never_echoes_secret_and_respects_gates() {
         Some(ErrorCode::InvalidParams)
     );
 
-    // Exercise set → check → verify → clear; handle headless CI environments without an OS secret service.
+    // Exercise set → check → verify → clear against the in-memory vault from `Home::config`
+    // (never the real keychain).
     match c.call("decision.key.set", json!({"key": sentinel})).await {
         Ok(set_resp) => {
             assert_eq!(set_resp, json!({"present": true, "last4": "leak"}));

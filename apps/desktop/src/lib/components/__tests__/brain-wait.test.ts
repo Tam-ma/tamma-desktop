@@ -48,3 +48,53 @@ it("disables the options once the wait expired", () => {
   render(BrainWaitCard, { props: { wait: wait!, now: 200_000, onRespond: vi.fn(async () => true) } });
   expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
 });
+
+it("treats expires_at_ms === 0 as no deadline and keeps escalation options enabled", async () => {
+  const zeroExpiry = {
+    count: 1,
+    pending: [
+      {
+        run_id: "run-zero",
+        wait_id: "wait-zero",
+        stage_id: "implement",
+        kind: "escalation",
+        question: "How should we proceed?",
+        options: [
+          { id: "retry", label: "Continue with my answer" },
+          { id: "abort", label: "Stop this work" },
+        ],
+        expires_at_ms: 0,
+      },
+    ],
+  };
+  const [wait] = normalizeBrainWaits(zeroExpiry);
+  expect(wait!.expiresAtMs).toBeNull();
+  const onRespond = vi.fn(async () => true);
+  render(BrainWaitCard, { props: { wait: wait!, now: 1_800_000_000_000, onRespond } });
+  const retryBtn = screen.getByRole("button", { name: "Continue with my answer" });
+  const abortBtn = screen.getByRole("button", { name: "Stop this work" });
+  expect(retryBtn).toBeEnabled();
+  expect(abortBtn).toBeEnabled();
+  await fireEvent.click(retryBtn);
+  expect(onRespond).toHaveBeenCalledWith("retry", "");
+});
+
+it("also treats a raw expiresAtMs: 0 prop as no deadline inside BrainWaitCard", () => {
+  render(BrainWaitCard, {
+    props: {
+      wait: {
+        runId: "run-raw-zero",
+        waitId: "wait-raw-zero",
+        stageId: "implement",
+        kind: "escalation",
+        question: "Still waiting",
+        options: [{ id: "retry", label: "Continue" }],
+        actionKey: null,
+        expiresAtMs: 0,
+      },
+      now: 1_800_000_000_000,
+      onRespond: vi.fn(async () => true),
+    },
+  });
+  expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+});

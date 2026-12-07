@@ -286,7 +286,7 @@ fn write_metadata(dir: &Path, id: &str, kind: ProfileKind) -> Result<()> {
         webkitgtk_data_dir: "webkitgtk".to_owned(),
     };
     let bytes = serde_json::to_vec_pretty(&meta)
-        .map_err(|_| CuError::internal("could not encode profile metadata"))?;
+        .expect("invariant: ProfileMetadata JSON serialization is infallible");
     fs::write(dir.join(METADATA_FILE), bytes)?;
     Ok(())
 }
@@ -304,25 +304,21 @@ fn reject_symlink(path: &Path) -> Result<()> {
 /// Removes an ephemeral profile directory, retrying briefly if browser helper processes are
 /// still flushing final lock/cache files as they exit.
 fn remove_dir_all_with_retry(dir: &Path) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..8u32 {
+    const MAX_ATTEMPTS: u32 = 8;
+    let mut attempt = 0u32;
+    loop {
         match fs::remove_dir_all(dir) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(
-                    25 * u64::from(attempt + 1),
-                ));
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+                if attempt == MAX_ATTEMPTS {
+                    return if !dir.exists() { Ok(()) } else { Err(e.into()) };
+                }
             }
         }
     }
-    if !dir.exists() {
-        return Ok(());
-    }
-    Err(last_err
-        .map(Into::into)
-        .unwrap_or_else(|| CuError::internal("failed to remove ephemeral profile directory")))
 }
 
 /// Creates `dir` (and parents) and restricts it to the owner.

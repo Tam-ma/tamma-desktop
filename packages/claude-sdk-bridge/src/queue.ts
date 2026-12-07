@@ -1,6 +1,6 @@
 /** A push-based async iterable: the SDK's streaming prompt input. */
 export class AsyncQueue<T> implements AsyncIterable<T> {
-  readonly #items: T[] = [];
+  readonly #items: IteratorYieldResult<T>[] = [];
   readonly #waiters: Array<(r: IteratorResult<T>) => void> = [];
   #closed = false;
 
@@ -12,8 +12,9 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
   push(item: T): boolean {
     if (this.#closed) return false;
     const waiter = this.#waiters.shift();
-    if (waiter) waiter({ value: item, done: false });
-    else this.#items.push(item);
+    const result = { value: item, done: false } satisfies IteratorYieldResult<T>;
+    if (waiter) waiter(result);
+    else this.#items.push(result);
     return true;
   }
 
@@ -28,7 +29,7 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
     return {
       next: (): Promise<IteratorResult<T>> => {
         const item = this.#items.shift();
-        if (item !== undefined) return Promise.resolve({ value: item, done: false });
+        if (item !== undefined) return Promise.resolve(item);
         if (this.#closed) return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => this.#waiters.push(resolve));
       },

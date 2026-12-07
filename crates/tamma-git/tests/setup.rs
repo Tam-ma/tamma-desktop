@@ -1,4 +1,5 @@
 //! Per-project worktree setup: runs once on create, in the background, with a clean env.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
@@ -29,10 +30,12 @@ struct Fx {
 
 fn fx(plan: SetupPlan) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     git(&repo, &["config", "commit.gpgsign", "false"]);
@@ -145,12 +148,38 @@ fn skipped_is_recorded() {
 
 #[test]
 fn failing_script_is_failed_and_the_worktree_is_kept() {
+    // `create` returns the record as it is once the setup started, and a script that exits at
+    // once may already be recorded as failed by then. On Unix the script waits for the test's
+    // go-ahead (about 10 s at most, so it never outlives the test), so the record returned is
+    // always the one from before it fails.
+    let command = if cfg!(unix) {
+        "i=0; while [ ! -e .go-ahead ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05 2>/dev/null || sleep 1; done; exit 3"
+    } else {
+        "exit 3"
+    };
     let fx = fx(SetupPlan::Run {
-        command: "exit 3".into(),
+        command: command.into(),
         env: vec![],
     });
     let rec = fx.create("wf-fail");
-    assert_eq!(rec.setup, Some(SetupStatus::Started));
+    {
+        // Written however this block ends, a failed assertion included.
+        struct GoAhead(std::path::PathBuf);
+        impl Drop for GoAhead {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "");
+            }
+        }
+        let _go = GoAhead(rec.worktree_path.join(".go-ahead"));
+        if cfg!(unix) {
+            assert_eq!(rec.setup, Some(SetupStatus::Started));
+        } else {
+            assert!(matches!(
+                rec.setup,
+                Some(SetupStatus::Started | SetupStatus::Failed)
+            ));
+        }
+    }
     wait_for("failed status", || {
         fx.ws.get(&rec.worktree_id).unwrap().setup == Some(SetupStatus::Failed)
     });
@@ -211,4 +240,22 @@ fn removing_a_worktree_stops_its_running_setup() {
     std::thread::sleep(Duration::from_millis(600));
     assert!(!fx.ws.setup_log_path(&rec.worktree_id).exists());
     assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::Started]);
+}
+
+#[test]
+fn stacked_worktree_resolves_setup_in_the_original_project() {
+    let fx = fx(SetupPlan::Skip);
+    let parent = fx.create("parent");
+    let req = CreateRequest {
+        repo_path: parent.worktree_path,
+        workflow_id: "child".into(),
+        base_ref: "HEAD".into(),
+        mode: CheckoutMode::Branch,
+        start_from_origin: false,
+    };
+    let child = fx.ws.create_with_setup_root(&req, &fx.repo).unwrap();
+    assert_eq!(
+        fx.ws.get(&child.worktree_id).unwrap().setup,
+        Some(SetupStatus::Skipped)
+    );
 }

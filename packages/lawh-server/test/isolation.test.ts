@@ -58,6 +58,39 @@ beforeEach(() => {
   h = harness();
 });
 
+describe("version uploads", () => {
+  it("removes new blobs if a later write fails", async () => {
+    const a = await seed("tn_a", "alice");
+    const bucket = new ScopedBucket(h.r2, a.tenant);
+    const original = await bucket.list();
+    const put = h.r2.put.bind(h.r2);
+    let writes = 0;
+    h.r2.put = async (key, bytes) => {
+      if (++writes === 2) throw new Error("interrupted upload");
+      return put(key, bytes);
+    };
+    await expect(app("/api/t/tn_a/p/site/pages/home/versions", {
+      token: a.token,
+      body: { files: [{ path: "index.html", content: "new page" }, { path: "notes.txt", content: "notes" }] },
+    })).rejects.toThrow("interrupted upload");
+    expect(await bucket.list()).toEqual(original);
+  });
+
+  it("resolves the canonical signed entry URL when the stored spelling differs", async () => {
+    const a = await seed("tn_a", "alice");
+    const page = "/api/t/tn_a/p/site/pages/home";
+    const update = await app(page + "/versions", {
+      token: a.token,
+      body: { files: [{ path: "Index.html", content: "new page" }, { path: "App.css", content: "h1{}" }] },
+    });
+    expect(update.status).toBe(200);
+    const { url } = await (await app(page + "/content-url", { token: a.token, body: {} })).json();
+    expect(await (await content(url)).text()).toBe("new page");
+    expect((await content(new URL("app.css", url).href, "style")).status).toBe(404);
+    expect((await content(new URL("App.css", url).href, "style")).status).toBe(200);
+  });
+});
+
 describe("tenant A vs tenant B", () => {
   it("keeps colliding slugs and identical bytes in separate tenants and objects", async () => {
     const a = await seed("tn_a", "alice");

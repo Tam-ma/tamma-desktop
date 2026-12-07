@@ -6,9 +6,11 @@
   settings (never in the repository) and which outranks yours.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
+  import { toTransportError } from "../../ipc/transport";
   import { daemon } from "../../stores/daemon.svelte";
   import {
     SOURCE_KEY,
@@ -35,6 +37,7 @@
   let editing = $state<string | null>(null);
   let draft = $state("");
   let busy = $state(false);
+  let loadGeneration = 0;
 
   const projects = $derived(daemon.activeProjects.filter((p) => !!p.repoPath));
   const projectName = $derived(projects.find((p) => p.repoPath === repoPath)?.name ?? repoPath);
@@ -64,31 +67,35 @@
       ...p.stages.map((stage) => (STAGE_KEY[stage] ? i18n.t(STAGE_KEY[stage]) : stage)),
       ...(p.frontMatter.version !== undefined ? [i18n.t("prompts.version", { version: p.frontMatter.version })] : []),
     ].join(" · ");
-  const fail = (e: unknown) => (error = e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) => (error = toTransportError(e).message);
 
-  async function load(): Promise<void> {
+  async function load(path: string): Promise<void> {
+    const generation = ++loadGeneration;
+    const isCurrent = () => generation === loadGeneration && path === repoPath;
     loading = true;
     error = null;
     try {
-      const lib = parseLibrary(await daemon.call({ op: "config_prompts", ...(repoPath ? { repo_path: repoPath } : {}) }));
+      const raw = await daemon.call({ op: "config_prompts", ...(path ? { repo_path: path } : {}) });
+      if (!isCurrent()) return;
+      const lib = parseLibrary(raw);
       prompts = lib.prompts;
       commit = lib.commit;
     } catch (e) {
-      fail(e);
+      if (isCurrent()) fail(e);
     } finally {
-      loading = false;
+      if (isCurrent()) loading = false;
     }
   }
 
   // Picking another project changes where Save and Reset write, so an open draft
   // (and the last message) belongs to the old scope: drop them, then reload.
   $effect(() => {
-    void repoPath;
+    const path = repoPath;
     untrack(() => {
       editing = null;
       draft = "";
       status = null;
-      void load();
+      void load(path);
     });
   });
 
@@ -100,17 +107,24 @@
   }
 
   async function apply(p: PromptEntry, op: "config_prompt_set" | "config_prompt_reset"): Promise<void> {
+    const generation = loadGeneration;
+    const path = repoPath;
+    const isCurrent = () => generation === loadGeneration && path === repoPath;
     busy = true;
     error = null;
     status = null;
     try {
-      const where = repoPath ? { repo_path: repoPath, scope } : {};
+      const where = path ? { repo_path: path, scope } : {};
       const raw =
         op === "config_prompt_set"
           ? await daemon.call({ op, role: p.role, action: p.action, body: draft, ...where })
           : await daemon.call({ op, role: p.role, action: p.action, ...where });
+      if (!isCurrent()) return;
       const next = parseEntry(raw);
-      if (next) prompts = replaceEntry(prompts, next);
+      if (!next || id(next) !== id(p) || !next.body.trim()) {
+        throw new Error(i18n.t("app.settingError"));
+      }
+      prompts = replaceEntry(prompts, next);
       editing = null;
       const name = `${roleName(p.role)} · ${p.action}`;
       status =
@@ -120,7 +134,7 @@
             ? i18n.t("prompts.savedProject", { name, project: projectName })
             : i18n.t("prompts.saved", { name });
     } catch (e) {
-      fail(e);
+      if (isCurrent()) fail(e);
     } finally {
       busy = false;
     }
@@ -183,10 +197,9 @@
             <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")}</p>
           {/if}
           {#if editing === id(p)}
-            <textarea
+            <textarea {...plainText}
               class="field min-h-[12rem] font-mono text-xs"
               dir="ltr"
-              spellcheck="false"
               aria-label={i18n.t("prompts.editorLabel", { name: `${roleName(p.role)} · ${p.action}` })}
               bind:value={draft}
               disabled={busy}

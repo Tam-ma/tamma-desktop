@@ -8,6 +8,7 @@
   daemon's own `GOVERNANCE.CONFIRMATION_REQUIRED` instead of bypassing it.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { announcer } from "../../a11y/announcer.svelte";
   import {
     catalogIdForAccount,
@@ -42,8 +43,11 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { typeName } from "../../lineage/model";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
   import ConnectorConnectDialog from "./ConnectorConnectDialog.svelte";
+  import JuiceConnectorCard from "./JuiceConnectorCard.svelte";
 
   type Tab = "accounts" | "stacks" | "publish";
   let tab = $state<Tab>("accounts");
@@ -168,17 +172,20 @@
   // -- stacks -----------------------------------------------------------------------
   let stacks = $state<BranchStack[] | null>(null);
   let stacksError = $state<string | null>(null);
+  let stacksMissingTool = $state<SystemToolId | null>(null);
   let merging = $state<string | null>(null);
   let confirmMerge = $state<string | null>(null);
   let mergeNote = $state<string | null>(null);
 
   async function loadStacks(): Promise<void> {
     stacksError = null;
+    stacksMissingTool = null;
     try {
       stacks = normalizeStacks(await call({ op: "stack_list" }));
     } catch (e) {
       stacks = [];
       stacksError = message(e);
+      stacksMissingTool = missingToolFromError(e);
     }
   }
   async function merge(st: BranchStack): Promise<void> {
@@ -288,7 +295,7 @@
                     {#if st.sync.length === 0}
                       <span>{i18n.t("connectors.neverSynced")}</span>
                       {#if a.kind !== "linear"}
-                        <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} data-testid="connector-resource-{a.id}" placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                        <input {...plainText} class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} data-testid="connector-resource-{a.id}" placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
                       {/if}
                       <button type="button" class="btn btn-sm btn-ghost" data-testid="connector-sync-first-{a.id}" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                     {/if}
@@ -352,6 +359,7 @@
               </button>
             </article>
           {/each}
+          <JuiceConnectorCard />
         </div>
       </div>
     </section>
@@ -359,6 +367,7 @@
     <section aria-labelledby="conn-stacks-title" class="flex flex-col gap-2">
       <h2 id="conn-stacks-title" class="text-sm font-semibold">{i18n.t("connectors.stacks.title")}</h2>
       {#if stacksError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: stacksError })}</p>{/if}
+      {#if stacksMissingTool}<ToolInstallHelp tool={stacksMissingTool} compact />{/if}
       {#if mergeNote}<p class="text-xs text-muted" role="status" data-testid="merge-note">{mergeNote}</p>{/if}
       {#if stacks === null}
         <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>
@@ -447,7 +456,7 @@
         <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => dispatch({ type: "back" })} data-testid="publish-back-choose">{i18n.t("common.back")}</button>
       {:else if (flow.step === "preview" || flow.step === "publishing") && selectedDoc && flow.destination}
         {#if flow.destination === "linear"}
-          <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input class="field !h-7 !w-56 font-mono" bind:value={linearProject} data-testid="publish-linear-project" /></label>
+          <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input {...plainText} class="field !h-7 !w-56 font-mono" bind:value={linearProject} data-testid="publish-linear-project" /></label>
         {/if}
         <div class="rounded-lg border border-line bg-bg font-mono text-2xs leading-5" data-testid="publish-preview" dir="ltr">
           {#each preview as line, i (i)}

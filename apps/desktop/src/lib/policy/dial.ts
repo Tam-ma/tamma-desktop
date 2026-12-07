@@ -120,5 +120,6 @@ export function affectedWorkflows(projects: readonly Project[]): string[] {
 }
 
 export function latestChanges(history: readonly PolicyChange[], limit = 20): PolicyChange[] {
+  if (!(limit > 0)) return [];
   return history.slice(-limit).reverse();
 }

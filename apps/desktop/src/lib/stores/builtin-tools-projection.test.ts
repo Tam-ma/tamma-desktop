@@ -36,6 +36,9 @@ describe("Tamma's built-in tools in the project thread", () => {
         ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", tool: "issue.update" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "wake.schedule" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "issue.work" }),
+        ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "providers.models" }),
+        ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "chat.history" }),
+        ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "thread.history" }),
       ],
       false,
       [],
@@ -46,6 +49,9 @@ describe("Tamma's built-in tools in the project thread", () => {
       "Needs your OK",
       "Tamma scheduled a wake-up",
       "Tamma started work on an issue",
+      "Tamma checked available models",
+      "Tamma read project chat history",
+      "Tamma read thread history",
     ]);
     for (const l of labels) expect(l).not.toMatch(FORBIDDEN);
   });

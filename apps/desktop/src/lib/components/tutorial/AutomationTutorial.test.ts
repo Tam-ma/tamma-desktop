@@ -91,7 +91,9 @@ describe("AutomationTutorial", () => {
     expect(step()).toBe(5);
     await needs(async () => { await fireEvent.click(within(screen.getByTestId("tutorial-tick-5")).getByRole("checkbox")); });
     // 6.
-    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(3);
+    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(8);
+    // The copy above the list counts the same locked actions.
+    expect(screen.getByText(/^Eight actions have fixed levels\./)).toBeTruthy();
     await advance();
     // 7: approve one practice request and decline the other.
     expect(cont()).toBeDisabled();
@@ -136,6 +138,27 @@ describe("AutomationTutorial", () => {
     });
     expect(tutorial.paused).toBe(false);
   });
+
+  for (const locale of ["en", "ar"] as const) {
+    it(`lists leaving plan mode and an agent's question among the actions that always ask (${locale})`, async () => {
+      i18n.setLocale(locale);
+      await setup();
+      await advance();
+      await needs(async () => { await fireEvent.click(within(screen.getByTestId("tutorial-tick-2")).getByRole("checkbox")); });
+      await advance();
+      await needs(async () => { await fireEvent.input(screen.getByTestId("tutorial-slider"), { target: { value: "60" } }); });
+      await fireEvent.click(within(screen.getByTestId("tutorial-tick-5")).getByRole("checkbox"));
+      await advance();
+      expect(step()).toBe(6);
+      const list = screen.getByTestId("tutorial-always-ask");
+      const m = parseTutorialMatrix(tutorialLevelsReply());
+      const count = m.actions.filter((a) => a.level === m.dial.never).length;
+      expect(screen.getByTestId("tutorial-always-ask-toggle").textContent).toContain(String(count));
+      const row = (id: string) => list.querySelector(`[data-action="${id}"]`)?.textContent?.trim();
+      expect(row("agent.mode.switch")).toBe("The agent enters or leaves plan mode, or switches to another of its modes.");
+      expect(row("agent.ask.person")).toBe("The agent asks the person a question and waits for the answer.");
+    });
+  }
 
   it("does not open the next screen while an action is missing, even when Continue is pressed", async () => {
     const { tutorial } = await setup();

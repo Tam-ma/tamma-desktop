@@ -8,13 +8,18 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::deps::{
+    self, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode, DepsOutcome, DepsRecheck,
+    DepsRecord, Ecosystem, MatchEvaluation, NoMatchReason,
+};
 use crate::error::Result;
 use crate::registry::WorktreeRecord;
 use crate::Workspace;
@@ -100,6 +105,75 @@ impl Workspace {
         });
     }
 
+    /// Configures worktree dependency provisioning hooks (runtime probe, CoW/link backend,
+    /// policy decision resolver, and verified OS sandbox flag). Defaults to the real system
+    /// implementations with deferred installs and `sandbox_write_confined = false`.
+    pub fn set_deps_hooks(&self, hooks: DepsHooks) {
+        *self.deps_hooks.lock().unwrap_or_else(|p| p.into_inner()) = hooks;
+    }
+
+    /// True when the configured dependency hooks certify that child processes run inside a
+    /// verified OS write sandbox preventing writes to the original checkout.
+    pub fn deps_sandbox_write_confined(&self) -> bool {
+        self.deps_hooks_snapshot().sandbox_write_confined
+    }
+
+    fn deps_hooks_snapshot(&self) -> DepsHooks {
+        self.deps_hooks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn running_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Child)>> {
+        self.running_deps_installs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn next_deps_install_gen(&self) -> u64 {
+        self.deps_install_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    fn notify_deps_done(&self) {
+        let (_g, cv) = &*self.deps_done;
+        cv.notify_all();
+    }
+    /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
+    /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
+    /// never sees it, is made private (0700) on first use, and is removed with the worktree.
+    pub fn scratch_dir(&self, worktree_id: &str) -> Result<PathBuf> {
+        if !plain_worktree_id(worktree_id) {
+            return Err(crate::GitError::InvalidId(worktree_id.to_owned()));
+        }
+        tamma_core::private_dir::ensure_private_dir(&self.layout.root, &["scratch", worktree_id])
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => crate::GitError::UnsafePath(
+                    self.layout
+                        .root
+                        .join("scratch")
+                        .join(worktree_id)
+                        .display()
+                        .to_string(),
+                ),
+                _ => e.into(),
+            })
+    }
+
+    /// Removes a worktree's scratch folder, if it has one. On Unix, uses directory-fd-anchored
+    /// traversal (`O_DIRECTORY | O_NOFOLLOW`) and `unlinkat`, refusing symlinks at any ancestor.
+    pub fn remove_scratch(&self, worktree_id: &str) {
+        if !plain_worktree_id(worktree_id) {
+            return;
+        }
+        let _ = tamma_core::private_dir::remove_private_dir(
+            &self.layout.root,
+            &["scratch", worktree_id],
+        );
+    }
+
     /// The local setup log of a worktree.
     pub fn setup_log_path(&self, worktree_id: &str) -> PathBuf {
         self.layout
@@ -108,17 +182,20 @@ impl Workspace {
             .join(format!("{worktree_id}.log"))
     }
 
-    /// Resolves and starts the setup for a freshly created worktree. Never fails the create
-    /// once the checkout exists: any problem becomes [`SetupStatus::Failed`] on the record.
+    /// Resolves and starts dependency provisioning and project setup for a freshly created
+    /// worktree. Never fails the create once the checkout exists: any problem becomes a recorded
+    /// status on the worktree.
     pub(crate) fn start_setup(
         &self,
         rec: WorktreeRecord,
         project_root: &Path,
     ) -> Result<WorktreeRecord> {
-        let Some(hooks) = self.setup.get() else {
-            return Ok(rec);
-        };
         let id = rec.worktree_id.clone();
+        self.provision_deps(&rec, project_root);
+
+        let Some(hooks) = self.setup.get() else {
+            return Ok(self.get(&id).unwrap_or(rec));
+        };
         let log = self.setup_log_path(&id);
         let status = match (hooks.resolve)(project_root) {
             SetupPlan::NoScript => SetupStatus::NoScript,
@@ -144,9 +221,9 @@ impl Workspace {
         if status == SetupStatus::Started {
             let ws = hooks.ws.clone();
             let watcher_id = id.clone();
-            let spawned = std::thread::Builder::new()
-                .name("tamma-worktree-setup".into())
-                .spawn(move || watch(ws, watcher_id));
+            let spawned = self.spawn_watcher("tamma-worktree-setup", move || {
+                watch(ws, watcher_id, SETUP_TIMEOUT)
+            });
             if let Err(e) = spawned {
                 // Nobody would enforce the timeout: stop the setup now.
                 if let Some(mut child) = self.running_setups().remove(&id) {
@@ -164,6 +241,651 @@ impl Workspace {
         Ok(self.get(&id).unwrap_or(rec))
     }
 
+    fn provision_deps(&self, rec: &WorktreeRecord, project_root: &Path) {
+        let hooks = self.deps_hooks_snapshot();
+        let (runtime_probe, share_backend, policy_allows, sandbox_write_confined) = (
+            hooks.runtime_probe,
+            hooks.share_backend,
+            hooks.policy_allows,
+            hooks.sandbox_write_confined,
+        );
+        let canonical_project = deps::canonical_project_path(project_root);
+        let eval = deps::evaluate_match(
+            &self.git,
+            &canonical_project,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            runtime_probe.as_ref(),
+        );
+        match eval {
+            MatchEvaluation::Matched(plan) => {
+                let record = match deps::execute_share(
+                    &plan,
+                    &rec.worktree_path,
+                    share_backend.as_ref(),
+                    sandbox_write_confined,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = append_log(
+                            &self.setup_log_path(&rec.worktree_id),
+                            "[tamma] dependency share failed\n",
+                            true,
+                        );
+                        DepsRecord {
+                            mode: DepsMode::None,
+                            ecosystem: plan.ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            action_id: Some(deps::DepsAction::Share.action_id().to_owned()),
+                            action_level: Some(deps::DepsAction::Share.level()),
+                            lockfile_rel: Some(plan.lockfile_rel),
+                            lockfile_sha256: Some(plan.lockfile_sha256),
+                            inputs_sha256: Some(plan.inputs_sha256),
+                            project_root: Some(canonical_project),
+                            ..DepsRecord::default()
+                        }
+                    }
+                };
+                let _ = self.set_deps_record(&rec.worktree_id, record);
+            }
+            MatchEvaluation::NoMatch {
+                ecosystem,
+                reason: NoMatchReason::NotNeeded,
+                ..
+            } => {
+                let record = DepsRecord::lockless(&rec.worktree_path, ecosystem);
+                let _ = self.set_deps_record(&rec.worktree_id, record);
+            }
+            MatchEvaluation::NoMatch { ecosystem, .. } => {
+                let rt = runtime_probe.current_runtime(ecosystem);
+                let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
+                let target_arch = rt
+                    .as_ref()
+                    .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
+                let Some(plan) = deps::plan_install(
+                    &self.git,
+                    &rec.worktree_path,
+                    Some(&rec.resolved_base_oid),
+                    false,
+                    target_os,
+                    target_arch,
+                ) else {
+                    let record = if ecosystem.needs_worktree_deps() {
+                        // Fail closed when a supported ecosystem has unreadable/symlinked inputs.
+                        DepsRecord {
+                            mode: DepsMode::None,
+                            ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            project_root: Some(canonical_project),
+                            ..DepsRecord::default()
+                        }
+                    } else {
+                        DepsRecord::not_needed(ecosystem)
+                    };
+                    let _ = self.set_deps_record(&rec.worktree_id, record);
+                    return;
+                };
+                let _ = self.apply_install_plan(
+                    rec,
+                    &canonical_project,
+                    &plan,
+                    policy_allows.as_deref(),
+                );
+            }
+        }
+    }
+
+    fn pending_record_from_plan(project_root: &Path, plan: &DepsInstallPlan) -> DepsRecord {
+        DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: plan.ecosystem,
+            outcome: DepsOutcome::Pending,
+            action_id: Some(plan.action.action_id().to_owned()),
+            action_level: Some(plan.action.level()),
+            script_packages: plan.script_packages,
+            project_config_escalation: plan.project_config_escalation,
+            lockfile_rel: Some(plan.lockfile_rel.clone()),
+            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: Some(plan.plan_digest.clone()),
+            planned_argv: plan.argv.clone(),
+            dep_entries: Vec::new(),
+            project_root: Some(project_root.to_path_buf()),
+            linked_targets: Vec::new(),
+            dep_bin_pins: std::collections::BTreeMap::new(),
+            pending_reason: Some("awaiting_approval".into()),
+            install_gen: None,
+        }
+    }
+
+    fn spawn_watcher(
+        &self,
+        name: &str,
+        watch: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.watcher_unavailable {
+            return Err(std::io::Error::other("test watcher unavailable"));
+        }
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(watch)
+    }
+
+    fn apply_install_plan(
+        &self,
+        rec: &WorktreeRecord,
+        project_root: &Path,
+        plan: &DepsInstallPlan,
+        policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<DepsRecord> {
+        let mut record = Self::pending_record_from_plan(project_root, plan);
+
+        let auto_allowed = policy_allows.is_some_and(|allows| allows(plan.action.action_id()));
+        if !auto_allowed {
+            self.set_deps_record(&rec.worktree_id, record.clone())?;
+            return Ok(record);
+        }
+
+        // Only spawn asynchronously when we have a Weak<Workspace> handle to watch and enforce timeout.
+        let Some(hooks) = self.setup.get() else {
+            self.set_deps_record(&rec.worktree_id, record.clone())?;
+            return Ok(record);
+        };
+        match self.spawn_deps_install(rec, project_root, plan) {
+            Ok(child) => {
+                // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
+                // `running_deps_installs` registration under the `running_deps_installs` lock
+                // (lock order: `running_deps_installs` -> `manifest`), so a slower older
+                // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
+                let Some(gen_id) =
+                    self.register_deps_install(&rec.worktree_id, child, &mut record)?
+                else {
+                    return Ok(record);
+                };
+                let ws = hooks.ws.clone();
+                let id = rec.worktree_id.clone();
+                let expected_digest = plan.plan_digest.clone();
+                let mode_after = plan.mode_after_install;
+                let spawned = self.spawn_watcher("tamma-worktree-deps", move || {
+                    watch_deps_install(ws, id, gen_id, expected_digest, mode_after, SETUP_TIMEOUT);
+                });
+                if spawned.is_err() {
+                    let removed = {
+                        let mut running = self.running_deps_installs();
+                        if running
+                            .get(&rec.worktree_id)
+                            .is_some_and(|(g, _)| *g == gen_id)
+                        {
+                            let child = running.remove(&rec.worktree_id).map(|(_, c)| c);
+                            record.outcome = DepsOutcome::Failed;
+                            record.pending_reason = None;
+                            record.install_gen = None;
+                            let _ = self.mutate(|m| {
+                                if let Some(wt) = m.worktree_mut(&rec.worktree_id) {
+                                    if wt.deps.as_ref().and_then(|d| d.install_gen) == Some(gen_id)
+                                    {
+                                        wt.deps = Some(record.clone());
+                                        wt.updated_at = tamma_core::now_rfc3339();
+                                    }
+                                }
+                                Ok(())
+                            });
+                            child
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut child) = removed {
+                        kill_tree(&mut child);
+                    }
+                    self.notify_deps_done();
+                }
+            }
+            Err(_) => {
+                let _ = append_log(
+                    &self.setup_log_path(&rec.worktree_id),
+                    "[tamma] dependency install could not start\n",
+                    true,
+                );
+                record.outcome = DepsOutcome::Failed;
+                record.pending_reason = None;
+                record.install_gen = None;
+                self.set_deps_record(&rec.worktree_id, record.clone())?;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
+    /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
+    /// to the manifest, and inserts `(gen_id, child)` into `running_deps_installs` while holding
+    /// `running_deps_installs`. Kills any superseded child after releasing the lock.
+    fn register_deps_install(
+        &self,
+        worktree_id: &str,
+        mut child: Child,
+        record: &mut DepsRecord,
+    ) -> Result<Option<u64>> {
+        let mut running = self.running_deps_installs();
+        let counter_gen = self.next_deps_install_gen();
+        record.pending_reason = Some("installing".into());
+        match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
+            Ok(Some(gen_id)) => {
+                let prev = running.insert(worktree_id.to_owned(), (gen_id, child));
+                drop(running);
+                if let Some((_, mut prev_child)) = prev {
+                    kill_tree(&mut prev_child);
+                }
+                Ok(Some(gen_id))
+            }
+            Ok(None) => {
+                drop(running);
+                kill_tree(&mut child);
+                self.notify_deps_done();
+                Ok(None)
+            }
+            Err(err) => {
+                drop(running);
+                kill_tree(&mut child);
+                self.notify_deps_done();
+                Err(err)
+            }
+        }
+    }
+
+    /// Re-checks the worktree's lockfile, manifest, and ecosystem config/hook hashes at the start
+    /// of a step. If any input changed while dependencies are cloned, linked, or pending, drops
+    /// the old link/clone cleanly (failing closed on cleanup error) and switches to the install path.
+    pub fn recheck_deps(&self, worktree_id: &str) -> Result<DepsRecheck> {
+        let rec = self.get(worktree_id)?;
+        let prev = rec.deps.clone();
+        let det = deps::detect_ecosystem(&rec.worktree_path);
+        let current_sha = det
+            .lockfile_rel
+            .as_deref()
+            .and_then(|rel| deps::sha256_file(&rec.worktree_path, rel));
+        let current_inputs_sha = if det.ecosystem.needs_worktree_deps() {
+            deps::compute_inputs_sha256(
+                &rec.worktree_path,
+                det.ecosystem,
+                det.lockfile_rel.as_deref(),
+            )
+        } else {
+            None
+        };
+
+        let prev_ecosystem = prev.as_ref().map_or(Ecosystem::None, |d| d.ecosystem);
+        let prev_lock_rel = prev.as_ref().and_then(|d| d.lockfile_rel.as_deref());
+        let prev_lock_sha = prev.as_ref().and_then(|d| d.lockfile_sha256.as_deref());
+        let prev_inputs_sha = prev.as_ref().and_then(|d| d.inputs_sha256.as_deref());
+        let prev_mode = prev.as_ref().map_or(DepsMode::None, |d| d.mode);
+
+        // Fail closed when a supported ecosystem has an unreadable or symlinked watched input file.
+        let inputs_unreadable = det.ecosystem.needs_worktree_deps() && current_inputs_sha.is_none();
+
+        let unchanged = !inputs_unreadable
+            && prev_ecosystem == det.ecosystem
+            && prev_lock_rel == det.lockfile_rel.as_deref()
+            && prev_lock_sha == current_sha.as_deref()
+            && (!det.ecosystem.needs_worktree_deps()
+                || (prev_inputs_sha.is_some() && prev_inputs_sha == current_inputs_sha.as_deref()));
+        if unchanged {
+            return Ok(DepsRecheck::Unchanged(prev));
+        }
+
+        // Stop any in-flight install for the stale inputs.
+        if let Some((_, mut child)) = self.running_deps_installs().remove(worktree_id) {
+            kill_tree(&mut child);
+            self.notify_deps_done();
+        }
+
+        // If deps were cloned or linked, drop the link/clone cleanly without touching the project
+        // checkout. Fail closed and abort if cleanup fails (e.g. an escaping symlink ancestor).
+        if matches!(prev_mode, DepsMode::Cloned | DepsMode::Linked) {
+            if let Some(d) = &prev {
+                for rel in &d.dep_entries {
+                    if let Err(e) = deps::remove_worktree_dep_entry(&rec.worktree_path, rel) {
+                        let failed = DepsRecord {
+                            mode: prev_mode,
+                            ecosystem: det.ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            lockfile_rel: det.lockfile_rel.clone(),
+                            lockfile_sha256: current_sha.clone(),
+                            inputs_sha256: current_inputs_sha.clone(),
+                            dep_entries: d.dep_entries.clone(),
+                            project_root: d.project_root.clone(),
+                            linked_targets: d.linked_targets.clone(),
+                            ..DepsRecord::default()
+                        };
+                        let _ = self.set_deps_record(worktree_id, failed);
+                        self.emit_deps_event(worktree_id);
+                        return Err(crate::GitError::Io(e));
+                    }
+                }
+            }
+        }
+
+        let hooks = self.deps_hooks_snapshot();
+        let (runtime_probe, _share_backend, policy_allows) = (
+            hooks.runtime_probe,
+            hooks.share_backend,
+            hooks.policy_allows,
+        );
+        let project_root = prev
+            .as_ref()
+            .and_then(|d| d.project_root.clone())
+            .unwrap_or_else(|| rec.worktree_path.clone());
+
+        if !det.ecosystem.needs_worktree_deps() {
+            let record = DepsRecord::not_needed(det.ecosystem);
+            self.set_deps_record(worktree_id, record.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsRecheck::Changed {
+                dropped_previous: prev_mode,
+                record,
+                plan: None,
+            });
+        }
+
+        // A manifest with no lockfile: nothing Tamma installs by itself (the agent installs what
+        // it needs as a governed action).
+        if det.lockfile_rel.is_none() {
+            let record = DepsRecord::lockless(&rec.worktree_path, det.ecosystem);
+            self.set_deps_record(worktree_id, record.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsRecheck::Changed {
+                dropped_previous: prev_mode,
+                record,
+                plan: None,
+            });
+        }
+
+        let lockfile_changed = prev_ecosystem != det.ecosystem
+            || prev_lock_rel != det.lockfile_rel.as_deref()
+            || prev_lock_sha != current_sha.as_deref();
+        let rt = runtime_probe.current_runtime(det.ecosystem);
+        let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
+        let target_arch = rt
+            .as_ref()
+            .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
+        let Some(plan) = deps::plan_install(
+            &self.git,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            lockfile_changed,
+            target_os,
+            target_arch,
+        ) else {
+            let failed = DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: det.ecosystem,
+                outcome: DepsOutcome::Failed,
+                lockfile_rel: det.lockfile_rel,
+                lockfile_sha256: current_sha,
+                inputs_sha256: current_inputs_sha,
+                project_root: Some(project_root),
+                ..DepsRecord::default()
+            };
+            self.set_deps_record(worktree_id, failed.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsRecheck::Changed {
+                dropped_previous: prev_mode,
+                record: failed,
+                plan: None,
+            });
+        };
+
+        let record =
+            self.apply_install_plan(&rec, &project_root, &plan, policy_allows.as_deref())?;
+        self.emit_deps_event(worktree_id);
+        Ok(DepsRecheck::Changed {
+            dropped_previous: prev_mode,
+            record,
+            plan: Some(plan),
+        })
+    }
+
+    /// Runs the planned dependency install synchronously ONLY when the live worktree inputs still
+    /// produce the exact `expected_plan_digest` (or the stored `DepsRecord::plan_digest` when
+    /// `expected_plan_digest` is `None`). If any manifest, lockfile, or package-manager config
+    /// changed after approval, refuses to run and returns [`DepsInstallRun::PlanChanged`] with the
+    /// newly planned pending record so the caller re-evaluates policy / re-asks the user.
+    pub fn run_deps_install_for_plan(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+    ) -> Result<DepsInstallRun> {
+        let rec = self.get(worktree_id)?;
+        let stored_deps = rec.deps.clone();
+        let expected = expected_plan_digest
+            .map(str::to_owned)
+            .or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
+        let runtime_probe = self.deps_hooks_snapshot().runtime_probe;
+        let det = deps::detect_ecosystem(&rec.worktree_path);
+        if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
+            let record = DepsRecord::lockless(&rec.worktree_path, det.ecosystem);
+            self.set_deps_record(worktree_id, record.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsInstallRun::Completed(record));
+        }
+        let rt = runtime_probe.current_runtime(det.ecosystem);
+        let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
+        let target_arch = rt
+            .as_ref()
+            .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
+        let project_root = stored_deps
+            .as_ref()
+            .and_then(|d| d.project_root.clone())
+            .unwrap_or_else(|| rec.worktree_path.clone());
+        let mid_run_change = stored_deps.as_ref().and_then(|d| d.action_id.as_deref())
+            == Some(deps::DepsAction::Change.action_id());
+        let Some(plan) = deps::plan_install(
+            &self.git,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            mid_run_change,
+            target_os,
+            target_arch,
+        ) else {
+            let failed = DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: det.ecosystem,
+                outcome: DepsOutcome::Failed,
+                lockfile_rel: det.lockfile_rel,
+                project_root: Some(project_root),
+                ..DepsRecord::default()
+            };
+            self.set_deps_record(worktree_id, failed.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsInstallRun::Completed(failed));
+        };
+
+        // Never execute a plan whose digest differs from the approved/recorded plan snapshot!
+        if let Some(expected_digest) = expected.as_deref() {
+            if plan.plan_digest != expected_digest {
+                let updated = Self::pending_record_from_plan(&project_root, &plan);
+                self.set_deps_record(worktree_id, updated.clone())?;
+                self.emit_deps_event(worktree_id);
+                return Ok(DepsInstallRun::PlanChanged(updated));
+            }
+        }
+
+        let mut record = DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: plan.ecosystem,
+            outcome: DepsOutcome::Failed,
+            action_id: Some(plan.action.action_id().to_owned()),
+            action_level: Some(plan.action.level()),
+            script_packages: plan.script_packages,
+            project_config_escalation: plan.project_config_escalation,
+            lockfile_rel: Some(plan.lockfile_rel.clone()),
+            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: Some(plan.plan_digest.clone()),
+            planned_argv: plan.argv.clone(),
+            dep_entries: Vec::new(),
+            project_root: Some(project_root.clone()),
+            linked_targets: Vec::new(),
+            dep_bin_pins: std::collections::BTreeMap::new(),
+            pending_reason: None,
+            install_gen: None,
+        };
+
+        match self.spawn_deps_install(&rec, &project_root, &plan) {
+            Ok(mut child) => {
+                let deadline = Instant::now() + SETUP_TIMEOUT;
+                let ok = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status.success(),
+                        Ok(None) if Instant::now() >= deadline => {
+                            kill_tree(&mut child);
+                            break false;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(_) => {
+                            kill_tree(&mut child);
+                            break false;
+                        }
+                    }
+                };
+                if ok {
+                    record.mode = plan.mode_after_install;
+                    record.outcome = DepsOutcome::Ready;
+                    record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                }
+            }
+            Err(_) => {
+                let _ = append_log(
+                    &self.setup_log_path(worktree_id),
+                    "[tamma] dependency install could not start\n",
+                    true,
+                );
+            }
+        }
+        self.set_deps_record(worktree_id, record.clone())?;
+        self.emit_deps_event(worktree_id);
+        self.notify_deps_done();
+        Ok(DepsInstallRun::Completed(record))
+    }
+
+    /// Runs the planned dependency install synchronously, verifying against the stored plan digest.
+    pub fn run_deps_install(&self, worktree_id: &str) -> Result<DepsRecord> {
+        match self.run_deps_install_for_plan(worktree_id, None)? {
+            DepsInstallRun::Completed(r) | DepsInstallRun::PlanChanged(r) => Ok(r),
+        }
+    }
+
+    /// Marks a pending dependency install as skipped (e.g., declined by the user).
+    pub fn mark_deps_skipped(&self, worktree_id: &str) -> Result<DepsRecord> {
+        let rec = self.get(worktree_id)?;
+        let mut deps = rec.deps.unwrap_or_default();
+        deps.outcome = DepsOutcome::Skipped;
+        deps.pending_reason = None;
+        deps.install_gen = None;
+        self.set_deps_record(worktree_id, deps.clone())?;
+        self.emit_deps_event(worktree_id);
+        self.notify_deps_done();
+        Ok(deps)
+    }
+
+    /// Waits for an in-flight background dependency install on `worktree_id` up to `timeout`.
+    pub fn wait_for_pending_deps_install(
+        &self,
+        worktree_id: &str,
+        timeout: Duration,
+    ) -> Result<DepsOutcome> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.deps_done;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while self.running_deps_installs().contains_key(worktree_id) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, res) = cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        drop(guard);
+        let rec = self.get(worktree_id)?;
+        Ok(rec.deps.map_or(DepsOutcome::None, |d| d.outcome))
+    }
+
+    fn emit_deps_event(&self, worktree_id: &str) {
+        if let Some(hooks) = self.setup.get() {
+            if let Ok(rec) = self.get(worktree_id) {
+                let status = rec.setup.unwrap_or(SetupStatus::NoScript);
+                (hooks.notify)(&rec, status);
+            }
+        }
+    }
+
+    fn set_deps_record(&self, worktree_id: &str, deps: DepsRecord) -> Result<()> {
+        self.mutate(|m| {
+            if let Some(rec) = m.worktree_mut(worktree_id) {
+                rec.deps = Some(deps);
+                rec.updated_at = tamma_core::now_rfc3339();
+            }
+            Ok(())
+        })
+    }
+
+    fn spawn_deps_install(
+        &self,
+        rec: &WorktreeRecord,
+        project_root: &Path,
+        plan: &DepsInstallPlan,
+    ) -> std::io::Result<Child> {
+        let (program, args) = plan.argv.split_first().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty install argv")
+        })?;
+        let raw_path = tamma_core::tool_path::var_os("PATH")
+            .and_then(|p| p.into_string().ok())
+            .unwrap_or_default();
+        let resolved =
+            deps::resolve_trusted_binary(program, project_root, &rec.worktree_path, &raw_path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        let scratch = self.scratch_dir(&rec.worktree_id).ok();
+        let env = deps::build_install_env(
+            tamma_core::tool_path::var_os,
+            project_root,
+            &rec.worktree_path,
+            scratch.as_deref(),
+        );
+        let log_path = self.setup_log_path(&rec.worktree_id);
+        if let Some(dir) = log_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let mut cmd = Cmd::new(&resolved);
+        cmd.act_as("deps.install");
+        cmd.args(args)
+            .current_dir(tamma_core::paths::simplified(&rec.worktree_path))
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // The package manager may have just been installed or updated.
+        cmd.spawn_retrying()
+    }
+
     /// Records a status and notifies, only while the worktree still exists.
     fn report_setup(&self, worktree_id: &str, status: SetupStatus, hooks: &SetupHooks) {
         if self.set_setup_status(worktree_id, status).is_ok() {
@@ -179,11 +901,17 @@ impl Workspace {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Stops a still-running setup (called before its worktree is removed).
+    /// Stops a still-running setup or background dependency install (called before its worktree
+    /// is removed).
     pub(crate) fn stop_setup(&self, worktree_id: &str) {
         let child = self.running_setups().remove(worktree_id);
         if let Some(mut child) = child {
             kill_tree(&mut child);
+        }
+        let deps_child = self.running_deps_installs().remove(worktree_id);
+        if let Some((_, mut child)) = deps_child {
+            kill_tree(&mut child);
+            self.notify_deps_done();
         }
     }
 
@@ -243,18 +971,16 @@ pub(crate) fn setup_env(
 }
 
 #[cfg(unix)]
-fn shell(command: &str) -> Command {
-    use std::os::unix::process::CommandExt as _;
-    let mut cmd = Command::new("/bin/sh");
+fn shell(command: &str) -> Cmd {
+    let mut cmd = Cmd::new("/bin/sh");
     cmd.arg("-c").arg(command).process_group(0);
     cmd
 }
 
 #[cfg(windows)]
-fn shell(command: &str) -> Command {
-    use std::os::windows::process::CommandExt as _;
+fn shell(command: &str) -> Cmd {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new("cmd");
+    let mut cmd = Cmd::new("cmd");
     cmd.arg("/D")
         .arg("/S")
         .arg("/C")
@@ -287,8 +1013,8 @@ impl std::fmt::Display for Outcome {
 
 /// Polls the running setup until it exits or times out. A setup removed from the running set
 /// (its worktree was removed) ends the watch silently.
-fn watch(ws: Weak<Workspace>, id: String) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
@@ -330,25 +1056,163 @@ fn watch(ws: Weak<Workspace>, id: String) {
     }
 }
 
-fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{killpg, Signal};
-        use nix::unistd::Pid;
-        if let Ok(pgid) = i32::try_from(child.id()) {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+fn watch_deps_install(
+    ws: Weak<Workspace>,
+    id: String,
+    gen_id: u64,
+    expected_plan_digest: String,
+    mode_after_install: DepsMode,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let (ws, outcome) = loop {
+        let Some(ws) = ws.upgrade() else { return };
+        let step = {
+            let mut running = ws.running_deps_installs();
+            let Some((cur_gen, child)) = running.get_mut(&id) else {
+                ws.notify_deps_done();
+                return;
+            };
+            // A newer install or recheck superseded this watcher: exit without touching state.
+            if *cur_gen != gen_id {
+                ws.notify_deps_done();
+                return;
+            }
+            let step = match child.try_wait() {
+                Ok(Some(status)) => Some((Outcome::Exited(status), false)),
+                Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
+                Ok(None) => None,
+                Err(_) => Some((Outcome::WaitFailed, true)),
+            };
+            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id).map(|(_, child)| child)))
+        };
+        match step {
+            Some((outcome, kill, child)) => {
+                if let (true, Some(mut child)) = (kill, child) {
+                    kill_tree(&mut child);
+                }
+                break (ws, outcome);
+            }
+            None => {
+                drop(ws);
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
+    };
+    let _ = append_log(
+        &ws.setup_log_path(&id),
+        &format!("\n[tamma] deps install {outcome}\n"),
+        false,
+    );
+    let updated = finalize_deps_install_record(
+        &ws,
+        &id,
+        gen_id,
+        &expected_plan_digest,
+        mode_after_install,
+        &outcome,
+    );
+    if updated {
+        ws.emit_deps_event(&id);
     }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    ws.notify_deps_done();
+}
+
+/// Atomically computes `next_gen = existing.saturating_add(1).max(counter_gen)` inside
+/// `Workspace::mutate`, updates `record.install_gen`, advances the in-memory counter, and
+/// persists `record`. Guarantees monotonic generation progress even across daemon restarts where
+/// an older on-disk `install_gen` could otherwise exceed a fresh counter.
+fn allocate_and_persist_deps_install_gen(
+    ws: &Workspace,
+    worktree_id: &str,
+    counter_gen: u64,
+    record: &mut DepsRecord,
+) -> Result<Option<u64>> {
+    let mut assigned = None;
+    ws.mutate(|m| {
+        let Some(rec) = m.worktree_mut(worktree_id) else {
+            return Ok(());
+        };
+        let existing = rec.deps.as_ref().and_then(|d| d.install_gen).unwrap_or(0);
+        let next_gen = existing.saturating_add(1).max(counter_gen);
+        record.install_gen = Some(next_gen);
+        rec.deps = Some(record.clone());
+        rec.updated_at = tamma_core::now_rfc3339();
+        assigned = Some(next_gen);
+        Ok(())
+    })?;
+    if let Some(gen_id) = assigned {
+        ws.deps_install_gen
+            .fetch_max(gen_id, std::sync::atomic::Ordering::SeqCst);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    Ok(assigned)
+}
+
+/// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
+/// matches the exact `(gen_id, expected_plan_digest, "installing")` tuple that this watcher
+/// started for. Prevents a stale watcher from marking a newer install of the same plan as `Ready`.
+fn finalize_deps_install_record(
+    ws: &Workspace,
+    id: &str,
+    gen_id: u64,
+    expected_plan_digest: &str,
+    mode_after_install: DepsMode,
+    outcome: &Outcome,
+) -> bool {
+    let mut updated = false;
+    let _ = ws.mutate(|m| {
+        let Some(rec) = m.worktree_mut(id) else {
+            return Ok(());
+        };
+        let Some(deps) = rec.deps.as_mut() else {
+            return Ok(());
+        };
+        if deps.install_gen != Some(gen_id)
+            || deps.plan_digest.as_deref() != Some(expected_plan_digest)
+            || deps.pending_reason.as_deref() != Some("installing")
+        {
+            return Ok(());
+        }
+        if outcome.ok() {
+            // Re-verify live inputs did not drift while the background install ran.
+            let live_inputs = deps::compute_inputs_sha256(
+                &rec.worktree_path,
+                deps.ecosystem,
+                deps.lockfile_rel.as_deref(),
+            );
+            if live_inputs.is_some() && live_inputs == deps.inputs_sha256 {
+                deps.mode = mode_after_install;
+                deps.outcome = DepsOutcome::Ready;
+                deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                deps.pending_reason = None;
+                deps.install_gen = None;
+            } else {
+                // Inputs drifted during background install: never mark Ready!
+                deps.outcome = DepsOutcome::Pending;
+                deps.pending_reason = Some("awaiting_approval".into());
+                deps.install_gen = None;
+            }
+        } else {
+            deps.outcome = DepsOutcome::Failed;
+            deps.pending_reason = None;
+            deps.install_gen = None;
+        }
+        rec.updated_at = tamma_core::now_rfc3339();
+        updated = true;
+        Ok(())
+    });
+    updated
+}
+
+fn kill_tree(child: &mut Child) {
+    crate::runner::kill_tree(child);
+}
+
+fn plain_worktree_id(worktree_id: &str) -> bool {
+    !worktree_id.is_empty()
+        && worktree_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {
@@ -400,4 +1264,205 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["PATH", "NPM_REGISTRY_FOR_TEST"]);
     }
+
+    #[test]
+    fn stale_watcher_gen_cannot_overwrite_newer_install_of_same_plan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let git = crate::Git::system().expect("git");
+        let run_git = |args: &[&str]| {
+            let out = git.cmd(&repo).args(args).run().expect("git cmd");
+            assert_eq!(out.code, Some(0), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).expect("write pkg");
+        std::fs::write(
+            repo.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .expect("write lock");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(base.join("home/worktrees")))
+            .expect("open ws");
+        let rec = ws
+            .create(&crate::CreateRequest {
+                repo_path: repo,
+                workflow_id: "wf-gen-race".into(),
+                base_ref: "main".into(),
+                mode: crate::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .expect("create wt");
+
+        let inputs_sha = deps::compute_inputs_sha256(
+            &rec.worktree_path,
+            Ecosystem::Npm,
+            Some("package-lock.json"),
+        )
+        .expect("inputs sha");
+        let same_digest = "same-plan-digest-for-gen-race";
+        ws.set_deps_record(
+            &rec.worktree_id,
+            DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: Ecosystem::Npm,
+                outcome: DepsOutcome::Pending,
+                lockfile_rel: Some("package-lock.json".into()),
+                inputs_sha256: Some(inputs_sha),
+                plan_digest: Some(same_digest.into()),
+                pending_reason: Some("installing".into()),
+                install_gen: Some(2),
+                ..DepsRecord::default()
+            },
+        )
+        .expect("set deps");
+
+        #[cfg(unix)]
+        let ok_status = {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(0)
+        };
+        #[cfg(windows)]
+        let ok_status = {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(0)
+        };
+        let ok_outcome = Outcome::Exited(ok_status);
+
+        // Stale watcher (gen 1) finishing for the SAME plan_digest must NOT overwrite gen 2!
+        assert!(!finalize_deps_install_record(
+            &ws,
+            &rec.worktree_id,
+            1,
+            same_digest,
+            DepsMode::Installed,
+            &ok_outcome,
+        ));
+        let after_stale = ws
+            .get(&rec.worktree_id)
+            .expect("get wt")
+            .deps
+            .expect("deps");
+        assert_eq!(after_stale.outcome, DepsOutcome::Pending);
+        assert_eq!(after_stale.pending_reason.as_deref(), Some("installing"));
+        assert_eq!(after_stale.install_gen, Some(2));
+
+        // Current watcher (gen 2) transitions to Ready and clears install_gen.
+        assert!(finalize_deps_install_record(
+            &ws,
+            &rec.worktree_id,
+            2,
+            same_digest,
+            DepsMode::Installed,
+            &ok_outcome,
+        ));
+        let after_current = ws
+            .get(&rec.worktree_id)
+            .expect("get wt")
+            .deps
+            .expect("deps");
+        assert_eq!(after_current.outcome, DepsOutcome::Ready);
+        assert_eq!(after_current.mode, DepsMode::Installed);
+        assert_eq!(after_current.pending_reason, None);
+        assert_eq!(after_current.install_gen, None);
+
+        // Daemon restart monotonicity: even after reopening `Workspace` (fresh process counter) or
+        // passing a low counter value (1) while disk holds `install_gen = Some(42)`, allocation
+        // strictly advances past the persisted floor (`43`).
+        ws.set_deps_record(
+            &rec.worktree_id,
+            DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: Ecosystem::Npm,
+                outcome: DepsOutcome::Pending,
+                pending_reason: Some("installing".into()),
+                install_gen: Some(42),
+                ..DepsRecord::default()
+            },
+        )
+        .expect("persist gen 42");
+        let mut restart_rec = DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: Ecosystem::Npm,
+            outcome: DepsOutcome::Pending,
+            pending_reason: Some("installing".into()),
+            ..DepsRecord::default()
+        };
+        let allocated =
+            allocate_and_persist_deps_install_gen(&ws, &rec.worktree_id, 1, &mut restart_rec)
+                .expect("allocate after crash");
+        assert_eq!(allocated, Some(43));
+        assert_eq!(restart_rec.install_gen, Some(43));
+        assert_eq!(
+            ws.get(&rec.worktree_id)
+                .expect("get wt")
+                .deps
+                .expect("deps")
+                .install_gen,
+            Some(43)
+        );
+
+        // Freshly reopened `Workspace` also seeds its atomic counter from disk (>= 43 -> next 44).
+        let reopened = Workspace::open(crate::WorkspaceConfig::new(base.join("home/worktrees")))
+            .expect("reopen ws");
+        assert_eq!(reopened.next_deps_install_gen(), 44);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_dir_and_remove_scratch_refuse_symlinked_ancestors_and_enforce_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(outside.join("wt-1")).unwrap();
+        std::fs::write(outside.join("wt-1/keep.txt"), "important").unwrap();
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(ws_root.clone())).unwrap();
+
+        // Pre-existing scratch parent as a symlink to `outside`: both creation and deletion must
+        // fail closed without touching `outside/wt-1`.
+        std::os::unix::fs::symlink(&outside, ws_root.join("scratch")).unwrap();
+        assert!(ws.scratch_dir("wt-1").is_err());
+        ws.remove_scratch("wt-1");
+        assert!(
+            outside.join("wt-1/keep.txt").is_file(),
+            "remove_scratch must never delete through a symlinked scratch parent"
+        );
+        std::fs::remove_file(ws_root.join("scratch")).unwrap();
+
+        // Real scratch dir gets 0700 on create and restores 0700 on reuse.
+        let dir = ws.scratch_dir("wt-1").unwrap();
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reused = ws.scratch_dir("wt-1").unwrap();
+        assert_eq!(reused, dir);
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Removing a real scratch dir works.
+        ws.remove_scratch("wt-1");
+        assert!(!dir.exists());
+    }
 }
+
+#[cfg(test)]
+#[path = "setup_timeout_tests.rs"]
+mod timeout_tests;

@@ -12,6 +12,12 @@ function seeded() {
 }
 
 describe("projection reducer", () => {
+  it("closes the quit prompt when the host says it is no longer wanted", () => {
+    const state = initialDaemonState();
+    expect(applyBatch(state, [{ kind: "shell.quit_prompt", count: -1 }])).toEqual([{ type: "quit_prompt", count: -1 }]);
+    expect(applyBatch(state, [{ kind: "shell.quit_prompt_closed" }])).toEqual([{ type: "quit_prompt", count: null }]);
+  });
+
   it("applies a snapshot and keeps a still-valid selection", () => {
     const s = seeded();
     expect(s.activeProjectId).toBe("tamma-desktop");

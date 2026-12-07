@@ -3,6 +3,7 @@
 //! unknown, the approved work starts `desktop-debug` (not the issue cycle) with the same run
 //! context, every stage runs here, a restart at the person's wait picks the same run up, and
 //! the request, the report, the answers and the brief never reach the server or the disk.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -85,6 +86,7 @@ impl DevPolicy for Policies {
         };
         let spec = StartSpec {
             labels: labels.to_vec(),
+            ..Default::default()
         };
         let a = backend(workflow_id)
             .start("srv", &ctx, &spec, now_ms as i64)
@@ -139,7 +141,7 @@ impl RequirementsModel for Model {
             "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.",
                 "ambiguities": [], "causeUnknown": true}),
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC the export no longer crashes."}],
+                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC the export no longer crashes.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "KIWI-DOC export fix.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())
@@ -345,6 +347,7 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     let d = daemon(&home, &mock, &chat, &agent).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
+    confirm_test_command(&mut c, &home.dir.path().join("shop"), &["cargo", "test"]).await;
 
     c.call(
         "workflow.start",
@@ -510,6 +513,7 @@ async fn a_gateway_that_answers_not_a_root_leaves_the_run_to_expire_and_nothing_
     let d = daemon(&home, &mock, &chat, &agent).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
+    confirm_test_command(&mut c, &home.dir.path().join("shop"), &["cargo", "test"]).await;
     c.call(
         "workflow.start",
         json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "shop",

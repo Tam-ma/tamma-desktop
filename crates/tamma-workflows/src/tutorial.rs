@@ -312,6 +312,12 @@ mod tests {
         assert_eq!(
             locked,
             [
+                "net.request.local.tamma",
+                "net.request.tamma_token",
+                // Shell the reader cannot read (screen 6 names both in plain words).
+                "shell.invalid",
+                "shell.oversize",
+                "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "governance.change"

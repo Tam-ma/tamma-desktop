@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 tamma-computer-use.workspace = true
+tamma-connectors.workspace = true
 tamma-decide.workspace = true
 tamma-core.workspace = true
 tamma-git.workspace = true
@@ -21,20 +22,35 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shlex = "2.0"
+# Reads Rust source to find its test code (devruns::trusted); span-locations gives byte ranges.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+quote = { version = "1.0", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
+serde_yaml_ng.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["fs"] }
+rustix = { version = "1", features = ["fs"] }
+
+[features]
+# Test harnesses only; never enabled by the daemon or Desktop.
+test-fixtures = []
 
 [dev-dependencies]
+# The crate's own integration tests use its test fixtures.
+tamma-workflows = { path = ".", features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
-tempfile.workspace = true
+socket2.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

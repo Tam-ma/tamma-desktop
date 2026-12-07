@@ -6,6 +6,7 @@
   Step 2: show "Signed in as …", discover repos/projects to sync, and run "Sync now".
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { untrack } from "svelte";
   import {
@@ -22,7 +23,9 @@
   import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
     open = false,
@@ -47,9 +50,11 @@
   let secret = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let missingTool = $state<SystemToolId | null>(null);
 
   // GitHub CLI (`gh`) detection & explicit-consent prompt
   let ghStatus = $state<GhCliStatus | null>(null);
+  let checkingGh = $state(false);
   let ghConfirmOpen = $state(false);
 
   // Step 2: connected identity + repo/project picker + immediate sync
@@ -80,6 +85,7 @@
       username = acct?.username || "";
       secret = "";
       error = null;
+      missingTool = null;
       ghConfirmOpen = false;
       ghStatus = null;
       boundAccountId = "";
@@ -103,10 +109,13 @@
   });
 
   async function checkGhCli(): Promise<void> {
+    checkingGh = true;
     try {
       ghStatus = await daemon.request("gh_cli_status", { host: "github.com" });
     } catch {
       ghStatus = null;
+    } finally {
+      checkingGh = false;
     }
   }
 
@@ -185,6 +194,7 @@
   async function connectWithGhCli(): Promise<void> {
     busy = true;
     error = null;
+    missingTool = null;
     try {
       const raw = await daemon.request("connector_connect_gh_cli", {
         confirmed: true,
@@ -195,6 +205,7 @@
       await finishBind(raw);
     } catch (e) {
       error = friendlyConnectError(e);
+      missingTool = missingToolFromError(e);
       if (obj(e)["code"] === "CONNECTOR.CLEANUP_FAILED") {
         void onConnected();
       }
@@ -222,6 +233,7 @@
     }
     busy = true;
     error = null;
+    missingTool = null;
     try {
       const raw = await call({
         op: "connector_account_bind",
@@ -392,19 +404,37 @@
                 </div>
               {/if}
             </div>
+          {:else if item.supportsGhCli && ghStatus && !ghStatus.available}
+            <div class="card flex flex-col gap-2 p-3.5 text-xs" data-testid="gh-cli-not-found">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <p class="font-medium text-fg">{i18n.t("tool.install.ghNotFound")}</p>
+                  <p class="text-muted">{i18n.t("tool.install.ghOptional")}</p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost shrink-0"
+                  disabled={checkingGh}
+                  data-testid="connector-gh-cli-refresh"
+                  onclick={() => void checkGhCli()}
+                >
+                  <Icon name="refresh" size={11} />{i18n.t("provider.tool.checkAgain")}
+                </button>
+              </div>
+              <ToolInstallHelp tool="gh" compact />
+            </div>
           {/if}
 
           <form class="flex flex-col gap-3 text-xs" onsubmit={connectWithToken}>
             {#if item.hostEditable}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">{item.hostLabel ?? "Server URL"}</span>
-                <input data-testid="connector-host-input"
+                <input {...plainText} data-testid="connector-host-input"
                   type="text"
                   class="field h-8 font-mono text-xs"
                   placeholder={item.hostPlaceholder}
                   bind:value={host}
                   autocomplete="off"
-                  spellcheck="false"
                 />
               </label>
             {/if}
@@ -412,13 +442,12 @@
             {#if item.needsUsername}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">Email</span>
-                <input data-testid="connector-username-input"
+                <input {...plainText} data-testid="connector-username-input"
                   type="email"
                   class="field h-8 text-xs"
                   placeholder="you@company.com"
                   bind:value={username}
                   autocomplete="off"
-                  spellcheck="false"
                 />
               </label>
             {/if}
@@ -437,14 +466,13 @@
                   </button>
                 {/if}
               </div>
-              <input data-testid="connector-secret-input"
+              <input {...plainText} data-testid="connector-secret-input"
                 id="connector-secret-input"
                 type="password"
                 class="field h-8 font-mono text-xs"
                 placeholder={item.tokenPlaceholder}
                 bind:value={secret}
                 autocomplete="off"
-                spellcheck="false"
               />
             </div>
 
@@ -463,6 +491,7 @@
               <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
                 {error}
               </p>
+              {#if missingTool}<ToolInstallHelp tool={missingTool} compact />{/if}
             {/if}
 
             <div class="flex items-center justify-end gap-2 pt-1">
@@ -521,13 +550,12 @@
               {#if item.kind !== "linear"}
                 <label class="flex flex-col gap-1">
                   <span class="text-2xs text-muted">Or enter a {item.kind === "jira" ? "Jira project key" : "repository"} manually</span>
-                  <input data-testid="connector-custom-resource"
+                  <input {...plainText} data-testid="connector-custom-resource"
                     type="text"
                     class="field h-8 font-mono text-xs"
                     placeholder={item.manualResourceHint}
                     bind:value={customResource}
                     autocomplete="off"
-                    spellcheck="false"
                   />
                 </label>
               {/if}

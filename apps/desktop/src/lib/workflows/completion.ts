@@ -2,8 +2,9 @@
  * Pure completion-check, dock-lead, plain-error and status-capitalisation
  * helpers shared across conversation cards, dock rows, and Tamma AI runs.
  */
+import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
-import type { CompletionNextStep, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type { CompletionNextStep, OrcItem, ReadyToMerge, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -16,6 +17,42 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   if (completion.askedItems.some((item) => !item.done)) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
+}
+
+/** The branch to merge when the work is finished and waits on its `tamma/` branch. */
+export function completionReadyToMerge(completion: RunCompletionItem): ReadyToMerge | null {
+  if (completion.verdict !== "ready_to_merge") return null;
+  return completion.readyToMerge ?? null;
+}
+
+/**
+ * True while a run's last check left it unfinished with a step the person has to take, and the
+ * run has not moved on since. Work that is ready to merge is finished, so its card stays where
+ * it arrived and keeps its merge step.
+ */
+export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
+  return (
+    !completion.closed &&
+    completion.nextStep !== null &&
+    completionReadyToMerge(completion) === null
+  );
+}
+
+/**
+ * A card in the thread that waits on the person: a run's completion card with a next step,
+ * or a start proposal still waiting for "Approve and start".
+ */
+export function itemAwaitsPerson(item: OrcItem): boolean {
+  return (item.kind === "completion" && completionAwaitsPerson(item)) || (item.kind === "activity" && Boolean(item.proposalId));
+}
+
+/**
+ * The conversation as shown: the thread, then the reply still streaming, then every card
+ * that waits on the person, so its action stays the newest thing in the thread even when
+ * Tamma writes more after it.
+ */
+export function orderForPerson(thread: readonly OrcItem[], streaming: readonly OrcItem[]): OrcItem[] {
+  return [...thread.filter((item) => !itemAwaitsPerson(item)), ...streaming, ...thread.filter(itemAwaitsPerson)];
 }
 
 /** Plain reason shown for `not_finished` runs. */
@@ -89,6 +126,9 @@ export function isLeadAllDone(
 
 /** One-line plain reason for an errored dock row (never shows raw error codes or stack lines). */
 export function plainDockErrorReason(sub: Pick<SubThreadMeta, "failure"> | string | null | undefined): string {
+  // Only a much weaker model was left: said in the person's language, not the hub's prose.
+  if (typeof sub !== "string" && sub?.failure?.code === "weaker_model_only") return i18n.t("dock.error.weakerModelOnly");
+  if (typeof sub !== "string" && sub?.failure?.code === "context_too_small") return i18n.t("dock.error.contextTooSmall");
   const raw = typeof sub === "string" ? sub : sub?.failure?.message;
   if (raw) {
     const firstLine = raw
@@ -114,9 +154,24 @@ export function dockStatusLabel(status: SubThreadStatus): string {
   }
 }
 
-/** Consistent Sentence-case label for raw daemon/thread work states (e.g. `waiting_for_children` → `Waiting for children`). */
+/** Localized labels for known work states, including legacy labels from Activity replay. */
 export function formatStatusLabel(raw: string): string {
-  const normalized = raw.trim().replace(/_/g, " ");
-  if (!normalized) return "";
-  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+  const status = raw.trim().toLowerCase().replace(/\s+/g, "_");
+  switch (status) {
+    case "dry_run_completed":
+    case "preview_completed":
+      return i18n.t("activity.request.previewDone");
+    case "state_recorded":
+      return i18n.t("activity.request.stateRecorded");
+    case "needs_you":
+      return i18n.t("tammaAi.run.status.escalated");
+    case "waiting_for_children":
+      return i18n.t("tammaAi.run.status.awaiting_children");
+    case "error":
+      return i18n.t("dock.status.error");
+  }
+  const key = runStatusKey(status);
+  if (key !== "tammaAi.run.status.unknown" || status === "unknown") return i18n.t(key);
+  const readable = raw.trim().replace(/_/g, " ");
+  return readable.charAt(0).toUpperCase() + readable.slice(1);
 }

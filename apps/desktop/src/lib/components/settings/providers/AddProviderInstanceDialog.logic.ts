@@ -177,7 +177,9 @@ export function accountFolderErrorMessage(
     const folder = other.accountFolder ?? "This folder";
     return `${folder} is already used by your ${otherTool} account '${other.displayName}'. ${next}`;
   }
-  if (RAW_RPC.test(error.message)) {
+  // Tamma's own refusal: an older shell prefixed it with the JSON-RPC number, a newer one
+  // sends the text alone with a DAEMON.* code.
+  if (RAW_RPC.test(error.message) || error.code === "DAEMON.RPC_ERROR" || error.code === "DAEMON.CONFLICT") {
     const detail = error.message.replace(RAW_RPC, "");
     if (PLAIN_ADVICE.test(detail)) return detail;
     console.warn("[providers] account folder request failed", error.code, error.message);
@@ -188,4 +190,24 @@ export function accountFolderErrorMessage(
     return fallback;
   }
   return error.message;
+}
+
+/** Where a tool stands on this computer, for ordering the provider list. */
+function setupRank(detection: { readonly installed: boolean; readonly authState: string } | undefined): number {
+  if (!detection?.installed) return 2;
+  return detection.authState === "authenticated" ? 0 : 1;
+}
+
+/**
+ * Every built-in provider, none hidden: installed and signed in first, then installed, then not
+ * installed (or not checked yet). Within a group the reviewed table's order is kept.
+ */
+export function orderDriversBySetup<T extends { readonly driverKind: string }>(
+  drivers: readonly T[],
+  detections: Readonly<Record<string, { readonly installed: boolean; readonly authState: string } | undefined>>,
+): T[] {
+  return drivers
+    .map((driver, index) => ({ driver, index, rank: setupRank(detections[driver.driverKind]) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.driver);
 }

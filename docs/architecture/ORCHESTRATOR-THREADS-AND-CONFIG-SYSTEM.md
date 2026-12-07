@@ -123,11 +123,15 @@ cross_project = false
 
 Both values must be booleans. `enabled` controls token issuance for new attempts and is checked again for agent sends and waits. `cross_project` controls sends between different project IDs. A cross-project send also requires `Governance::decide("thread.agent_message.cross_project") == "automated"`; otherwise it fails with `AGENT_MESSAGE_NEEDS_APPROVAL`. Messaging-disabled and cross-project-disabled sends both use `AGENT_MESSAGING_DISABLED`.
 
-### 2.4 Automatic Cross-Provider Failover Across Threads & Sub-Threads
-When any running thread or sub-thread hits a **session or weekly quota limit** (or repeated 429/5xx errors):
-1. `tammad` intercepts the quota signal via `tamma-providers` (`UsageWindowExhausted`), marks that `ProviderInstanceId` in cooldown until `resetsAt`, and emits `PROVIDER.QUOTA.EXHAUSTED`.
-2. Without dropping work, `tammad` consults the thread's role chain (e.g., `claude_work → sol_6.2 → kimi_k3.1_pro → glm_5.3`), synthesizes a structured **`ContextHandoff`** (typed document lineage + turn diff summary + active checklist + remaining acceptance criteria), and resumes the exact thread on the next eligible account/provider — emitting `THREAD.PROVIDER.SWITCHED`.
-3. `orc` and the Desktop/Mobile UI show a non-blocking **Failover Banner** on that thread node (`claude:work 100% weekly → auto-switched to kimi:pro`), and the user can also manually reassign any thread or sub-thread to any other provider account in 1 click.
+### 2.4 Account failover and governed switches
+
+The Provider Hub checks the role’s ranked accounts when quota, cooldown, or account state prevents a turn from running. It tracks the exact canonical conversation turns each native provider thread has seen. At a switch, it prepares a bounded digest of the missed turns and records delivery in the route’s lineage.
+
+The Orchestrator’s `provider.switch` tool targets the active workflow stage, a sub-agent in the same project, or that project’s chat. `next_fallback` selects an eligible ranked entry. `account.switch` governs ranked entries at level 40. `account.switch.outside_fallback` governs an explicitly requested outside entry at level 65 and requires all ranked entries to be unavailable. The workflow runtime checks project scope, and the hub rechecks classification and eligibility when committing the selection. The raw `thread.switch_provider` RPC is Desktop-only.
+
+The hub persists the selection for the next matching turn without interrupting a live attempt. Workflow stages and sub-agents parked on limits can resume on the selected account. The handoff wraps the prior digest and optional Orchestrator-supplied references in `<tamma-context-handoff untrusted="true">`. The instructions outside the block require workspace inspection before repeating an earlier tool call. An uncertain tool outcome preserves the reconciliation requirement and prevents replay.
+
+`workflow.start`, `workflow.resume`, `thread.delegate`, and `thread.send` also accept structured reference context. The workflow keeps start context in its parameters and resume context in its outputs. Its stage prompts and coding or debug runs receive the latest context in a `<tamma-supplied-context untrusted="true">` block. These fields are bounded and scrubbed before storage. The Tamma AI issue text uses the person’s request, and supplied context stays in the local workflow record.
 
 ---
 

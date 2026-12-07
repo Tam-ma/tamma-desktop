@@ -41,6 +41,12 @@ fn builder() -> ClientBuilder {
         }))
 }
 
+fn build_client(builder: ClientBuilder) -> Result<Client, TransportError> {
+    builder
+        .build()
+        .map_err(|_| TransportError::Offline("HTTPS client unavailable".into()))
+}
+
 impl HttpsTransport {
     #[cfg(feature = "test-fixtures")]
     pub fn loopback_fixture(
@@ -72,11 +78,7 @@ impl HttpsTransport {
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| invalid())?;
         let client = self
             .client
-            .get_or_init(|| {
-                builder()
-                    .build()
-                    .map_err(|_| TransportError::Offline("HTTPS client unavailable".into()))
-            })
+            .get_or_init(|| build_client(builder()))
             .as_ref()
             .map_err(Clone::clone)?;
         for attempt in 0..=2 {

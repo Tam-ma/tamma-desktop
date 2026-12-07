@@ -12,12 +12,13 @@
 //! peers may grant human consent for native methods; without it consent-gated calls are refused.
 //!
 //! `--desktop-child` marks a daemon Tamma Desktop launched: it drains and exits once the app
-//! that launched it is gone (see `tammad::parent_watch`). `--user-session-stdin` reads Desktop's
-//! per-launch user-session secret from stdin.
+//! that launched it is gone (see `tammad::parent_watch`), and a stop that stalls ends the process
+//! after `parent_watch::EXIT_DEADLINE`. `--user-session-stdin` reads Desktop's per-launch
+//! user-session secret from stdin.
 //!
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 use std::ffi::OsString;
@@ -32,6 +33,10 @@ use tammad::{lock, logging, Client, DaemonConfig, StartError, CONSENT_EXECUTABLE
 const EXIT_USAGE: u8 = 64;
 const EXIT_UNAVAILABLE: u8 = 69;
 const EXIT_SOFTWARE: u8 = 70;
+
+/// After the daemon stopped, how long work still running on the async runtime (a provider turn
+/// blocked on its tool, say) may keep the process up. The state root is already released.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -108,7 +113,25 @@ fn print_json(value: serde_json::Value) {
     println!("{value}");
 }
 
+/// `eprintln!` with secrets and personal details removed (an OS error names its path, which may
+/// sit in a home folder).
+macro_rules! eprintln_scrubbed {
+    ($($arg:tt)*) => {
+        eprintln!("{}", tammad::logging::scrub_text(&format!($($arg)*)))
+    };
+}
+
 fn main() -> ExitCode {
+    // First, before touching pipes, threads, logging, or state: host the internal OS sandbox
+    // probe (`tammad tamma-sandbox-probe ...`) and shell launcher (`tammad tamma-sandbox-exec ...`).
+    if let Some(code) = tammad::maybe_run_sandbox_subcommand() {
+        std::process::exit(code);
+    }
+    // The very first thing, while this process is single-threaded: take the variable naming
+    // Desktop's parent-death pipe, so no thread races its removal and no process this one starts
+    // sees it. Its descriptor is adopted (or left alone) below, before any child is started.
+    #[cfg(unix)]
+    let desktop_pipe = tammad::parent_pipe::take_env();
     // First, before anything else starts: `agy` runs this program as its `BROWSER` while a
     // separate Antigravity account signs in (`TAMMA_AGY_SIGN_IN_LINK` set, the link as its one
     // argument). Then it only reports a sign-in link, or exits with a usage error and prints
@@ -125,6 +148,8 @@ fn main() -> ExitCode {
             HelperRun::Refuse => return ExitCode::from(EXIT_USAGE),
         }
     }
+    // A panic message can name a path or an account: print it scrubbed.
+    tammad::logging::install_panic_hook();
     // Lets that `BROWSER` name this program without a space (`C:\PROGRA~1\…`) on Windows.
     #[cfg(windows)]
     tamma_providers::drivers::antigravity_login::set_short_path_lookup(
@@ -137,9 +162,9 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("error: {msg}");
+                eprintln_scrubbed!("error: {msg}");
             }
-            eprintln!(
+            eprintln_scrubbed!(
                 "usage: tammad [run|status|stop] [--home DIR] [--log-stderr] [--consent-executable PATH]"
             );
             return ExitCode::from(EXIT_USAGE);
@@ -156,13 +181,21 @@ fn main() -> ExitCode {
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln_scrubbed!("error: {e}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let serves = !matches!(args.command.as_str(), "status" | "stop");
+    // A Desktop service claims its parent-death pipe before any thread or child process starts
+    // (finding tools below runs a login shell), making it close-on-exec. Any other run leaves the
+    // descriptor alone.
+    #[cfg(unix)]
+    let parent_pipe = desktop_pipe
+        .filter(|_| serves && args.desktop_child)
+        .map(|value| tammad::parent_pipe::adopt(&value));
     // Before any thread starts (it sets this process's own PATH): on a Mac started from the
     // Dock, find the person's tools as their terminal does.
-    let tool_path = (!matches!(args.command.as_str(), "status" | "stop"))
+    let tool_path = serves
         .then(|| tammad::tool_path::init(root.path()))
         .flatten();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -172,16 +205,32 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln_scrubbed!("error: {e}");
             return ExitCode::from(EXIT_SOFTWARE);
         }
     };
-    match args.command.as_str() {
-        "status" => runtime.block_on(remote(&root, "daemon.status")),
-        "stop" => runtime.block_on(remote(&root, "daemon.shutdown")),
+    let (code, lock) = match args.command.as_str() {
+        "status" => (runtime.block_on(remote(&root, "daemon.status")), None),
+        "stop" => (runtime.block_on(remote(&root, "daemon.shutdown")), None),
         _ => {
             if let Err(e) = logging::init(&root, args.log_stderr) {
-                eprintln!("warning: logging disabled: {e}");
+                eprintln_scrubbed!("warning: logging disabled: {e}");
+            }
+            // Before any listener opens: the soft limit on open files raised (macOS starts a
+            // process at 256), and what was got recorded with the listeners' share of it.
+            tracing::info!(
+                open_files = tamma_core::descriptors::open_files(),
+                listener_budget = tamma_core::descriptors::listeners().limit(),
+                "open file limit"
+            );
+            #[cfg(unix)]
+            match parent_pipe {
+                Some(Ok(pipe)) => tammad::parent_watch::adopt_pipe(pipe),
+                Some(Err(bad)) => tracing::warn!(
+                    reason = bad.reason(),
+                    "the app's parent pipe is unusable; watching its process only"
+                ),
+                None => {}
             }
             tammad::tool_path::log_state(
                 tool_path
@@ -196,20 +245,25 @@ fn main() -> ExitCode {
                 use std::io::Read as _;
                 let mut raw = String::new();
                 if let Err(e) = std::io::stdin().take(512).read_to_string(&mut raw) {
-                    eprintln!("error: failed to read user session secret from stdin: {e}");
+                    eprintln_scrubbed!("error: failed to read user session secret from stdin: {e}");
                     return ExitCode::from(EXIT_USAGE);
                 }
                 match tammad::UserSessionSecret::from_raw(&raw) {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        eprintln_scrubbed!("error: {e}");
                         return ExitCode::from(EXIT_USAGE);
                     }
                 }
             } else {
                 None
             };
+            if args.desktop_child {
+                tammad::parent_watch::exit_if_drain_stalls(root.clone());
+            }
+            // `main` releases the state root once the runtime has stopped.
             let config = DaemonConfig::new(root)
+                .with_lock_held_after_drain()
                 .with_native_consent_executable(args.consent_executable)
                 .with_user_session_secret(user_session_secret)
                 .with_desktop_child(args.desktop_child);
@@ -221,14 +275,22 @@ fn main() -> ExitCode {
             } else {
                 config
             };
-            runtime.block_on(run(config, args.desktop_child))
+            runtime.block_on(run(config))
         }
+    };
+    // Dropping the runtime would wait for every blocking task, however long: a stopped daemon
+    // whose provider turn was still blocked kept running after it released the state root.
+    runtime.shutdown_timeout(EXIT_GRACE);
+    // Only now, with nothing of this daemon left running, may a successor take the state root.
+    if let Some(lock) = lock {
+        lock.release();
     }
+    code
 }
 
 async fn remote(root: &StateRoot, method: &str) -> ExitCode {
     let Some(info) = lock::read_pid_info(root) else {
-        eprintln!("tammad is not running");
+        eprintln_scrubbed!("tammad is not running");
         return ExitCode::from(EXIT_UNAVAILABLE);
     };
     match Client::connect_and_hello(&info.endpoint, "tammad-cli").await {
@@ -238,12 +300,12 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln_scrubbed!("error: {e}");
                 ExitCode::from(EXIT_SOFTWARE)
             }
         },
         Err(e) => {
-            eprintln!("error: cannot reach tammad: {e}");
+            eprintln_scrubbed!("error: cannot reach tammad: {e}");
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
@@ -253,14 +315,15 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
 /// that answers is published yet.
 async fn attach_published(root: &StateRoot) -> Option<ExitCode> {
     let info = lock::read_pid_info(root)?;
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(2),
-        Client::connect_and_hello(&info.endpoint, "tammad"),
-    )
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = Client::connect_and_hello(&info.endpoint, "tammad")
+            .await
+            .ok()?;
+        client.call("daemon.ping", json!({})).await.ok()?;
+        Some(())
+    })
     .await
-    .ok()?
-    .ok()?;
-    client.call("daemon.ping", json!({})).await.ok()?;
+    .ok()??;
     print_json(json!({
         "status": "already_running",
         "pid": info.pid,
@@ -287,12 +350,12 @@ async fn start_or_attach(config: DaemonConfig) -> Result<tammad::RunningDaemon, 
             }
             Err(e) => {
                 tracing::error!(error = %e, "startup failed");
-                eprintln!("error: {e}");
+                eprintln_scrubbed!("error: {e}");
                 return Err(ExitCode::from(EXIT_SOFTWARE));
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            eprintln!("error: state root is locked but the daemon is not answering");
+            eprintln_scrubbed!("error: state root is locked but the daemon is not answering");
             return Err(ExitCode::from(EXIT_UNAVAILABLE));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -325,10 +388,12 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
+/// Runs the daemon until it has drained. Returns the still-held state root lock, which `main`
+/// releases once the runtime has stopped.
+async fn run(config: DaemonConfig) -> (ExitCode, Option<lock::InstanceLock>) {
     let daemon = match start_or_attach(config).await {
         Ok(d) => d,
-        Err(code) => return code,
+        Err(code) => return (code, None),
     };
     print_json(json!({
         "status": "ready",
@@ -337,23 +402,22 @@ async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
         "store_id": daemon.info.store_id,
     }));
     let token = daemon.shutdown_token();
+    // Test builds only: work on the blocking pool that outlives the drain, as a provider turn
+    // blocked on its tool does (see `tests/process.rs`).
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TAMMAD_TEST_STUCK_BLOCKING_WORK").is_some() {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3600)));
+    }
     tokio::select! {
         _ = shutdown_signal() => token.cancel(),
         _ = token.cancelled() => {}
     }
-    if desktop_child {
-        // After a desktop relaunch there is no child handle. Bound our own
-        // drain here so the desktop never needs to signal a numeric PID.
-        if tokio::time::timeout(Duration::from_secs(15), daemon.wait())
-            .await
-            .is_err()
-        {
-            std::process::exit(i32::from(EXIT_SOFTWARE));
-        }
-    } else {
-        daemon.wait().await;
-    }
-    ExitCode::SUCCESS
+    // After a desktop relaunch there is no child handle: a Desktop service bounds its own stop
+    // (on a thread of its own), so the app never needs to signal a numeric pid. Does nothing for
+    // a command-line daemon.
+    tammad::parent_watch::arm_exit_deadline();
+    let lock = daemon.wait_holding_lock().await;
+    (ExitCode::SUCCESS, lock)
 }
 
 #[cfg(test)]

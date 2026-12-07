@@ -25,9 +25,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -55,6 +56,10 @@ pub trait PeerControl: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A connected peer: writable stdin, stdout lines (channel disconnect = EOF), process control and
@@ -130,6 +135,10 @@ impl PeerControl for ChildControl {
         let _ = self.0.wait();
     }
 
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
+    }
+
     fn wait_for(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -198,8 +207,35 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 
 impl PeerConnector for ProcessConnector {
     fn connect(&self, launch: &PeerLaunch, ctx: &DriverContext) -> Result<PeerIo, ProviderError> {
-        let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
+        let not_started = |e: std::io::Error| {
+            crate::detect::refused_launch(&e).unwrap_or_else(|| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("`{}` is not installed on the isolated PATH", launch.program)
+                } else {
+                    format!("could not start the harness: {}", e.kind())
+                };
+                ProviderError::new(ErrorKind::Unavailable, msg)
+            })
+        };
+        let mut env: Vec<(String, String)> = ctx
+            .env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &launch.env {
+            env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            env.push((k.clone(), v.clone()));
+        }
+        // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script
+        // (Gemini, OpenCode and Cursor take the message as an argument).
+        let (resolved, args) =
+            crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
+                .map_err(not_started)?;
+        let mut cmd = Cmd::new(resolved);
+        // The agent CLI for a turn.
+        cmd.act_as("model.turn");
+        cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
@@ -209,14 +245,7 @@ impl PeerConnector for ProcessConnector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{}` is not installed on the isolated PATH", launch.program)
-            } else {
-                format!("could not start the harness: {}", e.kind())
-            };
-            ProviderError::new(ErrorKind::Unavailable, msg)
-        })?;
+        let mut child = cmd.spawn_retrying().map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -277,11 +306,6 @@ trait Codec: Send {
     }
     fn steer_frame(&mut self, _text: &str) -> Option<Value> {
         None
-    }
-    /// The key an "allow for session" decision is remembered under, or `None` when the request
-    /// has no structured identity and a session grant must only cover this one request.
-    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        Some(req.tool_name.clone())
     }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
@@ -405,6 +429,7 @@ impl OpenCodeCodec {
                 call_id: id.clone(),
                 name: s_at(part, "/tool").unwrap_or_default().into(),
                 input: state.get("input").cloned().unwrap_or(Value::Null),
+                tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
             }));
         }
         let status = s_at(state, "/status").unwrap_or_default();
@@ -419,11 +444,14 @@ impl OpenCodeCodec {
                 call_id: id,
                 output: tool_output(output),
                 is_error,
+                exit_code: None,
             }));
         }
     }
 
-    fn step_finish(&mut self, part: &Value) {
+    /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
+    /// step still has what it spent recorded.
+    fn step_finish(&mut self, part: &Value, out: &mut Vec<Inbound>) {
         self.saw_step_finish = true;
         let t = part.get("tokens").unwrap_or(&Value::Null);
         self.usage = add_usage(
@@ -439,6 +467,7 @@ impl OpenCodeCodec {
         if let Some(c) = usd_micros(part.get("cost")) {
             self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
         }
+        out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
     }
 
     fn final_outcome(&self) -> Final {
@@ -455,6 +484,23 @@ impl OpenCodeCodec {
     }
 
     fn error(err: &Value) -> ProviderError {
+        // OpenCode's missing-model error has no message, only its name and the provider and
+        // model: it is one by its name, whatever ids it carries. They go in the message (string
+        // ids only, without control characters), never into what is classified, so a model
+        // named `gpt-9-quota` doesn't read as a spent quota.
+        if s_at(err, "/name") == Some("ProviderModelNotFoundError") {
+            let ids: Vec<&str> = ["/data/providerID", "/data/modelID"]
+                .iter()
+                .filter_map(|at| s_at(err, at))
+                .collect();
+            let ids: String = ids.join("/").chars().filter(|c| !c.is_control()).collect();
+            let msg = if ids.is_empty() {
+                "ProviderModelNotFoundError".to_owned()
+            } else {
+                format!("ProviderModelNotFoundError: {ids}")
+            };
+            return ProviderError::new(ErrorKind::ModelUnavailable, msg);
+        }
         let msg = s_at(err, "/data/message")
             .or_else(|| s_at(err, "/message"))
             .or_else(|| s_at(err, "/name"))
@@ -515,15 +561,15 @@ impl Codec for OpenCodeCodec {
                     }
                 }
                 Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part),
+                Some("step-finish") => self.step_finish(&part, &mut out),
                 _ => {}
             },
             "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part),
+            "step_finish" => self.step_finish(&part, &mut out),
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
-                out.push(Inbound::Approval(ApprovalRequest {
+                let req = ApprovalRequest {
                     request_id: id,
                     tool_name: s_at(p, "/permission")
                         .or_else(|| s_at(p, "/type"))
@@ -535,7 +581,10 @@ impl Codec for OpenCodeCodec {
                     }),
                     tool_use_id: s_at(p, "/tool/callID").map(str::to_owned),
                     suggestions: None,
-                }));
+                    tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
+                };
+                crate::tool_actions::log_if_unknown("opencode", &req);
+                out.push(Inbound::Approval(req));
             }
             "error" => out.push(Inbound::Done(Err(Self::error(
                 v.get("error").unwrap_or(&Value::Null),
@@ -579,7 +628,33 @@ impl Codec for OpenCodeCodec {
     }
 }
 
+/// OpenCode's permission names (`permission.asked`): its `write`, `patch` and `multiedit`
+/// tools ask under `edit`.
+#[cfg(test)]
+pub(crate) const OPENCODE_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "edit",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "task",
+    "todowrite",
+    "todoread",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "skill",
+    "external_directory",
+    "doom_loop",
+];
+
 // --- Pi --------------------------------------------------------------------------------------
+
+/// Pi's built-in tools, as its confirm dialogs name them (`Allow <tool>?`).
+#[cfg(test)]
+pub(crate) const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
 const PI_PROMPT_ID: &str = "tamma-prompt";
 const PI_STATE_ID: &str = "tamma-state";
@@ -592,9 +667,6 @@ struct PiCodec {
     awaiting_state: bool,
     seq: u64,
     tools_started: HashSet<String>,
-    /// Confirm dialogs whose title named a tool (`Allow <tool>?`); only these may be
-    /// remembered for the session.
-    structured_confirms: HashSet<String>,
 }
 
 impl PiCodec {
@@ -682,6 +754,7 @@ impl Codec for PiCodec {
                         call_id: id,
                         name: s_at(&v, "/toolName").unwrap_or("tool").into(),
                         input: v.get("args").cloned().unwrap_or(Value::Null),
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
                     }));
                 }
             }
@@ -689,6 +762,7 @@ impl Codec for PiCodec {
                 call_id: s_at(&v, "/toolCallId").unwrap_or_default().into(),
                 output: tool_output(v.pointer("/result/content").or_else(|| v.get("result"))),
                 is_error: v.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                exit_code: None,
             })),
             "extension_ui_request" => {
                 let id = s_at(&v, "/id").unwrap_or_default().to_owned();
@@ -698,17 +772,17 @@ impl Codec for PiCodec {
                         .strip_prefix("Allow ")
                         .and_then(|t| t.strip_suffix('?'))
                         .filter(|t| !t.is_empty() && !t.contains(' '));
-                    if named.is_some() {
-                        self.structured_confirms.insert(id.clone());
-                    }
                     let tool = named.unwrap_or("confirm");
-                    out.push(Inbound::Approval(ApprovalRequest {
+                    let req = ApprovalRequest {
                         request_id: id,
                         tool_name: tool.into(),
                         input: json!({"title": title, "message": v.get("message")}),
                         tool_use_id: None,
                         suggestions: None,
-                    }));
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
+                    };
+                    crate::tool_actions::log_if_unknown("pi", &req);
+                    out.push(Inbound::Approval(req));
                 } else {
                     // Free-form dialogs (select / input / editor) are declined in unattended turns.
                     out.push(Inbound::Send(
@@ -745,13 +819,6 @@ impl Codec for PiCodec {
             "id": req.request_id,
             "confirmed": decision.is_allow(),
         }))
-    }
-
-    /// Free-text dialogs never become session rules; named tools are keyed `pi-tool:<name>`.
-    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        self.structured_confirms
-            .contains(&req.request_id)
-            .then(|| format!("pi-tool:{}", req.tool_name))
     }
 
     fn interrupt_frame(&mut self) -> Option<Value> {
@@ -820,6 +887,10 @@ impl Codec for CursorCodec {
                         call_id: id.clone(),
                         name,
                         input: inner.get("args").cloned().unwrap_or(Value::Null),
+                        // Cursor and Gemini run headless and never ask Tamma, so no tool set
+                        // maps their names (`tool_actions`): their calls are read as the
+                        // gate's own shapes, or as an unknown tool.
+                        tool_set: None,
                     }));
                 }
                 if s_at(&v, "/subtype") == Some("completed") {
@@ -833,6 +904,7 @@ impl Codec for CursorCodec {
                         call_id: id,
                         output: tool_output(payload),
                         is_error,
+                        exit_code: None,
                     }));
                 }
             }
@@ -906,6 +978,8 @@ impl Codec for GeminiCodec {
                 call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                 name: s_at(&v, "/tool_name").unwrap_or("tool").into(),
                 input: v.get("parameters").cloned().unwrap_or(Value::Null),
+                // No tool set, as for Cursor above.
+                tool_set: None,
             })),
             "tool_result" => {
                 let is_error = s_at(&v, "/status") == Some("error");
@@ -918,6 +992,7 @@ impl Codec for GeminiCodec {
                     call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                     output: tool_output(payload),
                     is_error,
+                    exit_code: None,
                 }));
             }
             "error" => {
@@ -995,7 +1070,6 @@ fn drive(
     let mut text = String::new();
     let mut native: Option<String> = None;
     let mut last_usage: Option<TokenUsage> = None;
-    let mut session_allowed: HashSet<String> = HashSet::new();
     let mut done: Option<Result<Final, ProviderError>> = None;
     let mut interrupted_at: Option<Instant> = None;
 
@@ -1017,7 +1091,7 @@ fn drive(
                 return Err(cancelled());
             }
         }
-        if now.duration_since(started) >= limits.turn_timeout {
+        if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
@@ -1054,7 +1128,6 @@ fn drive(
                     exec.sink.on_event(e);
                 }
                 Inbound::Approval(req) => {
-                    let grant_key = codec.session_grant_key(&req);
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let decision = if interrupted_at.is_some() {
@@ -1063,20 +1136,9 @@ fn drive(
                         ApprovalDecision::deny(
                             "this transport cannot answer approvals; the harness applies its own non-interactive policy",
                         )
-                    } else if grant_key
-                        .as_ref()
-                        .is_some_and(|k| session_allowed.contains(k))
-                    {
-                        ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
-                    if decision == ApprovalDecision::AllowSession {
-                        // Without a structured key the grant covers only this request.
-                        if let Some(k) = grant_key {
-                            session_allowed.insert(k);
-                        }
-                    }
                     if let Some(f) = codec.approval_frame(&req, &decision) {
                         peer.send(&f);
                     }
@@ -1128,6 +1190,7 @@ fn drive(
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
         Some(Err(e)) => Err(e),
@@ -1544,7 +1607,11 @@ impl ProviderDriver for ExtraHarnessDriver {
                     "no models configured",
                 )),
                 Some(ids) => Ok(ids),
-                None => Err(ProviderError::unsupported("unrecognized Pi model list")),
+                // Pi has a list; this answer is not one Tamma can read.
+                None => Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    "Pi answered with a model list Tamma can't read",
+                )),
             };
         }
         Ok(result
@@ -1615,7 +1682,14 @@ impl ProviderDriver for ExtraHarnessDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -1642,12 +1716,20 @@ impl ProviderDriver for ExtraHarnessDriver {
             }
             let prepared = self.prepare(ctx, req)?;
             let peer = self.connector.connect(&prepared.launch, ctx)?;
+            if let Some(pid) = peer.control.pid() {
+                exec.record_agent_pid(pid);
+            }
             let mut codec = prepared.codec.build();
             let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
             // The per-session MCP config lives exactly as long as the session.
             drop(prepared.mcp_file);
             r
         })();
+        let mut result = result;
+        let saw_tools = exec.saw_tool_activity();
+        if let Ok(o) = &mut result {
+            o.tool_activity |= saw_tools;
+        }
         match &result {
             Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
             Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
@@ -1697,6 +1779,47 @@ mod tests {
         ));
     }
 
+    /// Each OpenCode permission and each Pi tool, asked for through the codec's own decoder
+    /// (OpenCode's `permission.asked`, Pi's `Allow <tool>?` confirm), reaches the gate with an
+    /// action: none is `tool:unknown`.
+    #[test]
+    fn every_opencode_and_pi_tool_decoded_from_its_frame_has_an_action() {
+        use crate::tool_actions::{resolve, Own, ToolAction};
+        let approvals = |out: Vec<Inbound>| -> Vec<ApprovalRequest> {
+            out.into_iter()
+                .filter_map(|i| match i {
+                    Inbound::Approval(r) => Some(r),
+                    _ => None,
+                })
+                .collect()
+        };
+        for name in OPENCODE_TOOLS {
+            let reqs = approvals(OpenCodeCodec::default().decode(json!({
+                "type": "permission.asked",
+                "properties": {"id": "per_1", "sessionID": "s", "permission": name,
+                    "patterns": ["x"]}
+            })));
+            assert_eq!(reqs.len(), 1, "opencode `{name}`");
+            assert_ne!(
+                resolve(&reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "opencode `{name}` maps to tool:unknown"
+            );
+        }
+        for name in PI_TOOLS {
+            let reqs = approvals(PiCodec::default().decode(json!({
+                "type": "extension_ui_request", "id": "ui-1", "method": "confirm",
+                "title": format!("Allow {name}?"), "message": "x"
+            })));
+            assert_eq!(reqs.len(), 1, "pi `{name}`");
+            assert_ne!(
+                resolve(&reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "pi `{name}` maps to tool:unknown"
+            );
+        }
+    }
+
     #[test]
     fn opencode_approvals_always_reply_once() {
         let c = OpenCodeCodec::default();
@@ -1706,10 +1829,13 @@ mod tests {
             input: Value::Null,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
-        for d in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
-            assert_eq!(c.approval_frame(&req, &d).unwrap()["reply"], "once");
-        }
+        assert_eq!(
+            c.approval_frame(&req, &ApprovalDecision::AllowOnce)
+                .unwrap()["reply"],
+            "once"
+        );
         assert_eq!(
             c.approval_frame(&req, &ApprovalDecision::deny("no"))
                 .unwrap()["reply"],

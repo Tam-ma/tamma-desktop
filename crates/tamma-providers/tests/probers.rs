@@ -1,6 +1,7 @@
 //! Wave 13D: quiet Tier-1 quota probes, passive Tier-2 header rollups and explicit model
 //! discovery for the direct HTTP drivers, against real loopback HTTP servers (no external
 //! network). Every probe is a read-only `GET`; the bound credential never leaks.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};

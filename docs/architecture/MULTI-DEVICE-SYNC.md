@@ -116,8 +116,9 @@ Rules:
 
 `events.resume` returns only `{seq, type}`, and a snapshot flag past 128 events. Remotes use it as an invalidation signal. They never treat an event as content.
 
-- **Subjects.** For desktop remotes, each event in a page gains a `subject`: `{kind: project|thread|task|workflow|run|worktree, id}`.
-  - Event types come from a closed list. Anything else is dropped before sealing.
+- **Subjects.** For desktop remotes, each event in a page gains a `subject`: `{kind: thread|run|worktree|workflow|project, id}`, the most specific item it names, in that order.
+  - Event types come from a closed list of families: `PROJECT`, `THREAD`, `SUBTHREAD`, `ORC`, `TASK`, `APPROVAL`, `WORKFLOW`, `REQUIREMENTS`, `DEVRUN` and `WORKTREE`. Anything else (computer use, browser, terminal, repository hygiene, unknown types) is dropped before sealing.
+  - A page reports `hasMore` when the home has more events after it; a malformed cursor is refused.
   - Payloads are never forwarded.
 - **Re-fetch.** The remote re-fetches only the affected item with the `read` methods: `thread.messages {after}`, `inbox.list`, `workflow.read`, `project.list`, and so on. Fetches are coalesced to at most 4 per second per item.
 - **Snapshot.** A gap over 128 events, an unknown store or a cursor ahead of the home returns `snapshot: true`. The remote then re-fetches the lists the UI is showing: the project list, the open thread and the inbox.
@@ -139,7 +140,7 @@ The id is the `dev-…` `device_id` from `device.json`.
 
 ### 5.2 Every action records its computer
 
-- **Store columns.** A new nullable `device_id` column goes on `dcb_events` and `command_receipts` (store migration `0005`; old rows stay null). `NewEvent` and `AppendRequest` gain the same field.
+- **Store columns.** A new nullable `device_id` column goes on `dcb_events` and `command_receipts` (store migration `0006`; `0005` is the append-only no-replace guard; old rows stay null). `NewEvent` and `AppendRequest` gain the same field.
 - **Request context.** Domain writes don't append events directly: they write per-crate outbox rows (`tamma-workflows`, `tamma-threads`, `tamma-connectors`) that are drained into the store under internal principals. So the computer id is threaded through:
   1. The IPC and Saqr layers build a request context with `origin_device_id`.
   2. It is passed into the domain calls.
@@ -940,7 +941,7 @@ Phases 4 and 5 are independent and can swap order.
    - Tests: two daemons pair over loopback; wrong code (one attempt used, no offline test possible); expiry; 5-attempt limit; one side rejects; a public peer address refused; the code never appears in logs.
 2. **Computer id and attribution.**
    - `device_id` exposed on its own.
-   - Migration `0005` and `NewEvent.device_id`.
+   - Migration `0006` and `NewEvent.device_id`.
    - `origin_device_id` threaded through the workflows, threads and connectors outboxes.
    - The answered fields from §5.2.
    - `computer_name()` removed from `device.list` and `peer_connect`.
@@ -978,7 +979,7 @@ Phases 4 and 5 are independent and can swap order.
 **Phase 3 steps** (after #287 merges unchanged):
 
 1. **Shared project-create crate.**
-   - Move #287's rules, git hardening, `git init`, clone with its `ClonePhase` progress (`connecting`, `counting`, `compressing`, `receiving`, `resolving`, `checkout`), preview (`previewClone`), cancel and error codes out of `project_create.rs` into a shared crate that `tammad` runs and the shell calls.
+   - Move #287's rules, git hardening, New project's plain folder, clone with its `ClonePhase` progress (`connecting`, `counting`, `compressing`, `receiving`, `resolving`, `checkout`), preview (`previewClone`), cancel and error codes out of `project_create.rs` into a shared crate that `tammad` runs and the shell calls.
    - Move the projects root into `tammad`'s config.
    - Tests: #287's tests move with the code and pass unchanged; the shell still works.
 2. **Browse roots and `project.browse`.**

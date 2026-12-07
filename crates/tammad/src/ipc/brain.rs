@@ -5,11 +5,12 @@
 //! | `brain.status` | Mode (`free_basic_local` / `paid_tamma_ai`), URL, device id + thumbprint, sign-in |
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
 //! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
-//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal) |
+//! | `brain.auth.enroll_test_seat` | `{ enrollment_code, label? }` — sign an owner-made test seat in on this device with its one-time code (no browser; never echoed) |
+//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal, or at the sign-in service it names) |
 //! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
 //! | `brain.logout` | Revoke the refresh value at the portal (best effort) and remove the session |
 //! | `brain.device.register` / `revoke` | Device-bound DPoP key enrolment and revocation |
-//! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows) |
+//! | `brain.run.start` | Server-side `workflow_id` + issue context only (no custom workflows), plus `person: false` when nobody can answer a card |
 //! | `brain.run.status` / `list` / `cancel` | Opaque run metadata (never directive content) |
 //! | `brain.run.pending` | `{ run_id }`: questions / approvals the run (or a child) waits on |
 //! | `brain.run.respond` | `{ run_id, wait_id, choice, answer?, answered_by? }`: answer one (sent to `/v1/workflows/respond` only) |
@@ -25,8 +26,15 @@
 //! device code are never returned (sign-in responses carry the user code and verification
 //! link only), and none of these methods write events, so they can never reach the event
 //! store or logs.
+//!
+//! With `TAMMA_BORROWED_SEAT=1` in tammad's environment (an app using a copy of another
+//! computer's sign-in), `brain.login.start`, `brain.auth.enroll_test_seat`, `brain.logout`, `brain.device.revoke` and
+//! `brain.github.disconnect` fail with `BRAIN.BORROWED_SEAT` before any network I/O or local
+//! change; `brain.status` reports `borrowed_seat: true`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_brain_client::{BrainClientError, BrainService};
@@ -34,6 +42,7 @@ use tamma_core::ErrorCode;
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
+use super::transport::Peer;
 
 pub(crate) fn handles(method: &str) -> bool {
     method.starts_with("brain.")
@@ -46,7 +55,8 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         BrainClientError::TammaAiDisabled
         | BrainClientError::ConsentRequired
         | BrainClientError::NotSignedIn
-        | BrainClientError::DeviceNotRegistered => ErrorCode::InvalidRequest,
+        | BrainClientError::DeviceNotRegistered
+        | BrainClientError::BorrowedSeat => ErrorCode::InvalidRequest,
         BrainClientError::Api { status: 409, .. } => ErrorCode::Conflict,
         BrainClientError::Api { status: 404, .. } => ErrorCode::NotFound,
         _ => ErrorCode::Internal,
@@ -73,6 +83,7 @@ fn brain_of(state: &ServerState) -> Result<Arc<BrainService>, RpcError> {
 
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
+    peer: &Peer,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -91,6 +102,7 @@ pub(crate) async fn dispatch(
         }
         "brain.configure" => brain.configure_and_register(params(raw)?).await,
         "brain.auth.set_session" => brain.set_session(params(raw)?).await,
+        "brain.auth.enroll_test_seat" => brain.enroll_test_seat(params(raw)?).await,
         "brain.auth.clear_session" => {
             params::<Empty>(raw)?;
             brain.clear_session()
@@ -105,7 +117,19 @@ pub(crate) async fn dispatch(
         "brain.device.register" => brain.register_device(params(raw)?).await,
         "brain.device.revoke" => brain.revoke_device(params(raw)?).await,
         "brain.run.start" => {
-            let p = params(raw)?;
+            let mut raw = raw.unwrap_or_else(|| json!({}));
+            // `person: false`: nobody can answer a card for this run (unattended).
+            let person = match raw.as_object_mut().and_then(|o| o.remove("person")) {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => b,
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "person must be true or false",
+                    ))
+                }
+            };
+            let p: tamma_brain_client::RunStartParams = params(Some(raw.clone()))?;
             // Until the automation tutorial is finished, nothing is sent to Tamma AI and no run
             // starts: its steps could only be refused one by one. Say so up front instead.
             if !state
@@ -127,6 +151,13 @@ pub(crate) async fn dispatch(
                 None,
                 tamma_providers::roles::TAMMA_AI_ROUTING_ROLES,
             )?;
+            // The test command stage: Tamma checks a standalone run's work with the project's
+            // confirmed test command, so the person confirms one before the run starts.
+            if let Some(early) =
+                test_command_stage(state, peer, &brain, raw, person, p.wait).await?
+            {
+                return Ok(early);
+            }
             brain.run_start(p).await
         }
         "brain.run.status" => brain.run_status(params(raw)?),
@@ -176,6 +207,162 @@ pub(crate) async fn dispatch(
         }
     }
     Ok(value)
+}
+
+/// How long a run started without `wait` keeps waiting for the test command card before it
+/// gives up (it then starts only when asked again).
+const TEST_COMMAND_DEFERRED_START: Duration = Duration::from_secs(24 * 60 * 60);
+const TEST_COMMAND_POLL: Duration = Duration::from_millis(500);
+
+/// The folder a standalone run works in (found as its executor finds it) and its project id.
+fn standalone_project(state: &ServerState) -> Option<(String, PathBuf)> {
+    let folder = state.workspace_roots.first().cloned().or_else(|| {
+        let threads = state.threads.as_ref()?;
+        threads.sole_project_path().ok()?.map(PathBuf::from)
+    })?;
+    // The spelling config keys use (`config.set_local`, Desktop): on Windows a plain drive path,
+    // not `\\?\C:\…`, or the person's confirmed test command is never found.
+    let folder = tamma_core::paths::canonicalize(&folder).unwrap_or(folder);
+    let project = state
+        .threads
+        .as_ref()
+        .and_then(|t| t.project_folders().ok())
+        .and_then(|rows| {
+            rows.into_iter().find_map(|(id, _, path)| {
+                (tamma_core::paths::canonicalize(&path).ok().as_deref() == Some(folder.as_path()))
+                    .then_some(id)
+            })
+        })
+        .unwrap_or_else(|| tamma_workflows::orc::DEFAULT_PROJECT.to_owned());
+    Some((project, folder))
+}
+
+fn wf_error(e: tamma_workflows::WorkflowError) -> RpcError {
+    RpcError::new(e.code, e.message)
+}
+
+/// Before a standalone run starts. `None`: the project has a confirmed test command (or no
+/// folder or store to ask about), so the run starts. Otherwise the answer to return instead:
+/// * declined, or nobody can answer (an agent caller, or `person: false`): not done, with
+///   the failed check `test_command` (the CLI exits 8);
+/// * asked, with `wait`: waits here for the person's answer, then starts or ends not done;
+/// * asked, without `wait`: `awaiting_test_command` with the card's task id, and the run
+///   starts once the person confirms.
+async fn test_command_stage(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    brain: &Arc<BrainService>,
+    raw: Value,
+    person: bool,
+    wait: bool,
+) -> Result<Option<Value>, RpcError> {
+    use tamma_workflows::test_command::TestCommandState;
+    let Some(workflows) = state.workflows.clone() else {
+        return Ok(None);
+    };
+    if !workflows.has_test_command_store() {
+        return Ok(None);
+    }
+    let Some((project, folder)) = standalone_project(state) else {
+        // No folder to ask about (several projects, none chosen): the run reports that itself,
+        // unless nobody could ever confirm a command for it, when it ends not done here.
+        if !person || super::governance::peer_is_agent(state, peer).await {
+            return workflows
+                .test_command_not_done(tamma_workflows::orc::DEFAULT_PROJECT, None)
+                .map(Some)
+                .map_err(wf_error);
+        }
+        return Ok(None);
+    };
+    match workflows.test_command_answer(&folder).map_err(wf_error)? {
+        Some(TestCommandState::Confirmed(_)) => return Ok(None),
+        Some(_) => {
+            return workflows
+                .test_command_not_done(&project, None)
+                .map(Some)
+                .map_err(wf_error)
+        }
+        None => {}
+    }
+    // Only a person answers this card: an agent's run (or one nobody attends) ends not done.
+    if !person {
+        return workflows
+            .test_command_not_done(&project, None)
+            .map(Some)
+            .map_err(wf_error);
+    }
+    let agent = super::governance::peer_is_agent(state, peer).await;
+    let task_id = match workflows
+        .test_command_stage(&project, &folder)
+        .map_err(wf_error)?
+    {
+        TestCommandState::Confirmed(_) => return Ok(None),
+        TestCommandState::Declined => {
+            return workflows
+                .test_command_not_done(&project, None)
+                .map(Some)
+                .map_err(wf_error)
+        }
+        TestCommandState::Asked { task_id, .. } => task_id,
+    };
+    if agent {
+        return workflows
+            .test_command_not_done(&project, Some(&task_id))
+            .map(Some)
+            .map_err(wf_error);
+    }
+    if wait {
+        return match wait_for_answer(&workflows, &folder, None).await? {
+            Some(TestCommandState::Confirmed(_)) => Ok(None),
+            _ => workflows
+                .test_command_not_done(&project, Some(&task_id))
+                .map(Some)
+                .map_err(wf_error),
+        };
+    }
+    let (brain, deferred_workflows) = (brain.clone(), workflows.clone());
+    let deferred_folder = folder.clone();
+    tokio::spawn(async move {
+        let answer = wait_for_answer(
+            &deferred_workflows,
+            &deferred_folder,
+            Some(TEST_COMMAND_DEFERRED_START),
+        )
+        .await;
+        if !matches!(answer, Ok(Some(TestCommandState::Confirmed(_)))) {
+            return;
+        }
+        let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw) else {
+            return;
+        };
+        if let Err(e) = brain.run_start(p).await {
+            tracing::warn!(code = %e.stable_code(), "a Tamma AI run waiting on its test command could not start");
+        }
+    });
+    Ok(Some(json!({
+        "status": "awaiting_test_command",
+        "run_id": Value::Null,
+        "test_command": {"task_id": task_id},
+        "message": "Tamma asks which command checks work in this project. The run starts once you confirm it.",
+    })))
+}
+
+/// Waits until the project's test command is answered (or `limit` passes: `None`).
+async fn wait_for_answer(
+    workflows: &tamma_workflows::Workflows,
+    folder: &std::path::Path,
+    limit: Option<Duration>,
+) -> Result<Option<tamma_workflows::test_command::TestCommandState>, RpcError> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Some(answer) = workflows.test_command_answer(folder).map_err(wf_error)? {
+            return Ok(Some(answer));
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            return Ok(None);
+        }
+        tokio::time::sleep(TEST_COMMAND_POLL).await;
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

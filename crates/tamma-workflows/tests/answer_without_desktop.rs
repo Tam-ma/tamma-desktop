@@ -2,6 +2,7 @@
 //! kinds in `ANSWERABLE_WITHOUT_DESKTOP`. The kind is read inside the answer's own transaction,
 //! so no card can turn into something else between a check and the answer: there is no
 //! earlier check to race.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

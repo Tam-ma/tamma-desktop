@@ -8,8 +8,8 @@
 
 use crate::matrix::{
     ActionMatrix, ArgKind, CommandFormSpec, CommandMap, CommandMapSpec, DoubleDashPolicy,
-    FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec,
-    COMMAND_MAP_SCHEMA_VERSION,
+    FormExamples, FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec,
+    PositionalsSpec, COMMAND_MAP_SCHEMA_VERSION,
 };
 
 fn s(vals: &[&str]) -> Vec<String> {
@@ -78,6 +78,7 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         action_id: action_id.to_owned(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: Vec::new(),
@@ -86,6 +87,9 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         double_dash: DoubleDashPolicy::Optional,
         positionals: PositionalsSpec::default(),
         guards: Vec::new(),
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: FormExamples::default(),
     }
 }
 
@@ -1095,15 +1099,8 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
     // --- Git branches (git.branch.create = 20, git.branch.delete.local = 35) ---
     {
         let mut f = base_form("git.switch.create", "git", &["switch"], "git.branch.create");
-        f.required_any_option = s(&["-c", "-C", "--create", "--force-create"]);
-        f.options = vec![flag(&[
-            "-c",
-            "-C",
-            "--create",
-            "--force-create",
-            "-q",
-            "--quiet",
-        ])];
+        f.required_any_option = s(&["-c", "--create"]);
+        f.options = vec![flag(&["-c", "--create", "-q", "--quiet"])];
         f.double_dash = DoubleDashPolicy::Forbidden;
         f.positionals.pre_dd = vec![slot(
             ArgKind::BranchName,
@@ -1155,6 +1152,17 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
         f.double_dash = DoubleDashPolicy::Forbidden;
         f.positionals.pre_dd = vec![slot(ArgKind::BranchName, PositionalRepeat::OneOrMore)];
         f.guards = vec![FormGuard::RequiresSameRepo];
+        forms.push(f);
+    }
+
+    // --- Git init (git.init = 25) ---
+    // Only a plain `git init` in the current folder: no directory operand, and no `--template`,
+    // `--separate-git-dir`, `--bare`, `--shared` or `-c` (a template can install hooks), so any
+    // of those stays >= 85. The matrix's `when` keeps it to the run's own folder.
+    {
+        let mut f = base_form("git.init", "git", &["init"], "git.init");
+        f.options = vec![flag(&["-q", "--quiet"])];
+        f.double_dash = DoubleDashPolicy::Forbidden;
         forms.push(f);
     }
 

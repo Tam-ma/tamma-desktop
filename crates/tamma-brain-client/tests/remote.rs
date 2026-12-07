@@ -2,6 +2,7 @@
 //! full paid flow (device registration → start → all four ExactCall kinds →
 //! recursive sub-workflows with completion-proof fan-in → complete), disk forensics for the
 //! compiled brief, and structured error handling.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -155,7 +156,9 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let exec = Arc::new(Recorder::default());
-    let svc = paid(dir.path(), &mock, &fixture, exec.clone()).await;
+    let original = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, &fixture, original.clone()).await;
+    svc.set_executor(exec.clone());
     let st = svc.status().unwrap();
     assert_eq!(st["mode"], "paid_tamma_ai");
     assert_eq!(st["device_registered"], true);
@@ -168,6 +171,7 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
         .run_start(start_params("feature.v1", true))
         .await
         .unwrap();
+    assert!(original.calls.lock().unwrap().is_empty());
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(v["outcome"], "completed");
     assert_eq!(v["depth"], 0);
@@ -2043,4 +2047,125 @@ async fn answering_a_child_question_completes_the_parent() {
     let done = finished(&svc, &root_id).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert!(mock.fan_in_verified());
+}
+
+#[tokio::test]
+async fn direct_driver_start_persists_the_directive_cursor_and_device_identity() {
+    use tamma_brain_client::{BrainStore, DeviceIdentity, RemoteRunDriver, RemoteWorkflowBrain};
+    let dir = tempfile::tempdir().unwrap();
+    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let restored = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    assert_eq!(device.created_at(), restored.created_at());
+    assert_eq!(device.device_id(), restored.device_id());
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        device.clone(),
+        Some(Zeroizing::new(fixture.into())),
+        store.clone(),
+    );
+    assert_eq!(client.base_url(), mock.url());
+    assert_eq!(client.device().thumbprint(), device.thumbprint());
+    let second = DeviceIdentity::ephemeral().unwrap();
+    let proof = client
+        .authorize_device(second.device_id(), &second.thumbprint())
+        .await
+        .unwrap();
+    let claims: tamma_brain_client::device::DpopClaims = serde_json::from_slice(
+        &tamma_brain_client::device::b64d(proof.split_once('.').unwrap().0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.device_id, device.device_id());
+    let approved = claims.authorize.unwrap();
+    assert_eq!(approved.device_id, second.device_id());
+    assert_eq!(approved.jkt, second.thumbprint());
+    client.register_device(None, None).await.unwrap();
+    let driver = RemoteRunDriver::new(
+        client,
+        store.clone(),
+        Arc::new(Recorder::default()),
+        Default::default(),
+    );
+    let request =
+        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
+            .unwrap();
+    let (started, inserted) = driver.start(&request).await.unwrap();
+    assert!(inserted);
+    let row = store.run(&started.run_id).unwrap().unwrap();
+    assert_eq!(row.run_token.as_deref(), Some(started.run_token.as_str()));
+    assert_eq!(
+        row.stage_id.as_deref(),
+        Some(started.directive.stage_id.as_str())
+    );
+    assert_eq!(row.step_seq, started.directive.step_seq);
+}
+
+#[tokio::test]
+async fn events_require_both_a_local_run_and_an_events_token_before_contacting_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let seat = "h.e30.s";
+    let mock = MockBrain::start(seat, MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, seat, Arc::new(Recorder::default())).await;
+    let before = mock.request_count();
+    let read = |id: &str| RunEventsParams {
+        run_id: id.to_owned(),
+        after_seq: None,
+    };
+    let missing = svc.run_events(read("absent")).await;
+    assert!(matches!(missing,Err(BrainClientError::NotFound(m)) if m.contains("absent")));
+    let db = rusqlite::Connection::open(dir.path().join("brain/brain.sqlite")).unwrap();
+    db.execute("INSERT INTO brain_runs(run_id,workflow_id,status,created_at,updated_at) VALUES('old-run','workflow','completed','now','now')",[]).unwrap();
+    let no_events = svc.run_events(read("old-run")).await;
+    assert!(matches!(no_events,Err(BrainClientError::NotFound(m)) if m.contains("has no events")));
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn an_interrupted_executor_persists_a_failure_for_the_person_monitoring_the_run() {
+    struct Interrupted {
+        child: bool,
+    }
+    impl ExactCallExecutor for Interrupted {
+        fn execute(&self, _: &StepContext<'_>, _: &ExactCall) -> CallOutcome {
+            assert!(self.child, "fixture step interrupted");
+            CallOutcome::default()
+        }
+        fn takes_child(&self, _: &str) -> bool {
+            self.child
+        }
+        fn run_child(
+            &self,
+            _: &str,
+            _: tamma_brain_client::protocol::SubWorkflowSpawn,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> tamma_brain_client::BrainResult<tamma_brain_client::driver::ChildRun> {
+            panic!("fixture child interrupted")
+        }
+    }
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", &claims, ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, &fixture, Arc::new(Recorder::default())).await;
+    for (child, code) in [(false, "BRAIN.LOCAL_STATE"), (true, "BRAIN.PROTOCOL")] {
+        svc.set_executor(Arc::new(Interrupted { child }));
+        let run = svc
+            .run_start(start_params("feature.v1", true))
+            .await
+            .unwrap();
+        let saved = svc
+            .run_status(RunIdParams {
+                run_id: run["run_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap();
+        assert!(
+            saved["status"] == "failed"
+                && saved["last_error_code"] == code
+                && run["outcome"] == "failed"
+        );
+    }
 }

@@ -5,7 +5,7 @@ import { i18n } from "../../../i18n/i18n.svelte";
  * modeled on T3 Code's `providerStatus.ts`.
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
-import { canonicalDriverKind, registryLabel, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { canonicalDriverKind, registryLabel, getDriverMeta } from "./providerDriverMeta";
 import { normalizeEnvironment, type AccountEnvRow } from "./accountEnvironment";
 
 /** `cannot_run`: the account's setup can't run with the installed tool (see `authReason`). */
@@ -30,8 +30,10 @@ export interface ProviderDetection {
   /** Not signed in, but the account's Environment has a saved API key its turns use. */
   readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
-  /** Where the tool was looked for, when it wasn't found. */
-  readonly searched?: readonly string[];
+  /** Not found, but its desktop app is installed (Antigravity's app has no `agy`). */
+  readonly appInstalled?: boolean;
+  /** Another app's private copy, chosen by hand: it may disappear when that app updates. */
+  readonly otherAppCopy?: boolean;
   readonly checkedAtMs: number;
 }
 
@@ -73,9 +75,14 @@ const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "requi
 
 /** Why an account can't run, in the person's language: a known code, else a general sentence. */
 export function cannotRunReason(code: string | null | undefined): string {
-  return code === "agy_sign_in_unconfirmed"
-    ? i18n.t("provider.cannotRun.agy_sign_in_unconfirmed")
-    : i18n.t("provider.cannotRun.other");
+  switch (code) {
+    case "agy_sign_in_unconfirmed":
+      return i18n.t("provider.cannotRun.agy_sign_in_unconfirmed");
+    case "multiline_through_batch_shim":
+      return i18n.t("provider.cannotRun.multiline_through_batch_shim");
+    default:
+      return i18n.t("provider.cannotRun.other");
+  }
 }
 
 /** The reason code for an account that must sign in again (it can, here, unlike other stops). */
@@ -117,7 +124,8 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     usesApiKey: authState === "required" && o["uses_api_key"] === true,
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
-    searched: arr(o["searched"]).filter((x): x is string => typeof x === "string" && x.length > 0),
+    appInstalled: o["app_installed"] === true,
+    otherAppCopy: o["other_app_copy"] === true,
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
   };
 }
@@ -130,9 +138,8 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
   const o = obj(raw);
   const instanceId = s(o["instance_id"]);
   if (!instanceId) return null;
-  const driverRaw = s(o["driver"]);
-  if (!driverRaw || !isSupportedCliDriver(driverRaw)) return null;
-  const driver = canonicalDriverKind(driverRaw) ?? driverRaw;
+  const driver = canonicalDriverKind(s(o["driver"]));
+  if (!driver) return null;
   const cfg = obj(o["config"]);
   const models = arr(o["models"]).filter((m): m is string => typeof m === "string" && m.trim().length > 0);
   const generation = typeof o["config_generation"] === "number"
@@ -193,7 +200,7 @@ export function getProviderSummary(
   if (!instance.enabled) {
     return {
       headline: "Disabled",
-      detail: "Disabled for new agent runs.",
+      detail: i18n.t("provider.disabledForNewWork"),
     };
   }
   if (!detection) {
@@ -202,10 +209,16 @@ export function getProviderSummary(
       detail: null,
     };
   }
+  if (!detection.installed && detection.appInstalled) {
+    return {
+      headline: i18n.t("provider.tool.cliMissing", { tool: detection.binaryName }),
+      detail: detection.authDetail || null,
+    };
+  }
   if (!detection.installed) {
     return {
       headline: "Not found",
-      detail: detection.authDetail || `CLI (${detection.binaryName}) was not found on PATH.`,
+      detail: detection.authDetail || `\`${detection.binaryName}\` wasn't found on this computer. If it's installed, choose the file.`,
     };
   }
   if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {

@@ -508,8 +508,7 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
         .ok_or_else(|| {
             LawhError::coded_invalid("LAWH.DOCUMENT.TYPE_UNKNOWN", "unknown document type")
         })?;
-    let mut body = doc.body.clone();
-    let obj = body.as_object().ok_or_else(|| {
+    let mut obj = doc.body.as_object().cloned().ok_or_else(|| {
         LawhError::coded_invalid("LAWH.DOCUMENT.INVALID", "document body must be an object")
     })?;
     for sec in ty.sections {
@@ -534,10 +533,8 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
             ));
         }
     }
-    redact(&mut body);
-    let obj = body
-        .as_object()
-        .ok_or_else(|| LawhError::internal("body"))?;
+    obj.values_mut().for_each(redact);
+    let obj = &obj;
     let title = doc
         .title
         .clone()
@@ -835,6 +832,11 @@ mod tests {
 
     #[test]
     fn registry_has_seventeen_unique_types() {
+        let descriptor = s("evidence", "Evidence", Items("id", &["source"]), false);
+        assert_eq!(descriptor.field, "evidence");
+        assert_eq!(descriptor.title, "Evidence");
+        assert!(matches!(descriptor.kind, Items("id", &["source"])));
+        assert!(!descriptor.required);
         let types = document_types();
         assert_eq!(types.len(), 17);
         let set: std::collections::BTreeSet<_> = types.iter().collect();

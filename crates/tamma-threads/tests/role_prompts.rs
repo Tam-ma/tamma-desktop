@@ -2,6 +2,7 @@
 //! (project override in Tamma's state → user folder → built-in action → `_system` → error),
 //! repository files ignored, rendering, the stage map, and the Settings → Agents → Prompts
 //! methods.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -666,4 +667,19 @@ fn render_fills_placeholders_with_any_inner_whitespace() {
         .unwrap_err()
         .contains("missing template variables: missing"));
     assert!(config::render("{{ role", &vars).is_err());
+}
+
+#[test]
+fn every_editable_prompt_has_a_builtin_entry() {
+    // Settings can edit exactly these pairs, and answers each edit with this entry.
+    let layers = builtin();
+    for (role, action, _) in role_prompts::SAAS_PROMPTS {
+        let entry = role_prompts::entry(&layers, role, action)
+            .unwrap_or_else(|| panic!("{role}/{action} has no built-in entry"));
+        assert_eq!(entry["source"], json!("builtin"), "{role}/{action}");
+    }
+    assert_eq!(
+        role_prompts::user_dir_rel("tester").join(role_prompts::user_file_name("write-tests")),
+        std::path::Path::new("templates/prompts/roles/tester/write-tests.md")
+    );
 }

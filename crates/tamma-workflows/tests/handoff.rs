@@ -1,6 +1,7 @@
 //! Cross-project hand-off: a project's Tamma opens a thread in another project with
 //! `thread_launch`, the other project's Tamma owns the work and reports back with
 //! `thread_send`, and the issue that waited on it is blocked until the result is `done`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -173,6 +174,7 @@ fn issue(reference: &str) -> Issue {
 /// One turn of `project`'s Tamma that calls `tool` with `args`, then answers.
 fn turn(f: &Fx, project: &str, tool: &str, args: Value) -> Value {
     f.h.chat.push(ChatReply {
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: tool.into(),
@@ -250,6 +252,7 @@ fn a_hand_off_runs_in_the_other_project_and_its_result_unblocks_the_issue() {
 
     // The API project's Tamma runs its own turn, labelled with who sent the work.
     f.h.chat.push(ChatReply {
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "thread_send".into(),
@@ -538,34 +541,199 @@ fn hand_off_tools_stay_inside_their_rules() {
 }
 
 #[test]
-fn project_create_makes_a_repository_next_to_the_others_and_registers_it() {
+fn project_create_makes_a_git_repository_only_when_asked() {
+    let f = fx();
+    // The default: a plain folder, no repository.
+    let plain = turn(&f, "web", "project_create", json!({"title": "Plain"}));
+    assert_eq!(plain["status"], "completed", "{plain}");
+    assert_eq!(plain["result"]["git"], false);
+    assert!(!f.h.base.join("Plain/.git").exists());
+    let no = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Also-plain", "git": false}),
+    );
+    assert_eq!(no["status"], "completed", "{no}");
+    assert!(!f.h.base.join("Also-plain/.git").exists());
+
+    // With `git`: `git init` only, no commit, README or other file.
+    let made = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Ledger", "git": true}),
+    );
+    assert_eq!(made["status"], "completed", "{made}");
+    assert_eq!(made["result"]["git"], true, "{made}");
+    let folder = f.h.base.join("Ledger");
+    assert!(folder.join(".git").is_dir());
+    let names: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [".git"]);
+    let head = std::process::Command::new("git")
+        .current_dir(&folder)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(!head.status.success(), "no commit");
+
+    // A folder inside a repository is added, but no repository is made in it: the result
+    // says so plainly, without a path.
+    let outer = f.h.base.join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    common::git(&outer, &["init", "-q"]);
+    let inside = outer.join("inner");
+    let refused = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Inner", "workspaceRoot": inside,
+               "createWorkspaceRootIfMissing": true, "git": true}),
+    );
+    assert_eq!(refused["status"], "completed", "{refused}");
+    assert_eq!(refused["result"]["git"], false, "{refused}");
+    let why = refused["result"]["gitError"].as_str().unwrap();
+    assert!(why.contains("inside a Git repository"), "{why}");
+    assert!(!why.contains('/'), "{why}");
+    assert!(!inside.join(".git").exists());
+
+    // A folder that already is a repository: what was asked for, said plainly, left as it is.
+    let kept = f.h.base.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    common::git(&kept, &["init", "-q"]);
+    let head = std::fs::read_to_string(kept.join(".git/HEAD")).unwrap();
+    let already = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Kept", "workspaceRoot": kept, "git": true}),
+    );
+    assert_eq!(already["status"], "completed", "{already}");
+    assert_eq!(already["result"]["git"], true, "{already}");
+    assert!(already["result"].get("gitError").is_none(), "{already}");
+    let note = already["result"]["gitNote"].as_str().unwrap();
+    assert!(note.contains("already a Git repository"), "{note}");
+    assert!(!note.contains('/'), "{note}");
+    assert_eq!(
+        std::fs::read_to_string(kept.join(".git/HEAD")).unwrap(),
+        head
+    );
+
+    // Below its level, the person decides first: nothing is made.
+    f.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let asked = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Asked", "git": true}),
+    );
+    assert_eq!(asked["status"], "approval_required", "{asked}");
+    assert!(!f.h.base.join("Asked").exists());
+}
+
+/// Sets one action's level (`min`) or turns it off, keeping the rest of the policy.
+fn set_action(f: &Fx, key: &str, min: Option<u8>, enabled: Option<bool>) {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: tamma_workflows::governance::AutonomyPolicy =
+        serde_json::from_str(&body).unwrap();
+    policy.action_assignments.retain(|a| a.action_key != key);
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: key.into(),
+            min_autonomy: min,
+            enabled,
+        });
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn project_create_with_git_waits_on_git_init_alone() {
+    let f = fx();
+    // The dial is high enough for project_create itself; only git.init holds it back.
+    f.wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    set_action(&f, "git.init", Some(100), None);
+    let plain = turn(&f, "web", "project_create", json!({"title": "Free"}));
+    assert_eq!(plain["status"], "completed", "{plain}");
+    let asked = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Held", "git": true}),
+    );
+    assert_eq!(asked["status"], "approval_required", "{asked}");
+    assert_eq!(asked["action_key"], "tool:git.init", "{asked}");
+    assert!(!f.h.base.join("Held").exists());
+
+    // Turned off: refused, and the key says why.
+    set_action(&f, "git.init", None, Some(false));
+    let denied = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Off", "git": true}),
+    );
+    assert_eq!(denied["status"], "denied", "{denied}");
+    assert_eq!(denied["action_key"], "tool:git.init", "{denied}");
+    assert!(!f.h.base.join("Off").exists());
+    // Without `git` the same call still runs.
+    let free = turn(&f, "web", "project_create", json!({"title": "Free-too"}));
+    assert_eq!(free["status"], "completed", "{free}");
+}
+
+#[test]
+fn project_create_makes_a_plain_empty_folder_next_to_the_others_and_registers_it() {
     let f = fx();
     let made = turn(&f, "web", "project_create", json!({"title": "Billing"}));
     assert_eq!(made["status"], "completed", "{made}");
     let folder = f.h.base.join("Billing");
-    assert!(folder.join(".git").is_dir());
-    assert!(folder.join("README.md").is_file());
+    // A plain, empty folder: no Git repository, no README, no commit.
+    assert!(folder.is_dir());
+    assert!(!folder.join(".git").exists());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     assert_eq!(made["result"]["title"], "Billing");
+    assert!(made["result"].get("commitError").is_none(), "{made}");
+    // It is listed among the projects.
     assert!(f
         .host
         .projects
         .lock()
         .unwrap()
         .iter()
-        .any(|p| p.workspace_root == std::fs::canonicalize(&folder).unwrap()));
-    // Its first commit either landed or says why not (a missing git identity).
-    let committed = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(&folder)
-        .output()
-        .unwrap()
-        .status
-        .success();
+        .any(|p| p.workspace_root == tamma_core::paths::canonicalize(&folder).unwrap()));
+    let listed = turn(&f, "web", "project_list", json!({}));
     assert!(
-        committed || made["result"]["commitError"].is_string(),
-        "{made}"
+        listed["result"]["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["title"] == "Billing"),
+        "{listed}"
     );
-    // A folder that exists is refused when it is not asked for by name.
+    // A folder named outright and made on request is plain too.
+    let named = f.h.base.join("Ledger");
+    let out = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Ledger", "workspaceRoot": named, "createWorkspaceRootIfMissing": true}),
+    );
+    assert_eq!(out["status"], "completed", "{out}");
+    assert!(named.is_dir() && !named.join(".git").exists());
+    assert_eq!(std::fs::read_dir(&named).unwrap().count(), 0);
     let again = turn(&f, "web", "project_create", json!({"title": "Billing"}));
     assert_eq!(again["status"], "failed", "{again}");
 }

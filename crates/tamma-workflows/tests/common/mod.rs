@@ -9,12 +9,50 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_workflows::ports::{
-    RecordingForge, ScriptedAgent, ScriptedChat, ScriptedImplementer, ScriptedRunner,
+    EffectRequest, Forge, PortError, RecordingForge, ScriptedAgent, ScriptedChat,
+    ScriptedImplementer, ScriptedRunner,
 };
 use tamma_workflows::{Faults, Ports, WorkflowEvent, Workflows, WorkflowsConfig};
 
 /// 2026-11-28T00:00:00Z.
 pub const T0: i64 = 1_795_824_000_000;
+
+/// A local merge: a real `git merge --ff-only` into the base branch.
+#[derive(Debug)]
+pub struct LocalMergeForge;
+
+impl Forge for LocalMergeForge {
+    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        ) {
+            return Ok(Some(
+                json!({"mode": "local", "skipped": req.action_key, "reason": "no remote"}),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        // Match the real forge: materialize the sealed commit on the managed branch
+        // before merging so the next generation can safely retire that checkout.
+        let state = repo.parent().unwrap().join("state").join("worktrees");
+        let workspace = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(state)).unwrap();
+        let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
+        workspace
+            .materialize_commit(req.worktree_id.as_deref().unwrap(), head, &tree)
+            .unwrap();
+        git(repo, &["merge", "--ff-only", head]);
+        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
 
 pub struct Harness {
     pub tmp: tempfile::TempDir,
@@ -38,7 +76,7 @@ pub struct Harness {
 impl Harness {
     pub fn new() -> Harness {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         Harness {
             tmp,
             base,
@@ -67,6 +105,8 @@ impl Harness {
         let repo = self.base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);
@@ -87,6 +127,7 @@ impl Harness {
             self.base.join("state").join("workflows"),
             agent_pids.clone(),
         );
+        cfg.state_root = Some(self.base.join("state"));
         cfg.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
@@ -128,15 +169,26 @@ impl Harness {
 
     /// Opens the runtime as it is before the person has finished the automation tutorial.
     pub fn open_before_tutorial(&self) -> Workflows {
+        let wf = self.open_without_confirmed_test_commands();
+        // Store-less tests stand in for a person who already confirmed the test command
+        // they pass; the real daemon never confirms one this way.
+        wf.confirm_caller_test_commands_for_tests();
+        wf
+    }
+
+    /// Opens the runtime as the daemon would without a test-command card store, before the
+    /// tutorial: a test command passed by the caller is never treated as confirmed.
+    pub fn open_without_confirmed_test_commands(&self) -> Workflows {
         let events = self.events.clone();
-        Workflows::open(
+        let wf = Workflows::open(
             self.config(),
             Arc::new(move |e: &WorkflowEvent| {
                 events.lock().unwrap().push(e.clone());
                 Ok(())
             }),
         )
-        .unwrap()
+        .unwrap();
+        wf
     }
 
     pub fn event_types(&self) -> Vec<String> {
@@ -167,6 +219,7 @@ pub fn open_after_tutorial(
 ) -> tamma_workflows::Result<Workflows> {
     let dir = cfg.dir.clone();
     let wf = Workflows::open(cfg, sink)?;
+    wf.confirm_caller_test_commands_for_tests();
     seed_finished_tutorial_at(&dir);
     Ok(wf)
 }
@@ -343,4 +396,61 @@ pub fn new_project_design_brief() -> Value {
     brief["checkableItems"][0]["expectation"] =
         json!("Colours and spacing are consistent across the settings screen.");
     brief
+}
+
+/// A provider hub on one scripted account (`a`, model `m`) ranked for the planner and
+/// implementer routing roles, and the provider events it records.
+pub fn scripted_hub(
+    dir: &Path,
+) -> (
+    Arc<tamma_providers::ProviderHub>,
+    Arc<Mutex<Vec<tamma_providers::ProviderEvent>>>,
+) {
+    let events: Arc<Mutex<Vec<tamma_providers::ProviderEvent>>> = Arc::default();
+    let sink = events.clone();
+    let mut config = tamma_providers::HubConfig::new(dir.join("providers"));
+    config.factory = tamma_providers::drivers::ScriptedFactory::new();
+    config.clock = Arc::new(tamma_providers::clock::SystemClock);
+    config.ambient =
+        tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            Arc::new(move |e| sink.lock().unwrap().push(e)),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    for role in ["planner", "implementer"] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": role, "scope": {"role": role},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    }
+    (hub, events)
+}
+
+/// The roles and steps the hub recorded turns for, in order.
+pub fn recorded_roles(
+    events: &Mutex<Vec<tamma_providers::ProviderEvent>>,
+) -> Vec<(String, String)> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == tamma_providers::events::TURN_USAGE_RECORDED)
+        .map(|e| {
+            let s = |k: &str| e.payload[k].as_str().unwrap_or_default().to_owned();
+            (s("role"), s("step_id"))
+        })
+        .collect()
 }

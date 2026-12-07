@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
+use tamma_providers::hub::SwitchRouteSpec;
 
 use crate::error::{codes, Result, ThreadsError};
 
@@ -55,6 +56,10 @@ pub trait ProviderPort: Send + Sync + std::fmt::Debug {
     fn inventory(&self) -> Result<Vec<Value>>;
     /// Runs one fenced turn on the route's current (or chain-selected) account.
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult>;
+    /// Schedule a safe provider change through the same route used to run the thread.
+    fn switch_route(&self, _spec: SwitchRouteSpec) -> Result<Value> {
+        Err(unavailable())
+    }
     /// A role's saved ranking as `(account, model)` entries, best first. Empty when no
     /// ranking is saved for the role (nothing is ever chosen automatically).
     fn ranking(&self, _role: &str, _project_id: &str) -> Result<Vec<(String, String)>> {
@@ -128,6 +133,19 @@ const SAFE_ACCOUNT_FIELDS: &[&str] = &[
 ];
 
 impl ProviderPort for HubProviders {
+    fn switch_route(&self, spec: SwitchRouteSpec) -> Result<Value> {
+        self.hub.switch_route(spec).map_err(|err| {
+            if err
+                .data
+                .as_ref()
+                .is_some_and(|v| v["reason"] == "outside_fallback")
+            {
+                ThreadsError::conflict(codes::ADMISSION_DENIED, err.message)
+            } else {
+                err.into()
+            }
+        })
+    }
     fn ready(&self, role: &str, project_id: &str) -> Result<()> {
         Ok(self.hub.require_role_ranked(project_id, role)?)
     }
@@ -157,9 +175,10 @@ impl ProviderPort for HubProviders {
     }
 
     fn ranking(&self, role: &str, project_id: &str) -> Result<Vec<(String, String)>> {
+        // Two strings for two string fields; every other field has a default.
         let spec: tamma_providers::hub::RouteSpec =
             serde_json::from_value(json!({"role": role, "project_id": project_id}))
-                .map_err(|e| ThreadsError::invalid(format!("route spec: {e}")))?;
+                .expect("a route spec of role and project deserializes");
         let effective = self.hub.effective_chain(spec);
         if effective["automatic"] == json!(true) {
             return Ok(Vec::new());
@@ -188,7 +207,8 @@ impl ProviderPort for HubProviders {
             // An agent's task is long work: avoid an account that is nearly used up.
             "long_task": true,
         }))
-        .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
+        // Built only from values of the fields' own types; omitted fields have defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
         spec.start_at =
             req.start_at
@@ -234,6 +254,7 @@ impl ProviderPort for HubProviders {
         let reason = (status != "completed").then(|| {
             json!({
                 "status": status,
+                "reconcile_required": v["reconcile_required"] == true,
                 "reason": v["suspension"]["reason"].clone(),
                 "detail": v["suspension"]["detail"].clone(),
                 "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),
@@ -325,6 +346,27 @@ pub fn model_family(model: &str, vendor: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::model_family;
+
+    #[test]
+    fn usage_windows_show_remaining_quota_for_the_first_observation_of_each_kind() {
+        use serde_json::json;
+        let view = super::usage_view(&json!({
+            "checked_at_ms": 300, "stale": false, "windows": [
+                {"kind":"session","used_percent":12.5,"badge":"current","resets_at_ms":400},
+                {"kind":"session","used_percent":75},
+                {"kind":"weekly","used_percent":105,"model_scope":"large"},
+            ]
+        }));
+        assert_eq!(view["session"]["remaining_pct"], 87.5);
+        assert_eq!(view["session"]["badge"], "current");
+        assert_eq!(view["session"]["resets_at_ms"], 400);
+        assert_eq!(view["weekly"]["remaining_pct"], 0.0);
+        assert_eq!(view["weekly"]["model_scope"], "large");
+        assert_eq!(view["checked_at_ms"], 300);
+        let unknown = super::usage_view(&json!({"windows":[{"kind":"weekly"}]}));
+        assert!(unknown["weekly"]["remaining_pct"].is_null());
+        assert!(unknown["session"].is_null());
+    }
 
     #[test]
     fn families_collapse_aliases_and_accounts() {

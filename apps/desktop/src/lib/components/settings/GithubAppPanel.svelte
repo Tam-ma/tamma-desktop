@@ -10,6 +10,7 @@
   state the Tamma AI section shows), next to one button that does what is missing first.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { ago, normalizeGithubStatus, updatesLabel, type GithubAppStatus } from "../../brain/github-app";
   import { tammaAi } from "../../brain/brain.svelte";
@@ -200,12 +201,11 @@
           <p class="text-muted">When GitHub shows a code, type it here.</p>
           <form class="flex flex-wrap items-center gap-2" onsubmit={submitCode} data-testid="github-app-code-form">
             <label class="sr-only" for="github-app-code">Code from GitHub</label>
-            <input
+            <input {...plainText}
               id="github-app-code"
               class="field w-40 font-mono uppercase"
               placeholder="ABCDE-12345"
               autocomplete="off"
-              spellcheck="false"
               maxlength="16"
               bind:value={code}
               data-testid="github-app-code"
@@ -286,7 +286,9 @@
       {:else}
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn btn-sm" disabled={busy} onclick={checkAgain} data-testid="github-app-sync"><Icon name="refresh" size={13} />Check again</button>
-          <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (confirmingDisconnect = true)} data-testid="github-app-disconnect"><Icon name="power" size={13} />Disconnect</button>
+          {#if !tammaAi.status?.borrowedSeat}
+            <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (confirmingDisconnect = true)} data-testid="github-app-disconnect"><Icon name="power" size={13} />Disconnect</button>
+          {/if}
         </div>
       {/if}
     {:else if !connecting}

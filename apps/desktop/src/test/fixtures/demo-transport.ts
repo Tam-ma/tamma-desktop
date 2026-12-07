@@ -136,6 +136,17 @@ export class DemoTransport implements Transport {
     switch (command) {
       case "gh_cli_status":
         return { available: false, loggedIn: false, login: null, host: "github.com" };
+      case "detect_system_tools": {
+        const req = (args as CommandArgs<"detect_system_tools"> | undefined)?.tools;
+        const ids = req && req.length > 0 ? req : ["git", "node", "npm", "gh"];
+        return ids.map((id) => ({
+          id,
+          binaryName: id === "python" ? "python3" : id,
+          installed: true,
+          binaryPath: `/usr/bin/${id === "python" ? "python3" : id}`,
+          checkedAtMs: Date.now(),
+        }));
+      }
       case "cli_install_status":
         return {
           platform: "macos",
@@ -165,7 +176,6 @@ export class DemoTransport implements Transport {
           if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
           if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
           if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
-          if (op.op === "provider_turn_list") return { turns: [] };
           return this.ops.handle(op);
         }
       default:
