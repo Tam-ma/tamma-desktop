@@ -74,7 +74,7 @@ References are to `main` at `d03eaec`.
    Icons and headings are neutral.
 3. **One primary action per view.** `btn-primary` appears at most once per surface;
    everything else is secondary or ghost.
-4. **Readable first.** Conversation text is 15 px / 1.65 in a 46 rem column. Interface
+4. **Readable first.** Conversation text is 15 px / 1.65 at a 46 rem measure. Interface
    text is 13 px. Metadata is 12 or 11 px.
 5. **Consistent geometry.** Sizes come from the scales in section 4, not ad-hoc values.
 6. **Honest.** No placeholder data and no controls that do nothing. Unknown is shown as
@@ -261,7 +261,7 @@ section labels are 12 px medium in `faint`.
 ### 4.2 Spacing
 
 4 px grid. Page gutters 24 px; card padding 16 px; row padding 8 px; control gap 8 px;
-gap between related items 4 px. Conversation column: `max-width: 46rem`, 24 px gutters.
+gap between related items 4 px. Conversation rows and the composer: the full width of the centre pane on 24 px gutters; running text in a row keeps a `max-width: 46rem` measure.
 
 ### 4.3 Radius
 
@@ -327,7 +327,14 @@ Pattern C2. Full window height, `chrome` surface, a single hairline on its inner
 
 Patterns C3, C4.
 
-- Every row is centred in a `max-width: 46rem` column with 24 px gutters.
+- Every row spans the centre pane on 24 px gutters, the same edges as the composer. Running
+  text (Tamma's replies, agent messages) keeps a 46 rem measure on the start edge; your
+  message's bubble stays on the end edge, at most 85 % of the row or 46 rem.
+- **Live cards** (requirements, debug and coding runs, tool approvals, caller info, start
+  proposals, completion checks, interventions) are rows of the thread, placed when they
+  happened, and use the row's full width. A card that waits stays answerable where it is;
+  when one arrives or starts to wait, the thread scrolls to it like a new message. There is
+  no separate box of cards between the thread and the composer.
 - **Your message:** `bubble` fill, `rounded-bubble`, 16 × 10 px padding, aligned to the
   end edge, at most 85 % of the column.
 - **Tamma's reply:** plain text at `text-prose`, no bubble, no author gutter. The
@@ -345,7 +352,8 @@ Patterns C3, C4.
 
 Pattern C5.
 
-- Floats over the bottom of the conversation, centred in the same 46 rem column,
+- Floats over the bottom of the conversation across the full width of the centre pane, on
+  the rows' 24 px gutters,
   `surface` fill, the 3:1 `border` edge (it is a text field), `rounded-composer`,
   `shadow-composer`.
 - The text area starts at one line and grows with its content up to 240 px, then
