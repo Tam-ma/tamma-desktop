@@ -555,6 +555,94 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
     Ok(stored)
 }
 
+/// Whether the person may approve an escalated document as it is: a plan whose review rounds
+/// ran out, or the well-formed draft a validation exhaustion kept (named on its bookmark, so an
+/// earlier round's document is never the one approved). Only a person approves either.
+fn escalated_acceptable(
+    bm: &crate::tasks::Bookmark,
+    document_type: DocumentTypeKey,
+    document_id: &str,
+) -> bool {
+    if !bm
+        .consumed_by
+        .as_deref()
+        .is_some_and(crate::done_gates::by_person)
+    {
+        return false;
+    }
+    let outcome = &bm.request["outcome"];
+    (document_type == DocumentTypeKey::Plan
+        && outcome == LifecycleOutcome::RoundsExhausted.as_str())
+        || (outcome == LifecycleOutcome::ValidationExhausted.as_str()
+            && bm.request["evidence"]["acceptable_document_id"].as_str() == Some(document_id))
+}
+
+/// Stores a stage's produced document as a draft (`DOCUMENT.PRODUCE.RECORDED`). Its inputs are
+/// the stage inputs, the run's previous document and the review that asked for this revision.
+#[allow(clippy::too_many_arguments)]
+fn record_draft(
+    tx: &Connection,
+    ctx: &StageCtx,
+    spec: &StageSpec,
+    run: &Run,
+    body: Value,
+    op_id: &str,
+    now: &str,
+) -> Result<crate::documents::DocumentEnvelope> {
+    let mut input_ids: Vec<String> = ctx
+        .inputs
+        .iter()
+        .map(|d| d.envelope.document_id.clone())
+        .collect();
+    if let Some(prev) = &run.current_document_id {
+        if !input_ids.contains(prev) {
+            input_ids.push(prev.clone());
+        }
+    }
+    if let Some(review) = &run.last_review_id {
+        if !input_ids.contains(review) {
+            input_ids.push(review.clone());
+        }
+    }
+    let doc = NewDocument {
+        document_type: spec.document_type,
+        body,
+        workflow_id: ctx.workflow_id.clone(),
+        issue_id: ctx.issue_id.clone(),
+        repo_id: ctx.repo_id.clone(),
+        producer: Producer {
+            role: spec.role.clone(),
+            action: spec.action.clone(),
+        },
+        input_ids,
+    };
+    let revision = next_revision(tx, &run.lineage_id)?;
+    let env = mint_envelope(
+        &doc,
+        new_id(),
+        run.lineage_id.clone(),
+        revision,
+        now.to_owned(),
+    );
+    insert_document(
+        tx,
+        &env,
+        &ctx.issue_id,
+        &ctx.correlation_id,
+        DocumentState::Draft,
+        None,
+        now,
+    )?;
+    emit_doc(
+        tx,
+        "DOCUMENT.PRODUCE.RECORDED",
+        &env,
+        DocumentState::Draft,
+        json!({"op_id": op_id, "round": run.round, "projectId": ctx.project_id}),
+    )?;
+    Ok(env)
+}
+
 fn op_annotate(
     conn: &Connection,
     op_id: &str,
@@ -1888,6 +1976,9 @@ impl Workflows {
                     }
                 }
             }
+            // The draft is a well-formed document of its type (it failed only the checks
+            // below, on what it says): the person may approve it as it is once repairs run out.
+            let schema_ok = report.ok && body.is_some();
             // A plan revision answers each blocking or major issue of the review that asked
             // for it, so the next review can check them instead of finding them again.
             if report.ok && spec.document_type == DocumentTypeKey::Plan && run.round > 0 {
@@ -1943,20 +2034,43 @@ impl Workflows {
             let status = if report.ok { "running" } else { "repairing" };
             repair_ended(tx, ctx, &run, &op_id, outcome, status)?;
             if !report.ok {
-                op_annotate(tx, &op_id, &report.violations, None)?;
                 if run.repair_attempt >= self.cfg.limits.max_repairs {
                     report.violations.truncate(25);
+                    // A well-formed draft is kept, so "Approve and continue" accepts exactly
+                    // it. A malformed one is not a document: the card offers no approval, and
+                    // an earlier round's document (still `current_document_id`) is never the
+                    // one approved, since only `acceptable_document_id` can be.
+                    let kept = match &body {
+                        Some(b) if schema_ok && spec.document_type != DocumentTypeKey::Review => {
+                            let env = record_draft(tx, ctx, spec, &run, b.clone(), &op_id, &now)?;
+                            Some(env.document_id)
+                        }
+                        _ => None,
+                    };
+                    op_annotate(tx, &op_id, &report.violations, kept.as_deref())?;
+                    let evidence = match &kept {
+                        Some(id) => {
+                            run.current_document_id = Some(id.clone());
+                            json!({
+                                "violations": report.violations,
+                                "acceptable_document_id": id,
+                                "can_accept": true,
+                            })
+                        }
+                        None => json!({"violations": report.violations, "can_accept": false}),
+                    };
                     self.escalate(
                         tx,
                         ctx,
                         spec,
                         &mut run,
                         LifecycleOutcome::ValidationExhausted,
-                        json!({"violations": report.violations}),
+                        evidence,
                         &now,
                     )?;
                     return Ok(true);
                 }
+                op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
                 lifecycle_event(
                     tx,
@@ -1989,57 +2103,7 @@ impl Workflows {
                 return Ok(false);
             }
             let body = body.clone().unwrap_or(Value::Null);
-            let mut input_ids: Vec<String> = ctx
-                .inputs
-                .iter()
-                .map(|d| d.envelope.document_id.clone())
-                .collect();
-            if let Some(prev) = &run.current_document_id {
-                if !input_ids.contains(prev) {
-                    input_ids.push(prev.clone());
-                }
-            }
-            if let Some(review) = &run.last_review_id {
-                if !input_ids.contains(review) {
-                    input_ids.push(review.clone());
-                }
-            }
-            let doc = NewDocument {
-                document_type: spec.document_type,
-                body: body.clone(),
-                workflow_id: ctx.workflow_id.clone(),
-                issue_id: ctx.issue_id.clone(),
-                repo_id: ctx.repo_id.clone(),
-                producer: Producer {
-                    role: spec.role.clone(),
-                    action: spec.action.clone(),
-                },
-                input_ids,
-            };
-            let revision = next_revision(tx, &run.lineage_id)?;
-            let env = mint_envelope(
-                &doc,
-                new_id(),
-                run.lineage_id.clone(),
-                revision,
-                now.clone(),
-            );
-            insert_document(
-                tx,
-                &env,
-                &ctx.issue_id,
-                &ctx.correlation_id,
-                DocumentState::Draft,
-                None,
-                &now,
-            )?;
-            emit_doc(
-                tx,
-                "DOCUMENT.PRODUCE.RECORDED",
-                &env,
-                DocumentState::Draft,
-                json!({"op_id": op_id, "round": run.round, "projectId":ctx.project_id}),
-            )?;
+            let env = record_draft(tx, ctx, spec, &run, body.clone(), &op_id, &now)?;
             set_state(
                 tx,
                 &env.document_id,
@@ -3633,9 +3697,7 @@ impl Workflows {
                         .as_ref()
                         .filter(|d| d.state.can_transition(DocumentState::Accepted)
                             && (d.state != DocumentState::Escalated
-                                || (spec.document_type == DocumentTypeKey::Plan
-                                    && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
-                                    && bm.consumed_by.as_deref().is_some_and(crate::done_gates::by_person))))
+                                || escalated_acceptable(&bm, spec.document_type, &d.envelope.document_id)))
                     {
                         set_state(
                             tx,
@@ -3654,6 +3716,8 @@ impl Workflows {
                                 "accepted_by": bm.consumed_by, "bookmark_id": bookmark_id,
                             }),
                         )?;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
                         if bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str() {
                             if let Some(review_id) = &run.last_review_id {
                                 run.context.settled = Some(json!({
@@ -4022,6 +4086,11 @@ impl Workflows {
             LifecycleOutcome::RoundsExhausted => format!(
                 "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
                 spec.stage_id
+            ),
+            LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
+                "Stage {} could not produce a {} that passes every check. Approve its latest draft as it is, request a revision or reject.",
+                spec.stage_id,
+                plain_document_subject(spec.document_type)
             ),
             LifecycleOutcome::ValidationExhausted => format!(
                 "Stage {} could not produce a valid {}. Request a revision or reject.",
