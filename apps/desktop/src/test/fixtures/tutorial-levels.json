@@ -1681,10 +1681,10 @@
       "locked": false
     },
     {
-      "about": "An administrator command (`sudo`, `doas`, `runas`) that no specific rule recognises.",
+      "about": "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...).",
       "id": "shell.run.elevated",
-      "level": 95,
-      "locked": false
+      "level": 101,
+      "locked": true
     },
     {
       "about": "Delete an iteration for good. Its items go back to the backlog.",

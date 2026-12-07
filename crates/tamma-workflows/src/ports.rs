@@ -2354,6 +2354,80 @@ impl ChatModel for HubChat {
     }
 }
 
+/// The Orchestrator's model judging an unclear agent ask
+/// ([`tamma_providers::orchestrator_judge`]): one chat reply with no tools, on the ask's own
+/// turn key. Never the Orchestrator's chat `orc-<project>`, which would be busy ("a live
+/// attempt") and would hold up a switch of its provider or model while the judge runs.
+#[derive(Debug, Clone)]
+pub struct ChatJudge {
+    chat: Arc<dyn ChatModel>,
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+}
+
+impl ChatJudge {
+    /// A judge over `chat`, whose turns run in `turns` (cancelled there by their key).
+    pub fn new(
+        chat: Arc<dyn ChatModel>,
+        turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    ) -> Self {
+        ChatJudge { chat, turns }
+    }
+}
+
+impl tamma_providers::orchestrator_judge::ApprovalJudge for ChatJudge {
+    fn judge(
+        &self,
+        request: &tamma_providers::orchestrator_judge::JudgeRequest,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<tamma_providers::orchestrator_judge::JudgeReply, String> {
+        // The key's drive first: a turn started on it takes the drive's control, so a cancel
+        // sent from here on reaches the turn even before it registers. A cancel sent before
+        // is seen by the check below.
+        self.turns.begin_drive(&request.key);
+        let reply = if stopped() {
+            Err("the asking turn ended before the judge turn started".to_owned())
+        } else {
+            self.reply(request)
+        };
+        self.turns.end_drive(&request.key);
+        reply
+    }
+
+    fn cancel(&self, key: &str) {
+        self.turns.cancel_workflow(key);
+    }
+}
+
+impl ChatJudge {
+    fn reply(
+        &self,
+        request: &tamma_providers::orchestrator_judge::JudgeRequest,
+    ) -> Result<tamma_providers::orchestrator_judge::JudgeReply, String> {
+        let req = ChatRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            message_id: request.key.clone(),
+            project_id: request.project_id.clone(),
+            prompt: request.prompt.clone(),
+            text: String::new(),
+            allowed_tools: Some(Vec::new()),
+            workflow_id: Some(request.key.clone()),
+            run_id: None,
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+        let reply = self.chat.reply(&req);
+        // One turn on a key of its own: the hub keeps nothing for the key once it ends.
+        self.chat.forget_turn(&req);
+        let reply = reply.map_err(|e| e.message)?;
+        Ok(tamma_providers::orchestrator_judge::JudgeReply {
+            model: reply.models.reported,
+            text: reply.text,
+        })
+    }
+}
+
 /// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
 fn incomplete_reply(v: &Value) -> PortError {
     // Out of usage: the real reason, the reset time and the account it may switch to.
@@ -2415,12 +2489,13 @@ fn busy_message_key(req: &ChatRequest) -> String {
 }
 
 /// A key used by one turn only: a background agent's, a wake-up's, a help reply's, a peer
-/// reply's or a busy message's own key (never the project's chat key).
+/// reply's, a judge turn's or a busy message's own key (never the project's chat key).
 fn single_turn_key(project_id: &str, key: &str) -> bool {
     let chat = chat_route(project_id);
     key != chat
         && (key.starts_with(tamma_providers::hub::HELP_KEY_PREFIX)
             || key.starts_with(tamma_providers::hub::PEER_KEY_PREFIX)
+            || key.starts_with(tamma_providers::hub::JUDGE_KEY_PREFIX)
             || key
                 .strip_prefix(&chat)
                 .is_some_and(|rest| rest.starts_with(':')))

@@ -128,6 +128,10 @@ pub enum DeciderKind {
     User,
     /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
     Orchestrator,
+    /// The rules allowed an ask they could not read once the Orchestrator's model named its
+    /// actions ([`RouteRule::Unclear`]); the audit's `routing.judge` names the model, the
+    /// engine's reason and the actions as the engine classed them.
+    LlmJudged,
 }
 
 impl DeciderKind {
@@ -138,6 +142,7 @@ impl DeciderKind {
             Self::FastDecisions => "fast_decisions",
             Self::User => "user",
             Self::Orchestrator => "orchestrator",
+            Self::LlmJudged => "llm_judged",
         }
     }
 }
@@ -197,6 +202,8 @@ pub enum ReasonCode {
     OrchestratorAllowed,
     /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
     OrchestratorRefused,
+    /// The Orchestrator's model allowed an ask the rules could not prove safe.
+    LlmJudgedAllowed,
 }
 
 impl ReasonCode {
@@ -240,6 +247,9 @@ impl ReasonCode {
             Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
             Self::OrchestratorRefused => {
                 "the Orchestrator refused it: the act does not fit the step"
+            }
+            Self::LlmJudgedAllowed => {
+                "the rules allowed it once the Orchestrator's model named its actions"
             }
         }
     }
@@ -337,11 +347,27 @@ impl DecisionReason {
                  files. Write scratch files under $TMPDIR instead, or leave the change to the \
                  implement step",
             ),
+            OrchestratorAnswer::Judged => (
+                ReasonCode::LlmJudgedAllowed,
+                "the rules allowed it once the Orchestrator's model named its actions",
+            ),
         };
         Self {
             code,
             message: message.to_owned(),
         }
+    }
+
+    /// The reason with the judge's model and the engine's reason added, for an ask the
+    /// Orchestrator's model mapped.
+    pub fn with_judge(mut self, judge: &JudgeRecord) -> Self {
+        if let Some(model) = &judge.model {
+            self.message = format!("{} ({model})", self.message);
+        }
+        if let Some(reason) = &judge.reason {
+            self.message = format!("{}: {reason}", self.message);
+        }
+        self
     }
 
     /// Aggregated summary of auto-allowed read-only tool calls during a turn.
@@ -1309,6 +1335,9 @@ pub enum OrchestratorAnswer {
     LocalRun,
     /// Refused: a read-only step tried to change project files.
     ProjectWrite,
+    /// Allowed: the rules could not read it all; the Orchestrator's model named its actions
+    /// and the engine classed each within the dial.
+    Judged,
 }
 
 /// The rule that bound the Orchestrator's routing of an agent's ask.
@@ -1326,10 +1355,15 @@ pub enum RouteRule {
     /// check, a policy that names the person, a revision or folder the run does not own): the
     /// person answers. The model is not asked: these are policy and scope guards.
     GuardNeedsPerson,
+    /// The rules escalated it only because they could not read it (a file written then read or
+    /// run, a structural disqualifier, an unknown action or command): the Orchestrator's model
+    /// names its actions, and the engine decides by their levels. Anything it cannot clear
+    /// goes to the person.
+    Unclear,
     /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
-    /// the rules weigh, nor one a model judged. The owner's rule: the agent asks the
-    /// Orchestrator, which decides whether a person is needed and asks in the main chat (a
-    /// follow-up); until then, the person answers (supervisor's ruling on #578).
+    /// the rules weigh, nor one a model judged, and the model is not asked. The owner's rule:
+    /// the agent asks the Orchestrator, which decides whether a person is needed and asks in
+    /// the main chat (a follow-up); until then, the person answers (supervisor's ruling).
     AgentQuestion,
 }
 
@@ -1339,6 +1373,93 @@ pub enum RouteRule {
 pub enum RouteTo {
     Orchestrator,
     Person,
+    /// The Orchestrator's model maps it ([`RouteRule::Unclear`]). [`Routing::judge`] records
+    /// how that went, and the routing then names who answered.
+    Judge,
+}
+
+/// How an unclear ask went through the Orchestrator's model. The model never grants anything
+/// itself: it names the actions the call performs, from the action map, and the engine decides
+/// by their levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeOutcome {
+    /// The model mapped every unread part, and the engine classed every action it named, and
+    /// every path and host it touches, within the dial: the act runs.
+    Allowed,
+    /// The engine classed a named action, path or host above the dial, always-ask, or out of
+    /// the step's scope: the person answers. (A command in the call the engine reads above the
+    /// dial itself never reaches the model: the router sends it to the person as always-ask.)
+    Escalated,
+    /// The model could not map the call to named actions, or its list did not cover the call
+    /// (a part or a path or host left out, an action the map does not have): the person answers.
+    Unmapped,
+    /// A reply that was not the structured action list: the person answers.
+    Unreadable,
+    /// No reply before the deadline: the person answers.
+    TimedOut,
+    /// The model turn failed (no account, out of usage, an error): the person answers.
+    Failed,
+    /// No judge is attached (no provider account): the person answers.
+    Unavailable,
+    /// As many judge turns as Tamma allows at once are already running: the person answers.
+    Busy,
+    /// The call holds a value nobody can see before it runs (`bash -c $X`, a substitution the
+    /// engine cannot bound): the model is not asked, and the person answers.
+    UnseeableValue,
+    /// The tool input is too large to show the model whole: the person answers.
+    TooLarge,
+    /// The tool input holds a secret or hidden (control or direction) characters, so the
+    /// model would not see what runs: the person answers.
+    Withheld,
+}
+
+/// One path or host a named action touches, and the action and level the engine classed it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedTarget {
+    /// `path` or `host`.
+    pub kind: String,
+    /// The path or host as the model wrote it, with any secret redacted.
+    pub target: String,
+    pub action: String,
+    pub level: u8,
+    /// Whether the engine runs this target at the turn's dial and step.
+    pub allowed: bool,
+}
+
+/// One action the model named for a part of the call, as the engine classed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedAction {
+    /// The unread part it maps, counted from 1 as the prompt listed them.
+    pub part: u16,
+    /// The action map's id for the named action.
+    pub action: String,
+    /// The engine's level for that action.
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<JudgedTarget>,
+}
+
+/// The Orchestrator's model's mapping of one unclear ask, and the engine's decision on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgeRecord {
+    pub outcome: JudgeOutcome,
+    /// The model that answered, when the reply named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The engine's reason for the outcome, in its own words (never the model's text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The actions the model named, as the engine classed them. Never remembered: the same
+    /// ask is mapped again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<JudgedAction>,
+    /// How long the asking turn waited on the judge: the LLM path's delay, kept apart from the
+    /// rules' own (which decide within milliseconds and record none).
+    pub delay_ms: u64,
 }
 
 /// Which agent and step asked: role names and ids only.
@@ -1358,9 +1479,9 @@ pub struct AskedBy {
 /// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
 /// guard (the rules' own reason code) that made the request an ask.
 ///
-/// Every ask records its `rule`; an ask of a kind the router tells apart by what it is (not by
-/// its level) also records its `kind` ([`RouteKind`]). The same shape as #587, which adds the
-/// model's `judge` record and more kinds.
+/// Every ask records why it asked: a `kind` ([`RouteKind`]) for the kinds the router tells
+/// apart by what an ask is, or else its `rule` (`above_dial`, `guard_needs_person`,
+/// `read_only_step`), never both and never neither.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Routing {
@@ -1371,6 +1492,9 @@ pub struct Routing {
     pub answer: Option<OrchestratorAnswer>,
     #[serde(default)]
     pub asked_by: AskedBy,
+    /// For an unclear ask: how the Orchestrator's model judged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeRecord>,
     /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
     /// rather than by level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1378,13 +1502,23 @@ pub struct Routing {
 }
 
 /// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
-/// ruling). This branch builds two; #587 adds `unclear` and `unseeable_value`.
+/// ruling on opaque values). `unknown` and `shell.opaque` stay at 101, which only means the
+/// dial can never allow them on their own; which way they go is set by their kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
-    /// A known always-ask action (a secrets read, an outside write, ...): the person answers.
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers,
+    /// and the model is not asked.
     AlwaysAsk,
-    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]).
+    /// Something the rules could not read (`shell.opaque`, `unknown`, an unknown tool, a file
+    /// written then run): the Orchestrator's model names its actions, and the engine decides on
+    /// them by levels.
+    Unclear,
+    /// A value nobody can see before it runs (`bash -c $X`): the person answers, with no model
+    /// call.
+    UnseeableValue,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]): neither unclear
+    /// nor always-ask.
     AgentQuestion,
 }
 
@@ -1769,8 +1903,8 @@ mod audit_sink;
 mod routing_tests {
     use super::*;
 
-    /// `routing.kind` is written as recorded (the router sets it for the kinds it tells apart;
-    /// the other rules carry none), and a written routing reads back the same.
+    /// `routing.kind` is written as recorded (the router sets it; an ask reason carries none),
+    /// with the judge's record, and a written routing reads back the same.
     #[test]
     fn a_routing_is_written_with_its_kind_and_reads_back() {
         for (rule, kind) in [
@@ -1778,6 +1912,8 @@ mod routing_tests {
             (RouteRule::AboveDial, None),
             (RouteRule::GuardNeedsPerson, None),
             (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk)),
+            (RouteRule::Unclear, Some(RouteKind::Unclear)),
+            (RouteRule::Unclear, Some(RouteKind::UnseeableValue)),
             (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
         ] {
             let routing = Routing {
@@ -1786,6 +1922,7 @@ mod routing_tests {
                 guard: ReasonCode::AlwaysHuman,
                 answer: None,
                 asked_by: AskedBy::default(),
+                judge: None,
                 kind,
             };
             let written = serde_json::to_value(&routing).unwrap();

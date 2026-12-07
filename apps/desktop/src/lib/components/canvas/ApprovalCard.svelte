@@ -30,7 +30,7 @@
   import type { ApprovalDecisionWire } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
   import { formatCountdown } from "../../usage/limits";
-  import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
+  import { routeLineKey, type NetGrantHost, type PendingApproval } from "../../usage/provider-setup";
   import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
   import { approvalAnchor } from "../../approvals/anchor";
@@ -196,9 +196,14 @@
   </div>
   {#if approval.routing}
     {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
-    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-reason-code={approval.reasonCode}>
+    <!-- A raised privilege or the judge's own outcome (an unclear or unseeable kind, or the
+         agent's question) is the most specific reason; then the guard that asked (#609), which
+         also names a level-101 guard's ask (kind always_ask); then the rule. -->
+    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind} data-reason-code={approval.reasonCode}>
       {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
-      · {approval.reasonCode ? i18n.t(`approval.reason.${approval.reasonCode}`) : i18n.t(`approval.route.${approval.routing.rule}`)}
+      · {approval.reasonCode && approval.elevated !== true && (!approval.routing.kind || approval.routing.kind === "always_ask")
+        ? i18n.t(`approval.reason.${approval.reasonCode}`)
+        : i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
     </p>
   {/if}
   {#if editPreview}

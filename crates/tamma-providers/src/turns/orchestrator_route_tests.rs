@@ -108,6 +108,18 @@ impl Run {
         edits: bool,
         commands: Vec<Vec<String>>,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        self.step_at(workflow, stage, edits, commands, 75)
+    }
+
+    /// [`Self::step_with`] at `dial`.
+    fn step_at(
+        &self,
+        workflow: &str,
+        stage: &str,
+        edits: bool,
+        commands: Vec<Vec<String>>,
+        dial: u8,
+    ) -> (Arc<LiveTurn>, TurnExecutionContext) {
         let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
             "workflow_id": workflow, "project_id": "proj", "input": "step",
         }))
@@ -118,7 +130,7 @@ impl Run {
         spec.phase = Some(stage.into());
         spec.cwd = Some(self.root.path().to_path_buf());
         spec.approval_policy = crate::approvals::ReadPolicy {
-            dial: 75,
+            dial,
             worktree_edits: edits,
             scratch_dir: Some(self.scratch.path().to_path_buf()),
             commands,
@@ -505,6 +517,20 @@ fn the_agents_question_to_the_person_is_an_agent_question_the_person_answers() {
     assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "agent_question", "{a}");
+    assert_eq!(a["routing"]["kind"], "agent_question", "{a}");
+    // The person's answer records why it was asked too (shepherd's call on #578 round 3).
+    run.registry
+        .respond(
+            &turn.turn_id,
+            "ask-person",
+            ApprovalChoice::AllowOnce,
+            None,
+            "desktop",
+        )
+        .unwrap();
+    let answer = run.audits().pop().unwrap();
+    assert_eq!(answer["decider"], "user", "{answer}");
+    assert_eq!(answer["routing"]["kind"], "agent_question", "{answer}");
 }
 
 /// An always-ask action goes to the person.
@@ -594,6 +620,7 @@ fn another_guard_below_the_dial_needs_the_person() {
     assert_eq!(a["routing"]["to"], "person", "{a}");
     // A policy or scope guard: no model judges it, and it is not one of the kinds.
     assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+    assert_eq!(a["routing"].get("judge"), None, "{a}");
     assert!(a["routing"].get("kind").is_none(), "{a}");
     assert_eq!(a["guard"], "out_of_scope", "{a}");
 }
@@ -915,6 +942,8 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     // The parked ask ends at its own timeout, untouched by the answer above.
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
 }
+
+mod judged_tests;
 
 /// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),
 /// built as the removed replay built it, now on this head with #579 merged: a verify step's

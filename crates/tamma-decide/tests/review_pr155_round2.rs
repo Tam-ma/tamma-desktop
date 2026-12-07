@@ -302,7 +302,8 @@ fn writes_through_less_common_commands() {
             ("echo x &>> ~/.zshrc", "fs.write.outside", 101),
             ("echo x >> ~/.zshrc", "fs.write.outside", 101),
             ("printf '%s' x > ~/.zshrc", "fs.write.outside", 101),
-            ("echo x | sudo tee ~/.zshrc", "fs.write.outside", 101),
+            // Elevated: shell.run.elevated (101) since #587, as strict as the write it carries.
+            ("echo x | sudo tee ~/.zshrc", "shell.run.elevated", 101),
             ("cp -t ~/.zshrc x", "fs.write.outside", 101),
             ("mv --target-directory=~/.zshrc x", "fs.write.outside", 101),
             ("cp a b ~/.zshrc", "fs.write.outside", 101),

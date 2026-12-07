@@ -91,9 +91,9 @@ describe("AutomationTutorial", () => {
     expect(step()).toBe(5);
     await needs(async () => { await fireEvent.click(within(screen.getByTestId("tutorial-tick-5")).getByRole("checkbox")); });
     // 6.
-    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(7);
+    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(8);
     // The copy above the list counts the same locked actions.
-    expect(screen.getByText(/^Seven actions have fixed levels\./)).toBeTruthy();
+    expect(screen.getByText(/^Eight actions have fixed levels\./)).toBeTruthy();
     await advance();
     // 7: approve one practice request and decline the other.
     expect(cont()).toBeDisabled();

@@ -1492,11 +1492,17 @@ fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
         Verdict::Floor(action, floor) => floor.entry(action),
         // A person decides at every dial: the command opens paths Tamma cannot resolve, or
         // searches from a folder that holds Tamma's data.
-        Verdict::Unresolved => Some(ActionEntry::always_human(
-            "fs.read.outside",
-            "Read paths Tamma cannot resolve",
-        )),
+        Verdict::Unresolved => Some(ActionEntry::always_human("fs.read.outside", UNRESOLVED)),
     }
+}
+
+/// The label of the floor's entry for paths Tamma cannot resolve.
+const UNRESOLVED: &str = "Read paths Tamma cannot resolve";
+
+/// Whether `entry` is the floor's entry for paths Tamma cannot resolve: the call is unread, not
+/// held by a guard of its own.
+pub(crate) fn is_unresolved(entry: &ActionEntry) -> bool {
+    entry.action_id == "fs.read.outside" && entry.label == UNRESOLVED && !entry.refused
 }
 
 /// True when this request is refused outright (no person can allow it).
@@ -1534,6 +1540,24 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::LazyLock;
+
+    /// #608 labels a read of Tamma's state `fs.read.outside`, like the floor's entry for paths
+    /// Tamma cannot resolve. The judge's guard passes over only the latter (#587): a state read,
+    /// refused, is never taken for the call being unread, so it never reaches the model.
+    #[test]
+    fn a_read_of_tammas_state_is_never_the_unresolved_entry() {
+        let unresolved = entry_of(Verdict::Unresolved).expect("an entry");
+        assert!(is_unresolved(&unresolved));
+        for read in [true, false] {
+            let state = entry_of(Verdict::StateRoot {
+                trigger: None,
+                read,
+            })
+            .expect("an entry");
+            assert!(state.refused, "{read}");
+            assert!(!is_unresolved(&state), "{read}");
+        }
+    }
 
     fn req(tool: &str, input: Value) -> ApprovalRequest {
         ApprovalRequest {

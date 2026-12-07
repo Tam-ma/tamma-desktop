@@ -185,7 +185,7 @@ pub(crate) fn open_bookmark(
 
 /// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it, from a closed set: the
 /// decision module that decided for Tamma within the autonomy dial (`rules`, `local_model`,
-/// `fast_decisions`: the response's `decider`), the `orchestrator`, `tamma` itself (a card
+/// `fast_decisions`, `llm_judged`: the response's `decider`), the `orchestrator`, `tamma` itself (a card
 /// superseded by Tamma's own state, or closed by the finished tutorial), or the `person`. Any
 /// other principal is a person's, `local` included (the default `by` of a person's answer).
 pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
@@ -196,6 +196,7 @@ pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
         Ok(DeciderKind::LocalModel) => return "local_model",
         Ok(DeciderKind::FastDecisions) => return "fast_decisions",
         Ok(DeciderKind::Orchestrator) => return "orchestrator",
+        Ok(DeciderKind::LlmJudged) => return "llm_judged",
         Err(_) => {}
     }
     if response["decision"] == "superseded" || principal == "tutorial" {
@@ -1319,6 +1320,7 @@ mod answered_by_tests {
             ("rules", "rules"),
             ("local_model", "local_model"),
             ("fast_decisions", "fast_decisions"),
+            ("llm_judged", "llm_judged"),
             ("user", "person"),
         ] {
             let ruled = json!({"decision": "accept", "decider": decider});

@@ -54,7 +54,12 @@ const ABOVE = {
 
 describe("normalizeTurnPage reads the Orchestrator's routing", () => {
   it("keeps who asked and the rule for an ask passed to the person", () => {
-    expect(agentAsk(ABOVE).routing).toEqual({ rule: "above_dial", role: "tester", stage: "verify" });
+    expect(agentAsk(ABOVE).routing).toEqual({ rule: "above_dial", kind: null, role: "tester", stage: "verify" });
+  });
+
+  it("keeps an unclear ask the engine did not clear from the model's list", () => {
+    const unclear = { ...ABOVE, rule: "unclear", kind: "unclear", judge: { outcome: "timed_out", delayMs: 20_000 } };
+    expect(agentAsk(unclear).routing).toEqual({ rule: "unclear", kind: "unclear", role: "tester", stage: "verify" });
   });
 
   it("drops a routing that is not to the person, or names an unknown rule", () => {
@@ -64,7 +69,7 @@ describe("normalizeTurnPage reads the Orchestrator's routing", () => {
 
   it("never shows a role or step that is not a plain word", () => {
     const r = agentAsk({ ...ABOVE, askedBy: { role: "<img src=x>", stageId: "a b" } }).routing;
-    expect(r).toEqual({ rule: "above_dial", role: null, stage: null });
+    expect(r).toEqual({ rule: "above_dial", kind: null, role: null, stage: null });
   });
 });
 
@@ -143,15 +148,64 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
   });
 
-  it("an unclear ask says Tamma could not settle it, in English and Arabic", () => {
-    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
+  it("a change of user or privileges has its own line, in English and Arabic; a scope rule keeps its own", () => {
+    const elevated = normalizeTurnPage({
+      turn_id: "t-agent",
+      pending_approvals: [
+        {
+          request: { request_id: "r1", tool_name: "Bash", input: { command: "sudo ls" } },
+          expires_at_ms: 300_000,
+          elevated: true,
+          routing: { ...ABOVE, rule: "guard_needs_person" },
+        },
+      ],
+    }).approvals[0]!;
+    expect(elevated.elevated).toBe(true);
+    expect(elevated.routing?.rule).toBe("guard_needs_person");
+    daemon.approvals = [{ ...elevated, projectId: "p", subThreadId: "wf:verify" }];
     render(Approvals, { props: { projectId: "p" } });
-    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not settle this by its rules, so it asks you");
+    const line = () => screen.getByTestId("approval-asked-by").textContent ?? "";
+    expect(line()).toContain("this runs a program as another user or with raised privileges, so it always needs you");
+    expect(line()).not.toContain("a project or scope rule says to ask you");
     cleanup();
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     render(Approvals, { props: { projectId: "p" } });
-    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يستطع Tamma حسم هذا بقواعده، لذا يسألك");
+    expect(line()).toContain("يشغّل هذا برنامجًا بصفة مستخدم آخر أو بصلاحيات أعلى، لذا يحتاج إليك دائمًا");
+    cleanup();
+    i18n.setLocale("en");
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(line()).toContain("a project or scope rule says to ask you");
+    expect(line()).not.toContain("raised privileges");
+  });
+
+  it("the line comes from the kind: an ask the model was never asked does not say what the model said", () => {
+    const line = (routing: Record<string, unknown>) => {
+      cleanup();
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, ...routing }), projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      return screen.getByTestId("approval-asked-by").textContent ?? "";
+    };
+    const modelSaid = "what its model said it does needs you";
+    // No judge attached, or too large to show it: the model was never asked.
+    expect(line({ rule: "unclear", kind: "always_ask" })).not.toContain(modelSaid);
+    expect(line({ rule: "unclear", kind: "always_ask" })).toContain("this action always asks you");
+    expect(line({ rule: "unclear", kind: "unseeable_value" })).toContain("it holds a value nobody can see before it runs");
+    expect(line({ rule: "unclear", kind: "unclear" })).toContain(modelSaid);
+    // A guard: the rule is the reason.
+    expect(line({ rule: "guard_needs_person" })).toContain("a project or scope rule says to ask you");
+  });
+
+  it("an unclear ask says what the model named needs the person, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear", kind: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not read all of it, and what its model said it does needs you, so it asks you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك");
   });
 
   it("an ask a project or scope rule sends to the person says so, in English and Arabic", () => {
@@ -186,6 +240,35 @@ describe("the card is in the main chat, not the agent's thread", () => {
     i18n.setLocale("ar");
     render(Approvals, { props: { projectId: "p" } });
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("يصل أمر git فيه إلى إيداع أو مجلد أو برنامج خارج هذا التشغيل");
+  });
+
+  // #587 with #609: the judge's own outcome (the kind) and a raised privilege say more than the
+  // guard that sent the call to the judge.
+  it("a judged ask or a raised privilege keeps its own words over the guard's", () => {
+    const line = (routing: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      cleanup();
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, ...routing }, "action_missing"), ...extra, projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      return screen.getByTestId("approval-asked-by").textContent ?? "";
+    };
+    expect(line({ rule: "unclear", kind: "unclear" })).toContain("what its model said it does needs you");
+    expect(line({ rule: "unclear", kind: "unseeable_value" })).toContain("it holds a value nobody can see before it runs");
+    expect(line({ rule: "guard_needs_person" }, { elevated: true })).toContain("raised privileges");
+    expect(line({ rule: "guard_needs_person" })).toContain("Tamma does not know part of this command");
+  });
+
+  // `always_ask` is the kind of every level-101 ask, a guard's too: the guard's words say more.
+  it("an always-ask a guard sent names the guard, and one with no guard keeps the route's words", () => {
+    const line = (code?: string) => {
+      cleanup();
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "always_ask", kind: "always_ask" }, code), projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      return screen.getByTestId("approval-asked-by").textContent ?? "";
+    };
+    expect(line("spend_over_limit")).toContain("the project is past its monthly spend limit");
+    expect(line("outside_checkout")).toContain("it reaches a file or folder outside this run's checkout");
+    expect(line("always_asks")).toContain("this action always asks you");
+    expect(line()).toContain("this action always asks you");
   });
 
   it("an ask the dial or an always-ask action sends, or an unknown code, keeps the route's words", () => {

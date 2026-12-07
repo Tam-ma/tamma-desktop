@@ -1051,7 +1051,29 @@ fn classify_call_with_inner(
             log_fallback_hit(hit);
         }
     }
+    raise_elevated(matrix, resolver, &mut result);
     result
+}
+
+/// The action an elevated call is (`sudo x`, `doas x`, ...): the `elevate` wrappers.
+const ELEVATED_ACTION: &str = "shell.run.elevated";
+
+/// An elevated call is [`ELEVATED_ACTION`] (101, locked) whatever runs under it, so no dial
+/// runs it (supervisor's ruling, #587, replacing decision 1's "classify-inner"). A command
+/// under it that is as strict already keeps its own action.
+fn raise_elevated(matrix: &ActionMatrix, resolver: &dyn LevelResolver, cls: &mut Classification) {
+    if !cls.elevated {
+        return;
+    }
+    let elevated = classify_action_id(matrix, ELEVATED_ACTION, resolver);
+    if elevated.level > cls.level {
+        cls.action_id = elevated.action_id;
+        cls.about = elevated.about;
+        cls.level = elevated.level;
+        cls.shipped_level = elevated.shipped_level;
+        cls.level_source = elevated.level_source;
+        cls.traits.extend(elevated.traits);
+    }
 }
 
 /// Evaluates a multi-action step and returns the winning (highest effective level) classification.
@@ -20503,13 +20525,13 @@ mod tests {
             },
             // --- sudo & wrappers ---
             Case {
-                name: "sudo apt-get install jq -> system.package.install (90) + elevated",
+                name: "sudo apt-get install jq -> shell.run.elevated (101) + elevated",
                 call: ToolCall::Bash {
                     command: "sudo apt-get install -y jq".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "system.package.install",
-                expected_level: 90,
+                expected_id: "shell.run.elevated",
+                expected_level: 101,
                 expect_elevated: true,
                 expect_fallback: false,
             },
@@ -20525,13 +20547,13 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "sudo unknown command -> shell.run.elevated (95) + elevated + R3 fallback",
+                name: "sudo unknown command -> shell.run.elevated (101) + elevated + R3 fallback",
                 call: ToolCall::Bash {
                     command: "sudo ./setup.sh".into(),
                 },
                 ctx: test_ctx(),
                 expected_id: "shell.run.elevated",
-                expected_level: 95,
+                expected_level: 101,
                 expect_elevated: true,
                 expect_fallback: true,
             },
