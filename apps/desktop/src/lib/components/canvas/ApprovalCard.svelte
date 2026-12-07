@@ -9,10 +9,6 @@
   file path and a truncated unified diff preview, keeping raw JSON behind
   "Details" so absolute worktree paths never clutter the summary.
 
-  A request to run a command without the sandbox (`shell.run.unsandboxed`) is its own
-  action: its own heading, what turning the sandbox off would allow, that Tamma keeps its
-  sandbox on, and a button that says so. It offers nothing to remember.
-
   Deny stays one click; "Deny with a reason…" opens a field whose text goes to the agent with
   the denial, up to DENY_REASON_MAX_BYTES (what the daemon accepts and the agent receives in
   full). A command box that overflows its height cap becomes a named, focusable region (so the
@@ -175,14 +171,13 @@
   }
 
   const remaining = $derived(approval.expiresAt === null ? null : approval.expiresAt - now);
-  const sandboxOff = $derived(approval.sandboxOff === true);
 </script>
 
-<div class="my-1.5 rounded-lg border {sandboxOff ? 'border-danger/60' : 'border-warn/50'} bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-approval-anchor={approvalAnchor(approval)} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId} data-approval-action={sandboxOff ? "shell.run.unsandboxed" : undefined}>
+<div class="my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-approval-anchor={approvalAnchor(approval)} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId}>
   <div class="flex items-center gap-1.5">
     <p id={headingId} class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
-      <Icon name="shield" size={13} class="shrink-0 {sandboxOff ? 'text-danger' : 'text-warn'}" />
-      {sandboxOff ? i18n.t("approval.sandboxOff.title") : i18n.t("approval.title", { tool: approval.toolName })}
+      <Icon name="shield" size={13} class="shrink-0 text-warn" />
+      {i18n.t("approval.title", { tool: approval.toolName })}
     </p>
     {#if fullText}
       <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" onclick={() => void copyCommand()} data-testid="approval-copy">
@@ -278,12 +273,6 @@
       {/if}
     {/if}
   {/if}
-  {#if sandboxOff}
-    <div class="mt-1.5 space-y-1 rounded-md border border-danger/40 bg-bg px-2.5 py-2 text-fg" data-testid="approval-sandbox-off">
-      <p>{i18n.t("approval.sandboxOff.risk")}</p>
-      <p class="text-muted">{i18n.t("approval.sandboxOff.kept")}</p>
-    </div>
-  {/if}
   {#if approval.checkChanges?.length}
     <div class="mt-1.5 rounded-md border border-warn/40 bg-bg px-2.5 py-2" data-testid="approval-check-changes">
       <p class="text-fg">{i18n.t("approval.checkChanged")}</p>
@@ -314,9 +303,9 @@
   {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button data-testid="approval-approve" type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
-      {sending === "allow_once" ? i18n.t("approval.sending") : sandboxOff ? i18n.t("approval.sandboxOff.allow") : i18n.t("approval.allowOnce")}
+      {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
     </button>
-    {#if projectId && !sandboxOff}
+    {#if projectId}
       {#each approval.netGrant ?? [] as host (host.host + "/" + host.port)}
         <button data-testid="approval-remember" type="button" class="btn btn-sm" title={i18n.t("approval.rememberHint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void rememberAndAllow(host)}>
           {i18n.t("approval.remember", { host: hostLabel(host) })}

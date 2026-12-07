@@ -317,7 +317,6 @@ mod tests {
                 "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
-                "shell.run.unsandboxed",
                 "governance.change"
             ]
         );
