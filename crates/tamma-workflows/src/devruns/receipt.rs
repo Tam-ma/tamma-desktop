@@ -161,6 +161,10 @@ pub struct CodingReceipt {
     pub red_tests_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_change_reason: Option<String>,
+    /// Tamma's own, never the agent's: the new tests red declared that its run shows passing,
+    /// as the test files name them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_passing: Option<Vec<String>>,
 }
 
 /// A program a step needs that is not installed and that it could not install in the run

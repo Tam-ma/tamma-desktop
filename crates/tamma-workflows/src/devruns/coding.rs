@@ -137,6 +137,27 @@ pub fn must_be_done(stage: &str, id: &str) -> bool {
     )
 }
 
+/// Why a red test must fail, said whenever red is sent back for tests that already pass.
+pub const RED_MUST_FAIL_RULE: &str = "A red test must fail before the change is made: a test that already passes checks behaviour the code already has, so it cannot show the change is needed, and green could leave the task undone with every test passing. Rewrite each one so it checks what this task changes and fails until that change is made.";
+
+/// The note that sends red back when `passing` of its `written` new tests already pass,
+/// naming each one Tamma could tell from the run.
+fn already_passing_note(passing: u32, written: u32, names: Option<&[String]>) -> String {
+    let verb = if passing == 1 { "passes" } else { "pass" };
+    match names.filter(|n| !n.is_empty()) {
+        Some(names) => {
+            let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+            format!(
+                "{passing} of the {written} new tests already {verb} before any code change: {}. {RED_MUST_FAIL_RULE}",
+                list.join(", ")
+            )
+        }
+        None => format!(
+            "{passing} of the {written} new tests already {verb} before any code change; Tamma could not tell which from the run. {RED_MUST_FAIL_RULE}"
+        ),
+    }
+}
+
 /// Items whose `n/a` needs a reason Tamma checks ([`NaReason`]): error handling, logging and
 /// data safety. A free-text reason ("lint forbids console") is not enough.
 pub fn na_needs_check(id: &str) -> bool {
@@ -435,6 +456,21 @@ pub fn counted_verdict(written: u32, failed: u32, hashed: bool, reported: bool) 
     CountedVerdict::Accepted { written, failed }
 }
 
+/// The note a red attempt judged `verdict` is sent back with (`None` when it is accepted):
+/// the state machine sends it, and the run keeps it with each refused red step.
+pub(crate) fn red_revise_note(verdict: &RedVerdict, c: &CodingReceipt) -> Option<String> {
+    Some(match verdict {
+        RedVerdict::Counted(CountedVerdict::Accepted { .. }) => return None,
+        RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
+            already_passing_note(written - failed, *written, c.already_passing.as_deref())
+        }
+        RedVerdict::WrongReason => format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported")),
+        RedVerdict::Counted(CountedVerdict::NoNewTests) => "Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files.".into(),
+        RedVerdict::NoRunEvidence => "The receipt does not show a real test run. Run the tests and report fail_reason and the run output as a test_report document.".into(),
+        RedVerdict::Counted(CountedVerdict::Unchecked) => "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them.".into(),
+    })
+}
+
 /// [`red_verdict`] on a red receipt.
 pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
     let c = receipt.coding.clone().unwrap_or_default();
@@ -720,27 +756,32 @@ impl State {
                     next.red_tests_sha256 = c.red_tests_sha256;
                     return next.go(GREEN);
                 }
-                match judge_red(receipt) {
+                let verdict = judge_red(receipt);
+                let note = red_revise_note(&verdict, &c);
+                match verdict {
                     RedVerdict::Counted(CountedVerdict::Accepted { written, failed }) => {
                         next.red_tests_sha256 = c.red_tests_sha256;
                         next.tests_written = written;
                         next.red_tests_failed = failed;
                         next.go(GREEN)
                     }
-                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
-                        let passing = written - failed;
+                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { .. }) => {
                         next.red_rewrites += 1;
-                        let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done. Tamma's notes on its run name the passing tests when the test output names them; do not run the tests again to find them.");
-                        next.revise(RED, RED, Some(&note), true, "tests_already_pass")
+                        next.revise(RED, RED, note.as_deref(), true, "tests_already_pass")
                     }
                     RedVerdict::WrongReason => {
                         next.red_rewrites += 1;
-                        let note = format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported"));
-                        next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
+                        next.revise(RED, RED, note.as_deref(), true, "wrong_fail_reason")
                     }
-                    RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
-                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report fail_reason and the run output as a test_report document."), true, "no_run_evidence"),
-                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
+                    RedVerdict::Counted(CountedVerdict::NoNewTests) => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_new_tests")
+                    }
+                    RedVerdict::NoRunEvidence => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_run_evidence")
+                    }
+                    RedVerdict::Counted(CountedVerdict::Unchecked) => {
+                        next.revise(RED, RED, note.as_deref(), true, "no_evidence")
+                    }
                 }
             }
             GREEN => {
@@ -1393,7 +1434,7 @@ impl State {
         match self.stage.as_str() {
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -1746,6 +1787,61 @@ mod tests {
         assert!(body["coding"]["checks"]
             .as_array()
             .is_some_and(|c| c.len() > 10));
+    }
+
+    /// Roombook-move: red #1 was sent back with "3 of the 45 new tests already pass" and red #2
+    /// with "1 of the 54", naming none of them, and red ran three times. The first note names
+    /// every passing test and says why a red test must fail.
+    #[test]
+    fn red_sent_back_for_passing_tests_names_each_one_and_says_why() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let back = |written, failed, names: &[&str]| {
+            let mut r = red(written, failed, "assertion");
+            if let Some(c) = r.coding.as_mut() {
+                c.already_passing = Some(names.iter().map(|n| (*n).to_owned()).collect());
+            }
+            s.advance(Some(&r), 0)
+        };
+        let red1 = back(
+            45,
+            42,
+            &[
+                "ac13_move_of_unknown_or_cancelled_booking_is_404",
+                "ac24_new_acceptance_tests_present",
+                "ac25_package_json_unchanged_constraints",
+            ],
+        );
+        assert_eq!((red1.stage.as_str(), red1.red_rewrites), (RED, 1));
+        assert_eq!(
+            red1.last_notes.as_deref(),
+            Some(
+                "3 of the 45 new tests already pass before any code change: \
+                 `ac13_move_of_unknown_or_cancelled_booking_is_404`, `ac24_new_acceptance_tests_present`, \
+                 `ac25_package_json_unchanged_constraints`. A red test must fail before the change is made: \
+                 a test that already passes checks behaviour the code already has, so it cannot show the \
+                 change is needed, and green could leave the task undone with every test passing. Rewrite \
+                 each one so it checks what this task changes and fails until that change is made."
+            )
+        );
+        assert!(red1
+            .brief()
+            .contains("`ac25_package_json_unchanged_constraints`"));
+        let red2 = back(
+            54,
+            53,
+            &["ac2_free_utc_hour_on_fall_back_night_is_accepted"],
+        );
+        let note = red2.last_notes.unwrap_or_default();
+        assert!(
+            note.starts_with("1 of the 54 new tests already passes before any code change: `ac2_free_utc_hour_on_fall_back_night_is_accepted`. A red test must fail"),
+            "{note}"
+        );
+        // A run that does not say which tests passed still gets the count and the rule.
+        let unnamed = back(3, 1, &[]).last_notes.unwrap_or_default();
+        assert_eq!(
+            unnamed,
+            format!("2 of the 3 new tests already pass before any code change; Tamma could not tell which from the run. {RED_MUST_FAIL_RULE}")
+        );
     }
 
     /// A revision run that adds no tests is accepted only with Tamma's hash of the tests it

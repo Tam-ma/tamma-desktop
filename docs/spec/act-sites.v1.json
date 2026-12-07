@@ -5901,6 +5901,30 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "link_dependency_folders",
+      "kind": "fs_write",
+      "site": "let linked = std::os::unix::fs::symlink(&from, &to);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "link_dependency_folders",
+      "kind": "fs_write",
+      "site": "let linked = std::os::windows::fs::symlink_dir(&from, &to);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "link_dependency_folders",
+      "kind": "fs_write",
+      "site": "std::fs::remove_dir_all(&to).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/devruns/stages.rs",
       "function": "turn",
       "kind": "fs_write",

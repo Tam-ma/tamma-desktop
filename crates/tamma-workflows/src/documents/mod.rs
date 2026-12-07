@@ -697,12 +697,17 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
 /// Guidance for a better document that no check enforces, kept apart from the rules.
 fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
     match key {
+        // Nothing checks the mark, so it is advice; red and green read it.
+        DocumentTypeKey::Plan => &[PLAN_CONSTRAINT_RULE],
         DocumentTypeKey::TestSpec => &[
             "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
         ],
         _ => &[],
     }
 }
+
+/// How a plan marks a guard: only an entry the plan marks is one, nothing infers it.
+pub(crate) const PLAN_CONSTRAINT_RULE: &str = "An acceptanceTests entry whose criterion holds before the change as well (existing files left unchanged, a lint or the whole suite passing) carries `\"constraint\": true`, for example {\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. Its test is a guard: red does not make it fail, and it must pass after green. Every entry without the mark is a test red writes failing.";
 
 fn render_shape(s: &shape::Shape, depth: usize, out: &mut String) {
     use shape::Shape;
@@ -1255,6 +1260,34 @@ mod tests {
             }
         }
         assert_eq!(LifecycleOutcome::ALL.len(), 5);
+    }
+
+    /// The plan's prompt example shows one guard, marked as the rule says.
+    #[test]
+    fn the_plan_prompt_example_marks_one_guard() {
+        let plan = examples::prompt_example(DocumentTypeKey::Plan);
+        let marked: Vec<&serde_json::Value> = plan["acceptanceTests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["constraint"] == serde_json::Value::Bool(true))
+            .collect();
+        assert_eq!(marked.len(), 1, "{plan}");
+        let contract = prompt_contract(DocumentTypeKey::Plan);
+        assert!(contract.contains("\"constraint\":true"), "{contract}");
+    }
+
+    #[test]
+    fn the_plan_contract_says_how_a_guard_is_marked() {
+        let plan = prompt_contract(DocumentTypeKey::Plan);
+        assert!(plan.contains(PLAN_CONSTRAINT_RULE), "{plan}");
+        assert!(plan.contains("    constraint?: literal "), "{plan}");
+        for k in DocumentTypeKey::ALL
+            .iter()
+            .filter(|k| **k != DocumentTypeKey::Plan)
+        {
+            assert!(!prompt_contract(*k).contains(PLAN_CONSTRAINT_RULE), "{k:?}");
+        }
     }
 
     #[test]

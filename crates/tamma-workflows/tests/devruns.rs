@@ -30,6 +30,8 @@ use tamma_workflows::Workflows;
 struct TextRunner {
     queue: Mutex<VecDeque<(Option<i32>, String)>>,
     calls: Mutex<Vec<Vec<String>>>,
+    /// Where each run ran, and whether red's test file was there then.
+    cwds: Mutex<Vec<(PathBuf, bool)>>,
 }
 
 impl TextRunner {
@@ -37,6 +39,7 @@ impl TextRunner {
         Arc::new(TextRunner {
             queue: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
+            cwds: Mutex::new(Vec::new()),
         })
     }
 
@@ -54,8 +57,12 @@ impl TextRunner {
 }
 
 impl CommandRunner for TextRunner {
-    fn run(&self, _cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
+    fn run(&self, cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
         self.calls.lock().unwrap().push(argv.to_vec());
+        self.cwds
+            .lock()
+            .unwrap()
+            .push((cwd.to_path_buf(), cwd.join("tests/greet_test.rs").exists()));
         let (code, text) = self.queue.lock().unwrap().pop_front().unwrap_or((
             Some(0),
             "test result: ok. 6 passed; 0 failed; 0 ignored".into(),
@@ -4301,6 +4308,132 @@ fn a_program_that_cannot_be_installed_is_asked_about_once() {
 /// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
 const RED_BROKE_OLD: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 3 failed; 0 ignored";
 
+/// The old test red never touched fails in the re-run at baseline too (in a scratch clone of
+/// the base commit, not the run worktree): it is the environment's, and red is not refused.
+#[test]
+fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED_BROKE_OLD);
+    f.runner.push(
+        101,
+        "failures:\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
+    );
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    let _ = wf.devrun_drive(&id);
+    let red: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["measuredStage"] == coding::RED)
+            .collect();
+    assert!(!red.is_empty(), "no measured red run");
+    let e = &red[0];
+    assert_eq!(e["baselineRerun"]["ran"], true, "{e}");
+    assert_eq!(e["baselineRerun"]["outcome"], "environment_failure", "{e}");
+    assert_eq!(e["baselineRerun"]["environmentFailureCount"], 1, "{e}");
+    assert!(e.get("refused").is_none(), "{e}");
+    assert_eq!(e["reason"], "assertion", "{e}");
+    // The re-run (the third run: before red, red, then the re-run) ran in a checkout of the
+    // base commit, not the worktree: red's new test file is not there.
+    let cwds = f.runner.cwds.lock().unwrap().clone();
+    assert!(cwds.len() >= 3, "{cwds:?}");
+    let (worktree, red_file) = &cwds[1];
+    assert!(*red_file, "red's run sees its test file: {cwds:?}");
+    let (baseline, red_file) = &cwds[2];
+    assert_ne!(baseline, worktree, "{cwds:?}");
+    assert!(!baseline.starts_with(worktree), "{cwds:?}");
+    assert!(!*red_file, "the base commit has no red test file: {cwds:?}");
+    assert!(
+        baseline
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("baseline-")),
+        "{cwds:?}"
+    );
+    // In Tamma's own folder for it, not the agent's scratch folder (`runs/<id>/tmp`).
+    assert!(
+        baseline
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "baseline"),
+        "{cwds:?}"
+    );
+    // The scratch clone is gone.
+    let leftover = walk_names(&f.h.config().dir)
+        .into_iter()
+        .any(|n| n.starts_with("baseline-"));
+    assert!(!leftover, "the baseline checkout was left behind");
+}
+
+/// The worktree had changes before red that the base commit does not hold: a failure at
+/// baseline would not be the environment's, so the re-run is skipped and red is judged as
+/// before.
+#[test]
+fn no_baseline_rerun_when_the_worktree_changed_before_red() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    std::fs::write(f.repo.join("NOTES.md"), "uncommitted before red\n").unwrap();
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED_BROKE_OLD);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    let _ = wf.devrun_drive(&id);
+    let red: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["measuredStage"] == coding::RED)
+            .collect();
+    assert!(!red.is_empty(), "no measured red run");
+    let e = &red[0];
+    assert_eq!(e["baselineRerun"]["ran"], false, "{e}");
+    assert_eq!(
+        e["baselineRerun"]["skippedReason"], "changed_before_red",
+        "{e}"
+    );
+    assert_eq!(e["refused"], "old_test_broke", "{e}");
+    // No run happened outside the worktree.
+    let cwds = f.runner.cwds.lock().unwrap().clone();
+    assert!(cwds.iter().all(|(cwd, _)| *cwd == cwds[0].0), "{cwds:?}");
+}
+
+fn walk_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            out.push(e.file_name().to_string_lossy().into_owned());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk_names(&e.path()));
+            }
+        }
+    }
+    out
+}
+
 /// The roombook loop (v0.1.42): Tamma refused red's result 33 times and the card only showed
 /// "Failing before the change 0". Now each refusal says why on the card and in the event, the
 /// next attempt is told which tests it means, and the third identical refusal asks the person.
@@ -4320,6 +4453,8 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     f.runner.push(0, PASS4);
     for _ in 0..3 {
         f.runner.push(101, RED_BROKE_OLD);
+        // The old test red never touched is run once more at baseline, where it passes.
+        f.runner.push(0, PASS4);
     }
     let id = wf
         .devrun_start(&start_spec(
@@ -4332,6 +4467,64 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
 
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    // Each refusal's measured inputs are kept in the run's data: the failing and passing tests
+    // by name and count, where the names came from, the output's end, the re-run at baseline.
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    let kept: Vec<&Value> = facts["measured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["stage"] == coding::RED)
+        .collect();
+    assert_eq!(kept.len(), 3, "{facts}");
+    for k in &kept {
+        let m = &k["inputs"];
+        assert_eq!(m["refused"], "old_test_broke", "{k}");
+        assert_eq!(m["undeclared"], json!(["totals::existing_total"]), "{k}");
+        assert_eq!(m["source"], "parsed_output", "{k}");
+        assert_eq!(m["failedCount"], 3, "{k}");
+        assert_eq!(m["failingNamed"], 3, "{k}");
+        assert!(
+            m["failing"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("totals::existing_total")),
+            "{k}"
+        );
+        assert!(m["passing"].is_array() && m["passingNamed"].is_u64(), "{k}");
+        assert!(
+            m["tail"].as_str().unwrap().contains("test result: FAILED"),
+            "{k}"
+        );
+        assert_eq!(m["baselineRerun"]["ran"], true, "{k}");
+        assert_eq!(m["baselineRerun"]["outcome"], "old_test_broke", "{k}");
+    }
+    // Its event carries the counts and closed codes, never a name or the output.
+    let measured: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["measuredStage"] == coding::RED)
+            .collect();
+    assert_eq!(measured.len(), 3, "{measured:?}");
+    for e in &measured {
+        assert_eq!(e["refused"], "old_test_broke", "{e}");
+        assert_eq!(e["undeclaredCount"], 1, "{e}");
+        assert_eq!(e["measured"]["failedCount"], 3, "{e}");
+        assert_eq!(e["baselineRerun"]["outcome"], "old_test_broke", "{e}");
+        let text = e.to_string();
+        assert!(
+            !text.contains("existing_total") && !text.contains("test result"),
+            "{e}"
+        );
+    }
     assert_eq!(r["summary"]["red_refused"], "old_test_broke", "{r}");
     assert_eq!(r["stage_label"], "Waiting for your guidance", "{r}");
     assert_eq!(wait_options(&r), ["more_info", "abort"]);
@@ -5508,6 +5701,198 @@ fn a_fixing_lint_run_does_not_send_self_review_back() {
         .filter(|c| c.stage == coding::GREEN)
         .count();
     assert_eq!((greens, reviews), (1, 1), "{text:?}");
+}
+
+/// v0.1.46's first red was refused as breaking an old test: the failing test was its own,
+/// titled in single quotes with an escaped apostrophe. Red is accepted the first time.
+#[test]
+fn a_red_test_titled_with_an_escaped_quote_is_counted_as_new() {
+    const NODE_SUMMARY: &str = "ℹ suites 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n";
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two sort tests.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[(
+            "tests/sort.test.js",
+            "test('sorts by the active cell\\'s column', () => { assert.fail(); });\ntest(\"keeps the header row\", () => { assert.fail(); });\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(
+        0,
+        &format!("✔ sorts numbers (0.2ms)\n✔ sorts text (0.2ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0\n{NODE_SUMMARY}"),
+    );
+    f.runner.push(
+        1,
+        &format!("✔ sorts numbers (0.2ms)\n✔ sorts text (0.2ms)\n✖ sorts by the active cell's column (0.3ms)\n✖ keeps the header row (0.3ms)\nℹ tests 4\nℹ pass 2\nℹ fail 2\n{NODE_SUMMARY}"),
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .count();
+    assert_eq!(reds, 1, "{r}");
+    assert_eq!(r["summary"]["red_refusals"], json!([]), "{r}");
+}
+
+/// Red's run shows one of its two new tests passing. Red is sent back with a note that names
+/// that test and says why a red test must fail; the second red is accepted.
+/// A red step refused for no new tests keeps the note red was sent back with, the state
+/// machine's own (review of #576: the person-facing text was kept instead). The refusal's
+/// names and output stay in the run's data: the summary has only `{step_seq, code}`, and no
+/// event or thread note carries them.
+#[test]
+fn a_refused_red_keeps_the_note_it_was_given_and_nothing_leaves_the_run_data() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    // As many tests ran as before red: no new tests.
+    f.runner.push(
+        0,
+        "running 4 tests\nmarker-output-7f3a\ntest result: ok. 4 passed; 0 failed; 0 ignored",
+    );
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(reds.len(), 2);
+    let refusals = r["summary"]["red_refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{r}");
+    assert_eq!(refusals[0]["code"], "no_new_tests");
+    let mut keys: Vec<&String> = refusals[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["code", "step_seq"]);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    let kept = &facts["red_refusals"][0];
+    let note = kept["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("Tamma's test run shows no new tests"),
+        "{kept}"
+    );
+    assert!(reds[1].contains(note), "{note}\n{}", reds[1]);
+    assert!(kept["output"]
+        .as_str()
+        .unwrap()
+        .contains("marker-output-7f3a"));
+    // Nothing of the output leaves the run's data.
+    let events = f.h.events.lock().unwrap();
+    assert!(events.iter().any(|e| e.event_type.starts_with("DEVRUN.")));
+    for e in events.iter() {
+        let text = e.payload.to_string();
+        assert!(
+            !text.contains("marker-output-7f3a"),
+            "{}: {text}",
+            e.event_type
+        );
+    }
+    drop(events);
+    for n in thread_notes(&f.h) {
+        assert!(!n.contains("marker-output-7f3a"), "{n}");
+    }
+}
+
+#[test]
+fn red_is_told_which_new_tests_already_pass_and_the_refusal_is_kept() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.",
+            "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(
+        101,
+        "failures:\n    greet_test::greets\n\ntest result: FAILED. 5 passed; 1 failed; 0 ignored",
+    );
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(reds.len(), 2);
+    assert!(
+        reds[1].contains(
+            "1 of the 2 new tests already passes before any code change: `greets_twice`."
+        ),
+        "{}",
+        reds[1]
+    );
+    assert!(reds[1].contains(coding::RED_MUST_FAIL_RULE), "{}", reds[1]);
+    // The refused step is kept: by its code on the summary, and with the note red was given
+    // and Tamma's own run in the run's data.
+    let refusals = r["summary"]["red_refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 1, "{r}");
+    assert_eq!(refusals[0]["code"], "tests_already_pass");
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    let kept = &facts["red_refusals"][0];
+    assert_eq!(kept["step_seq"], refusals[0]["step_seq"]);
+    assert_eq!(kept["names"], json!(["greets_twice"]));
+    assert!(
+        reds[1].contains(kept["note"].as_str().unwrap()),
+        "{kept}\n{}",
+        reds[1]
+    );
+    assert!(
+        kept["output"]
+            .as_str()
+            .unwrap()
+            .contains("5 passed; 1 failed"),
+        "{kept}"
+    );
 }
 
 /// Stop at the missing-program question ends the run there, as Stop at any of the person's

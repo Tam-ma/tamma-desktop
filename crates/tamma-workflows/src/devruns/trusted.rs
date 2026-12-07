@@ -666,7 +666,8 @@ pub fn declared_tests(added: &str) -> Declared {
         Regex::new(
             r#"(?x)
             \b(?:fn|def|func|void|fun)\s+([A-Za-z_][A-Za-z0-9_]*)
-            | \b(?:test|it)(?:\.(?:only|concurrent|failing))?\s*\(\s*(?:'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`)
+            | \b(?:test|it)(?:\.(?:only|concurrent|failing))?\s*\(\s*
+              (?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\\n]|\\.)*)`)
             "#,
         )
         .ok()
@@ -682,16 +683,118 @@ pub fn declared_tests(added: &str) -> Declared {
             .map(|m| m.as_str().trim())
             .filter(|t| t.contains("${"))
         {
-            declared.templates.insert(t.to_owned());
+            declared.templates.insert(unescape(t));
         } else if let Some(n) = (1..=4)
             .find_map(|i| c.get(i))
-            .map(|m| m.as_str().trim())
+            .map(|m| unescape(m.as_str().trim()))
             .filter(|n| !n.is_empty())
         {
-            declared.names.insert(n.to_owned());
+            declared.names.insert(n);
         }
     }
     declared
+}
+
+/// Whether `name`, one of the names red declared, is a test in `text` (the red files as they
+/// are now): a title is; a function is when [`function_is_test`] says so wherever `text`
+/// declares it. A helper red added (`fn make_board()`) is not.
+fn declared_as_test(text: &str, name: &str) -> bool {
+    let Ok(re) = regex::Regex::new(&format!(
+        r"\b(?:fn|def|func|void|fun)\s+{}\b",
+        regex::escape(name)
+    )) else {
+        return false;
+    };
+    let mut functions = re.find_iter(text).peekable();
+    if functions.peek().is_none() {
+        // Not a function: a `test(…)` / `it(…)` title.
+        return true;
+    }
+    functions.any(|m| {
+        let at = m.end() - name.len();
+        function_is_test(text, at, name)
+    })
+}
+
+/// Whether the function named `name`, declared at byte `at` of `text`, is a test: under a
+/// test attribute or annotation (`#[test]`, `#[tokio::test]`, `@Test`, `[Fact]`, …, on the
+/// lines of attributes just above it or before it on its line), or named as a test where the
+/// name is the marker (`def test_…`, `func TestX(t *testing.T)`).
+fn function_is_test(text: &str, at: usize, name: &str) -> bool {
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let line = &text[line_start..line_end];
+    if name.starts_with("test_") && line.split_whitespace().any(|w| w == "def") {
+        return true;
+    }
+    if name.starts_with("Test") && line.contains("*testing.T") {
+        return true;
+    }
+    let marked = |t: &str| test_markers(t.trim_start()) > 0 || t.contains("#[rstest");
+    if marked(&text[line_start..at]) {
+        return true;
+    }
+    // The attribute lines right above (other attributes and comments may sit between).
+    text[..line_start]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .take_while(|l| {
+            l.starts_with("#[") || l.starts_with('@') || l.starts_with('[') || l.starts_with("//")
+        })
+        .any(marked)
+}
+
+/// A quoted title as the test runner prints it, with JavaScript's string escapes read:
+/// `\'` is `'`, `\n` a new line, `\t` a tab, `\xNN` and `\uXXXX` / `\u{X…}` the character
+/// with that code, and any other escaped character itself. An escape that does not form a
+/// character is kept as written.
+fn unescape(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let mut chars = after.chars();
+        let Some(c) = chars.next() else {
+            out.push('\\');
+            rest = "";
+            break;
+        };
+        let hex = |digits: &str| {
+            u32::from_str_radix(digits, 16)
+                .ok()
+                .and_then(char::from_u32)
+        };
+        let (decoded, used): (Option<char>, usize) = match c {
+            'n' => (Some('\n'), 1),
+            't' => (Some('\t'), 1),
+            'r' => (Some('\r'), 1),
+            'b' => (Some('\u{8}'), 1),
+            'f' => (Some('\u{c}'), 1),
+            'v' => (Some('\u{b}'), 1),
+            '0' if !after[1..].starts_with(|d: char| d.is_ascii_digit()) => (Some('\0'), 1),
+            'x' => (after.get(1..3).filter(|d| d.len() == 2).and_then(hex), 3),
+            'u' if after[1..].starts_with('{') => match after[2..].find('}') {
+                Some(close) => (hex(&after[2..2 + close]), close + 3),
+                None => (None, 0),
+            },
+            'u' => (after.get(1..5).and_then(hex), 5),
+            c => (Some(c), c.len_utf8()),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The name a failing test has in its file: after the last `::`, ` › ` or ` > `.
@@ -812,21 +915,28 @@ pub enum RedCounts {
     },
     /// Red added `written` tests (by the totals) and was refused; none of its tests count.
     Refused { written: u32, reason: Refusal },
+    /// Old tests in files red never changed fail in red's run after passing before it, and red
+    /// changed only tests: they are re-run once at baseline ([`BaselineRerun`]) before red is
+    /// judged. The driver always measures again with the re-run, so no receipt holds this.
+    RerunNeeded {
+        written: u32,
+        old_failing: Vec<String>,
+    },
 }
 
 impl RedCounts {
     pub fn tests_written(&self) -> Option<u32> {
         match self {
             RedCounts::Unread => None,
-            RedCounts::Counted { written, .. } | RedCounts::Refused { written, .. } => {
-                Some(*written)
-            }
+            RedCounts::Counted { written, .. }
+            | RedCounts::Refused { written, .. }
+            | RedCounts::RerunNeeded { written, .. } => Some(*written),
         }
     }
 
     pub fn tests_failed(&self) -> Option<u32> {
         match self {
-            RedCounts::Unread => None,
+            RedCounts::Unread | RedCounts::RerunNeeded { .. } => None,
             RedCounts::Counted { failed, .. } => Some(*failed),
             RedCounts::Refused { .. } => Some(0),
         }
@@ -845,7 +955,9 @@ impl RedCounts {
                 reason: Counted::MissingCode,
                 ..
             } => "missing_code",
-            RedCounts::Unread | RedCounts::Refused { .. } => "test_error",
+            RedCounts::Unread | RedCounts::Refused { .. } | RedCounts::RerunNeeded { .. } => {
+                "test_error"
+            }
         }
     }
 
@@ -853,6 +965,7 @@ impl RedCounts {
     pub fn reason(&self) -> &'static str {
         match self {
             RedCounts::Unread => "test_error",
+            RedCounts::RerunNeeded { .. } => "rerun_needed",
             RedCounts::Counted { .. } => self.receipt_reason(),
             RedCounts::Refused { reason, .. } => match reason {
                 Refusal::OldTestBroke { .. } => "old_test_broke",
@@ -863,7 +976,6 @@ impl RedCounts {
     }
 
     /// The newly failing tests red did not declare (for an old test it broke).
-    #[cfg(test)]
     pub fn undeclared(&self) -> &[String] {
         match self {
             RedCounts::Refused {
@@ -872,6 +984,7 @@ impl RedCounts {
             } => undeclared,
             RedCounts::Unread
             | RedCounts::Counted { .. }
+            | RedCounts::RerunNeeded { .. }
             | RedCounts::Refused {
                 reason: Refusal::OldTestMissing | Refusal::Unnamed,
                 ..
@@ -893,10 +1006,173 @@ pub struct RedInput<'a> {
     /// Test markers red added, and the lines it added, in the files it changed.
     pub added_markers: u32,
     pub added_text: &'a str,
+    /// The base version of the files red changed. A title declared there names an old test,
+    /// for a runner that does not print the tests it ran too (Jest, Vitest, pytest and go test
+    /// without verbose output leave [`RedInput::baseline_ran`] empty).
+    pub before_text: &'a str,
+    /// The files red changed, as they are after red: whether a function it declared is a test
+    /// is read from the lines around it, which `added_text` may not hold.
+    pub after_text: &'a str,
     /// Red changed test files only (production code is as it was).
     pub only_tests_changed: bool,
     /// The failed build names a file red changed.
     pub output_names_red_file: bool,
+    /// The old tests' run at baseline, once [`RedCounts::RerunNeeded`] asked for it.
+    pub baseline_rerun: Option<&'a BaselineRerun>,
+    /// The tests the plan marks as guards ([`plan_guards`]): red does not make them fail.
+    pub guards: &'a BTreeSet<String>,
+    /// Every test red's run names ([`ran_tests`]), when its runner prints each test it ran:
+    /// then a guard counts as written only when it ran.
+    pub after_ran: Option<&'a BTreeSet<String>>,
+}
+
+/// The run of the test command once more at baseline, in a scratch checkout of the base commit
+/// with the run worktree's dependency folders (never in the run worktree itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineRerun {
+    /// It ran, and its failing list is complete (its own count says so).
+    Ran { failing: BTreeSet<String> },
+    /// It could not be made or read; red is judged as before (`old_test_broke`). `reason` is a
+    /// closed code (it goes in events); `detail` says more and stays in the run's data.
+    Skipped {
+        reason: &'static str,
+        detail: String,
+    },
+}
+
+/// The tests a plan marks as guards: each `acceptanceTests` entry with `"constraint": true`.
+/// Only a marked entry is one; nothing infers it.
+pub fn plan_guards(plan: &serde_json::Value) -> BTreeSet<String> {
+    plan["acceptanceTests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["constraint"] == serde_json::Value::Bool(true))
+        .filter_map(|e| e["test"].as_str())
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// The guards a run shows failing (green must leave every guard passing).
+pub fn failing_guards(guards: &BTreeSet<String>, failing: &BTreeSet<String>) -> Vec<String> {
+    let marked = Declared {
+        names: guards.clone(),
+        templates: BTreeSet::new(),
+    };
+    failing
+        .iter()
+        .filter(|n| marked.exact(n))
+        .cloned()
+        .collect()
+}
+
+/// The note green's next attempt gets when a guard fails after it.
+pub fn failing_guards_note(failing: &[String]) -> String {
+    let names: Vec<String> = failing.iter().map(|n| format!("`{n}`")).collect();
+    format!("These tests check what the plan marks as constraints, and they fail after this step: {}. They passed before the change; make the change without breaking them.", names.join(", "))
+}
+
+impl BaselineRerun {
+    /// The re-run's result: `Ran` only when it finished and its failing list is complete by its
+    /// own count,
+    /// so a test missing from it is one that passed.
+    pub fn from_outcome(outcome: &CommandOutcome) -> Self {
+        // A run stopped at its time limit did not finish: a test it never reached is not one
+        // that passed.
+        if outcome.timed_out {
+            return BaselineRerun::Skipped {
+                reason: "timed_out",
+                detail: "the run at baseline hit its time limit".into(),
+            };
+        }
+        let counts = parse_counts(outcome);
+        let failing = failing_tests(outcome);
+        match complete(Some(&failing), counts.failed) {
+            Some(names) => BaselineRerun::Ran {
+                failing: names.clone(),
+            },
+            None => BaselineRerun::Skipped {
+                reason: "incomplete",
+                detail: "the run at baseline did not name all its failing tests".into(),
+            },
+        }
+    }
+}
+
+/// The most test names one measured-inputs event lists for each of failing and passing.
+pub const MAX_MEASURED_NAMES: usize = 200;
+/// The most bytes of a run's output one measured-inputs event keeps (its end).
+pub const MAX_MEASURED_TAIL_BYTES: usize = 8 * 1024;
+
+/// What Tamma read from one of its own test runs, as the run's data keeps it: the failing and
+/// passing tests by name and count, where the names came from (`runner_report`: the
+/// runner's own summary and per-test results; `parsed_output`: lines read from its output),
+/// and the end of the output, redacted for secrets, with paths under `root` made relative.
+pub fn measured_inputs(outcome: &CommandOutcome, root: &Path) -> serde_json::Value {
+    let counts = parse_counts(outcome);
+    let failing = failing_tests(outcome);
+    let ran = ran_tests(outcome);
+    let passing: Vec<&String> = ran.iter().filter(|n| !failing.contains(*n)).collect();
+    let source = match summary_of(outcome.full_text()) {
+        Summary::Node(_) => "runner_report",
+        _ => "parsed_output",
+    };
+    let first = |names: Vec<&String>| -> Vec<String> {
+        names
+            .into_iter()
+            .take(MAX_MEASURED_NAMES)
+            .map(|n| tamma_core::redact::redact(n))
+            .collect()
+    };
+    serde_json::json!({
+        "source": source,
+        "total": counts.total,
+        "failedCount": counts.failed,
+        "failing": first(failing.iter().collect()),
+        "failingNamed": failing.len(),
+        "passing": first(passing.clone()),
+        "passingNamed": passing.len(),
+        "exitCode": outcome.exit_code,
+        "timedOut": outcome.timed_out,
+        "tail": measured_tail(outcome.full_text(), root),
+    })
+}
+
+/// What an event may carry of [`measured_inputs`]: the counts, the source and how the run
+/// ended, never a test name or the output (those stay in the run's data).
+pub fn measured_counts(inputs: &serde_json::Value) -> serde_json::Value {
+    let mut counts = serde_json::Map::new();
+    for key in [
+        "source",
+        "total",
+        "failedCount",
+        "failingNamed",
+        "passingNamed",
+        "exitCode",
+        "timedOut",
+    ] {
+        if let Some(v) = inputs.get(key) {
+            counts.insert(key.to_owned(), v.clone());
+        }
+    }
+    serde_json::Value::Object(counts)
+}
+
+/// The end of a run's output for the run's data: at most [`MAX_MEASURED_TAIL_BYTES`], paths under
+/// `root` relative to it, then secrets and other local paths redacted.
+fn measured_tail(text: &str, root: &Path) -> String {
+    let mut start = text.len().saturating_sub(MAX_MEASURED_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut tail = text[start..].to_owned();
+    let root = root.to_string_lossy();
+    if !root.is_empty() {
+        tail = tail.replace(&format!("{}/", root.trim_end_matches('/')), "");
+    }
+    let tail = tamma_core::redact::redact(&tail);
+    tamma_core::redact::redact_local_paths(&tail).into_owned()
 }
 
 /// How many tests a note names before it says how many more there are.
@@ -945,7 +1221,7 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
     Some(match reason {
         Refusal::OldTestBroke { undeclared } => {
             let names = undeclared.iter().map(|n| format!("`{}`", note_name(n))).collect();
-            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", name_list(names))
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name; a title an existing test already has names that test, not a new one.", name_list(names))
         }
         Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
         Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
@@ -996,9 +1272,18 @@ pub fn red_note(
         } if failed < written => {
             let before = before?;
             let declared = declared_tests(inp.added_text);
+            // A guard the plan marks passes before and after the change: never named here.
+            let marked = Declared {
+                names: inp.guards.clone(),
+                templates: BTreeSet::new(),
+            };
             let passing: Vec<&String> = after_ran
                 .iter()
-                .filter(|n| !inp.after_failing.contains(*n) && !after_skipped.contains(*n))
+                .filter(|n| {
+                    !inp.after_failing.contains(*n)
+                        && !after_skipped.contains(*n)
+                        && !marked.exact(n)
+                })
                 .collect();
             let new = passing.iter().filter(|n| !before.contains(**n)).map(|n| {
                 format!(
@@ -1018,7 +1303,8 @@ pub fn red_note(
                 )
             })
         }
-        RedCounts::Unread | RedCounts::Counted { .. } => None,
+        // The driver re-runs at baseline and judges red again before any note is given.
+        RedCounts::Unread | RedCounts::RerunNeeded { .. } | RedCounts::Counted { .. } => None,
     }
 }
 
@@ -1081,7 +1367,7 @@ impl RedRefusal {
 pub fn red_refusal(rc: &RedCounts, hashed: bool, reported: bool) -> Option<RedRefusal> {
     use super::coding::{counted_verdict, CountedVerdict};
     Some(match rc {
-        RedCounts::Unread => RedRefusal::TestError,
+        RedCounts::Unread | RedCounts::RerunNeeded { .. } => RedRefusal::TestError,
         RedCounts::Refused { reason, .. } => match reason {
             Refusal::OldTestBroke { undeclared } => RedRefusal::OldTestBroke {
                 undeclared: undeclared.len(),
@@ -1138,17 +1424,60 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         // By name: every test failing now that did not before must be one red declared.
         let declared = declared_tests(inp.added_text);
         let new: Vec<&String> = now.difference(before).collect();
-        // A template may fit an old test's name: one that ran before red is never red's.
-        let ran_before = |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n));
+        // A test that ran before red is never red's, whatever title red's lines give: a
+        // template may fit its name, and red may declare its title again.
+        let existing = declared_tests(inp.before_text);
+        let ran_before =
+            |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n)) || named_in(n, &existing);
         let undeclared: Vec<String> = new
             .iter()
-            .filter(|n| !(declared.exact(n) || (declared.template(n) && !ran_before(n))))
+            .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
             .map(|n| (*n).clone())
             .collect();
+        // Old tests that fail at baseline too: the environment's, not red's.
+        let mut environment: BTreeSet<&str> = BTreeSet::new();
         if !undeclared.is_empty() {
-            return refuse(Refusal::OldTestBroke { undeclared });
+            match inp.baseline_rerun {
+                // Red changed only tests, and no file it changed declares these: re-run them
+                // once at baseline before judging red.
+                None if inp.only_tests_changed
+                    && !undeclared.iter().any(|n| named_in(n, &existing)) =>
+                {
+                    return RedCounts::RerunNeeded {
+                        written,
+                        old_failing: undeclared,
+                    };
+                }
+                Some(BaselineRerun::Ran { failing }) => {
+                    let broke: Vec<String> = undeclared
+                        .iter()
+                        .filter(|n| !failing.contains(*n))
+                        .cloned()
+                        .collect();
+                    if !broke.is_empty() {
+                        return refuse(Refusal::OldTestBroke { undeclared: broke });
+                    }
+                    environment.extend(undeclared.iter().map(String::as_str));
+                }
+                _ => return refuse(Refusal::OldTestBroke { undeclared }),
+            }
         }
-        let ours = u32::try_from(new.len()).unwrap_or(u32::MAX);
+        // Guards red wrote are written, but they are not tests red makes fail.
+        let marked = Declared {
+            names: inp.guards.clone(),
+            templates: BTreeSet::new(),
+        };
+        let guards_written = inp
+            .guards
+            .iter()
+            .filter(|g| guard_written(inp, &declared, g))
+            .count();
+        let written = written.saturating_sub(u32::try_from(guards_written).unwrap_or(u32::MAX));
+        let ours = new
+            .iter()
+            .filter(|n| !environment.contains(n.as_str()) && !marked.exact(n))
+            .count();
+        let ours = u32::try_from(ours).unwrap_or(u32::MAX);
         if ours > written {
             return refuse(Refusal::OldTestMissing);
         }
@@ -1174,6 +1503,74 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         };
     }
     none
+}
+
+/// The tests red's added lines declare that its run does not show failing, as the test files
+/// name them (a template by its title), for the note that sends red back. A declared name that
+/// ran before red is an old test red touched, not a new one.
+/// Whether red wrote guard `g` as a new test its run counts: declared on a line that is not
+/// a comment, as a test (not a helper function), not run before red (matched as the runner
+/// names it, with a suite prefix), and, when red's run names each test it ran, run there.
+/// Only such a guard is taken out of the tests red wrote; any other would hide a new test
+/// that already passes.
+fn guard_written(inp: &RedInput, declared: &Declared, g: &str) -> bool {
+    let one = Declared {
+        names: BTreeSet::from([g.to_owned()]),
+        templates: BTreeSet::new(),
+    };
+    let ran_in =
+        |set: Option<&BTreeSet<String>>| set.is_some_and(|r| r.iter().any(|n| one.exact(n)));
+    declared.names.contains(g)
+        && declared_on_a_live_line(inp.added_text, g)
+        && declared_as_test(inp.after_text, g)
+        && !ran_in(inp.baseline_ran)
+        && !named_in(g, &declared_tests(inp.before_text))
+        && match inp.after_ran.filter(|r| !r.is_empty()) {
+            Some(ran) => ran_in(Some(ran)),
+            None => true,
+        }
+}
+
+/// Whether `text` declares `name` ([`declared_tests`]) on a line that is not a comment.
+fn declared_on_a_live_line(text: &str, name: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        let comment = ["//", "#", "/*", "*", "--"]
+            .iter()
+            .any(|c| t.starts_with(c) && !t.starts_with("#["));
+        !comment && declared_tests(line).names.contains(name)
+    })
+}
+
+pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
+    let declared = declared_tests(inp.added_text);
+    let existing = declared_tests(inp.before_text);
+    let failing: Vec<&str> = inp.after_failing.iter().map(|n| leaf_of(n)).collect();
+    let ran_before = |d: &str| {
+        let one = Declared {
+            names: BTreeSet::from([d.to_owned()]),
+            templates: BTreeSet::new(),
+        };
+        named_in(d, &existing)
+            || inp
+                .baseline_ran
+                .is_some_and(|r| r.iter().any(|n| one.exact(n)))
+    };
+    let names = declared.names.iter().filter(|d| {
+        let one = Declared {
+            names: BTreeSet::from([(*d).clone()]),
+            templates: BTreeSet::new(),
+        };
+        !inp.guards.contains(*d)
+            && !inp.after_failing.iter().any(|n| one.exact(n))
+            && !ran_before(d)
+            && declared_as_test(inp.after_text, d)
+    });
+    let templates = declared
+        .templates
+        .iter()
+        .filter(|t| !failing.iter().any(|leaf| fits_template(t, leaf)));
+    names.chain(templates).cloned().collect()
 }
 
 /// How many test cases a file's text declares (by the common markers).
@@ -3408,6 +3805,14 @@ pub fn masking_in_diff(diff: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A plan that marks no guards.
+    static NO_GUARDS: BTreeSet<String> = BTreeSet::new();
+    /// The old tests' re-run at baseline found none failing: an old test failing after red is
+    /// red's (`old_test_broke`), as before the re-run existed.
+    static PASSES_AT_BASELINE: BaselineRerun = BaselineRerun::Ran {
+        failing: BTreeSet::new(),
+    };
+
     fn out(code: i32, text: &str) -> CommandOutcome {
         CommandOutcome {
             exit_code: Some(code),
@@ -3415,6 +3820,43 @@ mod tests {
             output_tail: text.into(),
             full_output: None,
         }
+    }
+
+    #[test]
+    fn the_new_tests_that_already_pass_are_named_as_their_files_declare_them() {
+        let baseline = RunCounts::default();
+        let failing = BTreeSet::from([
+            "move_test::ac1_moves_a_booking".to_owned(),
+            "tests/move.test.js › ac3 clash for room 4".to_owned(),
+        ]);
+        let ran = BTreeSet::from(["move_test::old_rename_kept".to_owned()]);
+        let added = "#[test]\nfn ac1_moves_a_booking() {}\n#[test]\nfn ac2_keeps_the_length() {}\n\
+            #[test]\nfn old_rename_kept() {}\n\
+            test(`ac3 clash for room ${n}`, () => {});\ntest(`ac4 series overlap ${n}`, () => {});\n";
+        let inp = RedInput {
+            baseline: &baseline,
+            after: &baseline,
+            baseline_failing: None,
+            baseline_ran: Some(&ran),
+            after_failing: &failing,
+            added_markers: 5,
+            added_text: added,
+            before_text: "",
+            after_text: added,
+            only_tests_changed: true,
+            output_names_red_file: false,
+            baseline_rerun: Some(&PASSES_AT_BASELINE),
+            guards: &NO_GUARDS,
+            after_ran: None,
+        };
+        // ac1 and ac3 fail; old_rename_kept ran before red, so it is not a new test.
+        assert_eq!(
+            passing_new_tests(&inp),
+            vec![
+                "ac2_keeps_the_length".to_owned(),
+                "ac4 series overlap ${n}".to_owned()
+            ]
+        );
     }
 
     #[test]
@@ -3690,8 +4132,13 @@ mod tests {
             after_failing,
             added_markers: 0,
             added_text: "",
+            before_text: "",
+            after_text: "",
             only_tests_changed: true,
             output_names_red_file: false,
+            baseline_rerun: Some(&PASSES_AT_BASELINE),
+            guards: &NO_GUARDS,
+            after_ran: None,
         }
     }
 
@@ -3843,6 +4290,9 @@ mod tests {
         assert_eq!(red_counts(&inp).reason(), "test_error");
         let inp = RedInput {
             output_names_red_file: true,
+            baseline_rerun: Some(&PASSES_AT_BASELINE),
+            guards: &NO_GUARDS,
+            after_ran: None,
             ..inp
         };
         assert_eq!(red_counts(&inp).reason(), "missing_code");
@@ -4283,6 +4733,201 @@ mod tests {
             ran_tests(&cargo),
             names(&["totals::adds", "totals::rounds"])
         );
+    }
+
+    /// The gridcalc red of v0.1.46, by shape: 20 old tests pass before red; red adds 47, of
+    /// which 45 fail. `failing` new tests fail, the rest pass; `broken` old tests fail too.
+    fn gridcalc_run(failing: usize, broken: &[usize]) -> (CommandOutcome, CommandOutcome) {
+        const ESCAPED: &str =
+            "the page sorts the selection by the active cell's column through change()";
+        let summary = |tests: usize, fail: usize| {
+            format!("ℹ tests {tests}\nℹ suites 0\nℹ pass {}\nℹ fail {fail}\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n", tests - fail)
+        };
+        let mut before = String::new();
+        let mut after = String::new();
+        for k in 0..20 {
+            before.push_str(&format!("✔ sorts column {k} ascending (0.2ms)\n"));
+            let mark = if broken.contains(&k) { '✖' } else { '✔' };
+            after.push_str(&format!("{mark} sorts column {k} ascending (0.2ms)\n"));
+        }
+        before.push_str(&summary(20, 0));
+        for k in 0..47 {
+            let name = if k == 0 {
+                ESCAPED.to_owned()
+            } else {
+                format!("selection sort case {k}")
+            };
+            let mark = if k < failing { '✖' } else { '✔' };
+            after.push_str(&format!("{mark} {name} (0.3ms)\n"));
+        }
+        after.push_str(&summary(67, failing + broken.len()));
+        (out(0, &before), out(1, &after))
+    }
+
+    /// Red's added lines for [`gridcalc_run`]: the apostrophe title in single quotes, escaped,
+    /// as red #1 wrote it.
+    fn gridcalc_added(extra: &str) -> String {
+        let mut added = String::from(
+            "test('the page sorts the selection by the active cell\\'s column through change()', () => {\n  assert.fail();\n});\n",
+        );
+        for k in 1..47 {
+            added.push_str(&format!("test(\"selection sort case {k}\", () => {{}});\n"));
+        }
+        added.push_str(extra);
+        added
+    }
+
+    /// v0.1.46 red #1 was refused as `old_test_broke` though every failing test was new: its
+    /// title with an escaped apostrophe was read only up to the `\'`.
+    #[test]
+    fn a_title_with_an_escaped_quote_is_declared_as_the_runner_prints_it() {
+        let declared = declared_tests(
+            "test('the active cell\\'s column', () => {});\nit(\"says \\\"hi\\\"\", () => {});\ntest(`a \\` tick`, () => {});\n",
+        );
+        assert_eq!(
+            declared.names,
+            names(&["the active cell's column", "says \"hi\"", "a ` tick"])
+        );
+        let (before, after) = gridcalc_run(45, &[]);
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
+        let added = gridcalc_added("");
+        let rc = red_counts(&RedInput {
+            added_text: &added,
+            baseline_ran: Some(&ran),
+            ..input(&b, &a, Some(&bf), &failing)
+        });
+        assert!(rc.undeclared().is_empty(), "{rc:?}");
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed()),
+            (Some(47), Some(45))
+        );
+    }
+
+    /// A title an old test already has names that old test: red declaring it again does not
+    /// make the old test's failure one of red's new failing tests.
+    #[test]
+    fn a_declared_title_that_ran_before_red_is_an_old_test() {
+        let (before, after) = gridcalc_run(45, &[3]);
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
+        assert!(ran.contains("sorts column 3 ascending"), "{ran:?}");
+        let added = gridcalc_added("test('sorts column 3 ascending', () => {});\n");
+        let rc = red_counts(&RedInput {
+            added_text: &added,
+            baseline_ran: Some(&ran),
+            ..input(&b, &a, Some(&bf), &failing)
+        });
+        assert_eq!(rc.reason(), "old_test_broke");
+        assert_eq!(rc.undeclared(), ["sorts column 3 ascending"]);
+        let note = refusal_note(&rc).unwrap();
+        assert!(
+            note.contains("a title an existing test already has names that test, not a new one"),
+            "{note}"
+        );
+    }
+
+    /// A runner that prints no passing test names (Jest): red re-declaring an old title still
+    /// breaks that old test, read from the base version of the file (review of #576).
+    #[test]
+    fn a_redeclared_old_title_is_old_for_a_runner_that_prints_no_passing_names() {
+        let before = out(0, "Tests:       3 passed, 3 total\n");
+        let after = out(
+            1,
+            "  ● suite › sorts column 3 ascending\n\n    expect(received).toBe(expected)\n\nTests:       1 failed, 4 passed, 5 total\n",
+        );
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
+        assert!(ran.is_empty(), "{ran:?}");
+        let old_file = "test('sorts column 3 ascending', () => {});\ntest('sorts column 1', () => {});\ntest('sorts column 2', () => {});\n";
+        let added =
+            "test('sorts column 3 ascending', () => {});\ntest('sorts column 4', () => {});\n";
+        let base = RedInput {
+            added_text: added,
+            baseline_ran: Some(&ran),
+            ..input(&b, &a, Some(&bf), &failing)
+        };
+        // Without the base version it would pass as red's own failing test.
+        assert_eq!(red_counts(&base).reason(), "assertion");
+        let rc = red_counts(&RedInput {
+            before_text: old_file,
+            ..base
+        });
+        assert_eq!(rc.reason(), "old_test_broke");
+        assert_eq!(rc.undeclared(), ["suite › sorts column 3 ascending"]);
+    }
+
+    /// A template title with an escape is read as the runner prints it (review of #576).
+    #[test]
+    fn a_template_title_with_an_escaped_quote_is_unescaped() {
+        let declared = declared_tests("test(`the cell\\'s column ${n} sorts`, () => {});\n");
+        assert_eq!(
+            declared.templates,
+            BTreeSet::from(["the cell's column ${n} sorts".to_owned()])
+        );
+        assert!(named_in("suite › the cell's column 3 sorts", &declared));
+    }
+
+    /// JavaScript's string escapes read as the characters they stand for (review of #576:
+    /// `café` became `cafu00e9`).
+    #[test]
+    fn a_title_reads_javascript_escapes() {
+        for (written, printed) in [
+            (r"caf\u00e9 sorts", "café sorts"),
+            (r"caf\xe9 sorts", "café sorts"),
+            (r"smile \u{1F600}", "smile \u{1F600}"),
+            (r"two\nlines", "two\nlines"),
+            (r"a\tb", "a\tb"),
+            (r"it\'s", "it's"),
+            (r"back\\slash", "back\\slash"),
+            (r"bad \u12 escape", r"bad \u12 escape"),
+            (r"trailing \", r"trailing \"),
+        ] {
+            assert_eq!(unescape(written), printed, "{written}");
+        }
+        let declared = declared_tests("test('caf\\u00e9 sorts', () => {});\n");
+        assert!(declared.names.contains("café sorts"), "{declared:?}");
+    }
+
+    /// The note that names new tests that already pass names tests, never a helper red added
+    /// (review of #576).
+    #[test]
+    fn the_already_passing_note_names_no_helper_function() {
+        let after_text = "fn make_board() -> Board { Board::new() }\n#[test]\nfn passes_new() {}\n#[test]\n#[should_panic]\nfn fails_new() {}\n";
+        // The driver's added lines leave out a `#[test]` line the file already had.
+        let added =
+            "fn make_board() -> Board { Board::new() }\nfn passes_new() {}\nfn fails_new() {}\n";
+        let failing = BTreeSet::from(["tests::fails_new".to_owned()]);
+        let rc = RunCounts::default();
+        let inp = RedInput {
+            added_text: added,
+            after_text,
+            ..input(&rc, &rc, None, &failing)
+        };
+        assert_eq!(passing_new_tests(&inp), vec!["passes_new".to_owned()]);
+        // Tests by their names too: pytest, go and xUnit attributes.
+        assert!(declared_as_test("def test_sorts():\n", "test_sorts"));
+        assert!(declared_as_test(
+            "func TestSorts(t *testing.T) {}\n",
+            "TestSorts"
+        ));
+        assert!(declared_as_test(
+            "[Fact]\npublic void Sorts() {}\n",
+            "Sorts"
+        ));
+        assert!(!declared_as_test("def helper():\n", "helper"));
     }
 
     /// A refusal tells the next attempt which failing tests it read as old ones, and the person
@@ -7675,3 +8320,11 @@ mod tests {
         ]);
     }
 }
+
+#[cfg(test)]
+#[path = "trusted_gridcalc_v0148_tests.rs"]
+mod gridcalc_v0148_tests;
+
+#[cfg(test)]
+#[path = "trusted_roombook_v0148_tests.rs"]
+mod roombook_v0148_tests;
