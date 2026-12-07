@@ -26,6 +26,8 @@ use tamma_workflows::{Result, WorkflowError, WorkflowEvent, Workflows};
 struct Model {
     replies: Mutex<HashMap<String, VecDeque<Value>>>,
     turns: Mutex<Vec<RequirementsTurn>>,
+    /// Per turn, whether its private temp folder existed while the turn ran.
+    scratch_live: Mutex<Vec<bool>>,
 }
 
 impl Model {
@@ -84,6 +86,12 @@ impl Model {
 impl RequirementsModel for Model {
     fn turn(&self, turn: &RequirementsTurn) -> std::result::Result<String, PortError> {
         self.turns.lock().unwrap().push(turn.clone());
+        self.scratch_live.lock().unwrap().push(
+            turn.approval_policy
+                .scratch_dir
+                .as_deref()
+                .is_some_and(std::path::Path::is_dir),
+        );
         let reply = self
             .replies
             .lock()
@@ -3016,10 +3024,12 @@ fn gridcalc_requirements_reads_under_the_dial_never_ask_the_person() {
 }
 
 /// A requirements run whose work row cannot be read (as the devruns driver allows) still runs
-/// its turns under the global dial, read-only: never the default dial 0.
+/// its turns under the global dial, read-only: never the default dial 0. Its folder, found from
+/// the project, is the turn's project root, and the turn has its own private temp folder,
+/// removed when the turn ends, so the OS sandbox stays armed.
 #[test]
 fn a_requirements_turn_without_its_work_row_still_takes_the_global_dial() {
-    let h = Harness::new();
+    let (h, repo) = Harness::new().with_git();
     let model = Model::new();
     let mut cfg = h.config();
     cfg.ports.requirements = model.clone();
@@ -3031,6 +3041,7 @@ fn a_requirements_turn_without_its_work_row_still_takes_the_global_dial() {
     let started = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "repo_path": repo.to_string_lossy(),
                 "brief": "Sort the grid rows by any column", "wait": false,
                 "input": {"original_request": "Sort the grid rows by any column"},
                 "requirements": {"origin": "chat", "request_id": "msg-1"}}),
@@ -3048,8 +3059,118 @@ fn a_requirements_turn_without_its_work_row_still_takes_the_global_dial() {
     wf.requirements_drive(&run).unwrap();
     let turns = model.turns.lock().unwrap();
     assert!(!turns.is_empty(), "no requirements turn ran");
-    for turn in turns.iter() {
+    let live = model.scratch_live.lock().unwrap();
+    for (turn, live) in turns.iter().zip(live.iter()) {
+        assert!(
+            live,
+            "{}: the turn's temp folder was gone while it ran",
+            turn.stage
+        );
         assert_eq!(turn.approval_policy.dial, 75, "{}: {turn:?}", turn.stage);
         assert!(!turn.approval_policy.worktree_edits, "{}", turn.stage);
+        assert_eq!(turn.cwd.as_deref(), Some(repo.as_path()), "{}", turn.stage);
+        assert_eq!(
+            turn.approval_policy.project_root.as_deref(),
+            Some(repo.as_path()),
+            "{}: the turn's folder is its project root",
+            turn.stage
+        );
+        let scratch = turn.approval_policy.scratch_dir.as_deref();
+        assert!(
+            scratch.is_some_and(|d| d.starts_with(&h.base)),
+            "{}: no private temp folder: {scratch:?}",
+            turn.stage
+        );
+        assert!(
+            !scratch.unwrap().exists(),
+            "{}: the turn's temp folder outlived the turn",
+            turn.stage
+        );
+        assert_turn_runs_no_project_commands(
+            &turn.stage,
+            &turn.approval_policy,
+            turn.cwd.as_deref(),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// PR #595 review (shepherd's call): a requirements turn runs in the person's main checkout,
+// not a managed worktree, so no project check is pinned at a base commit. Carrying the run's
+// confirmed commands there let a confirmed `npm test` (test.run 30, under dial 75) run on its
+// own in the live checkout, with whatever `test` script the checkout holds now. Scoping a
+// request never runs the project's build, test, or lint commands: confirmed or not, they ask.
+// ---------------------------------------------------------------------------------------
+
+/// The shell commands a requirements or completion-check turn must never run on its own: the
+/// run's confirmed test command, and one nobody confirmed.
+fn assert_turn_runs_no_project_commands(
+    stage: &str,
+    policy: &tamma_providers::approvals::ReadPolicy,
+    root: Option<&std::path::Path>,
+) {
+    let bash = |id: &str, command: &str| -> tamma_providers::driver::ApprovalRequest {
+        serde_json::from_value(json!({"request_id": id, "tool_name": "Bash",
+            "input": {"command": command}}))
+        .unwrap()
+    };
+    assert!(
+        !policy.allows(root, &bash("c1", "npm test")),
+        "{stage}: the confirmed `npm test` ran on its own in the person's checkout"
+    );
+    assert!(
+        !policy.allows(root, &bash("c2", "npm run build")),
+        "{stage}: an unconfirmed command ran on its own in the person's checkout"
+    );
+    assert!(
+        policy.commands.is_empty(),
+        "{stage}: the turn carries the run's confirmed commands: {:?}",
+        policy.commands
+    );
+}
+
+#[test]
+fn a_requirements_turn_never_runs_the_projects_commands_in_the_persons_checkout() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let mut cfg = h.config();
+    cfg.ports.requirements = model.clone();
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({"test_command": ["npm", "test"], "confirmed_commands": [["npm", "test"]]}))
+    }));
+    h.seed_finished_tutorial();
+    set_dial(&wf, 75);
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "repo_path": repo.to_string_lossy(), "brief": "Sort the grid rows by any column",
+                "input": {"original_request": "Sort the grid rows by any column"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    // The work run does hold the confirmed command: only the requirements turn drops it.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let confirmed: String = db
+        .query_row(
+            "SELECT json_extract(params, '$.confirmed_commands') FROM workflows WHERE workflow_id = ?1",
+            [&work],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed, r#"[["npm","test"]]"#);
+    let turns = model.turns.lock().unwrap();
+    assert!(!turns.is_empty(), "no requirements turn ran");
+    for turn in turns.iter() {
+        assert_eq!(turn.cwd.as_deref(), Some(repo.as_path()), "{}", turn.stage);
+        assert_eq!(turn.approval_policy.dial, 75, "{}", turn.stage);
+        assert_turn_runs_no_project_commands(
+            &turn.stage,
+            &turn.approval_policy,
+            turn.cwd.as_deref(),
+        );
     }
 }

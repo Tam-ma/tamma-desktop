@@ -971,16 +971,33 @@ impl Workflows {
                         &set,
                     )
                 })?;
-                // The work run's policy (the global dial, no worktree edits): a read under the
-                // dial is decided by the rules, never sent to the person. Without the work row
-                // (as in the devruns driver), the global dial alone: never the default dial 0.
+                // The work run's dial: a read under it is decided by the rules, never sent to
+                // the person. Read-only, and no project commands: the turn runs in the
+                // person's own checkout, where no check is pinned. Without the work row (as in
+                // the devruns driver), the global dial alone: never the default dial 0.
+                let mut _turn_temp: Option<TurnTemp> = None;
                 let approval_policy = match work.as_ref() {
-                    Some(work) => self.approval_policy(work)?,
-                    None => tamma_providers::approvals::ReadPolicy {
-                        dial: self.read(crate::policy::load_policy)?.global_dial,
-                        net: self.net_hosts_for(&row.project_id),
-                        ..Default::default()
-                    },
+                    Some(work) => self.person_checkout_policy(work)?,
+                    None => {
+                        // Its own private temp folder (0700), removed when the turn ends, so
+                        // the OS sandbox stays armed.
+                        let id = format!("req-{}", uuid::Uuid::now_v7());
+                        let scratch_dir =
+                            crate::evidence::ensure_run_temp_dir(&self.cfg.dir, &id).ok();
+                        if scratch_dir.is_some() {
+                            _turn_temp = Some(TurnTemp {
+                                dir: self.cfg.dir.clone(),
+                                id,
+                            });
+                        }
+                        tamma_providers::approvals::ReadPolicy {
+                            dial: self.read(crate::policy::load_policy)?.global_dial,
+                            net: self.net_hosts_for(&row.project_id),
+                            project_root: repo.clone(),
+                            scratch_dir,
+                            ..Default::default()
+                        }
+                    }
                 };
                 let turn = RequirementsTurn {
                     op_id,
@@ -2308,4 +2325,16 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
 /// A new requirements run id.
 pub(crate) fn new_run_id() -> String {
     format!("{RUN_PREFIX}{}", new_id())
+}
+
+/// A requirements turn's own private temp folder, removed when the turn ends.
+struct TurnTemp {
+    dir: std::path::PathBuf,
+    id: String,
+}
+
+impl Drop for TurnTemp {
+    fn drop(&mut self) {
+        crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+    }
 }

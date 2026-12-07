@@ -3078,8 +3078,8 @@ fn accept_until_done(wf: &Workflows, id: &str) -> Value {
     st
 }
 
-#[test]
-fn gridcalc_completion_check_of_merged_code_reads_under_the_dial_never_ask() {
+/// The completion check of merged code (a run with `cargo test` confirmed), every chat request.
+fn merged_code_completion_calls() -> Vec<ChatRequest> {
     let (h, repo) = Harness::new().with_git();
     let chat = RecordingChat::new(CompletionChat::all_done());
     let wf = open_with_local_forge(&h, None, Some(chat.clone()));
@@ -3096,11 +3096,12 @@ fn gridcalc_completion_check_of_merged_code_reads_under_the_dial_never_ask() {
     let st = accept_until_done(&wf, &id);
     assert_ended(&st);
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
-    assert_completion_reads_under_the_dial_never_ask(&chat.calls.lock().unwrap());
+    let calls = chat.calls.lock().unwrap().clone();
+    calls
 }
 
-#[test]
-fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
+/// The completion check of a plan (a project with `npm test` confirmed), every chat request.
+fn plan_completion_calls() -> Vec<ChatRequest> {
     let (h, repo) = Harness::new().with_git();
     let chat = RecordingChat::new(Arc::new(CompletionChat {
         landing_goal: "document".into(),
@@ -3110,6 +3111,9 @@ fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
     let wf = open_with_local_forge(&h, None, Some(chat.clone()));
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({"test_command": ["npm", "test"], "confirmed_commands": [["npm", "test"]]}))
+    }));
     let started = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": "shop",
@@ -3122,5 +3126,71 @@ fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
     let st = accept_until_done(&wf, &id);
     assert_ended(&st);
     assert_eq!(st["completion_check"]["summary"], "Plan accepted", "{st}");
-    assert_completion_reads_under_the_dial_never_ask(&chat.calls.lock().unwrap());
+    let calls = chat.calls.lock().unwrap().clone();
+    calls
+}
+
+#[test]
+fn gridcalc_completion_check_of_merged_code_reads_under_the_dial_never_ask() {
+    assert_completion_reads_under_the_dial_never_ask(&merged_code_completion_calls());
+}
+
+#[test]
+fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
+    assert_completion_reads_under_the_dial_never_ask(&plan_completion_calls());
+}
+
+// ---------------------------------------------------------------------------------------
+// PR #595 review (shepherd's call): the completion check runs in the person's main checkout,
+// not a managed worktree, so no project check is pinned at a base commit. Carrying the run's
+// confirmed commands there let a confirmed test command (test.run 30, under dial 75) run on
+// its own in the live checkout, after a merge that may have changed what its script runs,
+// past the parent-commit pin the run's own verified commands go through. The completion check
+// compares the result with the request: it never runs the project's commands on its own.
+// ---------------------------------------------------------------------------------------
+
+/// Neither the run's confirmed commands nor an unconfirmed one run without the person in any
+/// completion check turn.
+fn assert_completion_runs_no_project_commands(calls: &[ChatRequest], confirmed: &str) {
+    let checks: Vec<&ChatRequest> = calls
+        .iter()
+        .filter(|c| c.text == "Completion check")
+        .collect();
+    assert!(!checks.is_empty(), "no completion check turn ran");
+    let bash = |id: &str, command: &str| -> tamma_providers::driver::ApprovalRequest {
+        serde_json::from_value(json!({"request_id": id, "tool_name": "Bash",
+            "input": {"command": command}}))
+        .unwrap()
+    };
+    for check in checks {
+        let policy = &check.approval_policy;
+        let root = check.cwd.as_deref();
+        assert_eq!(
+            policy.dial, 75,
+            "the completion check's dial is the global dial"
+        );
+        assert!(
+            !policy.allows(root, &bash("c1", confirmed)),
+            "the confirmed `{confirmed}` ran on its own in the person's checkout"
+        );
+        assert!(
+            !policy.allows(root, &bash("c2", "npm run build")),
+            "an unconfirmed command ran on its own in the person's checkout"
+        );
+        assert!(
+            policy.commands.is_empty(),
+            "the completion check carries the run's confirmed commands: {:?}",
+            policy.commands
+        );
+    }
+}
+
+#[test]
+fn a_completion_check_of_merged_code_never_runs_the_projects_commands() {
+    assert_completion_runs_no_project_commands(&merged_code_completion_calls(), "cargo test");
+}
+
+#[test]
+fn a_completion_check_of_a_plan_never_runs_the_projects_commands() {
+    assert_completion_runs_no_project_commands(&plan_completion_calls(), "npm test");
 }
