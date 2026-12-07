@@ -90,6 +90,10 @@ pub struct OpenSession {
     pub grant_id: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Set only by Tamma (never read from a request): a header the headless tab adds to one
+    /// origin's requests before it opens `url`.
+    #[serde(skip)]
+    pub origin_secret: Option<OriginSecret>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -296,7 +300,19 @@ impl BrowserBroker {
             };
             let handle = self.profiles.open_profile(&pid)?;
             self.open_profile_event(&handle);
-            match backend.open_tab(TabTarget::Profile(&handle)) {
+            let opened = backend
+                .open_tab(TabTarget::Profile(&handle))
+                .and_then(|tab| match &req.origin_secret {
+                    Some(secret) => match backend.add_origin_header(&tab, secret) {
+                        Ok(()) => Ok(tab),
+                        Err(e) => {
+                            backend.close_tab(&tab);
+                            Err(e)
+                        }
+                    },
+                    None => Ok(tab),
+                });
+            match opened {
                 Ok(tab) => (tab, Some(handle), None),
                 Err(e) => {
                     let _ = self.profiles.close(&handle);
@@ -354,10 +370,14 @@ impl BrowserBroker {
                 return Err(e);
             }
         }
+        self.opened_session(&sid, caps)
+    }
+
+    fn opened_session(&self, sid: &str, caps: BackendCapabilities) -> Result<SessionView> {
         let st = lock(&self.state);
         let s = st
             .sessions
-            .get(&sid)
+            .get(sid)
             .ok_or_else(|| CuError::not_found("session closed"))?;
         Ok(view(s, caps))
     }
@@ -403,22 +423,14 @@ impl BrowserBroker {
         Ok(json!({"closed": true, "ephemeral_cleaned": cleaned}))
     }
 
-    /// The common admission path for one operation.
-    #[allow(clippy::too_many_arguments)]
-    fn run<T>(
+    /// Validates session ownership, capabilities, document freshness, and external grant scope.
+    fn prepare_session(
         &self,
         thread_id: &str,
-        session_id: &str,
+        session: &mut Session,
+        grants: &mut HashMap<String, AttachGrant>,
         op: PreviewOp,
-        reference: Option<&str>,
-        detail: Value,
-        f: impl FnOnce(&dyn BrowserBackend, &mut Session, Option<(&str, bool)>) -> Result<T>,
-    ) -> Result<T> {
-        let mut st = lock(&self.state);
-        let BrokerState {
-            sessions, grants, ..
-        } = &mut *st;
-        let session = owned_mut(sessions, thread_id, session_id)?;
+    ) -> Result<Arc<dyn BrowserBackend>> {
         let backend = self.backend(session.backend);
         let caps = backend.capabilities();
         if !caps.supports(op) {
@@ -468,13 +480,20 @@ impl BrowserBroker {
                 ));
             }
         }
-        let node = match reference {
-            Some(r) => {
-                let (node, sensitive) = resolve_ref(session, r)?;
-                Some((node, sensitive))
-            }
-            None => None,
-        };
+        Ok(backend)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_audited<T>(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        session: &mut Session,
+        op: PreviewOp,
+        reference: Option<&str>,
+        detail: Value,
+        f: impl FnOnce(&mut Session) -> Result<T>,
+    ) -> Result<T> {
         let audited = !matches!(
             op,
             PreviewOp::Snapshot | PreviewOp::Console | PreviewOp::Network
@@ -501,8 +520,7 @@ impl BrowserBroker {
                     .tag("browserSession", session_id),
             )?;
         }
-        let node_ref = node.as_ref().map(|(n, s)| (n.as_str(), *s));
-        let result = f(backend.as_ref(), session, node_ref);
+        let result = f(session);
         if audited {
             let (ty, outcome) = match &result {
                 Ok(_) => ("BROWSER.ACTION.COMPLETED", json!({"ok": true})),
@@ -519,6 +537,55 @@ impl BrowserBroker {
             );
         }
         result
+    }
+
+    /// The common admission path for an operation without an element ref.
+    fn run<T>(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        op: PreviewOp,
+        detail: Value,
+        f: impl FnOnce(&dyn BrowserBackend, &mut Session) -> Result<T>,
+    ) -> Result<T> {
+        let mut st = lock(&self.state);
+        let BrokerState {
+            sessions, grants, ..
+        } = &mut *st;
+        let session = owned_mut(sessions, thread_id, session_id)?;
+        let backend = self.prepare_session(thread_id, session, grants, op)?;
+        self.execute_audited(thread_id, session_id, session, op, None, detail, |s| {
+            f(backend.as_ref(), s)
+        })
+    }
+
+    /// The common admission path for an operation targeting an element ref.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_ref<T>(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        op: PreviewOp,
+        reference: &str,
+        detail: Value,
+        f: impl FnOnce(&dyn BrowserBackend, &mut Session, &str, bool) -> Result<T>,
+    ) -> Result<T> {
+        let mut st = lock(&self.state);
+        let BrokerState {
+            sessions, grants, ..
+        } = &mut *st;
+        let session = owned_mut(sessions, thread_id, session_id)?;
+        let backend = self.prepare_session(thread_id, session, grants, op)?;
+        let (node, sensitive) = resolve_ref(session, reference)?;
+        self.execute_audited(
+            thread_id,
+            session_id,
+            session,
+            op,
+            Some(reference),
+            detail,
+            |s| f(backend.as_ref(), s, &node, sensitive),
+        )
     }
 
     pub fn navigate(&self, thread_id: &str, session_id: &str, url: &str) -> Result<Value> {
@@ -552,9 +619,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Navigate,
-            None,
             json!({"target": strip_url_credentials(url)}),
-            |b, s, _| {
+            |b, s| {
                 let doc = b.navigate(&s.tab, url)?;
                 s.ref_generation += 1;
                 s.refs.clear();
@@ -607,9 +673,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Snapshot,
-            None,
             json!({}),
-            |b, s, _| {
+            |b, s| {
                 let nodes = b.snapshot(&s.tab)?;
                 s.refs.clear();
                 let generation = s.ref_generation;
@@ -644,14 +709,13 @@ impl BrowserBroker {
     }
 
     pub fn click(&self, thread_id: &str, session_id: &str, reference: &str) -> Result<Value> {
-        self.run(
+        self.run_with_ref(
             thread_id,
             session_id,
             PreviewOp::Click,
-            Some(reference),
+            reference,
             json!({}),
-            |b, s, node| {
-                let (node, _) = node.ok_or_else(|| CuError::invalid("ref is required"))?;
+            |b, s, node, _| {
                 b.click(&s.tab, node)?;
                 Ok(json!({"clicked": true}))
             },
@@ -666,15 +730,14 @@ impl BrowserBroker {
         text: &str,
     ) -> Result<Value> {
         let sensitive = self.ref_is_sensitive(thread_id, session_id, reference);
-        self.run(
+        self.run_with_ref(
             thread_id,
             session_id,
             PreviewOp::Type,
-            Some(reference),
+            reference,
             // Typed text is never audited: only its length and whether it was masked.
             json!({"text_len": text.chars().count(), "masked": sensitive}),
-            |b, s, node| {
-                let (node, sensitive) = node.ok_or_else(|| CuError::invalid("ref is required"))?;
+            |b, s, node, sensitive| {
                 if sensitive && s.backend.is_external() {
                     return Err(CuError::forbidden(
                         codes::SECURE_FIELD,
@@ -702,14 +765,13 @@ impl BrowserBroker {
         reference: &str,
         value: &str,
     ) -> Result<Value> {
-        self.run(
+        self.run_with_ref(
             thread_id,
             session_id,
             PreviewOp::Select,
-            Some(reference),
+            reference,
             json!({"value_len": value.chars().count()}),
-            |b, s, node| {
-                let (node, _) = node.ok_or_else(|| CuError::invalid("ref is required"))?;
+            |b, s, node, _| {
                 b.select(&s.tab, node, value)?;
                 Ok(json!({"selected": true}))
             },
@@ -721,9 +783,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Screenshot,
-            None,
             json!({}),
-            |b, s, _| {
+            |b, s| {
                 let shot = b.screenshot(&s.tab)?;
                 Ok(json!({"screenshot": shot, "delivery": "media_stream"}))
             },
@@ -735,6 +796,17 @@ impl BrowserBroker {
         &self,
         thread_id: &str,
         url: Option<String>,
+    ) -> Result<SessionView> {
+        self.open_headless_session_with_secret(thread_id, url, None)
+    }
+
+    /// [`Self::open_headless_session`], with `secret`'s header on every request the tab sends to
+    /// its origin, starting before `url` opens.
+    pub fn open_headless_session_with_secret(
+        &self,
+        thread_id: &str,
+        url: Option<String>,
+        origin_secret: Option<OriginSecret>,
     ) -> Result<SessionView> {
         let caps = self.backend(BackendKind::HeadlessChromium).capabilities();
         if !caps.headless {
@@ -750,6 +822,7 @@ impl BrowserBroker {
                 profile: Some(super::profile::EPHEMERAL.to_owned()),
                 grant_id: None,
                 url,
+                origin_secret,
             },
         )
     }
@@ -764,9 +837,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Screenshot,
-            None,
             json!({"artifact": true}),
-            |b, s, _| b.capture_screenshot_png(&s.tab),
+            |b, s| b.capture_screenshot_png(&s.tab),
         )
     }
 
@@ -796,9 +868,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Snapshot,
-            None,
             json!({}),
-            |b, s, _| {
+            |b, s| {
                 if !s.backend.is_headless() {
                     return Err(CuError::forbidden(
                         codes::CONSENT_REQUIRED,
@@ -820,9 +891,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Console,
-            None,
             json!({}),
-            |b, s, _| {
+            |b, s| {
                 let limit = filter.limit.unwrap_or(100).min(MAX_LOG_LIMIT);
                 let entries: Vec<Value> = b
                     .console(&s.tab)?
@@ -857,9 +927,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Network,
-            None,
             json!({}),
-            |b, s, _| {
+            |b, s| {
                 let limit = filter.limit.unwrap_or(100).min(MAX_LOG_LIMIT);
                 let entries: Vec<Value> = b
                     .network(&s.tab)?
@@ -922,9 +991,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Viewport,
-            None,
             json!({"viewport": v}),
-            |b, s, _| {
+            |b, s| {
                 b.set_viewport(&s.tab, &v)?;
                 s.viewport = Some(v);
                 Ok(json!({"viewport": v}))
@@ -937,9 +1005,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Appearance,
-            None,
             json!({"appearance": a}),
-            |b, s, _| {
+            |b, s| {
                 b.set_appearance(&s.tab, a)?;
                 s.appearance = a;
                 Ok(json!({"appearance": a}))
@@ -966,9 +1033,8 @@ impl BrowserBroker {
             thread_id,
             session_id,
             PreviewOp::Recording,
-            None,
             json!({"on": on}),
-            |b, s, _| {
+            |b, s| {
                 b.set_recording(&s.tab, on)?;
                 s.recording = on;
                 Ok(json!({"recording": on, "indicator": if on { "visible" } else { "hidden" }, "retention": "scoped_expiring"}))
@@ -1216,3 +1282,6 @@ fn resolve_ref(session: &Session, reference: &str) -> Result<(String, bool)> {
     }
     session.refs.get(reference).cloned().ok_or_else(stale)
 }
+
+#[cfg(test)]
+mod availability_tests;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cannotRunReason,
   formatRelativeChecked,
   getProviderStatusKey,
   getProviderSummary,
@@ -9,6 +10,7 @@ import {
   normalizeProviderInstance,
   type ProviderDetection,
 } from "./providerStatus";
+import { ALL_CLI_DRIVERS, installDocsFor } from "./providerDriverMeta";
 
 function makeDetection(patch: Partial<ProviderDetection> = {}): ProviderDetection {
   return {
@@ -176,5 +178,54 @@ describe("providerStatus", () => {
     expect(formatRelativeChecked(100_000, 145_000)).toBe("Checked 45s ago");
     expect(formatRelativeChecked(100_000, 100_000 + 3 * 60_000)).toBe("Checked 3m ago");
     expect(formatRelativeChecked(null, 100_000)).toBeNull();
+  });
+});
+
+describe("a tool Tamma can't find", () => {
+  it("reads whether only the desktop app is installed, and another app's copy", () => {
+    const det = normalizeDetection({
+      driver: "antigravity",
+      binary_name: "agy",
+      installed: false,
+      auth_state: "unknown",
+      auth_detail: "The desktop app is installed, but not its command-line tool `agy`.",
+      // An older service still sends the folders it looked in: they are not kept for display.
+      searched: ["D:\\Profiles\\dev\\AppData\\Local\\agy\\bin"],
+      app_installed: true,
+      checked_at_ms: 1,
+    });
+    expect(det?.appInstalled).toBe(true);
+    expect(det?.otherAppCopy).toBe(false);
+    expect(det && "searched" in det).toBe(false);
+    const summary = getProviderSummary({ enabled: true, driver: "antigravity" }, det!);
+    expect(summary.headline).toContain("agy");
+    expect(summary.headline).not.toContain("PATH");
+    const copy = normalizeDetection({ driver: "antigravity", binary_name: "agy", installed: true, other_app_copy: true });
+    expect(copy?.otherAppCopy).toBe(true);
+  });
+
+  it("never says only 'not on PATH'", () => {
+    const summary = getProviderSummary(
+      { enabled: true, driver: "claudeAgent" },
+      makeDetection({ installed: false, authDetail: "", binaryPath: null }),
+    );
+    expect(summary.headline).toBe("Not found");
+    expect(summary.detail).not.toContain("PATH");
+  });
+
+  it("links official install steps only for built-in tools", () => {
+    expect(installDocsFor("claudeAgent")).toBe("https://code.claude.com/docs/en/setup");
+    expect(installDocsFor("antigravity")).toBe("https://antigravity.google/docs/getting-started");
+    for (const d of ALL_CLI_DRIVERS) expect(installDocsFor(d.driverKind)).toMatch(/^https:\/\//);
+    // ACP agents' links come from the registry: never shown as install steps.
+    expect(installDocsFor("acpRegistry:goose")).toBeNull();
+    expect(installDocsFor("unknown")).toBeNull();
+  });
+});
+
+describe("cannotRunReason", () => {
+  it("says why a multi-line message couldn't go through a .cmd file", () => {
+    expect(cannotRunReason("multiline_through_batch_shim")).toContain(".cmd");
+    expect(cannotRunReason("something_newer")).toBe(cannotRunReason(null));
   });
 });

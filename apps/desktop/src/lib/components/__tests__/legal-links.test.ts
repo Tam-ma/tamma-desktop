@@ -32,7 +32,7 @@ const SENT = [
   "results: whether each step’s tests, lint and review passed or failed",
   "fingerprints and sizes: the type, SHA-256 fingerprint and size of what each step produced, never its content",
   "step labels and failure reasons: short labels and reason codes from a fixed list",
-  "random identifiers: an id for your computer, its signing public key and that key’s fingerprint, ids for each request and run, and the name of the playbook used. These are not linked to your name inside Tamma AI",
+  "random identifiers for your computer and for tracking each request and its work, your computer’s public signing key and its fingerprint, and the name of the playbook used. Tamma AI does not link these to your name",
   "timestamps: the exact time of each request, used to reject replayed requests",
   "the app version, used to tell you when an update is required",
   "a device name: “Tamma Desktop”, unless you give the device another name from the command line",

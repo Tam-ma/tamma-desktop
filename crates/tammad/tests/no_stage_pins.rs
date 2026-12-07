@@ -1,6 +1,7 @@
 //! Workflows name roles, never accounts. A source guard: no workflow stage, delegated child
 //! or Tamma AI step chooses a provider account itself — each resolves through its role's
 //! ranking (Settings → Agents → Roles).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -78,9 +79,16 @@ fn delegated_children_follow_their_roles_ranking() {
             "a live switch is never saved as a pin ({pin})"
         );
     }
+    assert!(switch.contains("apply_provider_switch("));
+    let apply = function(&delegation, "apply_provider_switch");
     assert!(
-        switch.contains("NEXT_TURN_START"),
-        "a live switch applies to the next turn only"
+        apply.contains("providers.switch_route(")
+            && apply.contains("remove(crate::tree::NEXT_TURN_START)"),
+        "a live switch uses the hub's one-turn selection and supersedes any legacy next-turn start"
+    );
+    assert!(
+        !apply.contains("target_instance_id ="),
+        "a live switch never rewrites the thread's stored pin"
     );
     // No pinning call exists anywhere in the thread runtime.
     let port = source("crates/tamma-threads/src/providers.rs");

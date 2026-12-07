@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use tamma_brain_client::protocol::{
     ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AwaitHumanDirective, Decision,
-    DocumentKind, DocumentSummary, ErrorCode, NextStepRequest, NextStepResponse,
+    DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest, NextStepResponse,
     ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
-    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion,
+    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
 };
 use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
 use tamma_brain_client::{BrainClientError, BrainService};
@@ -36,6 +36,22 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
+}
+
+/// A cancel's answer that is an end: `complete`, `escalate` or `halt` (this cancel's own, or
+/// how the run had already ended). Any other answer leaves the run going on Tamma AI: it is an
+/// error, so the runtime keeps the token and sends the cancel again on resume.
+pub(crate) fn cancel_answer(d: Decision) -> Result<Decision> {
+    match d {
+        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_) => Ok(d),
+        Decision::Execute(_) | Decision::AwaitHuman(_) | Decision::SpawnSubWorkflows(_) => {
+            Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "TAMMA_AI.CANCEL.NOT_ENDED",
+                "Tamma AI did not end the run. Tamma tries again.",
+            ))
+        }
+    }
 }
 
 /// `desktop-requirements` through the signed-in seat.
@@ -172,18 +188,32 @@ fn questions(list: &[WaitQuestion]) -> Vec<ReqQuestion> {
         .collect()
 }
 
-fn kind_str<T: serde::Serialize>(kind: &T) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "question".into())
+/// The wire name of a wait's kind (its `snake_case` serde name).
+fn wait_kind_str(kind: HumanWaitKind) -> String {
+    match kind {
+        HumanWaitKind::Question => "question",
+        HumanWaitKind::PlanDecision => "plan_decision",
+        HumanWaitKind::ActionApproval => "action_approval",
+        HumanWaitKind::Escalation => "escalation",
+    }
+    .to_owned()
+}
+
+/// The wire name of what a run waits for (its `snake_case` serde name).
+fn waiting_for_str(waiting_for: WaitingFor) -> String {
+    match waiting_for {
+        WaitingFor::Human => "human",
+        WaitingFor::Step => "step",
+        WaitingFor::Children => "children",
+    }
+    .to_owned()
 }
 
 pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
         stage_id: a.stage_id.clone(),
-        kind: kind_str(&a.kind),
+        kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
         options: a
@@ -192,7 +222,9 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
-        expires_at_ms: i64::try_from(a.expires_at_ms).ok(),
+        expires_at_ms: (a.expires_at_ms > 0)
+            .then(|| i64::try_from(a.expires_at_ms).ok())
+            .flatten(),
     }
 }
 
@@ -200,7 +232,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
         stage_id: a.stage_id.clone(),
-        kind: kind_str(&a.kind),
+        kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
         options: a
@@ -209,7 +241,10 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
-        expires_at_ms: a.expires_at_ms.and_then(|v| i64::try_from(v).ok()),
+        expires_at_ms: a
+            .expires_at_ms
+            .filter(|v| *v > 0)
+            .and_then(|v| i64::try_from(v).ok()),
     }
 }
 
@@ -259,7 +294,7 @@ pub(crate) fn active(r: &WireActiveRun) -> ActiveRun {
         workflow_id: r.workflow_id.clone(),
         stage_id: r.stage_id.clone(),
         stage_label: r.stage_label.clone(),
-        waiting_for: kind_str(&r.waiting_for),
+        waiting_for: waiting_for_str(r.waiting_for),
         wait: r.wait.as_ref().map(active_wait),
         round: r.round,
         thread_id: r.run_context.as_ref().map(|c| c.thread_id.clone()),
@@ -310,27 +345,53 @@ impl RequirementsBackend for BrainRequirements {
             stage_id: stage_id.to_owned(),
             receipt: wire_receipt(receipt),
         };
-        self.block(self.service.requirements_next_step(&req))
-            .map(advance)
-            .map_err(remote_error)
+        match self.block(self.service.requirements_next_step(&req)) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
+                token: token.to_owned(),
+                decision: ReqDecision::Halt {
+                    code: "unknown_instance".into(),
+                    message: "The remote requirements run expired; continuing from local state."
+                        .into(),
+                },
+                remote_run_id: None,
+            }),
+            Err(e) => Err(remote_error(e)),
+        }
     }
 
     fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
-        self.block(self.service.requirements_respond(token, wait_id, choice))
-            .map(advance)
-            .map_err(remote_error)
+        match self.block(self.service.requirements_respond(token, wait_id, choice)) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
+                token: token.to_owned(),
+                decision: ReqDecision::Halt {
+                    code: "unknown_instance".into(),
+                    message: "The remote requirements run expired; continuing from local state."
+                        .into(),
+                },
+                remote_run_id: None,
+            }),
+            Err(e) => Err(remote_error(e)),
+        }
     }
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         match self.block(self.service.requirements_cancel(token)) {
-            Ok(r) => Ok(advance(r)),
-            // Already finished on the server: nothing left to end there.
-            // Already finished on the server, or a child run its root ends: nothing left to
-            // end from here.
+            Ok(mut r) => {
+                r.decision = cancel_answer(r.decision)?;
+                Ok(advance(r))
+            }
+            // Already finished or retention-pruned on the server, or a child run its root ends:
+            // nothing left to end from here.
             Err(e)
                 if matches!(
                     e.code(),
-                    Some(ErrorCode::InstanceFinished | ErrorCode::NotARoot)
+                    Some(
+                        ErrorCode::InstanceFinished
+                            | ErrorCode::NotARoot
+                            | ErrorCode::UnknownInstance
+                    )
                 ) =>
             {
                 Ok(Advance {
@@ -461,5 +522,24 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
+    }
+    #[tokio::test]
+    async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = BrainService::open(
+            tamma_brain_client::BrainConfig::new(dir.path().into()),
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap();
+        let intake = BrainRequirements {
+            service: Arc::new(service),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            intake.block(async { std::panic::panic_any(41_u32) })
+        }))
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<u32>(), Some(&41));
+        assert!(intake.active(None).unwrap().is_none());
     }
 }

@@ -1,9 +1,11 @@
 //! Audited Win32 shim for the live tool `PATH` ([`crate::tool_path`]): reads the environment
 //! Windows keeps in the registry, and hears when it changes.
 //!
-//! - [`SystemRegistry`] reads `HKCU\Environment` and
-//!   `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, read-only, without
-//!   expanding (`%VARS%` are expanded by [`tamma_core::tool_path::registry_path`]).
+//! - The environment in the registry (`Path`) is read by
+//!   [`tamma_core::tool_path::SystemRegistry`], which the app shares.
+//! - [`SystemApps`] lists the programs Windows shows as installed (the `Uninstall` keys in
+//!   `HKCU` and `HKLM`, and `WOW6432Node`), read-only: only each one's `DisplayName`,
+//!   `InstallLocation` and `DisplayIcon`.
 //! - [`listen_for_environment_changes`] keeps a hidden top-level window (message-only windows
 //!   don't get broadcasts) on its own thread and reports each `WM_SETTINGCHANGE` whose `lParam`
 //!   is `"Environment"`: what installers, `setx` and the System settings send after changing
@@ -16,14 +18,14 @@
 
 use std::sync::mpsc::Sender;
 
-use tamma_core::tool_path::{EnvRegistry, EnvScope, RegValue};
+use tamma_core::tool_path::{AppRegistry, InstalledApp, RegValue};
 use windows_sys::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RRF_NOEXPAND,
-    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
@@ -35,86 +37,173 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// The environment in the registry, read-only.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemRegistry;
-
-impl EnvRegistry for SystemRegistry {
-    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue> {
-        let (root, subkey) = match scope {
-            EnvScope::User => (HKEY_CURRENT_USER, "Environment"),
-            EnvScope::System => (
-                HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
+/// The string value `name` of `root\subkey`, raw (`REG_EXPAND_SZ` is not expanded), or `None`.
+fn read_string(root: HKEY, subkey: &str, name: &str) -> Option<RegValue> {
+    if name.is_empty() || name.contains('\0') || subkey.contains('\0') {
+        return None;
+    }
+    let (subkey, value) = (wide_z(subkey), wide_z(name));
+    // The raw string and its type: `REG_EXPAND_SZ` is expanded by the caller.
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    // The value may grow between the two calls (an installer writing it): ask again.
+    for _ in 0..4 {
+        let mut kind = 0u32;
+        let mut needed = 0u32;
+        // SAFETY: `subkey` and `value` are NUL-terminated UTF-16 strings that outlive the
+        // call; a null data pointer only asks for the size (in bytes) and the type.
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut needed,
+            )
         };
-        if name.is_empty() || name.contains('\0') {
+        if rc != ERROR_SUCCESS {
             return None;
         }
-        let (subkey, value) = (wide_z(subkey), wide_z(name));
-        // The raw string and its type: `REG_EXPAND_SZ` is expanded by the caller.
-        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-        // The value may grow between the two calls (an installer writing it): ask again.
-        for _ in 0..4 {
-            let mut kind = 0u32;
-            let mut needed = 0u32;
-            // SAFETY: `subkey` and `value` are NUL-terminated UTF-16 strings that outlive the
-            // call; a null data pointer only asks for the size (in bytes) and the type.
-            let rc = unsafe {
-                RegGetValueW(
-                    root,
-                    subkey.as_ptr(),
-                    value.as_ptr(),
-                    flags,
-                    &mut kind,
-                    std::ptr::null_mut(),
-                    &mut needed,
-                )
-            };
-            if rc != ERROR_SUCCESS {
-                return None;
-            }
-            // Room for the value and its terminator; a `Path` is far smaller than this cap.
-            let units = (needed as usize).div_ceil(2) + 1;
-            if units > 1 << 20 {
-                return None;
-            }
-            let mut buf = vec![0u16; units];
-            let mut len = u32::try_from(units * 2).ok()?;
-            // SAFETY: `buf` holds `len` bytes and `len` is passed as its size; Windows writes at
-            // most that many and sets `len` to the bytes written.
-            let rc = unsafe {
-                RegGetValueW(
-                    root,
-                    subkey.as_ptr(),
-                    value.as_ptr(),
-                    flags,
-                    &mut kind,
-                    buf.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-            if rc == ERROR_MORE_DATA {
-                continue;
-            }
-            if rc != ERROR_SUCCESS {
-                return None;
-            }
-            buf.truncate((len as usize / 2).min(buf.len()));
-            while buf.last() == Some(&0) {
-                buf.pop();
-            }
-            // A NUL inside would cut the value short (and can't go in an environment).
-            if buf.contains(&0) {
-                return None;
-            }
-            return Some(RegValue {
-                value: String::from_utf16_lossy(&buf),
-                expand: kind == REG_EXPAND_SZ,
-            });
+        // Room for the value and its terminator; a `Path` is far smaller than this cap.
+        let units = (needed as usize).div_ceil(2) + 1;
+        if units > 1 << 20 {
+            return None;
         }
-        None
+        let mut buf = vec![0u16; units];
+        let mut len = u32::try_from(units * 2).ok()?;
+        // SAFETY: `buf` holds `len` bytes and `len` is passed as its size; Windows writes at
+        // most that many and sets `len` to the bytes written.
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc == ERROR_MORE_DATA {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        buf.truncate((len as usize / 2).min(buf.len()));
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        // A NUL inside would cut the value short (and can't go in an environment).
+        if buf.contains(&0) {
+            return None;
+        }
+        return Some(RegValue {
+            value: String::from_utf16_lossy(&buf),
+            expand: kind == REG_EXPAND_SZ,
+        });
     }
+    None
+}
+
+/// The `Uninstall` keys Windows lists installed programs under.
+const UNINSTALL_KEYS: [(HKEY, &str); 3] = [
+    (
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+];
+
+/// At most this many programs are read from each key.
+const MAX_UNINSTALL_ENTRIES: u32 = 4096;
+
+/// The programs Windows lists as installed, read-only.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemApps;
+
+impl AppRegistry for SystemApps {
+    fn installed(&self) -> Vec<InstalledApp> {
+        let mut apps = Vec::new();
+        for (root, key) in UNINSTALL_KEYS {
+            for sub in subkeys(root, key) {
+                let entry = format!(r"{key}\{sub}");
+                let Some(name) = read_string(root, &entry, "DisplayName")
+                    .map(|n| n.value.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let expanded = |v: RegValue| {
+                    if v.expand {
+                        tamma_core::tool_path::expand_env_strings(&v.value, &|n| {
+                            std::env::var(n).ok()
+                        })
+                    } else {
+                        v.value
+                    }
+                };
+                let location = read_string(root, &entry, "InstallLocation").map(expanded);
+                let icon = read_string(root, &entry, "DisplayIcon").map(expanded);
+                // Only a local folder: never a share, a relative path or a bare program name.
+                if let Some(folder) =
+                    tamma_core::tool_path::app_folder(location.as_deref(), icon.as_deref())
+                {
+                    apps.push(InstalledApp { name, folder });
+                }
+            }
+        }
+        apps
+    }
+}
+
+/// The names of the keys under `root\key` (at most [`MAX_UNINSTALL_ENTRIES`]).
+fn subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let path = wide_z(key);
+    let mut handle: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call, and `handle`
+    // receives the opened key, closed below.
+    let rc = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut handle) };
+    if rc != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for index in 0..MAX_UNINSTALL_ENTRIES {
+        // A key name is at most 255 characters.
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` UTF-16 units and `len` is passed as its size; the class and
+        // time are not asked for (null).
+        let rc = unsafe {
+            RegEnumKeyExW(
+                handle,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            // `ERROR_NO_MORE_ITEMS`, or a key that changed meanwhile: stop.
+            break;
+        }
+        let len = (len as usize).min(buf.len());
+        names.push(String::from_utf16_lossy(&buf[..len]));
+    }
+    // SAFETY: `handle` was opened above and is closed once.
+    unsafe { RegCloseKey(handle) };
+    names
 }
 
 /// Whether a `WM_SETTINGCHANGE` is about the environment (`lParam` names `"Environment"`).
@@ -262,13 +351,16 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_path_reads() {
-        // Read-only: the machine's Path is always set.
-        let path = SystemRegistry.get(EnvScope::System, "Path").unwrap();
-        assert!(!path.value.is_empty());
-        assert_eq!(
-            SystemRegistry.get(EnvScope::User, "TAMMA_NO_SUCH_VARIABLE"),
-            None
-        );
+    #[ignore = "reads this computer's registry; the logic is tested with fakes"]
+    fn installed_programs_read() {
+        // Read-only: whatever is installed, each entry has a name and an absolute folder.
+        for app in SystemApps.installed() {
+            assert!(!app.name.is_empty());
+            assert!(
+                tamma_core::tool_path::is_local_absolute(&app.folder),
+                "{}",
+                app.name
+            );
+        }
     }
 }

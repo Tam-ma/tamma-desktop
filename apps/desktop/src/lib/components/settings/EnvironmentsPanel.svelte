@@ -2,12 +2,16 @@
   Settings → Agents → Environments: label each server, cluster, database and
   connector account with where it runs. Anything without a label counts as
   production. Labels are kept in Tamma's own state, so agents can't change them.
+  Below them sit the approval decisions Tamma remembers per project, which never
+  get past these access rules.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import { daemon } from "../../stores/daemon.svelte";
+  import ApprovalMemoryPanel from "./ApprovalMemoryPanel.svelte";
   import { ENVIRONMENTS, TARGET_KINDS, addDatabase, parseTargets, toLabels, type EnvTarget, type Environment, type TargetKind } from "../../settings/environments";
 
   let targets = $state<EnvTarget[]>([]);
@@ -127,7 +131,7 @@
           </ul>
           {#if kind === "db"}
             <form class="mt-2 flex gap-2" onsubmit={(e) => { e.preventDefault(); add(); }}>
-              <input class="field flex-1 text-xs" dir="ltr" maxlength="256" placeholder={i18n.t("environments.dbPlaceholder")} aria-label={i18n.t("environments.addDb")} bind:value={newDb} data-testid="environments-db-name" />
+              <input {...plainText} class="field flex-1 text-xs" dir="ltr" maxlength="256" placeholder={i18n.t("environments.dbPlaceholder")} aria-label={i18n.t("environments.addDb")} bind:value={newDb} data-testid="environments-db-name" />
               <button type="submit" class="btn btn-sm" disabled={!newDb.trim() || saving} data-testid="environments-db-add">{i18n.t("environments.addDb")}</button>
             </form>
           {/if}
@@ -140,4 +144,6 @@
     </div>
   {/if}
   {#if error}<p class="px-1 text-xs text-danger" role="alert">{error}</p>{/if}
+
+  <ApprovalMemoryPanel />
 </div>

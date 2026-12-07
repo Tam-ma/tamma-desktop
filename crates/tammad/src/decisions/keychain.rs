@@ -1,5 +1,5 @@
-//! Dedicated single-slot OS keychain vaults, scoped to one daemon state root: the
-//! Fast-decisions (Jev) key and the Saqr root key.
+//! Dedicated single-slot vaults in the OS credential store ([`crate::os_store`]), scoped to one
+//! daemon state root: the Fast-decisions (Jev) key and the Saqr root key.
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -27,6 +27,7 @@ pub(crate) struct Keychain {
     scope: String,
 }
 impl Keychain {
+    /// The Fast-decisions (Jev) key of the state root `scope`.
     pub(crate) fn jev(scope: String) -> Self {
         Keychain {
             service: SERVICE,
@@ -34,6 +35,7 @@ impl Keychain {
             scope,
         }
     }
+    /// The Saqr root key of the state root `scope`.
     pub(crate) fn saqr(scope: String) -> Self {
         Keychain {
             service: SAQR_SERVICE,
@@ -41,31 +43,25 @@ impl Keychain {
             scope,
         }
     }
-    fn entry(&self, account: &str, generation: u64) -> Result<keyring::Entry> {
+    fn check(&self, account: &str, generation: u64) -> Result<()> {
         if account != self.slot || generation != 1 {
             return Err(ConnectorError::invalid(
                 "invalid keychain credential reference",
             ));
         }
-        tamma_core::os_keychain::forbid_in_tests(self.service);
-        keyring::Entry::new(self.service, &self.scope).map_err(error)
+        Ok(())
     }
 }
-fn error(e: keyring::Error) -> ConnectorError {
-    if matches!(e, keyring::Error::NoEntry) {
-        ConnectorError::new(ErrorCode::NotFound, "keychain item is absent")
-    } else {
-        ConnectorError::new(ErrorCode::Internal, "OS credential store unavailable")
-    }
+fn unavailable(_: crate::os_store::StoreError) -> ConnectorError {
+    ConnectorError::new(ErrorCode::Internal, "OS credential store unavailable")
 }
 impl SecretVault for Keychain {
     fn backend(&self) -> &'static str {
         "os-keychain"
     }
     fn stage(&self, account: &str, generation: u64, secret: &Secret) -> Result<SecretRef> {
-        self.entry(account, generation)?
-            .set_password(secret.expose())
-            .map_err(error)?;
+        self.check(account, generation)?;
+        crate::os_store::set(self.service, &self.scope, secret.expose()).map_err(unavailable)?;
         Ok(SecretRef {
             backend: self.backend().into(),
             account_id: account.into(),
@@ -78,20 +74,24 @@ impl SecretVault for Keychain {
                 "keychain credential scope mismatch",
             ));
         }
-        Secret::new(
-            self.entry(account, r.generation)?
-                .get_password()
-                .map_err(error)?,
-        )
+        self.check(account, r.generation)?;
+        match crate::os_store::get(self.service, &self.scope).map_err(unavailable)? {
+            Some(value) => Secret::new(value.as_str()),
+            None => Err(ConnectorError::new(
+                ErrorCode::NotFound,
+                "keychain item is absent",
+            )),
+        }
     }
     fn prune(&self, account: &str, keep: Option<u64>) -> Result<()> {
-        let entry = self.entry(account, 1)?;
+        self.check(account, 1)?;
         if keep != Some(1) {
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => (),
-                Err(e) => return Err(error(e)),
-            }
+            crate::os_store::delete(self.service, &self.scope).map_err(unavailable)?;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "keychain/tests/slot.rs"]
+mod tests;

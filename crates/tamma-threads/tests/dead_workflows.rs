@@ -1,4 +1,5 @@
 //! Regression test for Claim 4: dead YAML workflows and unused workflow pins are removed.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

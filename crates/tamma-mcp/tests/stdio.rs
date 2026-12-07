@@ -1,5 +1,6 @@
 //! MCP stdio JSON-RPC round trips: a fake control plane on every OS, and a live in-process
 //! `tammad` on Unix.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;

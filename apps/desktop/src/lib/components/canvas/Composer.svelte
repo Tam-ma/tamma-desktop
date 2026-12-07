@@ -8,6 +8,7 @@
   the next send.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { MAX_RUN_TITLE_CHARS, MAX_RUN_SUMMARY_CHARS } from "../../brain/tamma-ai";
   import { tammaAi } from "../../brain/brain.svelte";
   import { startFailureMessage } from "../../ipc/transport";
@@ -225,7 +226,7 @@
       </div>
     {/if}
     <div class="rounded-composer border border-border bg-surface shadow-composer transition-colors duration-150 hover:border-border-strong focus-within:border-accent">
-      <textarea
+      <textarea {...plainText}
         bind:this={box}
         id="workflow-composer"
         data-testid="composer-input"

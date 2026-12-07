@@ -10,6 +10,7 @@
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
+import type { MessageKey } from "../i18n/catalog.en";
 import { daemon } from "../stores/daemon.svelte";
 
 /** Longest answer, note or change (characters), as tammad accepts. */
@@ -71,6 +72,8 @@ export interface RequirementsRun {
 export interface HeldMessage {
   messageId: string;
   text: string;
+  /** It may reply to what Tamma asked in chat, and that question is still open. */
+  tammaAsked: boolean;
 }
 
 export interface RequirementsDetail extends RequirementsRun {
@@ -98,7 +101,10 @@ function normalizeWait(v: unknown): RequirementsWait | null {
       (x) => x.id,
     ).slice(0, 8),
     questions: normalizeQuestions(o["questions"]),
-    expiresAtMs: nOrNull(o["expires_at_ms"]),
+    expiresAtMs: (() => {
+      const rawExpires = nOrNull(o["expires_at_ms"]);
+      return rawExpires !== null && rawExpires > 0 ? rawExpires : null;
+    })(),
   };
 }
 
@@ -167,22 +173,52 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
     assumptionReason: sOrNull(o["assumption_reason"]),
     heldMessages: uniqueBy(
       arr(o["held_messages"])
-        .map((m) => ({ messageId: s(obj(m)["message_id"]), text: s(obj(m)["text"]).slice(0, MAX_REQUIREMENTS_ANSWER) }))
+        .map((m) => ({
+          messageId: s(obj(m)["message_id"]),
+          text: s(obj(m)["text"]).slice(0, MAX_REQUIREMENTS_ANSWER),
+          tammaAsked: obj(m)["tamma_asked"] === true,
+        }))
         .filter((m) => ID_RE.test(m.messageId)),
       (m) => m.messageId,
     ),
   };
 }
 
+/** Where a held chat message goes. */
+export type HeldRoute = "answer" | "new_request" | "dismiss";
+
 export type RespondChoice = "answer" | "proceed" | "escalate" | "approve" | "change";
+
+/** A refusal in plain words: tammad's own wording (or a validation message) is never shown. */
+export type RequirementsError = Extract<MessageKey, `requirements.error.${string}`>;
+
+/** Codes that mean the request may never have reached Tamma, or Tamma is not running. */
+const UNREACHABLE = new Set([
+  "DAEMON.CLOSED",
+  "DAEMON.TIMEOUT",
+  "DAEMON.IO",
+  "DAEMON.NOT_CONNECTED",
+  "DAEMON.EXITING",
+  "DAEMON.RESTART_FAILED",
+  "DAEMON.BAD_ENDPOINT",
+]);
+
+function refusal(e: unknown): RequirementsError {
+  const { code } = toTransportError(e);
+  if (code === "DAEMON.CONFLICT") return "requirements.error.moved";
+  // A held message already routed or dismissed (another window, an earlier click).
+  if (code === "WORKFLOW.HELD_MESSAGE_GONE") return "requirements.error.handled";
+  if (UNREACHABLE.has(code)) return "requirements.error.unreachable";
+  return "requirements.error.failed";
+}
 
 class RequirementsStore {
   /** Open runs across every project (the sidebar list). */
   runs = $state<RequirementsRun[]>([]);
   /** Loaded details by run id (the thread card). */
   details = $state<Record<string, RequirementsDetail>>({});
-  /** The last refusal, in plain words. */
-  error = $state<string | null>(null);
+  /** The last refusal, as a message to show in the person's language. */
+  error = $state<RequirementsError | null>(null);
   /** The run the person opened from the sidebar (its card is brought into view). */
   focusRun = $state<string | null>(null);
   /** The tammad instance runs were last resumed on; empty until connected. */
@@ -288,22 +324,38 @@ class RequirementsStore {
       await this.refresh();
       return true;
     } catch (e) {
-      this.error = toTransportError(e).message;
+      this.error = refusal(e);
       return false;
     }
   }
 
-  /** Says where a held chat message goes: the open questions, or a new request. */
-  async route(runId: string, messageId: string, route: "answer" | "new_request"): Promise<boolean> {
+  /**
+   * Says where a held chat message goes: the open questions, a new request, or nowhere
+   * (dismissed). Once tammad took it the message is resolved there, so its card goes at once.
+   */
+  async route(runId: string, messageId: string, route: HeldRoute): Promise<boolean> {
     try {
       await this.call({ op: "requirements_route", run_id: runId, message_id: messageId, route });
       this.error = null;
+      this.dropHeld(runId, messageId);
       await this.refresh();
       return true;
     } catch (e) {
-      this.error = toTransportError(e).message;
+      this.error = refusal(e);
+      // A message tammad already resolved (another window, an earlier click) leaves its card.
+      await this.refresh();
       return false;
     }
+  }
+
+  /** Forgets a held message tammad resolved, in the list and in the loaded detail. */
+  private dropHeld(runId: string, messageId: string): void {
+    const detail = this.details[runId];
+    if (detail && detail.heldMessages.some((m) => m.messageId === messageId)) {
+      const heldMessages = detail.heldMessages.filter((m) => m.messageId !== messageId);
+      this.details = { ...this.details, [runId]: { ...detail, heldMessages, heldCount: heldMessages.length } };
+    }
+    this.runs = this.runs.map((r) => (r.runId === runId ? { ...r, heldCount: Math.max(0, r.heldCount - 1) } : r));
   }
 
   /** Ends the run and its work, cleanly. */
@@ -314,7 +366,7 @@ class RequirementsStore {
       await this.refresh();
       return true;
     } catch (e) {
-      this.error = toTransportError(e).message;
+      this.error = refusal(e);
       return false;
     }
   }

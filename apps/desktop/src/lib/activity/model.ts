@@ -1,4 +1,6 @@
 import { arr, b, n, obj, s, sOrNull } from "../ipc/daemon-ops";
+import type { MessageKey } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type ActivityCategory =
   | "message"
@@ -23,6 +25,11 @@ export interface ActivityDecision {
   reason: string;
   answeredBy: string;
   outcome: string;
+  /** `git · read · remote (git.fetch, 25)`; null for actions without one. */
+  shape: string | null;
+  scope: string | null;
+  cost: string | null;
+  parts: string[];
 }
 
 export interface ActivityLink {
@@ -81,6 +88,40 @@ export interface ReplayState {
   run: { id: string; status: string; stage: string | null } | null;
 }
 
+// Older daemon payloads carry display text. Translate their fixed request labels at render time.
+const REQUEST_ACTIVITY_TITLES = new Map<string, MessageKey>([
+  ["Run started", "activity.request.started"],
+  ["Run is waiting for an account", "activity.request.waitingForLimits"],
+  ["Run is coding", "activity.request.coding"],
+  ["Tamma AI paused the run", "activity.request.pausedByTammaAi"],
+  ["Run is waiting", "activity.request.waiting"],
+  ["Run needs you", "activity.request.needsDecision"],
+  ["Tamma AI resumed the run", "activity.request.resumedByTammaAi"],
+  ["Run resumed: an account is available again", "activity.request.resumedAfterLimits"],
+  ["Run resumed", "activity.request.resumed"],
+  ["Run preview completed", "activity.request.previewDone"],
+  ["Run completed", "activity.request.completed"],
+  ["Run failed", "activity.request.needsAttention"],
+  ["Run stopped", "activity.request.cancelled"],
+  ["Run was rejected", "activity.request.rejected"],
+  ["A run stopped, so Tamma is looking at what to do next", "activity.request.nextStep"],
+]);
+
+export function activityTitle(title: string): string {
+  const key = REQUEST_ACTIVITY_TITLES.get(title);
+  return key ? i18n.t(key) : title;
+}
+
+export function requestFacetLabel(label: string): string {
+  if (label.startsWith("Run ")) return i18n.t("worktrees.run", { id: label.slice(4) });
+  if (label.endsWith(" run")) return i18n.t("activity.request.stage", { stage: label.slice(0, -4) });
+  return label;
+}
+
+export function activityActionLabel(action: string): string {
+  return action === "Control a run" ? i18n.t("activity.request.control") : action;
+}
+
 const CATEGORIES: readonly ActivityCategory[] = ["message", "run", "agent", "decision", "approval", "change", "error", "account", "usage", "completion"];
 const LINKS = ["run", "diff", "pr"] as const;
 const decimal = (value: unknown): string | null => {
@@ -109,6 +150,15 @@ function decision(raw: unknown): ActivityDecision | null {
     reason,
     answeredBy,
     outcome,
+    shape: bounded(value["shape"], 200),
+    scope: bounded(value["scope"], 32),
+    cost: bounded(value["cost"], 32),
+    parts: Array.isArray(value["parts"])
+      ? (value["parts"] as unknown[]).slice(0, 16).flatMap((p) => {
+          const text = bounded(p, 120);
+          return text ? [text] : [];
+        })
+      : [],
   };
 }
 
@@ -196,7 +246,7 @@ export function compareActivitySeq(a: string, b: string): number {
 export function mergeActivityItems(current: readonly ActivityItem[], incoming: readonly ActivityItem[]): ActivityItem[] {
   const byId = new Map<string, ActivityItem>();
   for (const item of [...current, ...incoming]) byId.set(item.id, item);
-  return [...byId.values()].sort((a, b) => compareActivitySeq(b.seq, a.seq) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return [...byId.values()].sort((a, b) => compareActivitySeq(b.seq, a.seq) || (a.id < b.id ? -1 : 1));
 }
 
 export function normalizeReplaySteps(raw: unknown): { steps: ActivityItem[]; truncated: boolean } {

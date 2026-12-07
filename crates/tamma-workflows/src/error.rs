@@ -50,6 +50,23 @@ impl WorkflowError {
         Self::new(code, message).with_data(serde_json::json!({ "code": stable }))
     }
 
+    /// A Git failure at a step that commits, merges or pushes: a blocked secret keeps its code
+    /// (`REPO.BLOCKED_SECRET`) and its step and counts (never a name); anything else is a
+    /// conflict with Git's message.
+    pub fn from_git(e: tamma_git::GitError) -> Self {
+        match &e {
+            tamma_git::GitError::SecretBlocked(b) => {
+                Self::new(ErrorCode::Conflict, e.to_string()).with_data(b.data())
+            }
+            _ => Self::conflict(e.to_string()),
+        }
+    }
+
+    /// Whether the staged-secret guard stopped this step.
+    pub fn is_blocked_secret(&self) -> bool {
+        self.stable_code() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE)
+    }
+
     /// The stable machine code carried in `data.code`, if any.
     pub fn stable_code(&self) -> Option<&str> {
         self.data.as_ref()?.get("code")?.as_str()

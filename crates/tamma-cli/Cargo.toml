@@ -18,6 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tamma-core.workspace = true
+tamma-git.workspace = true
 tamma-mcp.workspace = true
 tamma-store.workspace = true
 tammad.workspace = true
@@ -31,6 +32,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+
+# Embeds the app icon on Windows (build-support/windows_resources.rs); a no-op elsewhere.
+[build-dependencies]
+embed-resource.workspace = true
 
 [dev-dependencies]
 portable-pty.workspace = true

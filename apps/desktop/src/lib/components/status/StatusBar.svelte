@@ -11,6 +11,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
+  import { formatAccountDisplayName } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import { isCrossCompanyRecovery } from "../../usage/handoff";
@@ -18,13 +19,13 @@
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  const pending = $derived(daemon.pendingDecisions.length);
+  const pending = $derived(daemon.pendingDecisions.length + daemon.approvals.length);
   const failovers = $derived(daemon.state.failover.length);
   const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
   const recovered = $derived(isCrossCompanyRecovery(lastFailover, daemon.state.accounts));
   const accountName = (id: string) => {
     const a = daemon.state.accounts.find((x) => x.id === id);
-    return a ? `${a.provider} ${a.account}`.trim() : id;
+    return a ? formatAccountDisplayName(a.provider, a.account) || id : id;
   };
 
   type Health = "ok" | "connecting" | "offline";
@@ -36,6 +37,8 @@
   });
 
   // IPC heartbeat: a native round trip every 10 s (honest "n/a" without the native host).
+  // Report-only: polling never connects or starts the service (only app start, Retry and
+  // Reconnect do, and the host's own bounded restart after the service is lost).
   let latency = $state<number | null>(null);
   $effect(() => {
     if (!daemon.connection.native) {
@@ -46,7 +49,7 @@
     const beat = async () => {
       const t0 = performance.now();
       try {
-        await daemon.request("daemon_status", {});
+        await daemon.request("daemon_status", { reportOnly: true });
         if (alive) latency = Math.round(performance.now() - t0);
       } catch {
         if (alive) latency = null;
@@ -171,15 +174,3 @@
     </button>
   {/if}
 </footer>
-
-{#if ui.policyToast}
-  {@const toast = ui.policyToast}
-  <div class="pop-surface fixed bottom-9 start-3 z-50 flex max-w-md items-start gap-2 px-3 py-2.5 text-xs" role="status" data-testid="policy-toast">
-    <Icon name="sliders" size={14} class="mt-px shrink-0 text-faint" />
-    <div class="min-w-0 flex-1">
-      <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
-      <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>
-    </div>
-    <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.policyToast = null)} data-testid="policy-toast-dismiss"><Icon name="x" size={13} /></button>
-  </div>
-{/if}

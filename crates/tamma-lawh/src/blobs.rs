@@ -91,7 +91,8 @@ pub fn encrypt_object(
         &aad("blob", tenant_id, sha256, object_id),
         plaintext,
     )?;
-    let wl = u16::try_from(wrapped.len()).map_err(|_| LawhError::internal("wrapped key"))?;
+    let wl = u16::try_from(wrapped.len())
+        .expect("invariant: sealed 32-byte data key length fits in u16");
     let mut out = Vec::with_capacity(6 + wrapped.len() + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&wl.to_be_bytes());
@@ -312,6 +313,21 @@ mod tests {
         let cb = encrypt_object(&kb, "tn_b", &sha, &ob, data).unwrap();
         assert_ne!(ca, cb);
         assert_eq!(decrypt_object(&ka, "tn_a", &sha, &oa, &ca).unwrap(), data);
+        let wrapped = seal(
+            &ka.storage_wrap_key,
+            &aad("blob-key", "tn_a", &sha, &oa),
+            b"short",
+        )
+        .unwrap();
+        let mut truncated = MAGIC.to_vec();
+        truncated.extend_from_slice(&u16::try_from(wrapped.len()).unwrap().to_be_bytes());
+        truncated.extend_from_slice(&wrapped);
+        assert_eq!(
+            decrypt_object(&ka, "tn_a", &sha, &oa, &truncated)
+                .unwrap_err()
+                .message,
+            "data key length"
+        );
         // Swapped ciphertext fails in both directions.
         assert!(decrypt_object(&ka, "tn_a", &sha, &oa, &cb).is_err());
         assert!(decrypt_object(&kb, "tn_b", &sha, &ob, &ca).is_err());

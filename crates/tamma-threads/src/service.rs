@@ -148,6 +148,8 @@ pub const METHODS: &[&str] = &[
     "project.add",
     "project.remove",
     "project.rename",
+    "project.git_status",
+    "project.git_init",
     "project.jev_reasoning.get",
     "project.jev_reasoning.set",
     "thread.create",
@@ -194,6 +196,8 @@ pub struct Threads {
     kicker: Mutex<Option<Kicker>>,
     /// Serializes config file writes (local.toml) per daemon.
     pub(crate) config_lock: Mutex<()>,
+    /// This computer's device id, for approvals answered here (installed by the host).
+    local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -254,7 +258,23 @@ impl Threads {
             driving: Mutex::default(),
             kicker: Mutex::new(None),
             config_lock: Mutex::new(()),
+            local_device: Mutex::new(None),
         })
+    }
+
+    /// Installs how to read this computer's device id, recorded with approvals answered here.
+    pub fn set_local_device(&self, local: tamma_core::origin::LocalDeviceId) {
+        *self.local_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(local);
+    }
+
+    /// The device an action by `principal` came from (see [`tamma_core::origin::device_of`]).
+    pub(crate) fn device_of(&self, principal: &str) -> Option<String> {
+        let local = self
+            .local_device
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        tamma_core::origin::device_of(principal, local.as_ref())
     }
 
     pub fn handles(method: &str) -> bool {
@@ -283,6 +303,8 @@ impl Threads {
             "import.status" => self.import_status(raw),
             "import.reauth.complete" => self.import_reauth_complete(raw),
             "project.add" | "project.remove" | "project.rename" => self.project_change(method, raw),
+            "project.git_status" => self.project_git_status(raw),
+            "project.git_init" => self.project_git_init(raw, principal),
             "project.jev_reasoning.get" => self.project_jev_reasoning_get(raw),
             "project.jev_reasoning.set" => self.project_jev_reasoning_set(raw),
             "thread.create" => self.thread_create(raw, principal),
@@ -511,3 +533,7 @@ pub(crate) fn receipt_store(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/interrupted_operations.rs"]
+mod interrupted_operations;

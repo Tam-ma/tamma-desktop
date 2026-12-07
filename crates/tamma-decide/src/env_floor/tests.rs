@@ -294,9 +294,15 @@ fn exact_forms_reach_the_named_target() {
         hits("mongosh mongodb://m.prod/app --eval 'db.users.find({a: 1})'"),
         one(A::DbRead, Db, Some("m.prod"))
     );
+    // The target is named by its full path, in the OS's own spelling.
+    let db = if cfg!(windows) {
+        r"\srv\data\app.db"
+    } else {
+        "/srv/data/app.db"
+    };
     assert_eq!(
         hits("sqlite3 /srv/data/app.db 'select 1'"),
-        one(A::DbRead, Db, Some("/srv/data/app.db"))
+        one(A::DbRead, Db, Some(db))
     );
     assert_eq!(hits("ls -la && git status"), vec![]);
 }
@@ -629,4 +635,38 @@ fn labels_round_trip_and_bad_files_mean_prod() {
     .is_err());
     std::fs::write(&path, b"{not json").unwrap();
     assert_eq!(load_labels(&path), EnvLabels::default());
+}
+
+#[test]
+fn long_database_options_resolve_the_same_named_read_target_as_separate_arguments() {
+    for command in [
+        "mysql --host=sample.test --port=3306 --execute='show tables'",
+        "mysql --host sample.test --port 3306 --execute 'show tables'",
+        "psql --host=sample.test --port=5432 --command='select 1'",
+        "psql --host sample.test --port 5432 --command 'select 1'",
+    ] {
+        assert_eq!(
+            hits(command),
+            one(A::DbRead, TargetKind::Db, Some("sample.test")),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn conditional_floor_cells_publish_both_outcomes_and_the_controlling_fact() {
+    for (action, condition, preferred, fallback) in [
+        (A::ObserveRead, Redacting, Auto, Human),
+        (A::Shell, ReadOnlyRole, Human, Never),
+        (A::DbRead, ReadOnlyRole, Auto, Human),
+        (A::DbWrite, DeployFlow, Human, Never),
+    ] {
+        let cell = when(condition, preferred, fallback);
+        assert_eq!(cell.when, Some((condition, preferred)));
+        assert_eq!(cell.otherwise, floor(action, E::Prod, none()));
+        assert_eq!(FLOOR[action.index()][E::Prod.index()], cell);
+        let local = plain(floor(action, E::Local, none()));
+        assert_eq!(local.when, None);
+        assert_eq!(local.otherwise, Auto);
+    }
 }

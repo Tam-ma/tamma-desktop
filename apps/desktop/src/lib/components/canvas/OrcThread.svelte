@@ -12,12 +12,44 @@
   import { requirements } from "../../requirements/requirements.svelte";
   import DevRunCard from "./DevRunCard.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
+  import { itemAwaitsPerson, orderForPerson } from "../../workflows/completion";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
-  const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
+  const items = $derived(orderForPerson(daemon.activeThread, streamItems));
+  // Cards that wait on the person end the thread. The newest one's time: a card arriving or
+  // checked again raises it and scrolls back to the tail; a card that stops waiting never does.
+  const revealAt = $derived(
+    items.reduce(
+      (newest, item) => (itemAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
+      -Infinity,
+    ),
+  );
   const gathering = $derived(requirements.inProject(projectId));
   const hunting = $derived(devruns.inProject(projectId));
+  const DEFAULT_COMPOSER_HEIGHT = 96;
+  let composerWrap = $state<HTMLDivElement | null>(null);
+  let composerHeight = $state(DEFAULT_COMPOSER_HEIGHT);
+
+  function readComposerHeight(el: HTMLElement, entry?: ResizeObserverEntry): number {
+    const borderBox = entry?.borderBoxSize?.[0]?.blockSize;
+    const contentBox = entry?.contentRect?.height;
+    const rectHeight = el.getBoundingClientRect?.().height ?? 0;
+    const measured = borderBox || contentBox || rectHeight;
+    return measured > 0 ? Math.ceil(measured) : DEFAULT_COMPOSER_HEIGHT;
+  }
+
+  $effect(() => {
+    const el = composerWrap;
+    if (!el) return;
+    composerHeight = readComposerHeight(el);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      composerHeight = readComposerHeight(el, entries[0]);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
 
   // Opening a thread picks up its requirements runs where they stopped (once per thread and
   // tammad instance).
@@ -43,17 +75,22 @@
       {/if}
     </div>
   {:else}
-    <VirtualStream {items} label={i18n.t("chat.message")} class="flex-1 pt-2 pb-4" testId="orc-stream"
-      estimateSize={52}
-      scrollToId={ui.jumpTarget}
-      onScrolled={() => (ui.jumpTarget = null)}
-    >
-      {#snippet row(item)}
-        <OrcRow {item} />
-      {/snippet}
-    </VirtualStream>
+    {#key projectId}
+      <VirtualStream {items} label={i18n.t("chat.message")} class="pt-2" testId="orc-stream"
+        estimateSize={52}
+        bottomPadding={composerHeight}
+        resetScrollKey={daemon.projectSelectSeq}
+        {revealAt}
+        scrollToId={ui.jumpTarget}
+        onScrolled={() => (ui.jumpTarget = null)}
+      >
+        {#snippet row(item)}
+          <OrcRow {item} />
+        {/snippet}
+      </VirtualStream>
+    {/key}
   {/if}
-  <div class="thread-col max-h-[45%] shrink-0 overflow-auto">
+  <div class="thread-col max-h-[45%] shrink-0 overflow-auto" data-chat-approvals>
     {#each gathering as run (run.runId)}
       <RequirementsCard {run} />
     {/each}
@@ -62,5 +99,7 @@
     {/each}
     <Approvals projectId={daemon.chatProjectId} />
   </div>
-  <Composer />
+  <div bind:this={composerWrap} class="shrink-0" data-testid="composer-container">
+    <Composer />
+  </div>
 </div>

@@ -25,6 +25,7 @@
 //! Only the UniFFI macro expansion contains `unsafe` (its `extern "C"` shims); every module
 //! here is `#![deny(unsafe_code)]`. Secrets cross the boundary only as caller-owned byte
 //! buffers, are zeroized after conversion and never appear in `Debug`, errors or logs.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 uniffi::setup_scaffolding!();
 

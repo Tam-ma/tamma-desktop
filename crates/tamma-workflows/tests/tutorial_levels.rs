@@ -3,6 +3,7 @@
 //! to the shipped matrix never needs the app's fixture touched by hand.
 //!
 //! Regenerate with `UPDATE_TUTORIAL_LEVELS=1 cargo test -p tamma-workflows --test tutorial_levels`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

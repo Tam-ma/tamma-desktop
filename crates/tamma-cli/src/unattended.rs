@@ -4,7 +4,8 @@
 //! consent from this client.
 //!
 //! The steps reuse Desktop's own daemon calls: `brain.auth.set_session` (seat sign-in, as
-//! `tamma ai login --token-stdin`), `decision.key.set` / `decision.key.verify` (the key in the
+//! `tamma ai login --token-stdin`), `brain.auth.enroll_test_seat` (an owner-made test seat's
+//! one-time enrollment code, bound to a device key made in this folder), `decision.key.set` / `decision.key.verify` (the key in the
 //! OS keychain) and `config.set_local decisions.consent`; and, in the shape Desktop sends
 //! them, `governance.dial.set` (automation level), `provider.roles.set` (the suggested
 //! rankings), `governance.tutorial.complete`, `brain.configure` (Tamma AI on or off) and
@@ -16,9 +17,10 @@
 //! `tamma unattended approvals` answers what waits for a person (tool approvals via
 //! `provider.turn.approval.respond`, workflow gates such as push, PR and merge via
 //! `task.respond`, of the kinds in `tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP`) in a
-//! folder of unattended origin, also after runs have started. So do `approve-start` (Tamma's
-//! proposal to start a run, `orc.approve_start`) and `test-command` (a project's test command,
-//! `config.set_local project.test_command` in Tamma's own settings for that folder).
+//! folder of unattended origin, also after runs have started, including the project's test
+//! command question (`test_command`): the kit's simulated person answers it like any other
+//! card, and no kit can set a test command itself. So does `approve-start` (Tamma's proposal
+//! to start a run, `orc.approve_start`).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -93,6 +95,29 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
             }
             signin(ctx, token).await
         }
+        UnattendedAction::Enroll {
+            code_file,
+            code_stdin,
+            label,
+            argv_secret,
+        } => {
+            no_argv_secret(argv_secret)?;
+            // Never from the environment: only a file or stdin.
+            let code = read_secret(
+                code_file.as_deref(),
+                *code_stdin,
+                None,
+                "enrollment code",
+                "--code-file PATH or --code-stdin",
+            )?;
+            if !looks_like_enrollment_code(&code) {
+                return Err(CliError::new(
+                    Exit::Auth,
+                    "the enrollment code is not valid",
+                ));
+            }
+            enroll(ctx, code, label.clone()).await
+        }
         UnattendedAction::DecisionsKey {
             key_file,
             key_stdin,
@@ -158,11 +183,17 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 .call("brain.configure", json!({"tamma_ai_enabled": on}))
                 .await
                 .map_err(|e| classify(e.into()))?;
-            Ok(Outcome::ok(
-                "unattended.brain_configure",
-                json!({"tamma_ai_enabled": v["tamma_ai_enabled"], "mode": v["mode"]}),
-                format!("Tamma AI {}", if on { "on" } else { "off" }),
-            ))
+            let mut data = json!({
+                "tamma_ai_enabled": v["tamma_ai_enabled"],
+                "mode": v["mode"],
+                "device_registered": v["device_registered"],
+            });
+            let mut human = format!("Tamma AI {}", if on { "on" } else { "off" });
+            if let Some(code) = v["auto_register_error"].as_str() {
+                data["auto_register_error"] = json!(code);
+                human.push_str(&format!("; registering this device failed ({code})"));
+            }
+            Ok(Outcome::ok("unattended.brain_configure", data, human))
         }
         UnattendedAction::Engine { engine } => {
             let engine = engine.as_str();
@@ -202,11 +233,34 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 .call("brain.workflow_consent", json!({}))
                 .await
                 .map_err(|e| classify(e.into()))?;
-            Ok(Outcome::ok(
-                "unattended.workflow_consent",
-                json!({"accepted": true}),
-                "Tamma AI workflow consent given".into(),
-            ))
+            let mut data = json!({"accepted": true});
+            let mut human = String::from("Tamma AI workflow consent given");
+            let status = s
+                .client
+                .call("brain.status", json!({}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            let needs_full = status["seat_tier"].as_str().is_some_and(|t| t != "free")
+                && status["engine"] == json!("lite")
+                && status["full_registered"] != json!(true);
+            if status["tamma_ai_enabled"] == json!(true)
+                && status["signed_in"] == json!(true)
+                && status["tamma_ai_entitled"] == json!(true)
+                && (status["device_registered"] != json!(true) || needs_full)
+            {
+                match s.client.call("brain.device.register", json!({})).await {
+                    Ok(_) => data["device_registered"] = json!(true),
+                    Err(e) => {
+                        let e = classify(e.into());
+                        let code = e
+                            .daemon_code
+                            .unwrap_or_else(|| "BRAIN.UNAVAILABLE".to_owned());
+                        data["auto_register_error"] = json!(code);
+                        human.push_str(&format!("; registering this device failed ({code})"));
+                    }
+                }
+            }
+            Ok(Outcome::ok("unattended.workflow_consent", data, human))
         }
         UnattendedAction::JevReasoning { project, state } => {
             let project = project.trim();
@@ -256,36 +310,7 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 format!("started {}", crate::ops::cell(&v, &["workflow_id"])),
             ))
         }
-        UnattendedAction::TestCommand { repo, command } => test_command(ctx, repo, command).await,
     }
-}
-
-/// Confirms `command` as the test command of the project in `repo` (Tamma's own settings for
-/// that folder, as confirming it in Tamma Desktop does; never the repository's files).
-async fn test_command(ctx: &Ctx, repo: &Path, command: &[String]) -> Result<Outcome, CliError> {
-    if command.is_empty() || command.len() > 64 || command.iter().any(|a| a.is_empty()) {
-        return Err(CliError::usage(
-            "give the test command after `--`, e.g. `-- npm test` (at most 64 non-empty parts)",
-        ));
-    }
-    let repo = std::fs::canonicalize(repo)
-        .ok()
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| CliError::usage("--repo must be an existing project folder"))?;
-    let mut s = ctx.session().await?;
-    s.client
-        .call(
-            "config.set_local",
-            json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command",
-                "value": command}),
-        )
-        .await
-        .map_err(|e| answer_refused(e.into()))?;
-    Ok(Outcome::ok(
-        "unattended.test_command",
-        json!({"test_command": command}),
-        format!("test command confirmed: {}", command.join(" ")),
-    ))
 }
 
 /// An automation level the app allows (the dial's range).
@@ -420,14 +445,28 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         if !tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP.contains(&kind) {
             continue;
         }
-        out.push(json!({
+        let mut row = json!({
             "id": t["task_id"],
             "type": "task",
             "kind": t["kind"],
             "action": t["action_key"],
             "title": t["title"],
             "revision": t["revision"],
-        }));
+        });
+        // A test command card: the commands found in the project, as text to answer with
+        // (`answer <id> allow -m "<command>"`). Shown on this computer only.
+        if kind == tamma_workflows::test_command::KIND {
+            let suggested: Vec<String> = t["subject"]["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+                .map(shell_words::join)
+                .collect();
+            row["suggestion"] = json!(suggested.first());
+            row["suggested"] = json!(suggested);
+        }
+        out.push(row);
     }
     if crate::ops::features(s).iter().any(|f| f == "providers") {
         let turns = s
@@ -482,6 +521,7 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                     ("TYPE", &["type"]),
                     ("WHAT", &["tool", "action", "kind"]),
                     ("TITLE", &["title"]),
+                    ("SUGGESTED", &["suggestion"]),
                 ],
                 "nothing is waiting for an answer",
             );
@@ -583,6 +623,47 @@ async fn signin(ctx: &Ctx, token: Zeroizing<String>) -> Result<Outcome, CliError
         "unattended.signin",
         body,
         format!("signed in ({tier} seat)"),
+    ))
+}
+
+async fn enroll(
+    ctx: &Ctx,
+    code: Zeroizing<String>,
+    label: Option<String>,
+) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    crate::ops::require(&s, "brain", "`tamma unattended enroll`")?;
+    let mut params = json!({"enrollment_code": code.as_str()});
+    drop(code);
+    if let Some(l) = label {
+        params["label"] = json!(l);
+    }
+    let v = s
+        .client
+        .call("brain.auth.enroll_test_seat", params)
+        .await
+        .map_err(|e| classify(e.into()))?;
+    if let Some(code) = v["auto_register_error"].as_str() {
+        let mut e = CliError::new(
+            Exit::Internal,
+            format!("enrolled, but registering this device failed ({code})"),
+        );
+        e.daemon_code = Some(code.to_owned());
+        return Err(classify(e));
+    }
+    let body = json!({
+        "signed_in": v["signed_in"],
+        "test_seat": true,
+        "seat_tier": v["seat_tier"],
+        "tamma_ai_enabled": v["tamma_ai_enabled"],
+        "device_registered": v["device_registered"],
+        "device_id": v["device_id"],
+    });
+    let tier = v["seat_tier"].as_str().unwrap_or("free").to_owned();
+    Ok(Outcome::ok(
+        "unattended.enroll",
+        body,
+        format!("test seat enrolled on this machine ({tier} seat)"),
     ))
 }
 
@@ -691,6 +772,7 @@ pub fn refuse_agent_session() -> Result<(), CliError> {
 pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
     match action {
         UnattendedAction::Signin { argv_secret, .. }
+        | UnattendedAction::Enroll { argv_secret, .. }
         | UnattendedAction::DecisionsKey { argv_secret, .. } => no_argv_secret(argv_secret),
         UnattendedAction::Init
         | UnattendedAction::DecisionsConsent
@@ -702,8 +784,7 @@ pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
         | UnattendedAction::WorkflowConsent
         | UnattendedAction::JevReasoning { .. }
         | UnattendedAction::Approvals { .. }
-        | UnattendedAction::ApproveStart { .. }
-        | UnattendedAction::TestCommand { .. } => Ok(()),
+        | UnattendedAction::ApproveStart { .. } => Ok(()),
     }
 }
 
@@ -755,6 +836,15 @@ fn read_secret(
 /// One line with no spaces or control characters.
 fn plain_token(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A test-seat enrollment code: `tse_` and 43 base64url characters.
+fn looks_like_enrollment_code(value: &str) -> bool {
+    value.len() == 47
+        && value.starts_with("tse_")
+        && value[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A seat token is a compact JWT: three non-empty dot-separated parts.

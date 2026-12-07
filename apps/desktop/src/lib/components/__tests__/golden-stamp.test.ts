@@ -7,7 +7,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { isTerminalRunStatus, runStatusKey } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { AgentMessageSentItem, AgentWaitItem, Project, ProviderAccount, StoredEvent } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
@@ -18,7 +17,6 @@ import AgentMessageRow from "../canvas/AgentMessageRow.svelte";
 import OrcThread from "../canvas/OrcThread.svelte";
 import SubThreadDock from "../dock/SubThreadDock.svelte";
 import SubThreadView from "../dock/SubThreadView.svelte";
-import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
 import StatusBar from "../status/StatusBar.svelte";
 import ProvidersDashboard from "../views/ProvidersDashboard.svelte";
 
@@ -360,7 +358,7 @@ describe("Tam golden completion stamp", () => {
     render(OrcThread);
     const card = screen.getByTestId("run-completion-card");
     expect(within(card).queryByTestId("tam-stamp")).toBeNull();
-    expect(card).toHaveTextContent("Not finished: 2 pagination tests are still failing");
+    expect(card).toHaveTextContent("Still in progress — 2 pagination tests are still failing");
     const rerunBtn = within(card).getByRole("button", { name: "Re-run tests" });
     expect(rerunBtn).toBeInTheDocument();
 
@@ -498,7 +496,7 @@ describe("Tam golden completion stamp", () => {
       const view = render(OrcThread);
       const card = screen.getByTestId("run-completion-card");
       expect(within(card).queryByTestId("tam-stamp"), c.id).toBeNull();
-      expect(card, c.id).toHaveTextContent(`Not finished: ${c.reason}`);
+      expect(card, c.id).toHaveTextContent(`Still in progress — ${c.reason}`);
       expect(within(card).getByRole("button", { name: c.nextStep.label }), c.id).toBeInTheDocument();
       view.unmount();
     }
@@ -542,7 +540,7 @@ describe("Tam golden completion stamp", () => {
     render(OrcThread);
     const card = screen.getByTestId("run-completion-card");
     expect(within(card).queryByTestId("tam-stamp")).toBeNull();
-    expect(card).toHaveTextContent("Not finished: Still requested: Keep the RangeError");
+    expect(card).toHaveTextContent("Still in progress — Still requested: Keep the RangeError");
     expect(card).toHaveTextContent("You asked for: Fix pageCount(25,10) to return three pages ✓ · Keep the RangeError ○");
     expect(within(card).getByRole("button", { name: "Continue" })).toBeInTheDocument();
   });
@@ -602,150 +600,6 @@ describe("Tam golden completion stamp", () => {
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     expect(screen.getByTestId("subthread-status")).toHaveTextContent("✓");
     subView.unmount();
-  });
-
-  it("gives Tamma AI runs the Done status and golden stamp on all_done, and never on non-all_done states", () => {
-    expect(runStatusKey("done")).toBe("tammaAi.run.status.done");
-    expect(isTerminalRunStatus("done")).toBe(true);
-    expect(i18n.t("tammaAi.run.status.done" as never)).toBe("Done");
-
-    tammaAi.status = {
-      mode: "paid_tamma_ai",
-      enabled: true,
-      workflowConsent: true,
-      brainUrl: "https://brain.tamma.dev",
-      deviceId: "dev-1",
-      thumbprint: "abcdef1234567890",
-      registered: true,
-      fullRegistered: true,
-      signedIn: true,
-      seatTier: "pro",
-      engine: "full",
-      engineChoice: "full",
-      engineChoosable: true,
-      entitled: true,
-      seatExpiresAtMs: null,
-      seatRefreshable: true,
-      authUrl: "https://desktop.tamma.dev",
-      activeLogin: null,
-      activeRuns: 0,
-    };
-    tammaAi.lastRun = {
-      runId: "run-ai-1",
-      parentRunId: null,
-      depth: 0,
-      workflowId: "feature.v1",
-      status: "done",
-      stageId: "verify",
-      errorCode: null,
-      children: [],
-    };
-    vi.spyOn(tammaAi, "refresh").mockResolvedValue(undefined);
-
-    // Without completion event -> Done chip but NO stamp.
-    const beforeEvent = render(TammaAiPanel);
-    expect(screen.getByTestId("tamma-ai-run-state")).toHaveTextContent("Done");
-    expect(screen.queryByTestId("tam-stamp")).toBeNull();
-    beforeEvent.unmount();
-
-    // With WORKFLOW.COMPLETION.CHECKED all_done -> Done status + stamp + summary + item list.
-    applyStoredEvents(
-      daemon.state,
-      [
-        storedEv("WORKFLOW.COMPLETION.CHECKED", {
-          workflow_id: "run-ai-1",
-          verdict: "all_done",
-          checks: [{ id: "tests", ok: true, reason: "8 of 8 passing" }],
-          asked_items: [{ text: "fix pageCount", done: true }],
-          summary: "Pull request opened",
-          next_step: null,
-        }),
-      ],
-      false,
-      [],
-    );
-    const afterEvent = render(TammaAiPanel);
-    const statusCard = screen.getByTestId("tamma-ai-run-status");
-    expect(within(statusCard).getByTestId("tamma-ai-run-state")).toHaveTextContent("Done");
-    expect(within(statusCard).getByTestId("tam-stamp")).toBeInTheDocument();
-    expect(statusCard).toHaveTextContent("Pull request opened");
-    expect(statusCard).toHaveTextContent("You asked for: fix pageCount ✓");
-    afterEvent.unmount();
-
-    // Failed run NEVER gets the stamp.
-    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-2", status: "failed" };
-    const failedView = render(TammaAiPanel);
-    expect(screen.queryByTestId("tam-stamp")).toBeNull();
-    failedView.unmount();
-
-    // Standalone Tamma AI run keeps its own `completed` status while its separate
-    // `WORKFLOW.COMPLETION.CHECKED` verdict (`brain-{runId}`) is `not_finished`,
-    // showing the "Not finished" chip and card and never the stamp.
-    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-3", status: "completed" };
-    applyStoredEvents(
-      daemon.state,
-      [
-        storedEv("WORKFLOW.COMPLETION.CHECKED", {
-          workflow_id: "brain-run-ai-3",
-          verdict: "not_finished",
-          checks: [{ id: "landed", ok: false, reason: "No project-bound merge or pull request receipt." }],
-          asked_items: [],
-          missing_items: [],
-          summary: "No project-bound merge or pull request receipt.",
-          next_step: { label: "Continue", action: "continue" },
-        }),
-      ],
-      false,
-      [],
-    );
-    const unfinishedAi = render(TammaAiPanel);
-    const unfinishedCard = screen.getByTestId("tamma-ai-run-status");
-    expect(within(unfinishedCard).getByTestId("tamma-ai-run-state")).toHaveTextContent("Not finished");
-    expect(within(unfinishedCard).queryByTestId("tam-stamp")).toBeNull();
-    expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
-    unfinishedAi.unmount();
-
-    // A completed run whose work waits on its branch shows "Ready to merge", not "Completed".
-    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-4", status: "completed" };
-    applyStoredEvents(
-      daemon.state,
-      [
-        storedEv("WORKFLOW.COMPLETION.CHECKED", {
-          workflow_id: "brain-run-ai-4",
-          verdict: "ready_to_merge",
-          checks: [{ id: "landed", ok: false, reason: "Your work is on branch tamma/run-ai-4." }],
-          asked_items: [],
-          summary: "Your work is on branch tamma/run-ai-4.",
-          next_step: { label: "Merge tamma/run-ai-4", action: "merge_branch", command: "git merge tamma/run-ai-4" },
-          ready_to_merge: {
-            branch: "tamma/run-ai-4",
-            base: "main",
-            command: "git merge tamma/run-ai-4",
-            message: "Your work is on branch tamma/run-ai-4.",
-          },
-        }),
-      ],
-      false,
-      [],
-    );
-    const readyAi = render(TammaAiPanel);
-    const readyChip = within(screen.getByTestId("tamma-ai-run-status")).getByTestId("tamma-ai-run-state");
-    expect(readyChip).toHaveAttribute("data-status", "ready_to_merge");
-    expect(readyChip).toHaveTextContent("Ready to merge");
-    expect(within(screen.getByTestId("tamma-ai-run-status")).getByTestId("ready-to-merge-command")).toHaveTextContent(
-      "git merge tamma/run-ai-4",
-    );
-    readyAi.unmount();
-
-    // Standalone historical / completed Tamma AI run with NO completion event recorded shows
-    // neither "Not finished" nor the stamp.
-    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-history", status: "completed" };
-    const historyView = render(TammaAiPanel);
-    const historyCard = screen.getByTestId("tamma-ai-run-status");
-    expect(within(historyCard).getByTestId("tamma-ai-run-state")).not.toHaveTextContent("Not finished");
-    expect(within(historyCard).queryByTestId("tam-stamp")).toBeNull();
-    expect(within(historyCard).queryByTestId("run-completion-card")).toBeNull();
-    historyView.unmount();
   });
 
   it("localizes completion next-step action buttons in Arabic", () => {
@@ -828,7 +682,7 @@ describe("Status and account-switch wording cleanup", () => {
     expect(errReason.textContent).not.toContain("Extra stack line");
     // Dock status dots use Sentence case.
     expect(within(tablist).getByRole("img", { name: "Working" })).toBeInTheDocument();
-    expect(within(tablist).getByRole("img", { name: "Error" })).toBeInTheDocument();
+    expect(within(tablist).getByRole("img", { name: "Needs attention" })).toBeInTheDocument();
     dock.unmount();
 
     // Errored dock row without a structured failure still shows a plain one-line reason.
@@ -846,7 +700,7 @@ describe("Status and account-switch wording cleanup", () => {
     ];
     const bareDock = render(SubThreadDock);
     const bareReason = within(screen.getByRole("tablist")).getByTestId("dock-error-reason");
-    expect(bareReason).toHaveTextContent("Step stopped with an error");
+    expect(bareReason).toHaveTextContent("This step needs attention");
     bareDock.unmount();
 
     // Message statuses use consistent Sentence case.

@@ -160,4 +160,32 @@ mod tests {
             Decision::Denied
         );
     }
+    #[test]
+    fn the_live_connector_floor_refuses_user_data_at_any_dial() {
+        if !crate::test_support::isolated(|_| {}) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        tamma_decide::env_floor::set_state_root(dir.path());
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                crate::DaemonConfig::new(root).workflows,
+                tamma_workflows::null_sink(),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(&dir.path().join("workflows")).unwrap();
+        let policy = WorkflowGovernance(Arc::downgrade(&wf));
+        for dial in [0, 85, 100] {
+            wf.governance_dial_set(json!({"value":dial}), "fixture")
+                .unwrap();
+            assert_eq!(
+                policy.decide_for("effect:env.userdata.read", "unlabeled"),
+                Decision::Denied
+            );
+        }
+        drop(wf);
+        assert_eq!(policy.decide("effect:env.observe.read"), Decision::Human);
+    }
 }

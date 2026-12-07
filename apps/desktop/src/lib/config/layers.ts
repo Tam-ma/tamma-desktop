@@ -110,16 +110,6 @@ export const PROVENANCE_FIELDS: readonly { path: string; label: string }[] = [
   { path: "config.studio.preset", label: "Preset" },
 ];
 
-/** Diagnostics grouped by line (for the Power TOML gutter). */
-export function diagnosticsByLine(diags: readonly Diagnostic[]): Map<number, Diagnostic[]> {
-  const out = new Map<number, Diagnostic[]>();
-  for (const d of diags) {
-    if (d.line === null) continue;
-    out.set(d.line, [...(out.get(d.line) ?? []), d]);
-  }
-  return out;
-}
-
 // -- Dry-run routing simulator ----------------------------------------------------
 
 export interface RouteStep {

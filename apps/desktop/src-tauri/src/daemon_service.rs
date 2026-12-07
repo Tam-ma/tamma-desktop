@@ -305,7 +305,8 @@ pub fn published_service_pid(
 /// One `ps -o <field>` value for `pid`.
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
-    let out = std::process::Command::new("ps")
+    let out = tamma_core::process::Cmd::new("ps")
+        .foldable()
         .args(["-p", &pid.to_string(), "-o", field])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -719,7 +720,15 @@ mod tests {
         // Nothing to terminate while the published record names no verifiable service.
         assert_eq!(own_service_pid(dir.path(), &status(json!({}))), None);
         drop(held);
-        assert!(lock_released(dir.path()));
+        // A process another test is starting can share the lock until it execs: allow a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !lock_released(dir.path()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock was released"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -822,4 +831,16 @@ mod tests {
         assert!(!home.path().join("daemon.pid").exists());
         daemon.wait().await;
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn termination_delivers_the_requested_signal_to_the_owned_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    send_signal(child.id(), libc::SIGTERM);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 }

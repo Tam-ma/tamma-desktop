@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { tutorialLevelsReply } from "../../test/fixtures/tutorial-matrix";
+import { ar } from "../i18n/catalog.ar";
+import { en } from "../i18n/catalog.en";
 import {
   alwaysAsk,
   canAdvance,
@@ -73,13 +75,38 @@ describe("automation tutorial model", () => {
     expect(partition(matrix(), 0).runs).toEqual([]);
   });
 
-  it("lists the always-ask actions with the three locked ones first, in plain words", () => {
-    const all = alwaysAsk(matrix());
-    expect(all.length).toBe(41);
-    expect(all.slice(0, 3).map((a) => a.id)).toEqual(["account.credentials.change", "fs.write.agent_permissions", "governance.change"]);
+  it("says how many actions are locked, and names none the matrix no longer locks (#601)", () => {
+    expect(en["tutorial.s6.locked"]).toMatch(/^Eight actions /);
+    expect(en["tutorial.s6.locked"]).not.toMatch(/sandbox/);
+    expect(ar["tutorial.s6.locked"]).toMatch(/^ثمانية إجراءات /);
+    expect(ar["tutorial.s6.locked"]).not.toMatch(/البيئة المعزولة/);
+  });
+
+  it("lists the always-ask actions with the eight locked ones first, in plain words", () => {
+    const m = matrix();
+    const all = alwaysAsk(m);
+    // Every action at the never-runs level, as the background service reports them (the
+    // matrix's own test pins how many there are).
+    expect(all.length).toBe(m.actions.filter((a) => a.level === m.dial.never).length);
+    expect(all.length).toBeGreaterThan(8);
+    // Shell the reader names as invalid or past its limits never runs without the person.
+    expect(all.slice(0, 8).map((a) => a.id)).toEqual([
+      "account.credentials.change",
+      "fs.write.agent_permissions",
+      "governance.change",
+      "net.request.local.tamma",
+      "net.request.tamma_token",
+      "shell.invalid",
+      "shell.oversize",
+      "shell.run.elevated",
+    ]);
     expect(all.every((a) => a.level === 101)).toBe(true);
     const banned = /tammad|daemon|orchestrat|\bbrain\b|\borc\b/i;
     expect(all.filter((a) => banned.test(plainAbout(a.about)))).toEqual([]);
+    // Leaving plan mode and answering an agent's question are always the person's.
+    const about = (id: string) => plainAbout(all.find((a) => a.id === id)?.about ?? "");
+    expect(about("agent.mode.switch")).toBe("The agent enters or leaves plan mode, or switches to another of its modes.");
+    expect(about("agent.ask.person")).toBe("The agent asks the person a question and waits for the answer.");
   });
 
   it("offers presets with 75 among them, each with what it adds", () => {

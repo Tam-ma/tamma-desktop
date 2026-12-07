@@ -83,6 +83,16 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "$BUILD_TARGET" -p tamma-cli -p tammad
 
+      - name: Check tamma.exe and tammad.exe embed the app icon
+        if: runner.os == 'Windows'
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python scripts/test-check-windows-exe-icons.py
+          python scripts/check-windows-exe-icons.py --ico apps/desktop/src-tauri/icons/icon.ico \
+            "target/${BUILD_TARGET}/release/tamma.exe" "target/${BUILD_TARGET}/release/tammad.exe"
+
       - name: Package CLI & daemon archive
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -216,7 +226,16 @@ jobs:
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json
+          pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json -- --locked
+
+      # Unpacks the NSIS installer and the MSI, and fails if the app, tammad.exe or tamma.exe
+      # they install does not embed icons/icon.ico.
+      - name: Check every installed exe embeds the app icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: ./scripts/check-windows-bundle-icons.ps1 -BundleDir "apps/desktop/src-tauri/target/$env:BUILD_TARGET/release/bundle" -Ico apps/desktop/src-tauri/icons/icon.ico
 
       - name: Stage canonical release installers
         env:

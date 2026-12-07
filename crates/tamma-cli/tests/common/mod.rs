@@ -14,7 +14,33 @@ pub struct Home {
     pub root: StateRoot,
 }
 
+impl Drop for Home {
+    /// The fake programs' folder beside this one (`Home::tools`) goes too.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.tools_path());
+    }
+}
+
 impl Home {
+    fn tools_path(&self) -> std::path::PathBuf {
+        let mut name = self
+            .dir
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
+        name.push("-tools");
+        self.dir.path().with_file_name(name)
+    }
+
+    /// A folder for fake programs beside this Tamma folder, never inside it (Tamma doesn't run
+    /// programs from its own folder). Removed with this `Home`.
+    pub fn tools(&self) -> std::path::PathBuf {
+        let tools = self.tools_path();
+        std::fs::create_dir_all(&tools).unwrap();
+        tools
+    }
+
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("tc").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
@@ -44,7 +70,11 @@ pub fn tamma_cmd(home: &Path, args: &[&str]) -> Command {
         .env_remove("TAMMA_HOME")
         .env_remove("TAMMA_DAEMON_BIN")
         .env_remove(tamma_core::AGENT_SESSION_ENV)
-        .env("TAMMA_NO_BOOTSTRAP", "1");
+        .env("TAMMA_NO_BOOTSTRAP", "1")
+        // A test that bootstraps starts a debug-build daemon, often beside many other tests:
+        // it may take longer than the 10 s a person's cold start gets.
+        .env(tamma_cli::session::BOOTSTRAP_TIMEOUT_ENV, "60")
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     cmd
 }
 
@@ -123,6 +153,7 @@ pub async fn tamma_pty_async(
             })
             .unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tamma"));
+        cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
         cmd.arg("--home");
         cmd.arg(&home);
         for a in &args {
@@ -304,5 +335,15 @@ pub async fn seed(c: &mut Client) {
             wf_tag("wf-1"),
         )
         .await;
+    }
+}
+
+/// Writes `input` to a command's stdin, then closes it. A command that refuses before it reads
+/// its stdin may already have exited, so a broken pipe is expected; anything else fails.
+pub fn give_stdin(mut stdin: std::process::ChildStdin, input: &[u8]) {
+    use std::io::Write as _;
+    match stdin.write_all(input) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("stdin: {e}"),
+        _ => {}
     }
 }

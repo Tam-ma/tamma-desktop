@@ -23,6 +23,7 @@ use crate::error::{codes, Result, ThreadsError};
 use crate::events::{ev, Ev};
 use crate::service::{canonical_dir, parse, path_label, Threads};
 use crate::tree::now;
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 /// The config scope key for a repository (`global` without one).
 pub(crate) fn project_key(repo: Option<&Path>) -> String {
@@ -268,11 +269,9 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
 
 /// Atomic write of `local.toml` (temp file + rename, `0600`).
 fn write_local(repo: &Path, doc: &Value) -> Result<()> {
+    let dir = config::local_dir(repo);
     let path = config::local_path(repo);
-    let dir = path
-        .parent()
-        .ok_or_else(|| ThreadsError::internal("local config has no parent directory"))?;
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(&dir)?;
     let body = config::to_toml(doc).map_err(|e| {
         ThreadsError::invalid(format!("local config cannot be written as TOML: {e}"))
     })?;
@@ -299,6 +298,43 @@ pub(crate) struct Edit {
     pub(crate) value: Option<Value>,
 }
 
+/// Where a project stands on its lint command, from Tamma's own runtime config.
+struct LintState {
+    /// The person's `project.lint_command`.
+    confirmed: Option<Vec<String>>,
+    /// The digest of what it runs now.
+    current: Option<String>,
+    /// It runs what it ran when the person confirmed it.
+    unchanged: bool,
+    /// What the card offers while it is not confirmed (or changed): the earlier answer, then
+    /// the commands the project's files configure.
+    offer: Vec<Vec<String>>,
+}
+
+fn lint_state(repo: &Path, runtime: &[(String, Value)]) -> LintState {
+    let confirmed = runtime_value(runtime, "project.lint_command")
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .filter(|argv| !argv.is_empty());
+    let current = confirmed
+        .as_ref()
+        .map(|argv| config::commands::definition_fingerprint(repo, argv));
+    let unchanged = current.is_some()
+        && runtime_value(runtime, "project.lint_command_fingerprint").and_then(Value::as_str)
+            == current.as_deref();
+    let mut offer: Vec<Vec<String>> = confirmed.iter().cloned().collect();
+    for c in config::commands::lint_candidates(repo) {
+        if !offer.contains(&c) {
+            offer.push(c);
+        }
+    }
+    LintState {
+        confirmed,
+        current,
+        unchanged,
+        offer,
+    }
+}
+
 impl Threads {
     pub(crate) fn inputs(&self, repo: Option<&Path>) -> Result<Inputs> {
         let key = project_key(repo);
@@ -308,6 +344,30 @@ impl Threads {
             local_candidate: None,
             runtime: self.read(|c| runtime_overrides(c, &key))?,
         })
+    }
+
+    /// Whether `role` (an id or an alias such as `ux_designer`) may use the role-scoped tool
+    /// `tool`: the role's `allowed_tools` lists it and its `denied_tools` does not. Read only
+    /// from Tamma's built-in roles and the person's own configuration, never from a
+    /// repository's files, so a cloned project cannot hand a tool to its own roles. Anything
+    /// unreadable or unknown is a no.
+    pub fn role_allows_tool(&self, role: &str, tool: &str) -> bool {
+        let Ok(inputs) = self.inputs(None) else {
+            return false;
+        };
+        let config = config::resolve(&inputs);
+        if config.has_errors() {
+            return false;
+        }
+        let Some(role) = config.role(role) else {
+            return false;
+        };
+        let lists = |key: &str| {
+            role[key]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|t| t.as_str() == Some(tool)))
+        };
+        lists("allowed_tools") && !lists("denied_tools")
     }
 
     /// Daemon-wide opt-in. Project files cannot consent on the user's behalf.
@@ -337,19 +397,129 @@ impl Threads {
             !resolved.has_errors()
                 && runtime_value(&inputs.runtime, "project.jev_reasoning") == Some(&json!(true))
         );
+        // The lint command counts only while what it runs is what it ran when the person
+        // confirmed it (as the test command's card checks): every reader of this list (a run's
+        // start, its read policy, the Orchestrator's checks) then never runs a changed script.
+        let lint = lint_state(repo, &inputs.runtime);
         project["confirmed_commands"] = json!(inputs
             .runtime
             .iter()
-            .filter(|(key, _)| matches!(
-                key.as_str(),
-                "project.test_command"
-                    | "project.lint_command"
-                    | "project.build_command"
-                    | "project.preview_command"
-            ))
+            .filter(|(key, _)| match key.as_str() {
+                "project.lint_command" => lint.unchanged,
+                "project.test_command" | "project.build_command" | "project.preview_command" => {
+                    true
+                }
+                _ => false,
+            })
             .map(|(_, value)| value)
             .collect::<Vec<_>>());
+        // The person's answer to "which command checks work here?", from Tamma-owned runtime
+        // config only (never a file the repository commits): the confirmed command with the
+        // digest of what it ran when confirmed and of what it runs now, or a decline. The
+        // candidates are suggestions read from the project's manifests.
+        let confirmed = runtime_value(&inputs.runtime, "project.test_command")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .filter(|argv| !argv.is_empty());
+        project["test_command_confirmed"] = json!(confirmed);
+        project["test_command_fingerprint"] = json!(confirmed.as_ref().and_then(|_| {
+            runtime_value(&inputs.runtime, "project.test_command_fingerprint")
+                .and_then(Value::as_str)
+                .filter(|f| !f.is_empty())
+        }));
+        project["test_command_current_fingerprint"] = json!(confirmed
+            .as_ref()
+            .map(|argv| config::commands::definition_fingerprint(repo, argv)));
+        project["test_command_declined"] = json!(
+            runtime_value(&inputs.runtime, "project.test_command_declined") == Some(&json!(true))
+        );
+        project["test_candidates"] = json!(config::commands::test_candidates(repo));
+        // The lint command the person confirmed, bound to what it runs like the test command,
+        // and what the card offers while there is none: an earlier answer whose definition
+        // changed, then the commands the project's files configure. A "no" stands while every
+        // command offered is one the person said no to (the commands only, never the files
+        // that define them: a "no" gives no trust, so an unrelated edit never asks again).
+        project["lint_command_confirmed"] = json!(lint.confirmed);
+        project["lint_command_fingerprint"] = json!(lint.confirmed.as_ref().and_then(|_| {
+            runtime_value(&inputs.runtime, "project.lint_command_fingerprint")
+                .and_then(Value::as_str)
+                .filter(|f| !f.is_empty())
+        }));
+        project["lint_command_current_fingerprint"] = json!(lint.current);
+        let declined: Vec<Vec<String>> =
+            runtime_value(&inputs.runtime, "project.lint_command_declined")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+        project["lint_command_declined"] =
+            json!(!lint.offer.is_empty() && lint.offer.iter().all(|c| declined.contains(c)));
+        project["lint_candidates"] = json!(lint.offer);
         Ok(project)
+    }
+
+    /// Records the person's answer to the test command card for the project at `repo`, in
+    /// Tamma's own runtime config (the store a confirmed command is read from). The test
+    /// command: confirmed (with the digest of what it runs now), declined, or not asked (a
+    /// lint-only card). The lint command: confirmed as `project.lint_command` (its digest is
+    /// kept with it, see [`Self::apply_hooked`]), declined (the digest of the offer the person
+    /// said no to), or left as it is.
+    pub fn set_project_test_command(
+        &self,
+        repo: &Path,
+        test: CommandAnswer<'_>,
+        lint: LintAnswer<'_>,
+    ) -> Result<()> {
+        let mut edits = match test {
+            CommandAnswer::Confirmed(argv) => vec![
+                Edit {
+                    path: "project.test_command".into(),
+                    value: Some(json!(argv)),
+                },
+                Edit {
+                    path: "project.test_command_fingerprint".into(),
+                    value: Some(json!(config::commands::definition_fingerprint(repo, argv))),
+                },
+                Edit {
+                    path: "project.test_command_declined".into(),
+                    value: Some(json!(false)),
+                },
+            ],
+            CommandAnswer::Declined => vec![Edit {
+                path: "project.test_command_declined".into(),
+                value: Some(json!(true)),
+            }],
+            CommandAnswer::Unasked => Vec::new(),
+        };
+        match lint {
+            LintAnswer::Confirmed(argv) => edits.extend([
+                Edit {
+                    path: "project.lint_command".into(),
+                    value: Some(json!(argv)),
+                },
+                Edit {
+                    path: "project.lint_command_declined".into(),
+                    value: None,
+                },
+            ]),
+            // The commands the card showed. An earlier answer it offered again is no longer the
+            // project's lint command: removed with its digest, so it can never count as
+            // confirmed again without a new answer.
+            LintAnswer::Declined(offer) => edits.extend([
+                Edit {
+                    path: "project.lint_command_declined".into(),
+                    value: Some(json!(offer)),
+                },
+                Edit {
+                    path: "project.lint_command".into(),
+                    value: None,
+                },
+                Edit {
+                    path: "project.lint_command_fingerprint".into(),
+                    value: None,
+                },
+            ]),
+            LintAnswer::Unasked => {}
+        }
+        self.apply(Some(repo), Some("runtime"), edits, None)?;
+        Ok(())
     }
 
     /// The worktree setup plan for a project. `project.setup` and `project.setup_env` are read
@@ -642,14 +812,41 @@ impl Threads {
         hook: Option<ApplyHook<'_>>,
     ) -> Result<Value> {
         let scope = scope.unwrap_or(if repo.is_some() { "local" } else { "runtime" });
-        if !matches!(scope, "local" | "runtime") {
-            return Err(ThreadsError::invalid("scope must be local or runtime"));
+        // A person confirming a project's test or lint command (here or on its card) confirms
+        // what it runs now: the digest is kept with it, and a change to it asks again.
+        let mut edits = edits;
+        if let (Some(repo), "runtime") = (repo, scope) {
+            for (command, digest) in [
+                ("project.test_command", "project.test_command_fingerprint"),
+                ("project.lint_command", "project.lint_command_fingerprint"),
+            ] {
+                let confirmed = edits
+                    .iter()
+                    .find(|e| e.path == command)
+                    .and_then(|e| e.value.as_ref())
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+                if !edits.iter().any(|e| e.path == digest) {
+                    if let Some(argv) = confirmed {
+                        edits.push(Edit {
+                            path: digest.into(),
+                            value: Some(json!(config::commands::definition_fingerprint(
+                                repo, &argv
+                            ))),
+                        });
+                    }
+                }
+            }
         }
-        if scope == "local" && repo.is_none() {
-            return Err(ThreadsError::invalid(
-                "scope `local` needs repo_path (local.toml lives in the repository)",
-            ));
-        }
+        let local_repo = match (scope, repo) {
+            ("local", Some(r)) => Some(r),
+            ("local", None) => {
+                return Err(ThreadsError::invalid(
+                    "scope `local` needs repo_path (local.toml lives in the repository)",
+                ));
+            }
+            ("runtime", _) => None,
+            _ => return Err(ThreadsError::invalid("scope must be local or runtime")),
+        };
         let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let key = project_key(repo);
         let current_gen = self.read(|c| generation(c, &key))?;
@@ -668,10 +865,8 @@ impl Threads {
         let touches_decisions = edits
             .iter()
             .any(|e| e.path == "decisions" || e.path.starts_with("decisions."));
-        if scope == "local" {
-            let mut doc = repo
-                .map(|r| config::load_local(r).doc)
-                .unwrap_or_else(|| json!({}));
+        if let Some(local_repo) = local_repo {
+            let mut doc = config::load_local(local_repo).doc;
             if !doc.is_object() {
                 doc = json!({});
             }
@@ -758,10 +953,8 @@ impl Threads {
         };
         // Side effect (file write) first for `local`, then the activation commit; a crash in
         // between leaves a valid file that the next resolve picks up.
-        if scope == "local" {
-            if let (Some(repo), Some(doc)) = (repo, &candidate.local_candidate) {
-                write_local(repo, doc)?;
-            }
+        if let (Some(local_repo), Some(doc)) = (local_repo, &candidate.local_candidate) {
+            write_local(local_repo, doc)?;
         }
         let new_gen = current_gen + 1;
         let paths: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();

@@ -28,6 +28,12 @@
 //! fan out to one child that asks (or lets expire) that question.
 //! Every run records ids-only events readable through `POST /v1/workflows/events`.
 //!
+//! `POST /v1/workflows/cancel` ends a root or a child run (the owning seat may cancel either).
+//! It is idempotent: a repeat cancel, or a cancel of a run that already ended, answers with
+//! that run's terminal decision (`halt` for a cancelled run). A parent's cancel ends its open
+//! children; a parent whose child ended without completing escalates `child_not_completed` at
+//! its fan-in.
+//!
 //! Any other `workflow_id` gets one default-turn step (no `exact_calls`) and then `complete`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -115,6 +121,11 @@ struct RunState {
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
     coding_child: Option<Vec<String>>,
+    /// The run's terminal decision once it ended (completed, cancelled, or escalated). A
+    /// later cancel answers with it.
+    ended: Option<Value>,
+    /// Tokens the run held before its current one (see [`DevRun::spent`]).
+    spent: Vec<String>,
 }
 
 impl RunState {
@@ -662,9 +673,13 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         "/v1/workflows/respond" if dev_run_of(&st, &body).is_some() => {
             dev_respond(ctx, &mut st, &body)
         }
-        "/v1/workflows/cancel" if dev_run_of(&st, &body).is_some() => {
-            let id = dev_run_of(&st, &body).unwrap_or_default();
+        "/v1/workflows/cancel" if dev_cancel_target(&st, &body).is_some() => {
+            let id = dev_cancel_target(&st, &body).unwrap_or_default();
             dev_cancel(&mut st, &id)
+        }
+        "/v1/workflows/cancel" if cycle_run_of(&st, &body).is_some() => {
+            let id = cycle_run_of(&st, &body).unwrap_or_default();
+            cycle_cancel(&mut st, &id)
         }
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
         "/v1/workflows/respond" => respond(ctx, &mut st, &body),
@@ -913,6 +928,9 @@ fn directive(
 
 fn mint(st: &mut State, run_id: &str) -> String {
     if let Some(r) = st.runs.get_mut(run_id) {
+        if !r.token.is_empty() {
+            r.spent.push(std::mem::take(&mut r.token));
+        }
         r.counter += 1;
         r.token = format!("tok.{run_id}.{}", r.counter);
         return r.token.clone();
@@ -1078,6 +1096,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     let (phase, full, parent) = match st.runs.get(&run_id) {
+        Some(r) if r.ended.is_some() => {
+            return err(409, ErrorCode::InstanceFinished, "run finished")
+        }
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
@@ -1148,6 +1169,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             regression_test: None,
             coding: None,
         });
+        if let Some(r) = st.runs.get_mut(run_id) {
+            r.ended = serde_json::to_value(&d).ok();
+        }
         (
             200,
             json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
@@ -1196,6 +1220,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 reason_code: "blocked".into(),
                 message: "The sync step reported it is blocked.".into(),
             });
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.ended = serde_json::to_value(&d).ok();
+            }
             return (
                 200,
                 json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
@@ -1405,6 +1432,33 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     c.token == s.completion_proof && c.finished == Some("completed")
                                 }))
                     });
+            // A child that ended without completing (cancelled, halted, escalated): the
+            // parent's fan-in escalates `child_not_completed`.
+            let not_completed = !ok
+                && req.receipt.child_summaries.len() == expected.len()
+                && expected.iter().all(|id| {
+                    req.receipt
+                        .child_summaries
+                        .iter()
+                        .any(|s| s.child_run_id == *id)
+                })
+                && expected.iter().any(|id| child_ended_short(st, id));
+            if not_completed {
+                let token = mint(st, &run_id);
+                let d = Decision::Escalate(EscalationDirective {
+                    stage_id: "fan-in".into(),
+                    reason_code: "child_not_completed".into(),
+                    message: "A child run ended without completing.".into(),
+                });
+                if let Some(r) = st.runs.get_mut(&run_id) {
+                    r.ended = serde_json::to_value(&d).ok();
+                    r.event(json!({"kind": "run.finished", "outcome": "escalated"}));
+                }
+                return (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                );
+            }
             if !ok {
                 return err(400, ErrorCode::BadRequest, "invalid completion proof");
             }
@@ -1541,6 +1595,10 @@ struct ReqRun {
     /// `assess` reported a bug whose cause is unknown: `complete` names `desktop-debug`.
     cause_unknown: bool,
     finished: bool,
+    /// The run's terminal decision once it ended. A later cancel answers with it.
+    ended: Option<Value>,
+    /// Tokens the run held before its current one (see [`DevRun::spent`]).
+    spent: Vec<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -1554,6 +1612,9 @@ fn req_run_of(st: &State, body: &Value) -> Option<String> {
 }
 
 fn req_mint(r: &mut ReqRun, run_id: &str) -> String {
+    if !r.token.is_empty() {
+        r.spent.push(std::mem::take(&mut r.token));
+    }
     r.counter += 1;
     r.token = format!("rtok.{run_id}.{}", r.counter);
     r.updated_at_ms = now_ms();
@@ -1697,6 +1758,7 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     reason_code: "requirements.unclear".into(),
                     message: "The request needs a person.".into(),
                 });
+                r.ended = Some(json!(d));
                 req_ok(token, json!(d))
             }
             _ if r.round >= REQUIREMENTS_MAX_ROUNDS || (r.round > 0 && !r.new_questions) => {
@@ -1792,6 +1854,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 regression_test: None,
                 coding: None,
             });
+            r.ended = Some(json!(d));
             req_ok(token, json!(d))
         }
         ("ask", "escalate") => {
@@ -1802,6 +1865,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 reason_code: "requirements.escalated".into(),
                 message: "The person asked for help.".into(),
             });
+            r.ended = Some(json!(d));
             req_ok(token, json!(d))
         }
         _ => {
@@ -1855,29 +1919,29 @@ fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
     )
 }
 
+/// Idempotent like [`dev_cancel`]: a run that already ended (its token, or one it held before)
+/// answers with its terminal decision.
 fn requirements_cancel(st: &mut State, body: &Value) -> (u16, Value) {
-    let Some(run_id) = req_run_of(st, body) else {
-        // A token of another kind of run: only roots of the requirements kind are scripted.
-        return match body["run_token"].as_str() {
-            Some(t) if st.runs.values().any(|r| r.token == t && r.parent.is_some()) => {
-                err(409, ErrorCode::NotARoot, "not a root run")
-            }
-            _ => err(401, ErrorCode::InvalidRunToken, "invalid run token"),
-        };
-    };
-    let Some(r) = st.req_runs.get_mut(&run_id) else {
+    let token = body["run_token"].as_str().unwrap_or_default();
+    let run_id = req_run_of(st, body).or_else(|| {
+        st.req_runs
+            .iter()
+            .find(|(_, r)| r.finished && r.spent.iter().any(|t| t == token))
+            .map(|(id, _)| id.clone())
+    });
+    let Some(r) = run_id.as_ref().and_then(|id| st.req_runs.get_mut(id)) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
+    let run_id = run_id.unwrap_or_default();
     if r.finished {
-        return err(409, ErrorCode::InstanceFinished, "run finished");
+        let ended = r.ended.clone().unwrap_or_else(cancelled_wire);
+        return req_ok(r.token.clone(), ended);
     }
     r.finished = true;
     r.waiting = None;
+    r.ended = Some(cancelled_wire());
     let token = req_mint(r, &run_id);
-    req_ok(
-        token,
-        json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}}),
-    )
+    req_ok(token, cancelled_wire())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1931,6 +1995,9 @@ struct DevRun {
     last: Value,
     /// `completed`, `escalated` or `halted` once it ended.
     finished: Option<&'static str>,
+    /// Tokens the run held before its current one: a repeat cancel of an ended run may carry
+    /// one (its answer to the first cancel was lost).
+    spent: Vec<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -1941,6 +2008,12 @@ impl MockBrain {
         if let Ok(mut st) = self.state.lock() {
             st.dev_policy = Some(policy);
         }
+    }
+
+    /// The current token of an issue-cycle run (a test cancels it as Desktop would).
+    pub fn cycle_token(&self, run_id: &str) -> Option<String> {
+        let st = self.state.lock().ok()?;
+        st.runs.get(run_id).map(|r| r.token.clone())
     }
 
     /// The debug and coding runs so far: `(run id, workflow id, parent run id, outcome)`.
@@ -1975,6 +2048,9 @@ fn dev_run_of(st: &State, body: &Value) -> Option<String> {
 }
 
 fn dev_mint(r: &mut DevRun, run_id: &str) -> String {
+    if !r.token.is_empty() {
+        r.spent.push(std::mem::take(&mut r.token));
+    }
     r.counter += 1;
     r.token = format!("dtok.{run_id}.{}", r.counter);
     r.updated_at_ms = now_ms();
@@ -2009,7 +2085,9 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
             if let Some(p) = &r.parent {
                 body["parent_run_id"] = json!(p);
             }
-            json!({"kind": "complete", "body": body})
+            // A later cancel answers with the wire decision.
+            r.last = json!({"kind": "complete", "body": body});
+            r.last.clone()
         }
         Some("escalate") => {
             r.finished = Some("escalated");
@@ -2202,21 +2280,102 @@ fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     dev_answer(r, &run_id, wire)
 }
 
+/// The debug or coding run a cancel names: by its token, or, once the run ended, by any token
+/// it held.
+fn dev_cancel_target(st: &State, body: &Value) -> Option<String> {
+    let token = body["run_token"].as_str()?;
+    dev_run_of(st, body).or_else(|| {
+        st.dev_runs
+            .iter()
+            .find(|(_, r)| r.finished.is_some() && r.spent.iter().any(|t| t == token))
+            .map(|(id, _)| id.clone())
+    })
+}
+
+fn cancelled_wire() -> Value {
+    json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}})
+}
+
+/// Ends a debug or coding run, a root or an issue cycle's child: the owning seat may cancel
+/// either. Idempotent: a run that already ended answers with its terminal decision (its token
+/// unchanged).
 fn dev_cancel(st: &mut State, run_id: &str) -> (u16, Value) {
     let Some(r) = st.dev_runs.get_mut(run_id) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
-    if r.parent.is_some() {
-        return err(409, ErrorCode::NotARoot, "not a root run");
-    }
     if r.finished.is_some() {
-        return err(409, ErrorCode::InstanceFinished, "run finished");
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_token": r.token, "decision": r.last}),
+        );
     }
     r.finished = Some("halted");
-    let wire =
-        json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}});
+    let wire = cancelled_wire();
     r.last = wire.clone();
     dev_answer(r, run_id, wire)
+}
+
+/// The issue-cycle run (`feature.v1` and the like, a root or a child) a token names.
+fn cycle_run_of(st: &State, body: &Value) -> Option<String> {
+    let token = body["run_token"].as_str()?;
+    st.runs
+        .iter()
+        .find(|(_, r)| !r.token.is_empty() && r.token == token)
+        .or_else(|| {
+            st.runs
+                .iter()
+                .find(|(_, r)| r.ended.is_some() && r.spent.iter().any(|t| t == token))
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// Whether an issue cycle's child ended without completing.
+fn child_ended_short(st: &State, id: &str) -> bool {
+    if let Some(c) = st.dev_runs.get(id) {
+        return c.finished.is_some_and(|f| f != "completed");
+    }
+    st.runs
+        .get(id)
+        .and_then(|c| c.ended.as_ref())
+        .is_some_and(|d| d["kind"] != "complete")
+}
+
+/// Ends an issue-cycle run and, for a parent, every child it spawned that is still open.
+/// Idempotent like [`dev_cancel`].
+fn cycle_cancel(st: &mut State, run_id: &str) -> (u16, Value) {
+    let Some(r) = st.runs.get_mut(run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if let Some(d) = r.ended.clone() {
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": r.token, "decision": d}),
+        );
+    }
+    let wire = cancelled_wire();
+    r.ended = Some(wire.clone());
+    r.waiting = None;
+    r.event(json!({"kind": "run.finished", "outcome": "cancelled"}));
+    let children = r.children.clone();
+    for id in &children {
+        if let Some(c) = st.dev_runs.get_mut(id) {
+            if c.finished.is_none() {
+                c.finished = Some("halted");
+                c.last = wire.clone();
+            }
+        } else if let Some(c) = st.runs.get_mut(id) {
+            if c.ended.is_none() {
+                c.ended = Some(wire.clone());
+                c.waiting = None;
+                c.event(json!({"kind": "run.finished", "outcome": "cancelled"}));
+            }
+        }
+    }
+    let token = mint(st, run_id);
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": wire}),
+    )
 }
 
 /// The open debug and coding roots for `/workflows/active`.
@@ -2251,3 +2410,7 @@ fn dev_active(st: &State, body: &Value) -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/mock_validation.rs"]
+mod validation_tests;

@@ -1,11 +1,13 @@
 //! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
 //! offline envelopes with durable dedup → immediate revocation → restart persistence →
 //! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_saqr::backup::KdfParams;
@@ -20,14 +22,44 @@ use tamma_saqr::{
 
 const T0: u64 = 1_800_000_000_000;
 
+/// A command that holds the executor until the test lets it go.
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
 #[derive(Default)]
 struct Recorder {
     commands: Mutex<Vec<RemoteCommand>>,
+    /// Commands with `{"text": "slow"}` block here.
+    gate: Mutex<Option<Arc<Gate>>>,
+    /// Commands with `{"text": "reenter"}` call back into the host while executing.
+    host: Mutex<Option<Weak<Saqr>>>,
 }
 
 impl CommandExecutor for Recorder {
     fn execute(&self, c: &RemoteCommand) -> tamma_saqr::Result<Value> {
         self.commands.lock().unwrap().push(c.clone());
+        match c.params["text"].as_str() {
+            Some("slow") => {
+                let gate = self.gate.lock().unwrap().clone().expect("a gate");
+                gate.entered.send(()).unwrap();
+                gate.release.lock().unwrap().recv().unwrap();
+            }
+            Some("reenter") => {
+                let host = self
+                    .host
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap();
+                let devices = host.call("device.list", json!({}))?;
+                return Ok(json!({"accepted": c.method, "devices": devices}));
+            }
+            _ => {}
+        }
         Ok(json!({"accepted": c.method}))
     }
 
@@ -37,7 +69,7 @@ impl CommandExecutor for Recorder {
 }
 
 struct Host {
-    saqr: Saqr,
+    saqr: Arc<Saqr>,
     clock: Arc<AtomicU64>,
     recorder: Arc<Recorder>,
     events: Arc<Mutex<Vec<SaqrEvent>>>,
@@ -59,8 +91,17 @@ fn keychain_for(dir: &std::path::Path) -> Arc<MemoryRootKeyStore> {
 }
 
 fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
+    host_with(dir, clock, |_| {})
+}
+
+fn host_with(
+    dir: &std::path::Path,
+    clock: Arc<AtomicU64>,
+    tweak: impl FnOnce(&mut SaqrConfig),
+) -> Host {
     let mut cfg = SaqrConfig::new(dir);
     cfg.root_key = Some(keychain_for(dir));
+    tweak(&mut cfg);
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
@@ -74,7 +115,9 @@ fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
         }),
     )
     .unwrap();
+    let saqr = Arc::new(saqr);
     let recorder = Arc::new(Recorder::default());
+    *recorder.host.lock().unwrap() = Some(Arc::downgrade(&saqr));
     saqr.set_executor(recorder.clone());
     Host {
         saqr,
@@ -177,7 +220,17 @@ impl Host {
         method: &str,
         command_id: &str,
     ) -> tamma_saqr::Result<Value> {
-        let wire = s.command(method, json!({"text": "hello"}), command_id, self.now())?;
+        self.send_text(s, method, command_id, "hello")
+    }
+
+    fn send_text(
+        &self,
+        s: &mut SessionClient,
+        method: &str,
+        command_id: &str,
+        text: &str,
+    ) -> tamma_saqr::Result<Value> {
+        let wire = s.command(method, json!({"text": text}), command_id, self.now())?;
         let r = self.call(
             "remote.frame",
             json!({"sessionId": s.session_id, "records": b64url(&wire)}),
@@ -186,6 +239,17 @@ impl Host {
             &b64url_decode(r["records"].as_str().unwrap()).unwrap(),
             self.now(),
         )
+    }
+
+    /// Installs a gate for `{"text": "slow"}` commands: returns (entered, release).
+    fn gate(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.recorder.gate.lock().unwrap() = Some(Arc::new(Gate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        (entered_rx, release_tx)
     }
 
     fn event_types(&self) -> Vec<String> {
@@ -555,6 +619,78 @@ fn host_key_substitution_fails_before_any_handshake() {
     assert_eq!(err, Some(codes::BUNDLE_INVALID));
 }
 
+/// The per-minute budgets of op 3 (session open) and op 6 (envelope ingest) are spent only by a
+/// paired device: its key opens a session, its secret seals an envelope. Garbage from anyone who
+/// can reach the gateway (on this computer, a command of an agent's turn) spends neither, so it
+/// can't keep a paired phone from connecting (review of #580, round 4).
+#[test]
+fn session_open_and_envelope_ingest_budgets_are_spent_only_by_a_paired_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.session_attempts_per_minute = 2;
+        cfg.envelope_attempts_per_minute = 3;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    for _ in 0..10 {
+        let bad = json!({"message": b64url(b"bad")});
+        assert_ne!(h.code("remote.session.open", bad), codes::RATE_LIMITED);
+        let bad = json!({"frame": b64url(b"bad")});
+        assert_ne!(h.code("remote.envelope.ingest", bad), codes::RATE_LIMITED);
+    }
+    let session = h.session(&phone).unwrap();
+    h.session(&phone).unwrap();
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::RATE_LIMITED)
+    );
+    let sealed = || {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..3 {
+        assert_ne!(sealed(), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(), codes::RATE_LIMITED);
+    // A minute later both budgets are back.
+    h.advance(61_000);
+    assert!(h.session(&phone).is_ok());
+}
+
+/// Review of #580 (round 5): the test above replaced `peer_same_user`'s
+/// `session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets`, which also proved that
+/// a minute later *both* budgets are back. The replacement checks only the session budget's
+/// return, so an envelope budget that never comes back passes it.
+#[test]
+fn rev580r5_the_envelope_budget_is_back_a_minute_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.envelope_attempts_per_minute = 2;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let session = h.session(&phone).unwrap();
+    let sealed = |session: &SessionClient| {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..2 {
+        assert_ne!(sealed(&session), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(&session), codes::RATE_LIMITED);
+    h.advance(61_000);
+    let session = h.session(&phone).unwrap();
+    assert_ne!(
+        sealed(&session),
+        codes::RATE_LIMITED,
+        "the envelope budget was not back a minute later"
+    );
+}
+
 #[test]
 fn invitation_expiry_single_use_concurrency_and_rate_limits() {
     let dir = tempfile::tempdir().unwrap();
@@ -773,6 +909,15 @@ fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
         a.session(&phone).err().map(|e| e.code),
         Some(codes::DEVICE_REPAIR_REQUIRED)
     );
+    let recovered = a
+        .call(
+            "backup.restore",
+            json!({"container":container,"passphrase":pass,"confirm":true,"restoreRegistry":true}),
+        )
+        .unwrap();
+    assert_eq!(recovered["devicesRestored"], 1);
+    assert_eq!(recovered["devicesRequiringRepair"], 0);
+    assert!(a.session(&phone).is_ok());
     let dir_c = tempfile::tempdir().unwrap();
     let c = host(dir_c.path());
     c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();
@@ -824,3 +969,124 @@ fn no_secret_material_in_rows_events_or_errors() {
         );
     }
 }
+
+#[test]
+fn revoke_is_not_blocked_by_a_slow_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let (entered, release) = h.gate();
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| h.send_text(&mut s, "orc.prompt", &cid(), "slow"));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        // While the command runs, revoke and every other call go through.
+        let (done_tx, done_rx) = mpsc::channel();
+        let device_id = phone.device_id.clone();
+        let h = &h;
+        scope.spawn(move || {
+            let listed = h.call("device.list", json!({}));
+            let revoked = h.call("device.revoke", json!({"deviceId": device_id}));
+            done_tx.send((listed, revoked)).unwrap();
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        let (listed, revoked) = finished.expect("revoke waited for a running command");
+        assert!(listed.is_ok());
+        assert_eq!(revoked.unwrap()["sessionsClosed"], json!(1));
+        // The revoked session can't carry the reply.
+        assert_eq!(
+            slow.join().unwrap().err().map(|e| e.code),
+            Some(codes::SESSION_UNKNOWN)
+        );
+    });
+}
+
+#[test]
+fn a_running_command_can_call_back_into_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let h = &h;
+        let s = &mut s;
+        scope.spawn(move || {
+            tx.send(h.send_text(s, "orc.prompt", &cid(), "reenter"))
+                .unwrap();
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a re-entrant call deadlocked")
+            .unwrap();
+        assert_eq!(r["status"], "committed");
+        assert_eq!(
+            r["result"]["devices"]["devices"][0]["deviceId"],
+            json!(phone.device_id)
+        );
+    });
+}
+
+#[test]
+fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let command_id = cid();
+    // The same command, also sent as a held envelope (a relay redelivery).
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "slow"}),
+            &command_id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let (entered, release) = h.gate();
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| h.send_text(&mut s, "orc.prompt", &command_id, "slow"));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let duplicate =
+            scope.spawn(|| h.call("remote.envelope.ingest", json!({"frame": b64url(&held)})));
+        // Give the duplicate time to reach the in-flight wait.
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let live = live.join().unwrap().unwrap();
+        assert_eq!(live["duplicate"], json!(false));
+        let duplicate = duplicate.join().unwrap().unwrap();
+        assert_eq!(duplicate["duplicate"], json!(true));
+    });
+    assert_eq!(
+        h.recorder.commands.lock().unwrap().len(),
+        1,
+        "at-most-once execution"
+    );
+}
+
+#[test]
+fn a_device_cannot_pair_under_this_computers_own_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    let own = phone.device_id.clone();
+    h.saqr.set_local_device(Arc::new(move || Some(own.clone())));
+    let (qr, bundle) = h.start();
+    let client = PairingClient::new(&phone, qr, &bundle, "Test Phone", "ios").unwrap();
+    let (m1, _) = client.request(h.now()).unwrap();
+    let refused = h.call("remote.pair.handshake", json!({"message": b64url(&m1)}));
+    assert_eq!(refused.err().map(|e| e.code), Some(codes::INVALID_PARAMS));
+    // Any other device still pairs.
+    h.pair(&DeviceKeys::generate());
+}
+
+#[path = "lifecycle/event_updates.rs"]
+mod event_updates;
+
+#[path = "lifecycle/recovery_and_relay.rs"]
+mod recovery_and_relay;

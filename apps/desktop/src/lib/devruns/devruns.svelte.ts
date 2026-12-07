@@ -12,6 +12,7 @@
 import { arr, b, n, nOrNull, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
+import { formatCommandArgv } from "../stores/projection";
 
 /** Longest answer or note (characters), as tammad accepts. */
 export const MAX_DEVRUN_ANSWER = 8000;
@@ -41,8 +42,8 @@ export const DEBUG_STAGES = [
 export const CODING_STAGES = ["design", "red", "green", "red_review", "refactor", "verify", "self_review"] as const;
 const STAGES: Record<DevKind, ReadonlySet<string>> = { debug: new Set(DEBUG_STAGES), coding: new Set(CODING_STAGES) };
 
-/** The answers a person may give at a run's wait (a `retry` comes only from a finished debug run). */
-export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "abort"] as const;
+/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed). */
+export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort"] as const;
 export type DevChoice = (typeof PERSON_CHOICES)[number];
 const CHOICES = new Set<string>(PERSON_CHOICES);
 
@@ -98,12 +99,23 @@ export interface DebugSummary {
   fixSha256: string | null;
 }
 
+/** Why Tamma did not accept red's measured result (tammad's closed codes). */
+export const RED_REFUSALS = ["no_new_tests", "tests_already_pass", "old_test_broke", "old_test_missing", "unnamed", "test_error", "no_evidence"] as const;
+export type RedRefusal = (typeof RED_REFUSALS)[number];
+
 export interface CodingSummary {
   testsWritten: number | null;
   testsFailed: number | null;
+  /** Why the last red result was not accepted; `null` once it is. */
+  redRefused: RedRefusal | null;
   redTestsSha256: string | null;
   testsPassed: boolean | null;
+  /** Whether Tamma ran the tests and saw them end (`false`: they did not run; `null`: not said). */
+  testsRan: boolean | null;
   lintPassed: boolean | null;
+  lintRan: boolean | null;
+  /** The lint command the run checks with, as typed (`null`: the run has none). */
+  lintCommand: string | null;
   checks: DevCheck[];
   debugRuns: { runId: string; status: string; stage: string }[];
   debugRounds: number;
@@ -128,6 +140,8 @@ export interface DevRun {
   wait: DevWait | null;
   outcomeCode: string | null;
   lastError: string | null;
+  /** The closed code of the last error, e.g. `DEVRUN.AGENT.RECONCILE_REQUIRED`. */
+  lastErrorCode: string | null;
   answeredBy: string | null;
   title: string | null;
   debug: DebugSummary | null;
@@ -208,7 +222,10 @@ function normalizeWait(v: unknown): DevWait | null {
       (id) => id,
     ).slice(0, 8),
     questions: normalizeQuestions(o["questions"]),
-    expiresAtMs: nOrNull(o["expires_at_ms"]),
+    expiresAtMs: (() => {
+      const rawExpires = nOrNull(o["expires_at_ms"]);
+      return rawExpires !== null && rawExpires > 0 ? rawExpires : null;
+    })(),
   };
 }
 
@@ -250,9 +267,13 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
   return {
     testsWritten: nOrNull(o["tests_written"]),
     testsFailed: nOrNull(o["tests_failed"]),
+    redRefused: RED_REFUSALS.find((c) => c === o["red_refused"]) ?? null,
     redTestsSha256: sha(o["red_tests_sha256"]),
     testsPassed: boolOrNull(o["tests_passed"]),
+    testsRan: boolOrNull(o["tests_ran"]),
     lintPassed: boolOrNull(o["lint_passed"]),
+    lintRan: boolOrNull(o["lint_ran"]),
+    lintCommand: formatCommandArgv(o["lint_command"]),
     checks: normalizeChecks(o["checks"]),
     debugRuns: arr(o["debug_runs"])
       .map((x) => {
@@ -276,6 +297,7 @@ export function normalizeRun(v: unknown): DevRun | null {
   const parent = sOrNull(o["parent_run_id"]);
   const work = sOrNull(o["work_workflow_id"]);
   const outcome = sOrNull(o["outcome_code"]);
+  const errorCode = sOrNull(o["last_error_code"]);
   return {
     runId,
     kind,
@@ -292,6 +314,7 @@ export function normalizeRun(v: unknown): DevRun | null {
     wait: o["wait"] ? normalizeWait(o["wait"]) : null,
     outcomeCode: outcome && ID_RE.test(outcome) ? outcome : null,
     lastError: sOrNull(o["last_error"]),
+    lastErrorCode: errorCode && ID_RE.test(errorCode) ? errorCode : null,
     answeredBy: sOrNull(o["answered_by"]),
     title: title ? title.slice(0, 200) : null,
     debug: kind === "debug" ? normalizeDebugSummary(o["summary"]) : null,
@@ -517,6 +540,8 @@ class DevRunsStore {
   ): Promise<boolean> {
     const wait = run.wait;
     if (!wait || !CHOICES.has(choice)) return false;
+    // `retry` only where the wait offers it (a broken agent shell); a hand-off retries itself.
+    if (choice === "retry" && !wait.options.includes("retry")) return false;
     const answers = (input.answers ?? [])
       .map((a) => ({ question_id: a.questionId, answer: a.answer.trim().slice(0, MAX_DEVRUN_ANSWER) }))
       .filter((a) => a.answer.length > 0);
@@ -537,6 +562,20 @@ class DevRunsStore {
     } catch (e) {
       this.error = toTransportError(e).message;
       // The run may have moved on (an expired wait, an answer from elsewhere): show where it is.
+      await this.refresh();
+      return false;
+    }
+  }
+
+  /** Runs a held step again, once the person has checked the workspace. */
+  async retry(runId: string): Promise<boolean> {
+    try {
+      await this.call({ op: "devruns_retry", run_id: runId, command_id: crypto.randomUUID() });
+      this.error = null;
+      await this.refresh();
+      return true;
+    } catch (e) {
+      this.error = toTransportError(e).message;
       await this.refresh();
       return false;
     }

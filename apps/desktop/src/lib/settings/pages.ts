@@ -21,6 +21,7 @@ export type SettingsSectionId =
   | "updates"
   | "appearance"
   | "keybindings"
+  | "storage"
   | "advanced"
   | "tamma-ai"
   | "about";
@@ -106,7 +107,19 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         id: "environments",
         label: en["environments.page.label"],
         summary: en["environments.page.summary"],
-        keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access",
+        keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access remembered approvals always allow always refuse decisions shape orchestrator remove",
+      },
+      {
+        id: "net-hosts",
+        label: en["netHosts.page.label"],
+        summary: en["netHosts.page.summary"],
+        keywords: "sites secrets hosts curl wget token api key approved allow remember revoke cookie redirect sign in warn block list caller network",
+      },
+      {
+        id: "design-budget",
+        label: en["designBudget.page.label"],
+        summary: en["designBudget.page.summary"],
+        keywords: "juice budget credits spend design designer month limit ask approve automation",
       },
       {
         id: "prompts",
@@ -158,6 +171,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     pages: [{ id: "main", label: "Keyboard shortcuts", summary: "Change any shortcut. Conflicts are refused and every change can be reset.", keywords: "keybindings shortcuts hotkeys keyboard rebind" }],
   },
   {
+    id: "storage",
+    label: "Storage",
+    icon: "layers",
+    group: "App",
+    pages: [{ id: "main", label: "Storage", summary: "How much space each part of what Tamma keeps takes, and what can be cleared.", keywords: "storage disk space size full clear free cache logs worktrees events attachments artifacts checkpoints scratch temp sandbox cleanup" }],
+  },
+  {
     id: "advanced",
     label: "Advanced",
     icon: "sliders",
@@ -167,7 +187,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       { id: "file", label: "Configuration file", summary: "Edit the same configuration as text.", keywords: "toml power config file text editor" },
       { id: "layers", label: "Layers", summary: "Where each value comes from, and importing an older setup.", keywords: "layers provenance resolved built-in project desktop import legacy validate" },
       { id: "assistant", label: "Ask Tamma", summary: "Describe a change in words and review what Tamma proposes.", keywords: "ask tamma configure proposal natural language" },
-      { id: "cli", label: "Command-line tool", summary: "Install the tamma command on your PATH to use it from any terminal.", keywords: "cli command line tool terminal path install tamma symlink" },
+      { id: "cli", label: "Command-line tool", summary: "Install the tamma command on your PATH to use it from any terminal.", keywords: "cli command line tool tools terminal path install tamma symlink git node npm gh" },
     ],
   },
   {
@@ -185,9 +205,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support privacy policy terms legal" }],
   },
 ];
-
-/** Experimental pages appended only when the host enabled their launch flag. */
-const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {};
 
 /** Section ids used before the two-level map; still accepted everywhere. */
 const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page: string }>> = {
@@ -208,20 +225,9 @@ export interface SettingsTarget {
   page: string;
 }
 
-function hasFlag(experimental: readonly string[], flag: string): boolean {
-  const wanted = flag.trim().toLowerCase();
-  return experimental.some((f) => f.trim().toLowerCase() === wanted);
-}
-
 /** Visible settings catalog for the active host experimental flags. */
-export function settingsSections(experimental: readonly string[] = []): readonly SettingsSectionDef[] {
-  if (experimental.length === 0) return SETTINGS_SECTIONS;
-  return SETTINGS_SECTIONS.map((section) => {
-    const extras = (EXPERIMENTAL_SECTION_PAGES[section.id] ?? []).filter(
-      (p) => !p.experimentalFlag || hasFlag(experimental, p.experimentalFlag),
-    );
-    return extras.length > 0 ? { ...section, pages: [...section.pages, ...extras] } : section;
-  });
+export function settingsSections(_experimental: readonly string[] = []): readonly SettingsSectionDef[] {
+  return SETTINGS_SECTIONS;
 }
 
 export function settingsSection(id: SettingsSectionId, experimental: readonly string[] = []): SettingsSectionDef {

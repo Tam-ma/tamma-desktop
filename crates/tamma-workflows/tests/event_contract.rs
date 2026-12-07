@@ -1,6 +1,7 @@
 //! Every workflow / document / task / orchestrator event the runtime emits appends cleanly to a
 //! real `tamma-store` under the projection contract, folds into the read models, redelivers
 //! idempotently, and matches the payload fields the desktop projection reads.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -27,7 +28,7 @@ impl Implementer for Escaping {
             derived: false,
             provider: None,
             provider_instance_id: None,
-            model: None,
+            models: Default::default(),
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
         })
@@ -185,26 +186,19 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             "local:test",
         )
         .unwrap();
-    assert_eq!(
-        s["status"], "rejected",
-        "a unanimous review reject rejects the document"
-    );
+    // A reviewer reject revises the plan instead of terminating; person rejection rejects it.
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    let r = respond(&wf, &t, "reject", json!({"reason": "person rejected"}));
+    assert_eq!(r["workflow"]["status"], "rejected");
     for _ in 0..3 {
         h.agent.push_body(K::TriageDecision, json!({}));
     }
-    let s = wf
+    let _s = wf
         .workflow_start(
             json!({"definition_id": "adl.triage", "project_id": "proj"}),
             "local:test",
         )
         .unwrap();
-    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    respond(
-        &wf,
-        &t,
-        "request_revision",
-        json!({"feedback": "Follow the contract."}),
-    );
     h.agent.push_body(
         K::AmbiguityAssessment,
         json!({"score": 0.9, "threshold": 0.5, "ambiguities": [], "recommendation": "escalate"}),
@@ -226,6 +220,20 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.workflow_cancel(json!({"workflow_id": s["workflow_id"]}), "local:test")
         .unwrap();
 
+    // A check failing before merge starts the run's one automatic fix round.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, true, false]);
+    let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "WORKFLOW.RUN.FIXING"),
+        "{fixed}"
+    );
+
     // Failure + resume.
     drop(wf);
     let mut cfg = h.config();
@@ -239,6 +247,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo_s, "test_command": ["make"]}), "local:test").unwrap();
@@ -248,6 +257,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // D4-4 orc.
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "ok".into(),
         tool_calls: vec![
             ToolCall {
@@ -275,6 +285,44 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         "local:test",
     )
     .unwrap();
+    // A start that fails, with nothing waiting: the work has not started.
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting it.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "project_id": "elsewhere"}),
+        }],
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    wf.orc_chat(
+        json!({"text": "build it", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    // A start proposal the person dismisses.
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "It waits for your approval.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "test_command": ["npm", "test"]}),
+        }],
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    let proposed = wf
+        .orc_project_chat(
+            json!({"text": "fix it", "project_id": "proj"}),
+            "local:test",
+            Some(("proj".into(), repo.to_string_lossy().into_owned())),
+        )
+        .unwrap();
+    let proposal = &proposed["tool_results"][0];
+    assert_eq!(proposal["status"], "approval_required", "{proposed}");
+    wf.orc_dismiss_start(json!({"project_id": "proj", "proposal_id": proposal["proposal_id"]}))
+        .unwrap();
     wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
         .unwrap();
 
@@ -410,6 +458,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     )));
     let handoff = |project: &str, tool: &str, args: Value| {
         h.chat.push(ChatReply {
+            models: Default::default(),
             text: "ok".into(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -440,7 +489,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     let gitconfig = h.base.join("gitconfig");
     std::fs::write(
         &gitconfig,
-        format!("[url \"{repo_s}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n"),
+        format!(
+            "[url \"{}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n",
+            // A backslash starts an escape in a git config file; git takes `/` on Windows.
+            repo_s.replace('\\', "/")
+        ),
     )
     .unwrap();
     let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
@@ -467,6 +520,137 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     assert_eq!(checked["outcome"], "fixed", "{checked}");
+
+    // The secret scan's host store (H6): ids and closed codes only, never the host.
+    let granted = wf
+        .governance_hosts_grant(
+            json!({"project_id": "proj", "kind": "secret", "host": "api.canary-host-7q.example",
+                   "port": 8443}),
+            "local:test",
+        )
+        .unwrap();
+    wf.governance_hosts_revoke(
+        json!({"project_id": "proj", "entry_id": granted["entry_id"]}),
+        "local:test",
+    )
+    .unwrap();
+    {
+        use tamma_decide::netscan::{CallerAsk, CallerAskReason, HostKey, NetHostSource};
+        let source = tamma_workflows::net_hosts::DbNetHosts::new(
+            h.config().dir.join("workflows.sqlite"),
+            "proj",
+        );
+        let key = HostKey {
+            host: "login.canary-host-7q.example".into(),
+            port: None,
+        };
+        let entry = source
+            .record_caller_ask(&key, CallerAsk::new(CallerAskReason::AuthChallenge))
+            .unwrap();
+        wf.governance_hosts_clear(
+            json!({"project_id": "proj", "entry_id": entry}),
+            "local:test",
+        )
+        .unwrap();
+    }
+
+    // An agent's commit: the staged file's name and the message never reach an event. Its
+    // hook only echoes, so it runs at any dial (`REPO.COMMIT_PUSH.HOOKS_CHECKED`: counts only).
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho CANARY_HYG_7Q hook\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(repo.join("CANARY_HYG_7Q.txt"), "x").unwrap();
+    common::git(repo, &["add", "CANARY_HYG_7Q.txt"]);
+    let committed = wf
+        .git_commit_push_start(
+            json!({"project_id": "proj", "repo_path": repo_s, "trigger": "agent-commit",
+                   "message": "CANARY_HYG_7Q message", "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(committed["outcome"], "committed", "{committed}");
+
+    // Background thread (side quest): start and finish emit ORC.SIDE_QUEST.STARTED / FINISHED.
+    let started_quests: Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let capture = started_quests.clone();
+    wf.set_side_quest_runner(Arc::new(move |project, id| {
+        capture.lock().unwrap().push((project, id));
+    }));
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Running in background.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "background_agent".into(),
+            args: json!({"title": "Status summary", "task": "Check project status."}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 4,
+    });
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "All clear.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 3,
+    });
+    let sq_chat = wf
+        .orc_chat(
+            json!({"text": "check status", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        sq_chat["tool_results"][0]["status"], "completed",
+        "{sq_chat}"
+    );
+    let (sq_project, sq_id) = started_quests.lock().unwrap().pop().unwrap();
+    let sq_done = wf.run_side_quest(&sq_project, &sq_id).unwrap();
+    assert_eq!(sq_done["status"], "completed", "{sq_done}");
+
+    // An accepted criterion asks for an exact string the change adds as a literal: the
+    // completion check changes it and runs the tests once per change (with the harness's own
+    // implementer, not the failing one above).
+    drop(wf);
+    let wf = h.open();
+    wf.confirm_caller_test_commands_for_tests();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/status.rs",
+            "pub fn status() -> &'static str { \"ready: yes\" }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, false, false, false]);
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let exact = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-EXACT", "project_id": "proj", "repo_path": repo_s, "brief": "Report readiness.", "test_command": ["make", "test"]}), "local:test").unwrap();
+    let exact_id = exact["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs
+            (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin,
+             status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
+         VALUES ('req-exact','adl.requirements','local','proj','thread','wire','chat','completed','done','approve','none',1,0,0);
+         INSERT INTO requirements_data (run_id,request,document)
+         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes''.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",
+        rusqlite::params![
+            json!({"state":"accepted","engine":"local","run_id":"req-exact"}).to_string(),
+            exact_id
+        ],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    respond(&wf, &pending_task(&wf, &exact_id), "accept", json!({}));
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -510,7 +694,7 @@ fn every_emitted_event_appends_to_a_real_store() {
             "{} leaks a local path: {raw}",
             e.event_type
         );
-        for name in ["CANARY_HYG_7Q", "canary_dir_7Q"] {
+        for name in ["CANARY_HYG_7Q", "canary_dir_7Q", "canary-host-7q"] {
             assert!(
                 !raw.contains(name),
                 "{} leaks a file name: {raw}",
@@ -572,10 +756,38 @@ fn every_emitted_event_appends_to_a_real_store() {
             .payload
             .clone()
     };
+    for ty in [
+        "NET.HOST.GRANTED",
+        "NET.HOST.REVOKED",
+        "NET.CALLER_INFO.ASKED",
+        "NET.CALLER_INFO.CLEARED",
+    ] {
+        let p = first(ty);
+        assert!(
+            p["project_id"] == "proj" && p["entry_id"].is_string(),
+            "{ty}: {p}"
+        );
+    }
     let m = first("ORC.MESSAGE.APPENDED");
     assert!(m["projectId"].is_string() && m["text"].is_string() && m["author"] == "orc");
     let m = first("ORC.MESSAGE.SUBMITTED");
     assert_eq!(m["author"], "user");
+    let n = first("ORC.WORK.NOT_STARTED");
+    assert!(n["projectId"] == "proj" && n["messageId"].is_string() && n["code"] == "failed");
+    let d = first("ORC.START.DISMISSED");
+    assert!(d["projectId"] == "proj" && d["proposalId"].is_string());
+    let sqs = first("ORC.SIDE_QUEST.STARTED");
+    assert!(
+        sqs["sideQuestId"].is_string()
+            && sqs["projectId"] == "proj"
+            && sqs["tool"] == "background_agent"
+    );
+    let sqf = first("ORC.SIDE_QUEST.FINISHED");
+    assert!(
+        sqf["sideQuestId"] == sqs["sideQuestId"]
+            && sqf["projectId"] == "proj"
+            && sqf["status"] == "completed"
+    );
     let st = first("SUBTHREAD.STEER.SUBMITTED");
     assert!(
         st["subThreadId"].is_string()
@@ -633,6 +845,93 @@ fn every_emitted_event_appends_to_a_real_store() {
         ),
         (Some(1), Some(1), Some(0), Some(0))
     );
+    let k = first("REPO.COMMIT_PUSH.HOOKS_CHECKED");
+    let keys: BTreeSet<_> = k.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        keys,
+        [
+            "commands",
+            "hooks",
+            "level",
+            "op",
+            "opaque",
+            "opaque_codes",
+            "projectId",
+            "raised_by",
+            "trigger",
+            "workflowId",
+            "workflow_id"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+    assert_eq!(
+        (k["hooks"].as_u64(), k["level"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let c = first("REPO.COMMIT_PUSH.RECORDED");
+    assert!(c["projectId"].is_string() && c["workflowId"].is_string());
+    assert_eq!(
+        (
+            c["outcome"].as_str(),
+            c["secret"].as_u64(),
+            c["files"].as_u64()
+        ),
+        (Some("committed"), Some(0), Some(1))
+    );
+    // A turn's input set: ids, kinds and counts only.
+    let recorded: Vec<Value> = events
+        .iter()
+        .filter(|e| e.event_type == "WORKFLOW.INPUTS.RECORDED")
+        .map(|e| e.payload.clone())
+        .collect();
+    assert!(recorded.iter().any(|i| i["total"].as_u64() > Some(0)));
+    for i in &recorded {
+        assert!(
+            i["workflow_id"].is_string() && i["stage_id"].is_string() && i["turn_id"].is_string()
+        );
+        let items = i["inputs"].as_array().unwrap();
+        for item in items {
+            let keys: BTreeSet<_> = item.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(keys, BTreeSet::from(["id".to_owned(), "kind".to_owned()]));
+            let id = item["id"].as_str().unwrap();
+            assert!(
+                !id.contains('/') && !id.contains('\\') && !id.contains(' '),
+                "{id}"
+            );
+        }
+        assert_eq!(i["total"].as_u64(), Some(items.len() as u64));
+    }
+    // A mutation run of an asked exact string: ids, the point, the failing tests (count and
+    // names) and the time, never the string itself.
+    let m = first("WORKFLOW.EXACT_STRING.MUTATED");
+    let keys: BTreeSet<_> = m.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "workflow_id",
+            "project_id",
+            "origin",
+            "occurrence",
+            "point",
+            "caught",
+            "failed_tests",
+            "failed_test_names",
+            "duration_ms"
+        ]),
+        "{m}"
+    );
+    // The failing tests' names: bounded, each relative to the checkout.
+    let names = m["failed_test_names"].as_array().unwrap();
+    assert!(names.len() <= 20 && names.len() as u64 <= m["failed_tests"].as_u64().unwrap());
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.as_str().unwrap().contains("tamma-verify-")),
+        "{m}"
+    );
+    assert!(!m.to_string().contains("ready: yes"), "{m}");
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 
@@ -669,8 +968,13 @@ fn every_emitted_event_appends_to_a_real_store() {
                         "DOCUMENT.VALIDATE.FAILED",
                         "WORKFLOW.DEFINITION.UNKNOWN",
                         "WORKFLOW.STATE.TERMINAL",
+                        "WORKFLOW.INPUT.MISSING",
                         "TASK.REVISION.CONFLICT",
                         "POLICY.AUTONOMY.CHANGED_UNUSED",
+                        // Closed codes of a refused Orchestrator start, carried in
+                        // ORC.TOOL.FAILED (see orc_governance).
+                        "ORC.START.BAD_ARGUMENTS",
+                        "ORC.START.NO_FOLDER",
                     ]
                     .contains(&ty.as_str())
                 {
@@ -689,4 +993,220 @@ fn every_emitted_event_appends_to_a_real_store() {
         missing.is_empty(),
         "never produced (untested contract): {missing:?}"
     );
+}
+
+/// #360: `ORC.TOOL.APPROVAL_REQUIRED` for a start proposal carries only ids and closed codes
+/// (`proposalId`, `flowKind`, etc.) — never the project folder path, proposed test/lint commands,
+/// or free-form proposal text. Full details are read through the local-only `orc.start_proposal`
+/// IPC call.
+#[test]
+fn start_proposal_event_carries_no_path_or_commands() {
+    let h = Harness::new();
+    let wf = h.open();
+    let canary_folder = "/home/dev/canary-folder-360-secret";
+    let canary_test = vec![
+        "cargo".to_owned(),
+        "test".to_owned(),
+        "--canary-test-360".to_owned(),
+    ];
+    let canary_lint = vec![
+        "cargo".to_owned(),
+        "clippy".to_owned(),
+        "--canary-lint-360".to_owned(),
+    ];
+    let canary_title = "CANARY_PROPOSAL_TITLE_360";
+    let canary_brief = "CANARY_PROPOSAL_BRIEF_360";
+
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Please review and approve this start proposal.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({
+                "definition_id": "adl.issue-to-pr",
+                "title": canary_title,
+                "brief": canary_brief,
+                "test_command": canary_test,
+                "lint_command": canary_lint,
+            }),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 12,
+    });
+
+    let chat_req = json!({"text": "Fix the bug", "project_id": "shop", "command_id": "chat-360"});
+    let chat = wf
+        .orc_project_chat(
+            chat_req.clone(),
+            "local:test",
+            Some(("shop".into(), canary_folder.into())),
+        )
+        .unwrap();
+    let result = &chat["tool_results"][0];
+    assert_eq!(result["status"], "approval_required", "{chat}");
+    assert_eq!(result["flow_kind"], "adl.issue-to-pr", "{chat}");
+    assert!(
+        result.get("proposal").is_none(),
+        "orc.chat response must not embed `proposal`: {result}"
+    );
+    let chat_raw = serde_json::to_string(&chat).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !chat_raw.contains(canary),
+            "orc.chat response leaked `{canary}`: {chat_raw}"
+        );
+    }
+    let proposal_id = result["proposal_id"].as_str().unwrap().to_owned();
+
+    // Legacy replayed receipts stored before #360 must also have `proposal` stripped on replay.
+    {
+        let db =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        let stored_receipt: String = db
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut legacy_receipt: Value = serde_json::from_str(&stored_receipt).unwrap();
+        legacy_receipt["tool_results"][0]["proposal"] = json!({
+            "repo_path": canary_folder,
+            "test_command": canary_test,
+            "lint_command": canary_lint,
+            "title": canary_title,
+            "brief": canary_brief,
+        });
+        db.execute(
+            "UPDATE receipts SET response = ?1 WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+            [serde_json::to_string(&legacy_receipt).unwrap()],
+        )
+        .unwrap();
+    }
+    let replayed = wf
+        .orc_project_chat(
+            chat_req,
+            "local:test",
+            Some(("shop".into(), canary_folder.into())),
+        )
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(
+        replayed["tool_results"][0]["proposal_id"],
+        json!(proposal_id)
+    );
+    assert!(
+        replayed["tool_results"][0].get("proposal").is_none(),
+        "replayed orc.chat receipt must strip legacy `proposal`: {replayed}"
+    );
+    let replayed_raw = serde_json::to_string(&replayed).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !replayed_raw.contains(canary),
+            "replayed orc.chat receipt leaked `{canary}`: {replayed_raw}"
+        );
+    }
+
+    let events = h.events.lock().unwrap().clone();
+    let approval_ev = events
+        .iter()
+        .find(|e| e.event_type == "ORC.TOOL.APPROVAL_REQUIRED")
+        .expect("ORC.TOOL.APPROVAL_REQUIRED must be emitted");
+
+    let payload = &approval_ev.payload;
+    assert_eq!(payload["proposalId"], json!(proposal_id));
+    assert_eq!(payload["projectId"], json!("shop"));
+    assert_eq!(payload["tool"], json!("workflow.start"));
+    assert_eq!(
+        payload["actionKey"],
+        json!("platform-task:workflow.control")
+    );
+    assert_eq!(payload["flowKind"], json!("adl.issue-to-pr"));
+    assert!(
+        payload.get("proposal").is_none(),
+        "start proposal event must not embed `proposal`: {payload}"
+    );
+    assert!(
+        payload.get("flowTitle").is_none(),
+        "start proposal event should carry closed `flowKind` only: {payload}"
+    );
+
+    let keys: BTreeSet<&str> = payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "orcId",
+            "projectId",
+            "tool",
+            "messageId",
+            "actionKey",
+            "proposalId",
+            "flowKind",
+        ]),
+        "unexpected fields on ORC.TOOL.APPROVAL_REQUIRED: {payload}"
+    );
+
+    let raw = serde_json::to_string(payload).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !raw.contains(canary),
+            "ORC.TOOL.APPROVAL_REQUIRED leaked `{canary}`: {raw}"
+        );
+    }
+
+    // Local IPC method returns the full proposal details for the owning project only.
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "shop", "proposal_id": proposal_id}))
+        .unwrap();
+    assert_eq!(details["proposal_id"], json!(proposal_id));
+    assert_eq!(details["project_id"], json!("shop"));
+    assert_eq!(details["state"], json!("recorded"));
+    assert_eq!(details["flow_kind"], json!("adl.issue-to-pr"));
+    assert_eq!(details["flow_title"], json!("Fix and merge"));
+    assert_eq!(details["title"], json!(canary_title));
+    assert_eq!(details["brief"], json!(canary_brief));
+    assert_eq!(details["repo_path"], json!(canary_folder));
+    assert_eq!(details["test_command"], json!(canary_test));
+    assert_eq!(details["lint_command"], json!(canary_lint));
+
+    // Another project cannot read this proposal (fails closed as not found).
+    let wrong_project = wf
+        .orc_start_proposal(json!({"project_id": "other", "proposal_id": proposal_id}))
+        .unwrap_err();
+    assert_eq!(wrong_project.code, tamma_core::ErrorCode::NotFound);
+}
+
+#[test]
+fn the_static_store_principal_is_a_valid_principal_id() {
+    // `store_request` relies on this to build every outbox command identity.
+    assert!(tamma_core::PrincipalId::new(tamma_workflows::events::STORE_PRINCIPAL).is_ok());
 }

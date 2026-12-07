@@ -44,6 +44,8 @@ pub const PROTOCOL_MINOR: u16 = 0;
 pub const REPLAY_WINDOW: usize = 128;
 /// Default per-request timeout.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a chat turn may run before the app stops waiting for it.
+pub const CHAT_TURN_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// How long a request may take. Most answer at once; a few run a tool or read the web.
 pub fn call_timeout(method: &str) -> Duration {
@@ -52,9 +54,16 @@ pub fn call_timeout(method: &str) -> Duration {
         "provider.quota.probe" | "provider.limits.try_again" => Duration::from_secs(75),
         // `agy update` may run for 5 minutes, then agy is asked its version.
         "provider.account.agy.update" => Duration::from_secs(6 * 60),
-        // agy is asked its version (8 s at most), then the updater service and, when it doesn't
-        // answer, the public changelog are read (10 s at most each).
-        "provider.account.agy.hint" => Duration::from_secs(45),
+        // agy is asked its version (8 s, and 30 s more on a first start that waits for the
+        // antivirus scan), then the updater service and, when it doesn't answer, the public
+        // changelog are read (10 s at most each).
+        "provider.account.agy.hint" => Duration::from_secs(75),
+        // A check runs the program's `--version` (as above) and then its sign-in check (10 s).
+        "provider.detect" => Duration::from_secs(60),
+        "provider.account.agy.version" => Duration::from_secs(45),
+        // A chat turn (and a held message routed as a new request, which runs one) runs a
+        // model and may start a workflow: it can take minutes.
+        "orc.chat" | "requirements.route" => CHAT_TURN_TIMEOUT,
         _ => CALL_TIMEOUT,
     }
 }
@@ -79,6 +88,29 @@ pub struct RpcError {
 
 /// `tamma_core::ErrorCode::Conflict` (consistency boundary changed).
 pub const RPC_CONFLICT: i64 = -32010;
+
+/// Shown when Tamma's own reply has nothing written for people.
+const RPC_FALLBACK: &str =
+    "Tamma couldn't finish that. Try again, and restart Tamma if it keeps happening.";
+
+impl RpcError {
+    /// What a person sees: Tamma's own message, written for people, with a plain next step
+    /// when it has none. Never the JSON-RPC number.
+    pub fn plain_message(&self) -> String {
+        let text = self.message.trim();
+        match self.code {
+            // Method not found: an older Tamma.
+            -32601 => "This version of Tamma can't do that yet. Update Tamma and try again.".into(),
+            // Overloaded, shutting down.
+            -32005 => "Tamma is busy. Try again in a moment.".into(),
+            -32011 => "Tamma is restarting. Try again in a moment.".into(),
+            // Parse, invalid request, internal: nothing in the text is meant for people.
+            -32700 | -32600 | -32603 => RPC_FALLBACK.into(),
+            _ if text.is_empty() => RPC_FALLBACK.into(),
+            _ => text.to_owned(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -141,7 +173,7 @@ impl std::fmt::Display for ClientError {
                 write!(f, "unsupported or unnegotiated frame kind 0x{kind:02x}")
             }
             ClientError::Json(e) => write!(f, "Tamma sent a reply that could not be read: {e}"),
-            ClientError::Rpc(e) => write!(f, "Tamma reported an error {}: {}", e.code, e.message),
+            ClientError::Rpc(e) => f.write_str(&e.plain_message()),
             ClientError::Closed => f.write_str("Tamma closed the connection"),
             ClientError::Timeout => f.write_str("Tamma took too long to respond"),
             ClientError::Endpoint(m) => write!(f, "Tamma refused an untrusted address: {m}"),
@@ -396,29 +428,33 @@ pub fn endpoint_is_trusted(root: &Path, endpoint: &Path) -> bool {
     }
 }
 
+fn published_endpoint(root: &Path, info: PidInfo) -> Result<Endpoint, ClientError> {
+    // The daemon canonicalizes its root; compare like with like.
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
+        (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or_else(|_| info.endpoint.clone()),
+        _ => info.endpoint.clone(),
+    };
+    if endpoint_is_trusted(&canon_root, &canon_endpoint) {
+        return Ok(Endpoint {
+            path: info.endpoint,
+            source: EndpointSource::PidFile,
+            pid: Some(info.pid),
+        });
+    }
+    Err(ClientError::Endpoint(
+        "daemon.pid advertises an endpoint outside the state root".into(),
+    ))
+}
+
 /// Resolve the daemon endpoint from `TAMMA_HOME` conventions.
 pub fn discover_endpoint(root: &Path) -> Result<Endpoint, ClientError> {
     let pid_path = root.join("daemon.pid");
     if let Ok(raw) = std::fs::read(&pid_path) {
         if let Ok(info) = serde_json::from_slice::<PidInfo>(&raw) {
-            // The daemon canonicalizes its root; compare like with like.
-            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
-                (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
-                    .map(|d| d.join(name))
-                    .unwrap_or_else(|_| info.endpoint.clone()),
-                _ => info.endpoint.clone(),
-            };
-            if endpoint_is_trusted(&canon_root, &canon_endpoint) {
-                return Ok(Endpoint {
-                    path: info.endpoint,
-                    source: EndpointSource::PidFile,
-                    pid: Some(info.pid),
-                });
-            }
-            return Err(ClientError::Endpoint(
-                "daemon.pid advertises an endpoint outside the state root".into(),
-            ));
+            return published_endpoint(root, info);
         }
     }
     if cfg!(windows) {
@@ -705,7 +741,14 @@ impl DaemonClient {
     /// Ask the daemon to drain and stop. Returns only once the daemon has
     /// confirmed (`{"draining": true}`).
     pub async fn shutdown(&self) -> Result<bool, ClientError> {
-        let v = self.call("daemon.shutdown", json!({})).await?;
+        self.shutdown_within(call_timeout("daemon.shutdown")).await
+    }
+
+    /// [`Self::shutdown`], waiting at most `timeout` for the answer.
+    pub async fn shutdown_within(&self, timeout: Duration) -> Result<bool, ClientError> {
+        let v = self
+            .call_with_timeout("daemon.shutdown", json!({}), timeout)
+            .await?;
         Ok(v.get("draining").and_then(Value::as_bool).unwrap_or(false))
     }
 
@@ -783,21 +826,71 @@ fn route_response(pending: &Pending, value: Value) {
 pub(crate) mod tests {
     use super::*;
 
+    /// No error a person sees carries "Tamma reported an error" or a JSON-RPC number.
+    #[test]
+    fn rpc_errors_reach_the_ui_without_raw_codes() {
+        let codes = [
+            -32700, -32600, -32601, -32602, -32603, -32001, -32002, -32003, -32004, -32005, -32009,
+            -32010, -32011, -32012, -32013, -32099,
+        ];
+        for code in codes {
+            for message in [
+                "",
+                "  ",
+                "Choose a folder of your own: not your home folder, the top of a drive, a hidden folder or Tamma's data folder.",
+                "internal workspace error",
+            ] {
+                let error = ClientError::Rpc(RpcError {
+                    code,
+                    message: message.to_owned(),
+                    data: None,
+                });
+                let shown = error.to_string();
+                assert!(!shown.is_empty());
+                assert!(!shown.contains("reported an error"), "{shown}");
+                assert!(!shown.contains(&code.to_string()), "{shown}");
+                assert!(!shown.contains("-32"), "{shown}");
+                let through = crate::daemon_ops::client_error_for_test(error);
+                assert!(!through.message.contains("-32"), "{}", through.message);
+            }
+        }
+        // Tamma's own message for people is kept as written, with its stable code.
+        let refused = ClientError::Rpc(RpcError {
+            code: -32602,
+            message:
+                "This folder is inside a Git repository. Add the repository's top folder instead."
+                    .into(),
+            data: Some(serde_json::json!({"code": "PROJECT.NOT_REPO_ROOT"})),
+        });
+        let error = crate::daemon_ops::client_error_for_test(refused);
+        assert_eq!(error.code, "PROJECT.NOT_REPO_ROOT");
+        assert_eq!(
+            error.message,
+            "This folder is inside a Git repository. Add the repository's top folder instead."
+        );
+    }
+
     #[test]
     fn slow_requests_get_time_to_finish() {
         use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};
         // Longer than tammad's own limit, so its answer (or its own timeout) arrives.
         assert!(call_timeout("provider.account.agy.update") > UPDATE_TIMEOUT);
-        assert!(
-            call_timeout("provider.account.agy.hint")
-                > tamma_providers::detect::VERSION_PROBE_TIMEOUT + HINT_TIMEOUT * 2
-        );
-        assert_eq!(call_timeout("provider.account.agy.version"), CALL_TIMEOUT);
+        use tamma_core::first_start::FIRST_START_TIMEOUT;
+        use tamma_providers::detect::{AUTH_PROBE_TIMEOUT, VERSION_PROBE_TIMEOUT};
+        // A version check, tried again once on a program's first start.
+        let version = VERSION_PROBE_TIMEOUT + FIRST_START_TIMEOUT;
+        assert!(call_timeout("provider.account.agy.hint") > version + HINT_TIMEOUT * 2);
+        assert!(call_timeout("provider.account.agy.version") > version);
+        assert!(call_timeout("provider.detect") > version + AUTH_PROBE_TIMEOUT);
         assert_eq!(
             call_timeout("provider.quota.probe"),
             Duration::from_secs(75)
         );
         assert_eq!(call_timeout("provider.list"), CALL_TIMEOUT);
+        // Every caller (the app's own command and `execute_with_client`) waits as long for a
+        // chat turn.
+        assert_eq!(call_timeout("orc.chat"), CHAT_TURN_TIMEOUT);
+        assert_eq!(call_timeout("requirements.route"), CHAT_TURN_TIMEOUT);
     }
 
     #[test]
@@ -932,6 +1025,76 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_root_after_metadata_read_preserves_only_the_conventional_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gone");
+        let endpoint = root.join("daemon.sock");
+        let accepted = published_endpoint(
+            &root,
+            PidInfo {
+                pid: 17,
+                endpoint: endpoint.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            accepted,
+            Endpoint {
+                pid: Some(17),
+                source: EndpointSource::PidFile,
+                path: endpoint
+            }
+        );
+        let other = temp.path().join("other/daemon.sock");
+        assert!(matches!(
+            published_endpoint(
+                &root,
+                PidInfo {
+                    pid: 17,
+                    endpoint: other
+                }
+            ),
+            Err(ClientError::Endpoint(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_uses_only_a_named_tamma_pipe_from_published_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            matches!(discover_endpoint(root), Err(ClientError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        for (name, trusted) in [
+            (r"\\.\pipe\tamma-test", true),
+            (r"\\.\pipe\tamma-", false),
+            (r"\\.\pipe\other", false),
+            (r"\\.\pipe\tamma-test\child", false),
+        ] {
+            std::fs::write(
+                root.join("daemon.pid"),
+                json!({"pid":17,"endpoint":name}).to_string(),
+            )
+            .unwrap();
+            let resolved = discover_endpoint(root);
+            if trusted {
+                assert_eq!(
+                    resolved.unwrap(),
+                    Endpoint {
+                        pid: Some(17),
+                        source: EndpointSource::PidFile,
+                        path: PathBuf::from(name)
+                    }
+                );
+            } else {
+                assert!(matches!(resolved, Err(ClientError::Endpoint(_))));
+            }
+        }
+    }
+
     /// A short, unique directory (Unix socket paths are capped at ~104 bytes).
     #[cfg(unix)]
     pub(crate) fn unique_dir(tag: &str) -> PathBuf {
@@ -965,6 +1128,8 @@ pub(crate) mod tests {
             pub socket: PathBuf,
             pub shutdown_seen: Arc<AtomicBool>,
             pub activity: Arc<std::sync::atomic::AtomicUsize>,
+            /// While set, `daemon.activity` and `daemon.shutdown` are never answered.
+            pub hang: Arc<AtomicBool>,
         }
 
         async fn write(w: &mut (impl AsyncWrite + Unpin), v: Value) -> std::io::Result<()> {
@@ -989,6 +1154,8 @@ pub(crate) mod tests {
             let activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = activity.clone();
             let flag = shutdown_seen.clone();
+            let hang = Arc::new(AtomicBool::new(false));
+            let hung = hang.clone();
             tokio::spawn(async move {
                 let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![json!({
                     "seq": "1", "event_id": "00000000-0000-7000-8000-000000000001",
@@ -1001,6 +1168,7 @@ pub(crate) mod tests {
                     let events = events.clone();
                     let count = count.clone();
                     let flag = flag.clone();
+                    let hung = hung.clone();
                     tokio::spawn(async move {
                         let (mut r, mut w) = tokio::io::split(stream);
                         let mut negotiated = false;
@@ -1022,7 +1190,13 @@ pub(crate) mod tests {
                                     "encoding":"json",
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
-                                    "store_id":"store-mock","head":head.to_string()}})).await;
+                                    "store_id":"store-mock","head":head.to_string(),
+                                    "user_session_verified": req["params"].get("user_session").is_some()}})).await;
+                                continue;
+                            }
+                            if hung.load(Ordering::SeqCst)
+                                && matches!(method.as_str(), "daemon.activity" | "daemon.shutdown")
+                            {
                                 continue;
                             }
                             let result = match method.as_str() {
@@ -1156,6 +1330,7 @@ pub(crate) mod tests {
                 socket,
                 shutdown_seen,
                 activity,
+                hang,
             }
         }
     }

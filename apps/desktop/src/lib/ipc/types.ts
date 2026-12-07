@@ -108,6 +108,8 @@ export interface DaemonStatus {
   errorCode?: string | null;
   /** For `START.FOLDER_ACCESS` only: the configured folder macOS refused. Shown on screen, nowhere else. */
   errorFolder?: string | null;
+  /** Where the link stands; `stopped` once automatic restarts reached their limit (`START.STOPPED`). */
+  phase?: "connected" | "starting" | "disconnected" | "stopped";
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }
@@ -156,6 +158,8 @@ export interface Project {
   repoPath?: string;
   /** Project-less scratch workspace (promotable later, D5-2). */
   scratch: boolean;
+  /** Whether the project's folder has Git (unknown until Tamma says). */
+  git?: boolean;
   branch: string | null;
   pr: PrPill | null;
   status: ProjectStatus;
@@ -193,58 +197,6 @@ export const DEFAULT_AGENT_MESSAGING_SETTINGS: AgentMessagingSettings = {
   enabled: true,
   crossProject: false,
 };
-
-const SENDER_KINDS: readonly SenderKind[] = ["user", "agent", "system"];
-
-/** Parse a `ThreadMessage` from either snake_case daemon JSON or camelCase event payloads. */
-export function normalizeThreadMessage(raw: unknown): ThreadMessage | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const o = raw as Record<string, unknown>;
-  const strField = (...keys: string[]): string | null => {
-    for (const k of keys) {
-      const v = o[k];
-      if (typeof v === "string" && v.length > 0) return v;
-    }
-    return null;
-  };
-  const id = strField("id", "message_id", "messageId");
-  const threadId = strField("threadId", "thread_id");
-  const text = typeof o["text"] === "string" ? o["text"] : typeof o["body"] === "string" ? o["body"] : null;
-  if (!id || !threadId || text === null) return null;
-
-  const rawKind = o["senderKind"] ?? o["sender_kind"];
-  const senderKind: SenderKind =
-    typeof rawKind === "string" && (SENDER_KINDS as readonly string[]).includes(rawKind) ? (rawKind as SenderKind) : "user";
-  const senderThreadId = strField("senderThreadId", "sender_thread_id");
-  const senderAttemptId = strField("senderAttemptId", "sender_attempt_id");
-  const senderThreadTitle = strField("senderThreadTitle", "sender_thread_title");
-  const rawHop = o["hop"];
-  const hop = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop >= 0 ? Math.trunc(rawHop) : 0;
-  const rawOrdinal = o["ordinal"];
-  const ordinal = typeof rawOrdinal === "number" && Number.isFinite(rawOrdinal) ? rawOrdinal : undefined;
-  const mode = strField("mode") ?? undefined;
-  const rawAt = o["at"] ?? o["created_at"] ?? o["createdAt"];
-  let at = 0;
-  if (typeof rawAt === "number" && Number.isFinite(rawAt)) at = rawAt;
-  else if (typeof rawAt === "string") {
-    const parsed = Date.parse(rawAt);
-    at = Number.isNaN(parsed) ? 0 : parsed;
-  }
-
-  return {
-    id,
-    threadId,
-    text,
-    at,
-    ...(ordinal !== undefined ? { ordinal } : {}),
-    ...(mode !== undefined ? { mode } : {}),
-    senderKind,
-    senderThreadId,
-    senderAttemptId,
-    senderThreadTitle,
-    hop,
-  };
-}
 
 /** Tamma's chat ran out of usage: the account, when it resets, and the account it may switch
  *  to (`provider.routing.switch.accept`). Account ids only; labels come from the usage store. */
@@ -347,6 +299,8 @@ export interface CompletionCheck {
   id: string;
   ok: boolean;
   reason: string;
+  /** The work a failing check found still open, by name (plan tasks, requested items) or criterion id. */
+  open?: string[];
 }
 
 export interface CompletionAskedItem {
@@ -380,6 +334,8 @@ export interface RunCompletionItem {
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
+  /** The run moved on after this check (it resumed, started again or ended), so its next step no longer waits on the person. */
+  closed?: boolean;
   at: number;
 }
 
@@ -470,6 +426,18 @@ export interface WorkflowStageState {
   failure?: { code: string; message: string; details: unknown };
 }
 
+/** The latest agent commit for a project (`REPO.COMMIT_PUSH.RECORDED`): an outcome and counts, never paths or the message. */
+export interface CommitPushState {
+  /** `committed` · `pushed` · `nothing-to-commit` · `blocked-secret` · `waiting-approval` · `declined` · `failed`. */
+  outcome: string;
+  workflowId: string;
+  /** Secret files the check found by name. */
+  secret: number;
+  /** Staged files in the commit. */
+  files: number;
+  push: boolean;
+}
+
 /** The latest repository check for a project: an outcome and counts, never paths. */
 export interface RepoHygieneState {
   /** `clean` · `fixed` · `needs-you` · `secret-tracked-rotate` · `failed` · `running`. */
@@ -486,12 +454,21 @@ export interface RepoHygieneState {
   workflowId: string | null;
 }
 
+/**
+ * What started a run (`origin` on every `WORKFLOW.*` run event): a schedule, Tamma's
+ * repository check when a project was added or opened, an agent's commit or push, Tamma for
+ * the person's request (`orchestrator`), or any other caller (`direct`).
+ */
+export type RunOrigin = "schedule" | "project_added" | "project_opened" | "agent" | "orchestrator" | "direct";
+
 export interface WorkflowRunState {
   workflowId: string;
   projectId: string;
   definitionId: string | null;
   issueId: string | null;
   source?: "local" | "tamma_ai";
+  /** Absent for events from before runs named their origin. */
+  origin?: RunOrigin;
   status: WorkflowRunStatus;
   currentStageId: string | null;
   stages: Record<string, WorkflowStageState>;
@@ -499,6 +476,16 @@ export interface WorkflowRunState {
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
+  /**
+   * Waiting only on its own coding (or debug) run, which works on its own: busy, not waiting
+   * on you. The step is the one it was on when the run started waiting (the coding run's own
+   * card follows it).
+   */
+  codingWait?: { kind: string; step: string | null };
+  /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
+  codingAsks?: { kind: string; step: string | null };
+  /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
+  codingStalled?: { kind: string; step: string | null };
   updatedAt: number;
 }
 
@@ -519,6 +506,16 @@ export interface DecisionOption {
   recommended?: boolean;
 }
 
+/** One command a project's git hook would run, as the hooks question lists it (local only). */
+export interface HookCommand {
+  /** The git hook, e.g. `pre-commit`. */
+  hook: string;
+  /** The command as written. */
+  command: string;
+  /** Its level from the command map. */
+  level: number;
+}
+
 export interface LawhDecision {
   id: string;
   projectId: string;
@@ -533,6 +530,8 @@ export interface LawhDecision {
   myVote: string | null;
   /** Set once the decision is locked; final. */
   lockedOption: string | null;
+  /** What the person wrote with their answer (a reply, feedback or reason), once decided. */
+  answerNote?: string | null;
   /** Signed Lawh content URL (opaque-origin sandbox frame); absent until published. */
   contentUrl?: string | null;
   /** Agreeing deciders required before the decision can lock (multi-decider). */
@@ -556,7 +555,12 @@ export interface LawhDecision {
   /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
-  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "reviewer" | "help";
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "peer_message" | "reviewer" | "help" | "test_command" | "asked_drop";
+  /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
+  subjectKind?: string;
+  notDone?: boolean;
+  /** A not-done run's failing checks and the work each found open, by name (task inbox only). */
+  notDoneOpen?: import("../workflows/not-done").NotDoneOpenWork[];
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;
   /** Workflow id associated with a task item. */
@@ -567,12 +571,42 @@ export interface LawhDecision {
   documentType?: string | null;
   /** A repository check's suggested fixes (Show changes loads the file list locally). */
   repoHygiene?: boolean;
+  /** An agent's commit or push that waits for the person (after the staged-secret check). */
+  commitPush?: boolean;
+  /** That question is whether to run the repo's hooks for the agent (they run outside a sandbox). */
+  commitPushHooks?: boolean;
+  /** An agent's push with nothing to commit (the check covered the commits to push). */
+  commitPushOnly?: boolean;
+  /** The changed hook files, by name: read from the task inbox, never carried in events. */
+  hookFiles?: string[];
+  /** What the hooks would run, command by command, with each one's level: read from the task inbox only. */
+  hookCommands?: HookCommand[];
+  /** How many parts of the hook setup Tamma couldn't resolve. */
+  hookOpaque?: number;
+  /** The level the hooks question asks at: the highest of the commands. */
+  hookLevel?: number;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** Context supplied by the task, including evidence available only through the local inbox. */
+  escalation?: import("../lawh/escalation").EscalationContext;
+  /**
+   * A test command card's suggested commands (found from the project's files), as typed text.
+   * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.
+   */
+  testCommandCandidates?: string[];
+  /**
+   * A test command card's lint command found in the project's files (`subject.lint_candidates`),
+   * offered while the project has no confirmed one. Undefined until loaded; `[]` when none is offered.
+   */
+  lintCommandCandidates?: string[];
+  /** A test command card asking about the project's lint command only (its test command is confirmed). */
+  lintOnly?: boolean;
+  /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
+  testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }
@@ -846,14 +880,17 @@ export type DaemonEvent =
       at?: number;
     }
   | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string; code?: string }
-  | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean }
+  | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean; replay?: boolean }
   | { kind: "shell.lifecycle"; state: LifecycleState }
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
   | { kind: "shell.quit_prompt"; count: number }
+  /** The window went to the background: the quit prompt is no longer wanted. */
+  | { kind: "shell.quit_prompt_closed" }
   | { kind: "shell.thread"; id: string }
   | { kind: "shell.project_drop"; tokens: string[] }
-  | { kind: "shell.menu"; action: MenuAction };
+  | { kind: "shell.menu"; action: MenuAction }
+  | { kind: "shell.clone_progress"; requestId: string; phase: ClonePhase; percent: number | null };
 
 export type DaemonEventKind = DaemonEvent["kind"];
 
@@ -868,6 +905,14 @@ export interface GhCliStatus {
   loggedIn: boolean;
   login: string | null;
   host: string;
+}
+
+export interface SystemToolDetection {
+  id: string;
+  binaryName: string;
+  installed: boolean;
+  binaryPath?: string | null;
+  checkedAtMs: number;
 }
 
 export interface CliInstallTarget {
@@ -895,6 +940,20 @@ export interface CliInstallResult {
   message: string;
 }
 
+/** A clone's step, from git's progress output (Add project). */
+export type ClonePhase = "connecting" | "counting" | "compressing" | "receiving" | "resolving" | "checkout";
+
+/** Where New project and Clone make folders (Settings › Projects). */
+export interface ProjectsRoot {
+  path: string;
+  isDefault: boolean;
+}
+
+/** The folder a New project or Clone makes (or made). */
+export interface ProjectTarget {
+  path: string;
+}
+
 export interface FocusMainWindowResult {
   focused: boolean;
   attentionRequested: boolean;
@@ -903,16 +962,28 @@ export interface FocusMainWindowResult {
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
-  daemon_status: { args: NoArgs; result: DaemonStatus };
+  /** `reportOnly` (the status bar's heartbeat) never connects or starts the service. */
+  daemon_status: { args: { reportOnly?: boolean }; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
-  quit_ui: { args: { choice?: "quit" | "background" }; result: null };
+  quit_ui: { args: { choice?: "quit" | "background" | "cancel" }; result: null };
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
+  // Add project: New project and Clone (src-tauri/src/project_create.rs)
+  projects_root_get: { args: NoArgs; result: ProjectsRoot };
+  projects_root_set: { args: { path: string | null }; result: ProjectsRoot };
+  projects_root_pick: { args: NoArgs; result: ProjectsRoot | null };
+  project_new_preview: { args: { name: string }; result: ProjectTarget };
+  project_clone_preview: { args: { url: string }; result: ProjectTarget };
+  project_create: { args: { name: string }; result: ProjectTarget };
+  project_clone: { args: { url: string; requestId: string }; result: ProjectTarget };
+  project_clone_cancel: { args: { requestId: string }; result: boolean };
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
   connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
+  // Non-provider system tool detection (src-tauri/src/system_tools.rs)
+  detect_system_tools: { args: { tools?: string[] }; result: SystemToolDetection[] };
   // Settings command-line tool installer (src-tauri/src/cli_install.rs)
   cli_install_status: { args: NoArgs; result: CliInstallStatus };
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
@@ -940,20 +1011,23 @@ export const SHELL_COMMANDS = [
   "open_externally",
   "focus_main_window",
   "set_close_behavior",
+  "projects_root_get",
+  "projects_root_set",
+  "projects_root_pick",
+  "project_new_preview",
+  "project_clone_preview",
+  "project_create",
+  "project_clone",
+  "project_clone_cancel",
   "gh_cli_status",
   "connector_connect_gh_cli",
+  "detect_system_tools",
   "cli_install_status",
   "cli_install",
   "daemon_attach",
   "daemon_restart",
   "daemon_service_info",
 ] as const satisfies readonly CommandName[];
-
-export type ShellCommand = (typeof SHELL_COMMANDS)[number];
-
-export function isShellCommand(name: CommandName): name is ShellCommand {
-  return (SHELL_COMMANDS as readonly string[]).includes(name);
-}
 
 /** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [

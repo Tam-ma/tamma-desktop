@@ -42,6 +42,153 @@ const GATE: &str = "user_escalation";
 /// Bytes of a command's output kept as its excerpt (on this computer only).
 const EXCERPT_CHARS: usize = 1_500;
 
+// Keep the persisted check IDs and the list of known gates in sync.
+macro_rules! done_gates {
+    ($($gate:ident => $id:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum DoneGate { $($gate,)* }
+
+        impl DoneGate {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$gate,)*];
+
+            pub(crate) const fn id(self) -> &'static str {
+                match self { $(Self::$gate => $id,)* }
+            }
+
+            pub(crate) fn parse(id: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|gate| gate.id() == id)
+            }
+        }
+    };
+}
+
+done_gates! {
+    EndState => "end_state",
+    Tasks => "tasks",
+    Review => "review",
+    TestsOnBase => "tests_on_base",
+    TestsOnHead => "tests_on_head",
+    Landed => "landed",
+    NothingWaiting => "nothing_waiting",
+    AskCompleted => "ask_completed",
+    VisualVerify => "visual_verify",
+    TestsKept => "tests_kept",
+    TestCount => "test_count",
+    Acceptance => "acceptance",
+    ExactStrings => "exact_strings",
+    RunCommand => "run_command",
+    DecisionGate => "decision_gate",
+    BaseCurrent => "base_current",
+    Premerge => "premerge",
+    BranchPushed => "branch_pushed",
+}
+
+/// The reason of a check skipped until earlier checks pass: it says nothing about the work.
+pub(crate) const SKIPPED: &str = "Skipped until earlier checks pass.";
+
+/// The plan tasks' reason when no plan is on record. A repair round cannot make a plan, so
+/// "Check again" re-runs the check only.
+pub(crate) const NO_PLAN: &str = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+
+/// A completion check's failing checks. A check skipped until earlier ones pass is left out
+/// while another check failed.
+pub(crate) fn failing_checks(check: &Value) -> Vec<&Value> {
+    let mut failing: Vec<&Value> = check["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ok"] != true)
+        .collect();
+    if failing.iter().any(|c| c["reason"] != SKIPPED) {
+        failing.retain(|c| c["reason"] != SKIPPED);
+    }
+    failing
+}
+
+/// Where to resume to clear a check. Every new verification must choose a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairRoute {
+    /// An implementation or deliverable needs a revision.
+    Revise,
+    /// A review has findings or needs another verdict.
+    AddressReview,
+    /// Resume a skipped stage or a delivery effect.
+    FinishStages,
+    /// Show the outstanding person decision and respect its answer.
+    ResolveDecision,
+}
+
+impl DoneGate {
+    pub(crate) fn repair(self) -> (RepairRoute, &'static str) {
+        use RepairRoute::*;
+        match self {
+            Self::EndState => (FinishStages, "Finish the unfinished workflow stages."),
+            Self::Tasks => (Revise, "Finish the remaining plan tasks."),
+            Self::Review => (
+                AddressReview,
+                "Address the outstanding review findings and obtain a fresh review.",
+            ),
+            Self::TestsOnBase => (
+                Revise,
+                "Correct the failures reported by the tests on the base branch.",
+            ),
+            Self::TestsOnHead => (
+                Revise,
+                "Correct the failures reported by the tests on the work branch.",
+            ),
+            Self::Landed => (
+                FinishStages,
+                "Prepare the verified work for landing through the workflow.",
+            ),
+            Self::NothingWaiting => (
+                ResolveDecision,
+                "Finish outstanding work and resolve pending decisions through their cards.",
+            ),
+            Self::AskCompleted => (
+                Revise,
+                "Complete the missing parts of the original request.",
+            ),
+            Self::VisualVerify => (Revise, "Fix the blocking screen check findings."),
+            Self::TestsKept => (
+                Revise,
+                "Restore tests, assertions and coverage removed or disabled by the change.",
+            ),
+            Self::TestCount => (Revise, "Add the missing tests requested by the person."),
+            Self::Acceptance => (
+                Revise,
+                "Add passing tests named for the uncovered acceptance criteria.",
+            ),
+            Self::ExactStrings => (
+                Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally.",
+            ),
+            Self::RunCommand => (Revise, "Restore or fix the required run command."),
+            Self::DecisionGate => (
+                ResolveDecision,
+                "Obtain the person’s confirmation of the verified result.",
+            ),
+            Self::BaseCurrent => (
+                Revise,
+                "Reconcile the work with the current integration base.",
+            ),
+            Self::Premerge => (Revise, "Fix the verification failures before merge."),
+            Self::BranchPushed => (
+                FinishStages,
+                "Prepare the reviewed branch for a governed push.",
+            ),
+        }
+    }
+}
+
+pub(crate) fn failed_gates(request: &Value) -> impl Iterator<Item = DoneGate> + '_ {
+    request["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(DoneGate::parse)
+}
+
 /// One acceptance criterion of the approved requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Criterion {
@@ -137,6 +284,96 @@ fn criterion_pattern(id: &str) -> Option<Regex> {
 /// Whether `text` names the criterion `id`.
 pub(crate) fn names_criterion(id: &str, text: &str) -> bool {
     criterion_pattern(id).is_some_and(|re| re.is_match(text))
+}
+
+/// The test name a criterion's acceptance test takes by convention: `AC-1` → `ac1`.
+pub(crate) fn criterion_test_prefix(id: &str) -> String {
+    id.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// What a plan must say about the approved requirements (`doc`): every acceptance criterion
+/// has an entry in `acceptanceTests` whose test is named with the criterion's id, and no entry
+/// names a criterion the requirements do not have. Each problem is a repairable violation.
+pub(crate) fn plan_acceptance_violations(
+    doc: &str,
+    plan: &Value,
+) -> Vec<crate::documents::Violation> {
+    use crate::documents::Violation;
+    let criteria = acceptance_criteria(doc);
+    if criteria.is_empty() {
+        return Vec::new();
+    }
+    let planned: Vec<(&str, &str)> = plan["acceptanceTests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["criterion"].as_str().unwrap_or_default(),
+                e["test"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    // An entry names the criterion with exactly its id, or else the one criterion whose id
+    // matches it ignoring case and punctuation (AC-1 and ac1 alike, but never one of AC-1
+    // and AC_1 for the other).
+    let resolve = |id: &str| -> Option<usize> {
+        criteria.iter().position(|c| c.id == id).or_else(|| {
+            let mut loose = criteria
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| criterion_test_prefix(&c.id) == criterion_test_prefix(id));
+            match (loose.next(), loose.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
+    let mut out = Vec::new();
+    for (index, c) in criteria.iter().enumerate() {
+        let entries: Vec<&(&str, &str)> = planned
+            .iter()
+            .filter(|(id, _)| resolve(id) == Some(index))
+            .collect();
+        if entries.is_empty() {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_MISSING",
+                "/acceptanceTests".into(),
+                format!(
+                    "Acceptance criterion {} has no planned test. Add {{\"criterion\": \"{}\", \"test\": \"{}_…\"}} to acceptanceTests and a task that writes that test.",
+                    c.id,
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        } else if !entries.iter().any(|(_, test)| names_criterion(&c.id, test)) {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_UNNAMED",
+                "/acceptanceTests".into(),
+                format!(
+                    "The planned test for {} must carry its id in its name, for example {}_….",
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        }
+    }
+    for (i, (id, _)) in planned.iter().enumerate() {
+        if resolve(id).is_none() {
+            out.push(Violation::new(
+                "PLAN.UNKNOWN_CRITERION",
+                format!("/acceptanceTests/{i}/criterion"),
+                format!("The approved requirements have no acceptance criterion {id}."),
+                true,
+            ));
+        }
+    }
+    out
 }
 
 fn number_word(w: &str) -> Option<u32> {
@@ -605,9 +842,9 @@ pub(crate) fn package_scripts(package_json: Option<&str>) -> BTreeMap<String, St
 
 /// Whether running `argv` on the landed commit runs code this change edited: a package script
 /// (or its `pre`/`post` hook) that differs from the base, a script or argument naming a file
-/// the change touched, or the package manager's own settings. A command that is neither a
-/// package script nor names a changed file (`cargo test`, `pytest`) is not changed here; the
-/// pinned checks judge those.
+/// the change touched, the package manager's own settings, or a file that defines what the
+/// command runs (a Makefile, `Cargo.toml`/`build.rs`, `tox.ini`, `conftest.py`, a Gradle or
+/// Maven build, …). Launchers count as their program (`npm.cmd` is `npm`).
 pub(crate) fn command_changed(
     argv: &[String],
     base: &BTreeMap<String, String>,
@@ -622,21 +859,23 @@ pub(crate) fn command_changed(
     if argv.iter().any(|a| touched(a)) {
         return true;
     }
-    let Some(pm) = argv.first().map(String::as_str) else {
+    use tamma_core::check_definitions as defs;
+    let Some(pm) = argv.first().map(|p| defs::program_name(p)) else {
         return false;
     };
-    if !["npm", "pnpm", "yarn", "bun"].contains(&pm) {
-        return false;
-    }
-    const SETTINGS: &[&str] = &[
-        ".npmrc",
-        ".yarnrc",
-        ".yarnrc.yml",
-        ".pnpmfile.cjs",
-        "bunfig.toml",
-    ];
-    if changed.iter().any(|f| SETTINGS.contains(&f.as_str())) {
+    // The files that define what the command runs (a Makefile, `Cargo.toml` and `build.rs`,
+    // `tox.ini`, a `conftest.py`, the package manager's settings, …). For a package manager,
+    // `package.json` itself is judged by its scripts below.
+    let definitions: Vec<&str> = defs::definition_files(argv)
+        .iter()
+        .copied()
+        .filter(|d| *d != "package.json")
+        .collect();
+    if changed.iter().any(|f| defs::is_definition(f, &definitions)) {
         return true;
+    }
+    if !defs::PACKAGE_MANAGERS.contains(&pm.as_str()) {
+        return false;
     }
     let name = match argv.get(1).map(String::as_str) {
         Some("run" | "run-script") => argv.get(2).map(String::as_str),
@@ -723,11 +962,51 @@ fn affirmed(note: &str) -> Vec<&str> {
 }
 
 /// Whether a principal is a person (not the Orchestrator or a cancellation).
-fn by_person(principal: &str) -> bool {
+pub(crate) fn by_person(principal: &str) -> bool {
     !principal.is_empty()
         && !principal.starts_with("orc:")
-        && principal != "cancelled"
+        && !crate::requirements::driver::is_agent_principal(principal)
+        && !matches!(principal, "cancelled" | "automation")
         && !principal.starts_with("system")
+}
+
+pub(crate) fn confirms_commands(note: &str) -> bool {
+    static CONFIRM: OnceLock<Regex> = OnceLock::new();
+    let confirm =
+        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
+    affirmed(note).iter().any(|s| confirm.is_match(s))
+}
+
+pub(crate) fn needs_command_confirmation(request: &Value) -> bool {
+    request["needs_confirmation"]
+        .as_array()
+        .is_some_and(|commands| !commands.is_empty())
+}
+
+/// Keep change requests from a repair reply. Checks the person attested to are
+/// recorded against the original revision by `answers`.
+pub(crate) fn remediation_feedback(request: &Value, note: &str) -> String {
+    static MANUAL_CHECK: OnceLock<Regex> = OnceLock::new();
+    let manual_check = MANUAL_CHECK.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:i\s+)?(?:manually\s+)?(?:checked|tested|verified|confirmed)\b")
+            .expect("manual check pattern")
+    });
+    note.split_inclusive(['.', ';', '!', '?', '\n'])
+        .filter(|sentence| {
+            if needs_command_confirmation(request) && confirms_commands(sentence) {
+                return false;
+            }
+            !(manual_check.is_match(sentence)
+                && request["criteria_missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|id| affirmed(sentence).iter().any(|s| names_criterion(id, s))))
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// The answers people gave to this run's not-done questions. A reply to "check again" whose
@@ -747,9 +1026,6 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
             r.get::<_, String>(3)?,
         ))
     })?;
-    static CONFIRM: OnceLock<Regex> = OnceLock::new();
-    let confirm =
-        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
     let mut out = Answers::default();
     for row in rows {
         let (request, response, by, at) = row?;
@@ -758,7 +1034,10 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
         }
         let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
         let response: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
-        if response["decision"] != "request_revision" {
+        if !matches!(
+            response["decision"].as_str(),
+            Some("request_revision" | "accept" | "check_again")
+        ) {
             continue;
         }
         let note = response["feedback"].as_str().unwrap_or_default();
@@ -773,7 +1052,7 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
                 out.manual.push((id.to_owned(), by.clone(), at.clone()));
             }
         }
-        if said.iter().any(|s| confirm.is_match(s)) {
+        if response["confirm_commands"] == true || confirms_commands(note) {
             let revision = request["revision"].as_str().unwrap_or_default().to_owned();
             for digest in request["needs_confirmation"]
                 .as_array()
@@ -789,6 +1068,24 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
 }
 
 /// Whether the latest not-done question was answered "stop" (rejected).
+pub(crate) fn confirmed_completion(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT consumed_by FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
+         AND gate = ?3 AND subject_id = ?4 AND json_extract(request, '$.confirm_completion') = 1
+         AND json_extract(response, '$.decision') = 'accept'",
+    )?;
+    let rows = stmt.query_map(
+        params![wf.workflow_id, wf.generation, GATE, NOT_DONE],
+        |r| r.get::<_, String>(0),
+    )?;
+    for row in rows {
+        if by_person(&row?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn declined(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
     let last: Option<String> = conn
         .query_row(
@@ -823,23 +1120,49 @@ pub(crate) struct Inputs<'a> {
     /// The named run commands and what became of each (`passed`, `failed`,
     /// `needs_confirmation`, `skipped`).
     pub run_commands: Vec<Value>,
+    /// The exact strings the person asked the program to show or produce, and those of the
+    /// accepted criteria, each with where it comes from ([`crate::asked::exact_to_show`]).
+    pub exact: Vec<(String, String)>,
+    /// The runtime evidence for each of them ([`crate::exact_proof`]); `None` when the
+    /// mutation runs could not be made on this change.
+    pub exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
 }
 
 /// The gates' checks, their local evidence and the counts that may leave it.
 #[derive(Debug)]
 pub(crate) struct Outcome {
-    pub checks: Vec<(&'static str, std::result::Result<(), String>)>,
+    pub checks: Vec<(DoneGate, std::result::Result<(), String>)>,
     /// Local only: file names, criteria, commands.
     pub evidence: Value,
     /// Counts only: safe for the completion payload and events.
     pub counts: Value,
     /// Criteria still without evidence (ids).
     pub criteria_missing: Vec<String>,
+    /// The criteria the acceptance check measured on the landed change and found without
+    /// evidence. Empty when it could not measure them.
+    pub acceptance_open: Vec<String>,
+}
+
+impl Outcome {
+    /// The gates as completion checks; acceptance names the criteria it found unmet.
+    pub(crate) fn completion_checks(&self) -> Vec<crate::completion::Check> {
+        self.checks
+            .iter()
+            .map(|(id, result)| {
+                let check = crate::completion::Check::new(*id, result.clone());
+                if *id == DoneGate::Acceptance {
+                    check.with_open(self.acceptance_open.clone())
+                } else {
+                    check
+                }
+            })
+            .collect()
+    }
 }
 
 /// Runs the gates over what was measured.
 pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
-    let skipped = || Err::<(), String>("Skipped until earlier checks pass.".to_owned());
+    let skipped = || Err::<(), String>(SKIPPED.to_owned());
     let mut texts: Vec<&str> = inp.ask.clone();
     if let Some(doc) = inp.requirements {
         texts.push(doc);
@@ -944,6 +1267,49 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     if criteria.is_empty() {
         missing.clear();
     }
+    let acceptance_open = if diff.is_some() && inp.landed {
+        missing.clone()
+    } else {
+        Vec::new()
+    };
+
+    // Each asked exact string needs runtime evidence: every change of its literal in the added
+    // code made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
+    let exact_strings = match (&inp.exact_proofs, inp.landed) {
+        (_, false) => skipped(),
+        _ if inp.exact.is_empty() => Ok(()),
+        (None, true) => Err(
+            "The asked exact strings could not be checked: the change's tests did not run here."
+                .to_owned(),
+        ),
+        (Some(proofs), true) => {
+            use crate::exact_proof::Verdict;
+            let open: Vec<String> = proofs
+                .iter()
+                .filter_map(|p| {
+                    let why = match p.verdict {
+                        Verdict::Proven => return None,
+                        Verdict::NotProven => "no test failed when it was changed",
+                        Verdict::NotFound => {
+                            "the change's added code does not hold it as written: built at run time, or written with escapes"
+                        }
+                        Verdict::BaselineFailed => {
+                            "the tests did not pass on this commit, so changing it proved nothing"
+                        }
+                    };
+                    Some(format!("{}'s \"{}\" written literally ({why})", p.origin, p.exact))
+                })
+                .collect();
+            if open.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Not shown exact: add an enabled test that asserts the produced output equals or contains {}, so that it fails when any character of the string changes.",
+                    open.join("; ")
+                ))
+            }
+        }
+    };
 
     let run_command = if !inp.landed {
         skipped()
@@ -988,6 +1354,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "removal_allowed": allowed,
         "test_diff": diff,
         "run_commands": inp.run_commands,
+        "exact_proofs": inp.exact_proofs,
     });
     let counts = json!({
         "criteria": criteria.len(),
@@ -1004,14 +1371,16 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     });
     Outcome {
         checks: vec![
-            ("tests_kept", tests_kept),
-            ("test_count", test_count),
-            ("acceptance", acceptance),
-            ("run_command", run_command),
+            (DoneGate::TestsKept, tests_kept),
+            (DoneGate::TestCount, test_count),
+            (DoneGate::Acceptance, acceptance),
+            (DoneGate::ExactStrings, exact_strings),
+            (DoneGate::RunCommand, run_command),
         ],
         evidence,
         counts,
         criteria_missing: missing,
+        acceptance_open,
     }
 }
 
@@ -1024,21 +1393,63 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     }
 }
 
+/// The open work a completion check failed on, as a repair round's trigger: each failing check
+/// ([`failing_checks`]) with the tasks, requested items or criteria it measured as still open.
+/// Null when any failing check did not measure the work: a failed test command or an
+/// unreadable reply says nothing about which work is open, so two such failures cannot show
+/// that a repair round left the same work open.
+pub(crate) fn failure_signature(check: &Value) -> Value {
+    let mut signature = Vec::new();
+    for c in failing_checks(check) {
+        let mut open: Vec<&str> = c["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if open.is_empty() {
+            return Value::Null;
+        }
+        open.sort_unstable();
+        signature.push(json!([c["id"], open]));
+    }
+    if signature.is_empty() {
+        return Value::Null;
+    }
+    json!({"open": signature})
+}
+
 /// Holds a run whose completion check did not pass: it waits for the person with a not-done
 /// question instead of completing. The thread, the events and the run's status say
-/// "Not done: <checks>". Returns the message.
-pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) -> Result<String> {
-    let mut failed: Vec<String> = check["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["ok"] != true)
+/// "Not done: <checks>". Returns the Orchestrator's wake-up to dispatch once the transaction
+/// commits ([`crate::orc::run_not_done`]).
+pub(crate) fn hold(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
+    let failures = failing_checks(check);
+    let mut failed: Vec<String> = failures
+        .iter()
         .filter_map(|c| c["id"].as_str().map(str::to_owned))
         .collect();
     if failed.is_empty() {
         failed.push("ask_completed".into());
     }
-    let message = not_done_message(&failed);
+    // The last repair round ended with the very work open that started it.
+    let signature = failure_signature(check);
+    let repair_stalled = !signature.is_null()
+        && wf
+            .outputs
+            .get("completion_remediation")
+            .is_some_and(|r| r["trigger"] == signature);
+    // No plan is the only failure: no repair round can clear it.
+    let no_plan = failures.len() == 1 && failures[0]["reason"] == NO_PLAN;
+    let mut message = not_done_message(&failed);
+    if repair_stalled {
+        message.push_str(" (the same work is still open after the last repair round)");
+    }
     let evidence = check.get("verification").cloned().unwrap_or(Value::Null);
     let local = wf_local_evidence(tx, &wf.workflow_id)?;
     // The question keeps the commands' digests only; the commands stay in the local evidence.
@@ -1065,18 +1476,36 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
         subject_revision: &audit,
         attempt: attempt + 1,
     };
+    let confirm_completion = failed == [DoneGate::DecisionGate.id()];
     let request = json!({
         "kind": NOT_DONE,
+        "confirm_completion": confirm_completion,
         "failed_checks": failed,
         "revision": revision,
         "needs_confirmation": needs_confirmation,
         "criteria_missing": criteria_missing,
         "counts": evidence["counts"],
+        "repair_stalled": repair_stalled,
+        "no_plan": no_plan,
     });
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
-    let mut summary = format!(
-        "{message}. Tamma checked this run itself and it is not done. Fix it and check again, or stop the run."
-    );
+    let mut summary = if repair_stalled {
+        format!(
+            "{message}. The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+        )
+    } else if no_plan {
+        format!("{message}. Check again re-runs the check; it cannot make a plan.")
+    } else {
+        format!("{message}. Fix the failing checks and check again, or stop the run.")
+    };
+    for check in failures.iter().filter(|c| c["reason"] != SKIPPED) {
+        if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
+            let reason = tamma_core::redact::sanitize(reason, 240);
+            if !reason.trim().is_empty() {
+                summary.push_str(&format!("\n{id}: {reason}"));
+            }
+        }
+    }
     if let Some(ids) = criteria_missing.as_array().filter(|a| !a.is_empty()) {
         let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
         summary.push_str(&format!(
@@ -1092,7 +1521,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             ("s", "are", "them")
         };
         summary.push_str(&format!(
-            " {n} check or run command{s} changed in this change or {are} not confirmed yet; the run's details list {them}. Reply \"confirm\" to let Tamma run {them} for this commit."
+            " {n} check or run command{s} changed or {are} still waiting for confirmation. The run details list {them}. Choose Confirm and re-check to run {them} for this commit."
         ));
     }
     let task = create_task(
@@ -1105,7 +1534,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "open": open_work(&failures, &local)}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1135,6 +1564,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
         json!({
             "workflow_id": wf.workflow_id,
             "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
             "status": "escalated",
             "verdict": check["verdict"],
             "failed_checks": failed,
@@ -1154,8 +1584,171 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             params![occ, now, wf.workflow_id],
         )?;
     }
-    crate::orc::run_not_done(tx, wf, &message, now)?;
-    Ok(message)
+    crate::orc::run_not_done(tx, wf, &message, now)
+}
+
+/// Who decides on a run held by [`hold_for_orchestrator`]: the escalation's `decides`.
+pub(crate) const ORCHESTRATOR: &str = "orchestrator";
+
+/// Holds a run whose completion check did not pass. When the only failing check is
+/// `exact_strings` (its repair round did not add the exact tests) on a run the Orchestrator
+/// is responsible for, the Orchestrator decides whether the person is needed
+/// ([`hold_for_orchestrator`]); anything else waits for the person ([`hold`]), and so does a
+/// scheduled occurrence, which ends as not done there. Returns the
+/// Orchestrator's wake-up to dispatch once the transaction commits.
+pub(crate) fn hold_not_done(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
+    if orchestrator_decides(wf, check) {
+        hold_for_orchestrator(tx, wf, check, now).map(Some)
+    } else {
+        hold(tx, wf, check, now)
+    }
+}
+
+/// Whether `wf` is held for the Orchestrator's decision ([`hold_for_orchestrator`]). Nothing
+/// a drive does changes its diff, so a drive leaves it as it is: it is not checked again.
+pub(crate) fn held_for_orchestrator(wf: &WorkflowRow) -> bool {
+    wf.status == "escalated"
+        && wf.escalation.as_ref().map(|e| &e["decides"]) == Some(&json!(ORCHESTRATOR))
+}
+
+/// Whether a not-done `check` on `wf` goes to the Orchestrator alone (see [`hold_not_done`]).
+fn orchestrator_decides(wf: &WorkflowRow, check: &Value) -> bool {
+    let failures = failing_checks(check);
+    !failures.is_empty()
+        && failures
+            .iter()
+            .all(|c| c["id"] == DoneGate::ExactStrings.id())
+        && crate::orc::orc_run(wf)
+        && wf.occurrence_id.is_none()
+}
+
+/// Holds a run not done for the Orchestrator alone: no card goes to the person. The run's
+/// status is `escalated` with an escalation that names the Orchestrator as the one who
+/// decides; it never completes. The Orchestrator is woken (`run.not_done`) to decide whether
+/// the person is needed: `workflow.ask_person` gives them the not-done question
+/// ([`ask_person`]). Returns the wake-up.
+fn hold_for_orchestrator(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<String> {
+    let failed = vec![DoneGate::ExactStrings.id().to_owned()];
+    let message = not_done_message(&failed);
+    let reason = failing_checks(check)
+        .first()
+        .and_then(|c| c["reason"].as_str())
+        .map(|r| tamma_core::redact::sanitize(r, 600))
+        .unwrap_or_default();
+    let escalation = json!({
+        "code": NOT_DONE,
+        "message": message,
+        "failed_checks": failed,
+        "decides": ORCHESTRATOR,
+    });
+    tx.execute(
+        "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+         WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&escalation)?,
+            now,
+            wf.generation
+        ],
+    )?;
+    ev(
+        "WORKFLOW.RUN.NOT_DONE",
+        json!({
+            "workflow_id": wf.workflow_id,
+            "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
+            "status": "escalated",
+            "verdict": check["verdict"],
+            "failed_checks": failed,
+            "task_id": Value::Null,
+            "decides": ORCHESTRATOR,
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(tx)?;
+    crate::orc::run_held_for_orchestrator(tx, wf, &message, &reason, now)
+}
+
+/// `workflow.ask_person`: the Orchestrator decided the person is needed on a run held for it
+/// ([`hold_for_orchestrator`]). The run is held for the person as any not-done run is
+/// ([`hold`]): their not-done question, with the failing check and its reason.
+pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Result<Value> {
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    if !held_for_orchestrator(&wf) {
+        return Err(crate::error::WorkflowError::invalid(
+            "This run is not waiting on the Orchestrator's decision.",
+        ));
+    }
+    let check = wf.outputs["completion_check"].clone();
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
+        [workflow_id],
+    )?;
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    hold(tx, &wf, &check, now)?;
+    // The Orchestrator asked for this: its own wake-up about the card is only noted.
+    tx.execute(
+        "UPDATE orc_messages SET state = 'noted'
+         WHERE correlation_id = ?1 AND channel = 'trigger' AND kind = 'run.not_done' AND state = 'recorded'",
+        [workflow_id],
+    )?;
+    let task = crate::engine::load_workflow(tx, workflow_id)?
+        .escalation
+        .map_or(Value::Null, |e| e["task_id"].clone());
+    Ok(json!({"workflow_id": workflow_id, "status": "escalated", "task_id": task}))
+}
+
+/// The work each failing check found still open, as the person reads it, by check id: the
+/// unfinished plan tasks by name, the items still requested in their words, and each criterion
+/// without evidence with its wording (`AC-2: Admins receive the file by mail`). The card lists
+/// them instead of ids. This computer's task inbox carries it (Tamma Desktop, and the
+/// Orchestrator's `task.inbox` tool, which already reads the requirements these criteria come
+/// from). Events do not ([`crate::tasks`]). tammad's Saqr executor strips it from a paired
+/// computer's inbox and answer, and from the raw tool results of that computer's chat; the
+/// Orchestrator's reply text may still restate it. The question's summary names the plan tasks
+/// and requests too, and the criteria's wording is in the requirements document, which a paired
+/// computer that can read documents reads whole; run and inbox results do not carry the wording.
+fn open_work(failures: &[&Value], local: &Value) -> Value {
+    let wording: BTreeMap<&str, &str> = local["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["id"].as_str()?, c["text"].as_str()?.trim())))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    let mut open = serde_json::Map::new();
+    for check in failures {
+        let Some(id) = check["id"].as_str() else {
+            continue;
+        };
+        let items: Vec<String> = check["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|item| match wording.get(item) {
+                Some(text) if id == DoneGate::Acceptance.id() => {
+                    format!("{item}: {}", tamma_core::redact::sanitize(text, 240))
+                }
+                _ => item.to_owned(),
+            })
+            .collect();
+        if !items.is_empty() {
+            open.insert(id.to_owned(), json!(items));
+        }
+    }
+    Value::Object(open)
 }
 
 fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
@@ -1169,44 +1762,269 @@ fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
-/// `workflow.resume` on a run held as not done: closes its question and checks again.
+/// Resume through the same repair path for a card response and `workflow.resume`.
+pub(crate) fn resume(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    bookmark: &crate::tasks::Bookmark,
+    principal: &str,
+    feedback: Option<&str>,
+    force_retest: bool,
+    now: &str,
+) -> Result<()> {
+    let request = &bookmark.request;
+    let response = crate::tasks::get_bookmark(tx, &bookmark.bookmark_id)?
+        .and_then(|bm| bm.response)
+        .unwrap_or_default();
+    let gates: Vec<_> = failed_gates(request).collect();
+    // Evidence explicitly supplied by the person is valid for the existing revision.
+    // Keep it and run verification on that revision before considering a code change.
+    let confirms = needs_command_confirmation(request)
+        && (response["confirm_commands"] == true || feedback.is_some_and(confirms_commands));
+    let manual = gates == [DoneGate::Acceptance]
+        && feedback.is_some_and(|note| {
+            !note.trim().is_empty() && remediation_feedback(request, note).is_empty()
+        });
+    let confirms_done = gates == [DoneGate::DecisionGate] && response["decision"] == "accept";
+    let waiting_to_land = gates.contains(&DoneGate::Landed)
+        && wf
+            .outputs
+            .get("completion_check")
+            .is_some_and(|c| c["verdict"] == "ready_to_merge");
+    let visual_resolved = gates == [DoneGate::VisualVerify]
+        && wf.outputs.contains_key("visual_verify")
+        && crate::visual_verify::completion_blocker(wf).is_none();
+    let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
+    // After a round that left the same work open, only the person's own direction starts
+    // another. No plan on record is no work for a repair round at all.
+    let stalled = request["no_plan"] == true
+        || (request["repair_stalled"] == true
+            && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty()));
+    if by_person(principal)
+        && !verification
+        && !stalled
+        && crate::engine::start_completion_remediation(tx, wf, bookmark, feedback, now)?
+    {
+        return Ok(());
+    }
+    let sql = if force_retest
+        || confirms
+        || gates.iter().any(|gate| {
+            matches!(
+                gate,
+                DoneGate::TestsOnBase
+                    | DoneGate::TestsOnHead
+                    | DoneGate::TestCount
+                    | DoneGate::RunCommand
+            )
+        }) {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache') WHERE workflow_id = ?1"
+    } else {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check') WHERE workflow_id = ?1"
+    };
+    tx.execute(sql, [&wf.workflow_id])?;
+    Ok(())
+}
+
 pub(crate) fn release(
     tx: &Connection,
     wf: &WorkflowRow,
     principal: &str,
+    feedback: Option<&str>,
     force_retest: bool,
     now: &str,
 ) -> Result<bool> {
+    // A run held for the Orchestrator's decision is released only through
+    // `workflow.ask_person` or new work, never by a check-again or resume.
+    if held_for_orchestrator(wf) {
+        return Ok(false);
+    }
     let Some(esc) = wf.escalation.as_ref().filter(|e| e["code"] == NOT_DONE) else {
         return Ok(false);
     };
     if wf.status != "escalated" {
         return Ok(false);
     }
-    if let Some(bm) = esc["user_escalation_bookmark"].as_str() {
+    let bm = esc["user_escalation_bookmark"]
+        .as_str()
+        .map(|id| crate::tasks::get_bookmark(tx, id))
+        .transpose()?
+        .flatten();
+    if let Some(bm) = &bm {
         crate::tasks::consume_bookmark(
             tx,
-            bm,
+            &bm.bookmark_id,
             principal,
-            &json!({"decision": "check_again", "by": principal}),
+            &json!({"decision": "check_again", "feedback": feedback, "by": principal}),
             now,
         )?;
-        crate::tasks::cancel_task_for_bookmark(tx, bm, now)?;
+        crate::tasks::cancel_task_for_bookmark(tx, &bm.bookmark_id, now)?;
     }
-    // A passing result cached for this same commit and environment is reused unless the
-    // person asked to re-run the tests.
-    let sql = if force_retest {
-        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache'), updated_at = ?2 WHERE workflow_id = ?1"
-    } else {
-        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1"
-    };
-    tx.execute(sql, params![wf.workflow_id, now])?;
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
+        params![wf.workflow_id, now],
+    )?;
+    if let Some(bm) = &bm {
+        resume(tx, wf, bm, principal, feedback, force_retest, now)?;
+    }
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run held for the Orchestrator's decision is not released by a check-again or resume:
+    /// it stays held, with nothing changed.
+    #[test]
+    fn a_run_held_for_the_orchestrator_is_not_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        let escalation = json!({"code": NOT_DONE, "decides": ORCHESTRATOR});
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                accepted, outputs, escalation, created_at, updated_at)
+             VALUES ('wf-held', 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', ?1, 0, 0, '{}',
+                ?2, '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+            params![definition.stages.len(), graph, escalation.to_string()],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert!(held_for_orchestrator(&wf));
+        assert!(!release(&conn, &wf, "local:test", None, false, "2026-01-02").unwrap());
+        let after = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert_eq!(after.status, "escalated");
+        assert_eq!(after.escalation, Some(escalation));
+    }
+
+    #[test]
+    fn every_done_gate_rewinds_work_for_check_again_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        for &gate in DoneGate::ALL {
+            let expected = match gate {
+                DoneGate::EndState | DoneGate::Landed | DoneGate::BranchPushed => {
+                    RepairRoute::FinishStages
+                }
+                DoneGate::NothingWaiting | DoneGate::DecisionGate => RepairRoute::ResolveDecision,
+                DoneGate::Review => RepairRoute::AddressReview,
+                DoneGate::Tasks
+                | DoneGate::AskCompleted
+                | DoneGate::TestsOnBase
+                | DoneGate::TestsOnHead
+                | DoneGate::TestsKept
+                | DoneGate::TestCount
+                | DoneGate::Acceptance
+                | DoneGate::ExactStrings
+                | DoneGate::RunCommand
+                | DoneGate::VisualVerify
+                | DoneGate::Premerge
+                | DoneGate::BaseCurrent => RepairRoute::Revise,
+            };
+            assert_eq!(gate.repair().0, expected);
+            for (command, feedback) in [
+                ("request_revision", None),
+                ("request_revision", Some("Keep the examples.")),
+                ("resume", None),
+            ] {
+                let workflow_id = format!("{}-{command}-{}", gate.id(), feedback.is_some());
+                let check = json!({"verdict": "not_finished", "checks": [{
+                    "id": gate.id(), "ok": false, "reason": "Original test evidence"
+                }]});
+                conn.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                        project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                        accepted, outputs, created_at, updated_at)
+                     VALUES (?1, 'adl.plan', 1, 'T-1', 'proj', 'test', 'running', ?2, 0, 0, '{}',
+                        ?3, '{}', ?4, '2026-01-01', '2026-01-01')",
+                    params![workflow_id, definition.stages.len(), graph, json!({"completion_check": check}).to_string()],
+                ).unwrap();
+                let bookmark_gate = Gate {
+                    workflow_id: &workflow_id,
+                    generation: 0,
+                    gate: GATE,
+                    subject_id: NOT_DONE,
+                    subject_revision: "check",
+                    attempt: 1,
+                };
+                let (bookmark, _) = open_bookmark(
+                    &conn,
+                    &bookmark_gate,
+                    &json!({"failed_checks": [gate.id()]}),
+                    "not-done/v1",
+                    "2026-01-01",
+                )
+                .unwrap();
+                if command == "resume" {
+                    conn.execute("UPDATE workflows SET status = 'escalated', escalation = ?2 WHERE workflow_id = ?1",
+                        params![workflow_id, json!({"code": NOT_DONE, "user_escalation_bookmark": bookmark.bookmark_id}).to_string()]).unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    assert!(
+                        release(&conn, &wf, "local:test", feedback, false, "2026-01-01").unwrap()
+                    );
+                } else {
+                    crate::tasks::consume_bookmark(
+                        &conn,
+                        &bookmark.bookmark_id,
+                        "local:test",
+                        &json!({"decision": command, "feedback": feedback}),
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    resume(
+                        &conn,
+                        &wf,
+                        &bookmark,
+                        "local:test",
+                        feedback,
+                        false,
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                }
+                let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                assert_eq!(
+                    wf.graph[wf.stage_index].id(),
+                    "plan",
+                    "{gate:?} via {command}"
+                );
+                assert_eq!(wf.generation, 1);
+                let repair = &wf.outputs["completion_remediation"]["repair"];
+                assert_eq!(repair["issues"][0]["description"], "Original test evidence");
+                assert_eq!(repair["issues"][0]["proposedAction"], gate.repair().1);
+                if let Some(feedback) = feedback {
+                    assert_eq!(repair[crate::ports::PERSON_FEEDBACK], feedback);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remediation_feedback_keeps_changes_and_leaves_confirmations_to_the_done_gates() {
+        let request = json!({"needs_confirmation": ["cmd-digest"], "criteria_missing": ["AC-1"]});
+        assert_eq!(remediation_feedback(&request, "\n  "), "");
+        assert_eq!(
+            remediation_feedback(&request, "I confirm the command. I checked AC-1 by hand."),
+            ""
+        );
+        assert_eq!(
+            remediation_feedback(
+                &request,
+                "I confirm the command. I checked AC-1 by hand. Keep the original error text."
+            ),
+            "Keep the original error text."
+        );
+        assert_eq!(
+            remediation_feedback(&request, "Fix AC-1. Keep the original error text."),
+            "Fix AC-1. Keep the original error text."
+        );
+    }
 
     const DOC: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Given admins, when they export, then a file arrives.\n\n## Out of scope\n\n- PDF\n";
 
@@ -1238,7 +2056,75 @@ mod tests {
     }
 
     fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
-        &o.checks.iter().find(|(c, _)| *c == id).unwrap().1
+        &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
+    }
+
+    #[test]
+    fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
+        let codes = |plan: Value| -> Vec<(String, String)> {
+            plan_acceptance_violations(DOC, &plan)
+                .into_iter()
+                .map(|v| (v.code, v.pointer))
+                .collect()
+        };
+        let mapped = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "ac1_csv_downloads"},
+            {"criterion": "AC-2", "test": "test_ac_2_admins_get_mail"},
+        ]});
+        assert!(codes(mapped).is_empty());
+        // No mapping at all: each criterion is missing its test.
+        assert_eq!(
+            codes(json!({})),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+            ]
+        );
+        // A test not named with its criterion's id, and a criterion the requirements lack.
+        let wrong = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "csv_downloads"},
+            {"criterion": "AC-2", "test": "ac2_mail"},
+            {"criterion": "AC-9", "test": "ac9_pdf"},
+        ]});
+        assert_eq!(
+            codes(wrong),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_UNNAMED".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.UNKNOWN_CRITERION".to_owned(),
+                    "/acceptanceTests/2/criterion".to_owned()
+                ),
+            ]
+        );
+        // Requirements without criteria ask nothing of the plan.
+        assert!(plan_acceptance_violations("# Requirements\n", &json!({})).is_empty());
+        let missing = &plan_acceptance_violations(DOC, &json!({}))[0];
+        assert!(missing.repairable);
+        assert!(
+            missing.message.contains("\"test\": \"ac1_…\""),
+            "{}",
+            missing.message
+        );
+        // Ids that differ only in punctuation stay apart: one entry covers one criterion.
+        let twins = "# Requirements\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC_1: A PDF downloads\n";
+        let one = plan_acceptance_violations(
+            twins,
+            &json!({"acceptanceTests": [{"criterion": "AC-1", "test": "ac1_csv"}]}),
+        );
+        assert_eq!(
+            one.iter().map(|v| v.code.as_str()).collect::<Vec<_>>(),
+            ["PLAN.ACCEPTANCE_TEST_MISSING"]
+        );
+        assert!(one[0].message.contains("AC_1"), "{}", one[0].message);
     }
 
     #[test]
@@ -1536,6 +2422,35 @@ mod tests {
             &edited,
             none
         ));
+        // Windows launchers and the other ecosystems' definition files.
+        assert!(command_changed(&argv("npm.cmd test"), &base, &edited, none));
+        for (cmd, file) in [
+            ("make test", "Makefile"),
+            ("cargo test", "build.rs"),
+            ("cargo test", "Cargo.toml"),
+            ("tox", "tox.ini"),
+            ("pytest", "tests/conftest.py"),
+            ("python -m pytest", "pyproject.toml"),
+            ("gradle test", "build.gradle.kts"),
+            ("mvn test", "pom.xml"),
+            ("swift test", "Package.swift"),
+            ("bundle exec rake test", "Rakefile"),
+            ("deno test", "deno.json"),
+            ("mix test", "mix.exs"),
+            ("bun test", "bunfig.toml"),
+            ("pnpm.cmd test", ".npmrc"),
+        ] {
+            assert!(
+                command_changed(&argv(cmd), &base, &base, &[file.to_owned()]),
+                "{cmd} after {file} changed"
+            );
+        }
+        assert!(!command_changed(
+            &argv("cargo test"),
+            &base,
+            &base,
+            &["src/lib.rs".to_owned()]
+        ));
         assert!(command_changed(&argv("npm test"), &base, &edited, none));
         assert!(!command_changed(&argv("npm test"), &base, &base, none));
         // An unchanged script entry that runs a file the change edited.
@@ -1649,6 +2564,14 @@ mod tests {
         );
         let o = evaluate(&inputs(&comment, "Export", Some(DOC)));
         assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
+        // The acceptance check measured them on the landed change: it names them as open.
+        assert_eq!(o.acceptance_open, ["AC-1", "AC-2"]);
+        let acceptance = o
+            .completion_checks()
+            .into_iter()
+            .find(|c| c.id == "acceptance")
+            .unwrap();
+        assert_eq!(acceptance.open, ["AC-1", "AC-2"]);
         // A runner that reported no count proves no test ran.
         let named = diff(
             "tests/export.rs",
@@ -1680,6 +2603,242 @@ mod tests {
         inp.landed = true;
         let o = evaluate(&inp);
         assert!(check(&o, "tests_kept").is_err() && check(&o, "acceptance").is_err());
+        // Criteria it could not measure are missing, but not measured as open.
+        inp.requirements = Some(DOC);
+        let o = evaluate(&inp);
+        assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
+        assert!(o.acceptance_open.is_empty());
+    }
+
+    /// Each asked exact string needs runtime evidence: only a string every change of which made
+    /// a test fail passes; one not proven, not in the added code, or on a commit whose tests
+    /// failed is not shown exact, and so is one whose runs could not be made.
+    #[test]
+    fn exact_strings_pass_only_on_runtime_evidence() {
+        use crate::exact_proof::{Proof, Verdict};
+        let exact = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
+        let proof = |verdict| Proof {
+            exact: exact[0].0.clone(),
+            origin: exact[0].1.clone(),
+            verdict,
+            occurrences: 1,
+            cap_hit: false,
+            runs: Vec::new(),
+            change: String::new(),
+            reused: false,
+        };
+        let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
+        let mut inp = inputs(diff, "Show the total.", None);
+        // No exact string: nothing to show.
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        inp.exact = exact.clone();
+        inp.exact_proofs = Some(vec![proof(Verdict::Proven)]);
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        for (verdict, why) in [
+            (Verdict::NotProven, "no test failed when it was changed"),
+            (Verdict::NotFound, "does not hold it as written"),
+            (
+                Verdict::BaselineFailed,
+                "the tests did not pass on this commit",
+            ),
+        ] {
+            inp.exact_proofs = Some(vec![proof(verdict)]);
+            let err = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+            assert!(
+                err.starts_with("Not shown exact: add an enabled test that asserts the produced output equals or contains ASK-1's \"€50.00 → $54.25\" written literally (")
+                    && err.contains(why),
+                "{err}"
+            );
+        }
+        inp.exact_proofs = None;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("could not be checked"));
+        // Not landed: skipped.
+        inp.landed = false;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("Skipped"));
+        assert_eq!(
+            DoneGate::ExactStrings.repair(),
+            (
+                RepairRoute::Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally."
+            )
+        );
+    }
+
+    /// Only an Orchestrator's run (not a scheduled occurrence) whose one failing check is
+    /// `exact_strings` is held for the Orchestrator; anything else waits for the person.
+    #[test]
+    fn only_exact_strings_alone_on_an_orchestrator_run_goes_to_the_orchestrator() {
+        let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: serde_json::Map::new(),
+            escalation: None,
+            occurrence_id: occurrence.map(str::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let orc = json!({"input": {"original_request": "Show it like '1 → 2'."}});
+        let checks = |ids: &[&str]| json!({"checks": ids.iter().map(|id| failing(id, "open", &[])).collect::<Vec<_>>()});
+        let exact = checks(&["exact_strings"]);
+        assert!(orchestrator_decides(&row(orc.clone(), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), Some("occ-1")),
+            &exact
+        ));
+        assert!(!orchestrator_decides(&row(json!({}), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["exact_strings", "tests_kept"])
+        ));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["tests_kept"])
+        ));
+        assert!(!orchestrator_decides(&row(orc, None), &checks(&[])));
+    }
+
+    fn failing(id: &str, reason: &str, open: &[&str]) -> Value {
+        json!({"id": id, "ok": false, "reason": reason, "open": open})
+    }
+
+    /// The signature is the open work: which tasks, items and criteria, in any order.
+    #[test]
+    fn a_failure_signature_is_the_open_work_each_failing_check_measured() {
+        let check = |checks: Vec<Value>| json!({"checks": checks});
+        let p2 = check(vec![
+            json!({"id": "tests_on_base", "ok": true}),
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-2", "AC-1"]),
+        ]);
+        assert_eq!(
+            failure_signature(&p2),
+            json!({"open": [["tasks", ["P2 Backoff"]], ["acceptance", ["AC-1", "AC-2"]]]})
+        );
+        let reordered = check(vec![
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+        ]);
+        assert_eq!(failure_signature(&reordered), failure_signature(&p2));
+        // Fewer criteria open, another task open, or another check failing is a new failure.
+        for changed in [
+            check(vec![
+                failing(
+                    "tasks",
+                    "Plan tasks not finished: P2 Backoff.",
+                    &["P2 Backoff"],
+                ),
+                failing("acceptance", "No passing test.", &["AC-2"]),
+            ]),
+            check(vec![
+                failing("tasks", "Plan tasks not finished: P1 Mutex.", &["P1 Mutex"]),
+                failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+            ]),
+            check(vec![failing(
+                "ask_completed",
+                "Still requested: Keep the RangeError",
+                &["Keep the RangeError"],
+            )]),
+        ] {
+            assert_ne!(
+                failure_signature(&changed),
+                failure_signature(&p2),
+                "{changed}"
+            );
+        }
+        // A check skipped until earlier ones pass is left out while another failed.
+        let skipped = check(vec![
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+            failing("run_command", SKIPPED, &[]),
+        ]);
+        assert_eq!(failure_signature(&skipped), failure_signature(&p2));
+    }
+
+    /// A failing test command or an unreadable reply says nothing about which work is open: a
+    /// round that fixed test A and broke test B fails with the same reason. Such a failure
+    /// never counts as a repair round that left the same work open.
+    #[test]
+    fn a_failure_that_did_not_measure_the_open_work_has_no_signature() {
+        let tests_failed = json!({"checks": [
+            failing("tests_on_base", "A verification command failed on main.", &[]),
+        ]});
+        assert_eq!(failure_signature(&tests_failed), Value::Null);
+        let with_tasks = json!({"checks": [
+            failing("tests_on_base", "The project's test failed on the run's work.", &[]),
+            failing("tasks", "Plan tasks not finished: P2 Backoff.", &["P2 Backoff"]),
+        ]});
+        assert_eq!(failure_signature(&with_tasks), Value::Null);
+        let unread = json!({"checks": [failing(
+            "tasks",
+            "Tamma's completion check reply could not be read. Not verified: P1 Mutex.",
+            &[],
+        )]});
+        assert_eq!(failure_signature(&unread), Value::Null);
+        let only_skipped = json!({"checks": [
+            failing("tasks", SKIPPED, &[]),
+        ]});
+        assert_eq!(failure_signature(&only_skipped), Value::Null);
+        assert_eq!(failure_signature(&json!({"checks": []})), Value::Null);
+    }
+
+    /// The card names the open work: task names and requests as they are, criteria with their
+    /// wording (or their id alone when the requirements give none).
+    #[test]
+    fn open_work_names_tasks_requests_and_each_criterion_with_its_wording() {
+        let tasks = failing(
+            "tasks",
+            "Plan tasks not finished: P2 Backoff.",
+            &["P2 Backoff"],
+        );
+        let ask = failing("ask_completed", "Still requested", &["validate perPage"]);
+        let acceptance = failing("acceptance", "No passing test", &["AC-1", "AC-2"]);
+        let tests = failing("tests_on_base", "exit 1", &[]);
+        let local = json!({"criteria": [
+            {"id": "AC-1", "text": "A CSV downloads", "evidence": "none"},
+            {"id": "AC-2", "text": " ", "evidence": "none"},
+            {"id": "P2 Backoff", "text": "not a criterion", "evidence": "none"},
+        ]});
+        assert_eq!(
+            open_work(&[&tasks, &ask, &acceptance, &tests], &local),
+            json!({
+                "tasks": ["P2 Backoff"],
+                "ask_completed": ["validate perPage"],
+                "acceptance": ["AC-1: A CSV downloads", "AC-2"],
+            })
+        );
+        assert_eq!(
+            open_work(&[&json!({"open": ["x"]})], &Value::Null),
+            json!({})
+        );
     }
 
     #[test]

@@ -98,7 +98,8 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let out = std::process::Command::new("lsof")
+        let out = tamma_core::process::Cmd::new("lsof")
+            .foldable()
             .args(["-n", "-P", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
             .env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -141,7 +142,8 @@ pub(crate) fn peer_tampered(pid: u32) -> bool {
 /// kernel-sourced `ps` state column). Unknown state fails closed.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn peer_tampered(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = tamma_core::process::Cmd::new("ps")
+        .foldable()
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -227,8 +229,8 @@ pub(crate) fn computer_use_history(store: &Store) -> Result<Vec<HistoryEvent>, S
     let types = tamma_computer_use::EVENT_TYPES
         .iter()
         .filter(|t| t.starts_with("COMPUTER_USE."))
-        .map(|t| EventType::parse(t).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|t| EventType::parse(t).expect("EVENT_TYPES holds valid event types"))
+        .collect::<Vec<_>>();
     let mut out = Vec::new();
     let mut after = Seq::ZERO;
     loop {

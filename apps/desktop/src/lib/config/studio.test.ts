@@ -1,20 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ModelTier, ProviderAccount } from "../ipc/types";
 import { proposeConfig, resolveModels } from "../../test/fixtures/assist";
-import { DEFAULT_CONFIG, cloneConfig, diffConfig, fromToml, presetConfig, PRESET_IDS, resetSection, simulateRouting, toToml, validateConfig } from "./studio";
-
-const acct = (id: string, models: string[], extra: Partial<ProviderAccount> = {}): ProviderAccount => ({
-  id,
-  provider: id,
-  account: "",
-  plan: "",
-  status: "standby",
-  live: { pct: 10, resetsAt: null, observedAt: null },
-  passive: { pct: null, resetsAt: null, observedAt: null },
-  planCap: null,
-  models,
-  ...extra,
-});
+import { DEFAULT_CONFIG, cloneConfig, diffConfig, fromToml, presetConfig, PRESET_IDS, resetSection, toToml, validateConfig } from "./studio";
 
 describe("presets", () => {
   it("every preset is valid and round-trips through TOML", () => {
@@ -66,39 +52,6 @@ describe("edit helpers", () => {
     const r = resetSection(c, "switching");
     expect(r.switching).toEqual(DEFAULT_CONFIG.switching);
     expect(r.autonomy).toBe(90);
-  });
-});
-
-describe("simulateRouting", () => {
-  const tiers: ModelTier[] = [];
-  it("fails over when the primary account is exhausted and reports the switch-back", () => {
-    const c = cloneConfig(DEFAULT_CONFIG);
-    c.switching.autoReturnOnRecovery = true;
-    const first = c.tasks.coding[0]!;
-    const second = c.tasks.coding.find((m, i) => i > 0)!;
-    const accounts = [acct("a1", [first], { status: "active" }), acct("a2", [second])];
-    const base = simulateRouting(c, accounts, tiers, { task: "coding", exhausted: [] });
-    expect(base.selected).toEqual({ model: first, account: "a1" });
-    const out = simulateRouting(c, accounts, tiers, { task: "coding", exhausted: ["a1"] });
-    expect(out.selected?.account).toBe("a2");
-    expect(out.steps[0]).toMatchObject({ outcome: "skipped", reason: "simulated at 100% quota" });
-    expect(out.switchBack).toMatch(/PROVIDER\.QUOTA\.RECOVERED/);
-  });
-
-  it("keeps same-company subscriptions in order until the selected account reaches its limit", () => {
-    const model = DEFAULT_CONFIG.tasks.coding[0]!;
-    const accounts = [95, 98, 5].map((pct, i) => acct(String(i), [model], {
-      subscriptionCompany: "anthropic", live: { pct, resetsAt: null, observedAt: null },
-    }));
-    const result = simulateRouting(DEFAULT_CONFIG, accounts, tiers, { task: "coding", exhausted: ["0"] });
-    expect(result.primary?.account).toBe("0");
-    expect(result.selected?.account).toBe("1");
-    expect(result.switchBack).toContain("Stays on 1");
-  });
-
-  it("returns no selection when nothing is eligible", () => {
-    const out = simulateRouting(DEFAULT_CONFIG, [], tiers, { task: "coding", exhausted: [] });
-    expect(out.selected).toBeNull();
   });
 });
 

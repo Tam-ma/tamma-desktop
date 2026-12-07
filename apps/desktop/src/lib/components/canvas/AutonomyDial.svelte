@@ -8,6 +8,7 @@
   policy at their next gate; the popover says so instead of pretending.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Popover, Slider } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -148,7 +149,7 @@
 
       <form class="mt-2 flex items-center gap-2" onsubmit={onTyped}>
         <label class="text-2xs text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
-        <input data-testid="dial-typed" id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
+        <input {...plainText} data-testid="dial-typed" id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
         <button data-testid="dial-typed-apply" type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
       </form>
 

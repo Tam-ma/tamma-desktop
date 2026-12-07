@@ -2,6 +2,7 @@
 //! account and says why, avoids a nearly-used-up account for long work, re-checks stale or
 //! expired readings (and detects early and on-schedule resets), waits when the only account is
 //! out, and posts each "out" / "back" notice once.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -214,6 +215,9 @@ fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     // e.g. "Your quota will reset in the next cycle": no time in the message.
     rig.factory.account("a").fail_next_turn(out_of_usage(None));
     rig.turn("wf-1", false);
@@ -228,6 +232,9 @@ fn a_limit_error_without_a_reset_time_uses_the_stored_window() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     let mut unnamed = ProviderError::new(ErrorKind::QuotaExhausted, "quota exceeded");
     unnamed.window_kind = Some(WindowKind::Other);
     rig.factory.account("a").fail_next_turn(unnamed);
@@ -242,10 +249,18 @@ fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 97.0, T0 + 2 * HOUR);
     rig.hub.probe("a").unwrap();
+    // The sibling is nearly used up too, so `a`, ranked first, still takes the turn.
+    rig.reads("b", 97.0, T0 + 2 * HOUR);
+    rig.hub.probe("b").unwrap();
     let mut guessed = out_of_usage(Some(T0 + 30 * MIN));
     guessed.reset_source = Some(tamma_providers::limits::ResetSource::Estimated);
     rig.factory.account("a").fail_next_turn(guessed);
     rig.turn("wf-1", false);
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        1,
+        "`a` took the turn"
+    );
     let a = &rig.hub.limits_view()["accounts"][0];
     assert_eq!(a["resetsAtMs"], T0 + 2 * HOUR);
     assert_eq!(a["resetSource"], "exact");
@@ -253,8 +268,8 @@ fn an_estimate_from_error_text_never_replaces_the_providers_exact_time() {
 
 #[test]
 fn nearly_used_up_accounts_are_avoided_for_long_tasks_only_when_another_can_run() {
-    // Another company's account (same-company accounts are never balanced, only switched on
-    // real exhaustion).
+    // Another company's account (a same-company account under its threshold comes first:
+    // `a_nearly_used_up_account_gives_long_tasks_to_a_sibling_with_room`).
     let rig = Rig::with(&[("a", "claude"), ("b", "anthropicApi")]);
     rig.reads("a", 92.0, T0 + HOUR);
     rig.hub.probe("a").unwrap();
@@ -462,14 +477,30 @@ fn an_account_never_checked_is_read_quietly_before_any_retry() {
     );
 }
 
+/// Shepherd's call: a sibling with no usage reading is not known to be over its threshold, so
+/// it has room. `b` was never read; `a` is at 92%.
 #[test]
-fn same_company_accounts_are_not_balanced_for_long_tasks() {
+fn r20_a_sibling_never_read_counts_as_having_room() {
     let rig = Rig::new(&["a", "b"]);
     rig.reads("a", 92.0, T0 + HOUR);
     rig.hub.probe("a").unwrap();
     let r = rig.turn("long", true);
-    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
-    assert_eq!(rig.factory.account("b").counters().turns, 0);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.factory.account("a").counters().turns, 0);
+}
+
+/// An account past its threshold ranks behind a same-company account under it (supervisor's
+/// call): a nearly used up account takes no long work while a sibling has room.
+#[test]
+fn a_nearly_used_up_account_gives_long_tasks_to_a_sibling_with_room() {
+    let rig = Rig::new(&["a", "b"]);
+    rig.reads("a", 92.0, T0 + HOUR);
+    rig.reads("b", 25.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    rig.hub.probe("b").unwrap();
+    let r = rig.turn("long", true);
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.factory.account("a").counters().turns, 0);
 }
 
 #[test]
@@ -534,6 +565,420 @@ fn an_agent_sees_only_the_accounts_its_project_can_use() {
         .limits_view_for(Some("shop"))
         .to_string()
         .contains("client-x"));
+}
+
+#[test]
+fn project_limits_include_ranked_and_unranked_acp_accounts() {
+    let rig = Rig::with(&[
+        ("live", "acpRegistry:kimi-code"),
+        ("observed", "antigravity"),
+    ]);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "local", "driver": "acpRegistry:glm-acp-agent", "models": ["m"],
+            "account_home": "isolated",
+            "plan_limits": [{"id": "requests", "period": "daily", "unit": "requests", "cap": 2}],
+        })))
+        .unwrap();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "unknown", "driver": "acpRegistry:glm-acp-agent", "models": ["m"],
+            "account_home": "isolated",
+        })))
+        .unwrap();
+    rig.hub.probe("unknown").unwrap(); // The agent has no quiet usage reading.
+
+    let reset = T0 + HOUR;
+    rig.reads("live", 94.0, reset);
+    rig.hub.probe("live").unwrap();
+    rig.hub.probe("observed").unwrap();
+    rig.factory
+        .account("observed")
+        .fail_next_turn(out_of_usage(None));
+    for id in ["local", "observed"] {
+        rig.hub
+            .run_turn(spec(json!({
+                "workflow_id": format!("use-{id}"), "project_id": "shop",
+                "role": "coder", "input": "work",
+                "model": {"instance_id": id, "model": "m"},
+            })))
+            .unwrap();
+    }
+
+    let view = rig.hub.limits_view_for(Some("shop"));
+    let accounts = view["accounts"].as_array().unwrap();
+    let account = |id: &str| accounts.iter().find(|a| a["accountId"] == id).unwrap();
+    let live = account("live");
+    assert_eq!(live["driver"], "acpRegistry:kimi-code");
+    assert_eq!(live["inFallbackList"], true);
+    assert_eq!(live["state"], "near");
+    assert_eq!(live["usedPct"], 94.0);
+    assert_eq!(live["window"], "5h");
+    assert_eq!(live["resetsAt"], tamma_providers::clock::rfc3339(reset));
+    assert_eq!(live["resetSource"], "exact");
+    assert_eq!(live["canRun"], true);
+    assert_eq!(live["canAutoCheck"], true);
+    assert_eq!(live["stale"], false);
+
+    let observed = account("observed");
+    assert_eq!(observed["driver"], "antigravity");
+    assert_eq!(observed["state"], "out");
+    assert_eq!(observed["usedPct"], 100.0);
+    assert_eq!(observed["window"], "5h");
+    assert_eq!(observed["resetsAt"], Value::Null);
+    assert_eq!(observed["resetSource"], "unknown");
+    assert_eq!(observed["canAutoCheck"], false);
+
+    let local = account("local");
+    assert_eq!(local["driver"], "acpRegistry:glm-acp-agent");
+    assert_eq!(local["inFallbackList"], false);
+    assert_eq!(local["state"], "ok");
+    assert_eq!(local["usedPct"], 50.0);
+    assert_eq!(local["window"], "daily");
+    assert_eq!(local["resetsAtMs"], T0 + 24 * HOUR);
+    assert_eq!(local["resetSource"], "estimated");
+
+    let unknown = account("unknown");
+    assert_eq!(unknown["inFallbackList"], false);
+    assert_eq!(unknown["state"], "unknown");
+    assert_eq!(unknown["usedPct"], Value::Null);
+    assert_eq!(unknown["window"], Value::Null);
+    assert_eq!(unknown["resetSource"], "unknown");
+
+    rig.clock.advance(11 * MIN);
+    let later = rig.hub.limits_view_for(Some("shop"));
+    assert!(later["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| { a["accountId"] == "live" && a["stale"] == true }));
+}
+
+fn wait_for_catalog(rig: &Rig, id: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rig
+        .of("PROVIDER.ACCOUNT.MODELS_REFRESHED")
+        .iter()
+        .any(|e| e["accountId"] == id)
+    {
+        assert!(std::time::Instant::now() < deadline, "catalog for {id}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The log lines written while `f` runs on this thread. A line logged from another thread (a
+/// spawned thread, a tokio worker) is not captured.
+///
+/// One process-wide subscriber writes the lines of a thread that is capturing into that
+/// thread's buffer, and skips every other thread's. A scoped subscriber (`with_default`) is
+/// not enough here: while it is the only one registered, `tracing` works out a log line's
+/// interest from whichever thread reaches that line first. A parallel test reaching it first,
+/// with no subscriber of its own, marks the line "never", and it is then skipped on this
+/// thread too.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static CAPTURED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    /// Appends to this thread's capture buffer.
+    struct ThreadBuffer;
+    impl std::io::Write for ThreadBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        use tracing_subscriber::Layer as _;
+        // Decided per event, never cached per line (as `filter_fn` would, again from whichever
+        // thread reaches the line first): only a capturing thread formats anything. A line
+        // logged while this thread's locals are torn down is skipped, not a panic.
+        let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| {
+            CAPTURING.try_with(Cell::get).unwrap_or(false)
+        });
+        // `init` registers this subscriber a moment before it becomes the global default; a
+        // line first reached in that window (microseconds, once per process) is cached as
+        // "never". The first capture happens long after, once a rig is open.
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadBuffer)
+                    .with_filter(capturing),
+            )
+            .init();
+    });
+    CAPTURING.set(true);
+    let out = f();
+    CAPTURING.set(false);
+    let text = String::from_utf8(CAPTURED.take()).unwrap();
+    (out, text)
+}
+
+/// What an agent says when its list call fails (its RPC error, its stderr) can name the person,
+/// their account or a session: none of it is logged or shown, only Tamma's own reason. An
+/// empty list and an account that can't be prepared log and show Tamma's reason too. Failure
+/// messages name only the field under test, never the log or the account.
+#[test]
+fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
+    let rig = Rig::with(&[("kimi", "acpRegistry:kimi-code")]);
+    wait_for_catalog(&rig, "kimi");
+    let said = [
+        "ada.lovelace@example.org",
+        "acct-lovelace-analytical",
+        "session_1f2e3d4c-5b6a-4789-8abc-0d1e2f3a4b5c",
+    ];
+    let refresh_says = |reason: &str| {
+        let (refreshed, log) = logged(|| rig.hub.models_refresh("kimi").unwrap());
+        assert!(log.contains("model discovery failed"), "nothing logged");
+        assert!(log.contains(reason), "the log has no reason {reason:?}");
+        let account = rig.hub.list(false)["accounts"][0].clone();
+        let shown = account["discovery_error"].as_str().unwrap_or_default();
+        assert_eq!(shown, reason);
+        for (i, text) in said.iter().enumerate() {
+            assert!(!log.contains(text), "said[{i}] is in the log");
+            assert!(
+                !refreshed.to_string().contains(text),
+                "said[{i}] is in the refresh answer"
+            );
+            assert!(
+                !account.to_string().contains(text),
+                "said[{i}] is in the account"
+            );
+        }
+    };
+    for (kind, reason) in [
+        (ErrorKind::Unknown, "the list call failed"),
+        (ErrorKind::Unavailable, "the provider is unavailable"),
+        (ErrorKind::AuthExpired, "not signed in"),
+    ] {
+        rig.factory
+            .account("kimi")
+            .set_models(Err(ProviderError::new(
+                kind,
+                format!(
+                    "session {} for {} ({}) was refused",
+                    said[2], said[0], said[1]
+                ),
+            )));
+        refresh_says(reason);
+    }
+    rig.factory.account("kimi").set_models(Ok(Vec::new()));
+    refresh_says("the provider returned no models");
+
+    // An account folder that has gone away: no list call runs.
+    let folders = tempfile::tempdir().unwrap();
+    // A plain drive path on Windows (no `\\?\` prefix), as a person picks one.
+    let custom = tamma_core::paths::canonicalize(folders.path())
+        .unwrap()
+        .join("work");
+    std::fs::create_dir(&custom).unwrap();
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "kimi", "account_home": {"custom": custom}}),
+        ))
+        .unwrap();
+    std::fs::remove_dir(&custom).unwrap();
+    let discoveries = rig.factory.account("kimi").counters().discoveries;
+    refresh_says("the account could not be prepared");
+    assert_eq!(
+        rig.factory.account("kimi").counters().discoveries,
+        discoveries
+    );
+}
+
+#[test]
+fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks() {
+    let rig = Rig::with(&[("api", "openaiApi"), ("fallback", "claude")]);
+    for (id, driver) in [("private", "claude"), ("unranked", "acpRegistry:kimi-code")] {
+        rig.hub
+            .register(spec(json!({
+                "instance_id": id, "driver": driver, "models": ["m"],
+                "account_home": "isolated",
+            })))
+            .unwrap();
+    }
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "private-coding", "scope": {"project": "other", "role": "coder"},
+            "entries": [{"instance_id": "PRIVATE", "model": "m"}],
+        }})))
+        .unwrap();
+    for id in ["api", "fallback", "private", "unranked"] {
+        wait_for_catalog(&rig, id);
+    }
+    let api = rig.factory.account("api");
+    rig.hub
+        .update(spec(json!({"instance_id": "api", "default_model": "m"})))
+        .unwrap();
+    api.set_models(Ok(vec!["old-model".into()]));
+    rig.hub.models_refresh("api").unwrap();
+    let original_discoveries = api.counters().discoveries;
+    let hidden_discoveries = rig.factory.account("private").counters().discoveries;
+    let raw_secret = concat!("sk-", "proj-A1B2C3D4E5F6G7H8I9J0ABC");
+    api.set_models(Ok(vec![
+        "vendor/new-model".into(),
+        "another-model".into(),
+        "vendor/new-model".into(),
+        "/private/account/catalog.json".into(),
+        raw_secret.into(),
+    ]));
+    rig.factory
+        .account("fallback")
+        .set_models(Err(ProviderError::new(
+            ErrorKind::Unavailable,
+            "sensitive diagnostic /private/account/stderr test-token",
+        )));
+
+    let cached = rig
+        .hub
+        .models_view_for(Some("shop"), Some("API"), Some("OPENAI-API"), false);
+    assert_eq!(cached["refreshed"], false);
+    assert_eq!(cached["accounts"][0]["models"], json!(["old-model", "m"]));
+    assert_eq!(api.counters().discoveries, original_discoveries);
+
+    let refreshed = rig.hub.models_view_for(Some("shop"), None, None, true);
+    assert_eq!(refreshed["refreshed"], true);
+    let accounts = refreshed["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3, "{refreshed}");
+    assert_eq!(accounts[0]["accountId"], "api");
+    assert_eq!(accounts[0]["inFallbackList"], true);
+    assert_eq!(accounts[0]["driver"], "openaiApi");
+    assert_eq!(
+        accounts[0]["models"],
+        json!(["vendor/new-model", "another-model", "m"])
+    );
+    assert_eq!(accounts[0]["discoveryError"], Value::Null);
+    assert_eq!(accounts[0]["defaultModel"], "m");
+    assert_eq!(accounts[0]["customModels"], json!(["m"]));
+    assert!(accounts[0]["discoveredAt"].is_string());
+    assert_eq!(accounts[1]["accountId"], "fallback");
+    assert_eq!(accounts[1]["discoveryError"], "the provider is unavailable");
+    assert_eq!(accounts[1]["catalogBuiltin"], true);
+    assert!(accounts[1]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("m")));
+    assert!(accounts[1]["models"].as_array().unwrap().len() > 1);
+    assert_eq!(accounts[2]["accountId"], "unranked");
+    assert_eq!(accounts[2]["inFallbackList"], false);
+    assert_eq!(api.counters().discoveries, original_discoveries + 1);
+    assert_eq!(
+        rig.factory.account("private").counters().discoveries,
+        hidden_discoveries
+    );
+    let raw = refreshed.to_string();
+    for secret in [
+        raw_secret,
+        "test-token",
+        "/private/account",
+        "credential",
+        "sensitive diagnostic",
+    ] {
+        assert!(!raw.contains(secret), "{raw}");
+    }
+
+    let filtered = rig
+        .hub
+        .models_view_for(Some("shop"), Some("Api"), Some("OPENAIAPI"), false);
+    assert_eq!(filtered["accounts"], json!([accounts[0]]));
+    for id in ["private", "missing", "ap"] {
+        let filtered = rig.hub.models_view_for(Some("shop"), Some(id), None, true);
+        assert_eq!(filtered["accounts"], json!([]));
+    }
+    assert_eq!(
+        rig.factory.account("private").counters().discoveries,
+        hidden_discoveries
+    );
+    let other = rig
+        .hub
+        .models_view_for(Some("other"), Some("private"), None, false);
+    assert_eq!(other["accounts"][0]["inFallbackList"], true);
+
+    rig.clock.advance(24 * HOUR);
+    api.set_models(Err(ProviderError::unsupported("catalog unavailable")));
+    let cached_fallback = rig
+        .hub
+        .models_view_for(Some("shop"), Some("api"), None, true);
+    assert_eq!(
+        cached_fallback["accounts"][0]["models"],
+        accounts[0]["models"]
+    );
+    assert_eq!(cached_fallback["accounts"][0]["catalogBuiltin"], false);
+    assert!(cached_fallback["accounts"][0]["discoveryError"].is_string());
+    assert_eq!(
+        cached_fallback["accounts"][0]["discoveredAt"],
+        accounts[0]["discoveredAt"]
+    );
+    assert_ne!(
+        cached_fallback["now"],
+        cached_fallback["accounts"][0]["discoveredAt"]
+    );
+    let calls_before_disable = api.counters().discoveries;
+    rig.hub
+        .update(spec(json!({"instance_id": "api", "enabled": false})))
+        .unwrap();
+    let disabled = rig
+        .hub
+        .models_view_for(Some("shop"), Some("api"), None, true);
+    assert_eq!(disabled["accounts"][0]["canRun"], false);
+    assert_eq!(disabled["accounts"][0]["inFallbackList"], true);
+    assert_eq!(api.counters().discoveries, calls_before_disable);
+
+    let hub = Arc::downgrade(&rig.hub);
+    rig.factory
+        .account("unranked")
+        .during_next_discovery(move || {
+            hub.upgrade()
+                .unwrap()
+                .set_chain(spec(json!({"chain": {
+                    "id": "private-review", "scope": {"project": "other", "role": "reviewer"},
+                    "entries": [{"instance_id": "unranked", "model": "m"}],
+                }})))
+                .unwrap();
+        });
+    let changed_scope = rig
+        .hub
+        .models_view_for(Some("shop"), Some("unranked"), None, true);
+    assert_eq!(changed_scope["accounts"], json!([]));
+}
+
+#[test]
+fn disabling_an_account_during_discovery_preserves_its_catalog() {
+    let rig = Rig::new(&["a"]);
+    wait_for_catalog(&rig, "a");
+    let account = rig.factory.account("a");
+    account.set_models(Ok(vec!["vendor/model:tag".into()]));
+    let before = rig.hub.models_view_for(Some("shop"), Some("a"), None, true);
+    assert_eq!(before["accounts"][0]["discoveryError"], Value::Null);
+    assert_eq!(
+        before["accounts"][0]["models"],
+        json!(["vendor/model:tag", "m"])
+    );
+    rig.clock.advance(MIN);
+    account.set_models(Err(ProviderError::unsupported("catalog unavailable")));
+    let hub = Arc::downgrade(&rig.hub);
+    account.during_next_discovery(move || {
+        hub.upgrade()
+            .unwrap()
+            .update(spec(json!({"instance_id": "a", "enabled": false})))
+            .unwrap();
+    });
+    let after = rig.hub.models_view_for(Some("shop"), Some("a"), None, true);
+    assert_eq!(after["accounts"][0]["canRun"], false);
+    for key in ["models", "discoveredAt", "discoveryError"] {
+        assert_eq!(
+            after["accounts"][0][key], before["accounts"][0][key],
+            "{key}"
+        );
+    }
 }
 
 /// Out with no quiet usage read and no reset time.
@@ -1013,4 +1458,84 @@ fn a_fresh_read_after_the_reset_that_still_shows_it_used_up_wins() {
         turns,
         "no trial turn"
     );
+}
+
+#[path = "account_limits/legacy_readings.rs"]
+mod legacy_readings;
+
+/// Only a subscription account brings its company's subscriptions forward. An API key is not
+/// their sibling: when an Anthropic key ranked first runs out, the work follows the ranking to
+/// codex, not to the Claude subscription ranked after it.
+#[test]
+fn an_api_key_running_out_does_not_bring_its_companys_subscriptions_forward() {
+    let rig = Rig::with(&[
+        ("api", "anthropicApi"),
+        ("codex", "codex"),
+        ("claude", "claude"),
+    ]);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "api");
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex", "{r}");
+    assert_eq!(rig.factory.account("claude").counters().turns, 0);
+}
+
+/// A running account that runs out moves to its sibling before another company ranked
+/// between them: the company's accounts are compared at the running account's place.
+#[test]
+fn a_running_account_out_moves_to_its_sibling_before_another_company_ranked_between() {
+    let rig = Rig::with(&[
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("claude-msd", "claude"),
+    ]);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.factory
+        .account("claude")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "claude-msd", "{r}");
+    assert_eq!(rig.factory.account("codex").counters().turns, 0);
+}
+
+/// The running account brings its company forward only to its own place: another company
+/// ranked before it, back after its reset, keeps its place when the running account runs out.
+/// No automatic return, so the turn stays on `claude` until it runs out.
+#[test]
+fn a_company_ranked_before_the_running_account_keeps_its_place() {
+    let rig = Rig::with(&[
+        ("codex", "codex"),
+        ("claude", "claude"),
+        ("claude-msd", "claude"),
+    ]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "codex", "model": "m"},
+                {"instance_id": "claude", "model": "m"},
+                {"instance_id": "claude-msd", "model": "m"},
+            ],
+            "policy": {"mode": "auto_any_in_chain", "auto_return_on_recovery": false},
+        }})))
+        .unwrap();
+    rig.factory
+        .account("codex")
+        .fail_next_turn(out_of_usage(Some(T0 + HOUR)));
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.clock.set(T0 + HOUR + 1_000);
+    rig.reads("codex", 0.0, T0 + 6 * HOUR);
+    // codex is back, and the turn stays where it runs.
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "claude");
+    rig.factory
+        .account("claude")
+        .fail_next_turn(out_of_usage(Some(T0 + 2 * HOUR)));
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex", "{r}");
+    assert_eq!(rig.factory.account("claude-msd").counters().turns, 0);
 }

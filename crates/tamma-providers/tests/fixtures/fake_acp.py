@@ -28,6 +28,13 @@ for line in sys.stdin:
         with open("reply.txt", "w", encoding="utf-8") as reply:
             reply.write(message["params"]["prompt"][0]["text"])
         Path("account-folder.txt").write_text(os.environ["KIMI_CODE_HOME"], encoding="utf-8")
+        # As a real agent does, it reports the file write as a tool call, and says nothing
+        # else: a reply that is only a tool call is a finished turn.
+        update = {"sessionId": message["params"]["sessionId"], "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "write-1", "kind": "edit",
+            "title": "Write reply.txt", "status": "completed"}}
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": update}),
+              flush=True)
         result = {"stopReason": "end_turn"}
     else:
         continue

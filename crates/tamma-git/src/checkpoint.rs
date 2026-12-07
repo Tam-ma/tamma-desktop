@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::attribution::{self, Attribution};
 use crate::error::{GitError, Result};
 use crate::registry::{validate_opaque_id, Ownership, WorktreeRecord};
-use crate::runner::split_nul;
+use crate::runner::{split_nul, Git};
 use crate::worktrees::{nul_list, nul_paths};
 use crate::Workspace;
 
@@ -210,6 +210,7 @@ impl Workspace {
                 "worktree {worktree_id} already has open checkpoint {open}"
             )));
         }
+        let git = self.guarded_git(&rec)?;
         let checkpoint_id = uuid::Uuid::now_v7().to_string();
         let before = if let Some(previous) = previous {
             let cp = self.checkpoint(previous)?;
@@ -218,9 +219,15 @@ impl Workspace {
             }
             cp.before
         } else {
-            self.snapshot(&rec.worktree_path)?
+            self.snapshot_with_git(&git, &rec.worktree_path)?
         };
-        self.pin(&rec, &checkpoint_id, "before", &before.commit)?;
+        Self::pin(
+            &git,
+            &rec.worktree_path,
+            &checkpoint_id,
+            "before",
+            &before.commit,
+        )?;
         let mut attribution = Attribution::clean();
         if before.conflicted {
             attribution.add_reason("turn started with unresolved merge conflicts");
@@ -249,6 +256,15 @@ impl Workspace {
     /// Ends a turn: captures the `after` snapshot, checks for unobserved base transitions and
     /// seals the checkpoint.
     pub fn checkpoint_end(&self, checkpoint_id: &str) -> Result<TurnCheckpoint> {
+        self.checkpoint_end_with_after(checkpoint_id)
+            .map(|(cp, _)| cp)
+    }
+
+    /// [`Self::checkpoint_end`], also returning the `after` snapshot it captured and stored.
+    pub fn checkpoint_end_with_after(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<(TurnCheckpoint, Snapshot)> {
         let cp = self.checkpoint(checkpoint_id)?;
         let rec = self.active(&cp.worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -258,8 +274,15 @@ impl Workspace {
                 "checkpoint {checkpoint_id} is already sealed"
             )));
         }
-        let after = self.snapshot(&rec.worktree_path)?;
-        self.pin(&rec, checkpoint_id, "after", &after.commit)?;
+        let git = self.guarded_git(&rec)?;
+        let after = self.snapshot_with_git(&git, &rec.worktree_path)?;
+        Self::pin(
+            &git,
+            &rec.worktree_path,
+            checkpoint_id,
+            "after",
+            &after.commit,
+        )?;
         let mut attribution = cp.attribution.clone();
         attribution::check_transition(
             self,
@@ -285,11 +308,12 @@ impl Workspace {
             }
             Ok(())
         })?;
-        self.checkpoint(checkpoint_id)
+        Ok((self.checkpoint(checkpoint_id)?, after))
     }
 
     /// Runs a managed incoming integration (merge or fast-forward of `target_ref`) inside an
-    /// open turn, sealing the authored delta on each side with pre/post snapshots.
+    /// open turn, sealing the authored delta on each side with pre/post snapshots. A secret
+    /// file it would bring in stops it before it starts ([`GitError::SecretBlocked`]).
     pub fn integrate(
         &self,
         checkpoint_id: &str,
@@ -306,10 +330,19 @@ impl Workspace {
             )));
         }
         let wt = &rec.worktree_path;
-        let target = self.git.resolve_commit(wt, target_ref)?;
-        let pre = self.snapshot(wt)?;
+        let git = self.guarded_git(&rec)?;
+        let target = git.resolve_commit(wt, target_ref)?;
+        let head = git.head(wt)?;
+        // Check incoming history before taking a snapshot or creating a boundary ref.
+        crate::hygiene::guard(
+            &crate::hygiene::range_changes(&git, wt, head.as_deref(), &target.oid)?,
+            crate::hygiene::Guarded::Commit,
+        )?;
+        let pre = self.snapshot_with_git(&git, wt)?;
+        if pre.head != head {
+            return Err(GitError::Unstable);
+        }
         let index = cp.boundaries.len();
-        self.pin(&rec, checkpoint_id, &format!("pre-{index}"), &pre.commit)?;
         let mut attribution = cp.attribution.clone();
         attribution::check_transition(
             self,
@@ -320,8 +353,15 @@ impl Workspace {
             &mut attribution,
         )?;
 
-        let mut cmd = self.git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
-        if !self.git.has_identity(wt)? {
+        Self::pin(
+            &git,
+            wt,
+            checkpoint_id,
+            &format!("pre-{index}"),
+            &pre.commit,
+        )?;
+        let mut cmd = git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
+        if !git.has_identity(wt)? {
             cmd = cmd.checkpoint_identity();
         }
         cmd = match mode {
@@ -334,12 +374,18 @@ impl Workspace {
             .arg("--end-of-options")
             .arg(&target.oid)
             .run_allow_fail()?;
-        let post = self.snapshot(wt)?;
+        let post = self.snapshot_with_git(&git, wt)?;
         if !merged.success() && !post.conflicted {
             // Git refused before changing anything (e.g. non-fast-forward, local changes).
             return Err(crate::runner::command_error(&["merge"], &merged));
         }
-        self.pin(&rec, checkpoint_id, &format!("post-{index}"), &post.commit)?;
+        Self::pin(
+            &git,
+            wt,
+            checkpoint_id,
+            &format!("post-{index}"),
+            &post.commit,
+        )?;
         let conflicted = post.conflicted;
         if conflicted {
             attribution.add_reason(format!(
@@ -387,6 +433,26 @@ impl Workspace {
         .ok_or_else(|| GitError::NotFound(format!("checkpoint for turn {turn_id}")))
     }
 
+    /// How many checkpoints each repository holds (by its Git common dir), including those of
+    /// worktrees whose checkout was removed but whose checkpoints were kept.
+    pub fn checkpoint_counts(&self) -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+        self.read(|m| {
+            let mut out = std::collections::BTreeMap::new();
+            for cp in &m.checkpoints {
+                let repo = m
+                    .worktrees
+                    .iter()
+                    .find(|w| w.worktree_id == cp.worktree_id)
+                    .map(|w| &w.repo_common_dir)
+                    .or_else(|| m.archived_repos.get(&cp.worktree_id));
+                if let Some(repo) = repo {
+                    *out.entry(repo.clone()).or_insert(0) += 1;
+                }
+            }
+            out
+        })
+    }
+
     pub fn checkpoints(&self, worktree_id: &str) -> Vec<TurnCheckpoint> {
         self.read(|m| {
             m.checkpoints
@@ -408,9 +474,8 @@ impl Workspace {
         Ok(rec)
     }
 
-    fn pin(&self, rec: &WorktreeRecord, checkpoint_id: &str, label: &str, oid: &str) -> Result<()> {
-        self.git
-            .cmd(&rec.worktree_path)
+    fn pin(git: &Git, worktree: &Path, checkpoint_id: &str, label: &str, oid: &str) -> Result<()> {
+        git.cmd(worktree)
             .args(["update-ref", "--end-of-options"])
             .arg(pin_ref(checkpoint_id, label))
             .arg(oid)
@@ -419,8 +484,13 @@ impl Workspace {
     }
 
     pub fn pin_reviewed(&self, cp: &TurnCheckpoint, head: &str) -> Result<()> {
-        self.pin(
-            &self.active(&cp.worktree_id)?,
+        let rec = self.active(&cp.worktree_id)?;
+        let _guard = self.lock_record(&rec);
+        let rec = self.active(&cp.worktree_id)?;
+        let git = self.guarded_git(&rec)?;
+        Self::pin(
+            &git,
+            &rec.worktree_path,
             &cp.checkpoint_id,
             "reviewed",
             head,
@@ -436,10 +506,29 @@ impl Workspace {
 
     /// Captures the worktree content without touching the user's index.
     pub fn snapshot(&self, worktree: &Path) -> Result<Snapshot> {
+        let path = tamma_core::paths::canonicalize(worktree)?;
+        let rec = self.read(|m| {
+            m.worktrees
+                .iter()
+                .find(|r| r.worktree_path == path)
+                .cloned()
+        });
+        match rec {
+            Some(rec) => self.snapshot_with_git(&self.guarded_git(&rec)?, &path),
+            None => self.snapshot_with_git(&self.git, &path),
+        }
+    }
+
+    /// Captures the worktree using the caller's guarded runner.
+    pub fn snapshot_with_git(&self, git: &Git, worktree: &Path) -> Result<Snapshot> {
         for _ in 0..CAPTURE_ATTEMPTS {
-            let head_before = self.git.head(worktree)?;
-            let snap = self.capture_once(worktree, head_before.as_deref())?;
-            let head_after = self.git.head(worktree)?;
+            let head_before = git.head(worktree)?;
+            let tmp_index = self.temp_path("idx");
+            let snap = self.capture_with_index(git, worktree, head_before.as_deref(), &tmp_index);
+            let _ = std::fs::remove_file(&tmp_index);
+            let _ = std::fs::remove_file(tmp_index.with_extension("lock"));
+            let snap = snap?;
+            let head_after = git.head(worktree)?;
             if head_after == head_before {
                 return Ok(snap);
             }
@@ -447,16 +536,13 @@ impl Workspace {
         Err(GitError::Unstable)
     }
 
-    fn capture_once(&self, wt: &Path, head: Option<&str>) -> Result<Snapshot> {
-        let tmp_index = self.temp_path("idx");
-        let result = self.capture_with_index(wt, head, &tmp_index);
-        let _ = std::fs::remove_file(&tmp_index);
-        let _ = std::fs::remove_file(tmp_index.with_extension("lock"));
-        result
-    }
-
-    fn capture_with_index(&self, wt: &Path, head: Option<&str>, tmp: &Path) -> Result<Snapshot> {
-        let git = &self.git;
+    fn capture_with_index(
+        &self,
+        git: &Git,
+        wt: &Path,
+        head: Option<&str>,
+        tmp: &Path,
+    ) -> Result<Snapshot> {
         let real_index = git
             .cmd(wt)
             .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
@@ -505,6 +591,7 @@ impl Workspace {
                 .run()?
                 .stdout,
         );
+        let linked_deps = self.linked_dep_entries_for(wt);
         let mut eligible = Vec::new();
         let mut skipped = Vec::new();
         for path in untracked {
@@ -514,6 +601,12 @@ impl Workspace {
                     size: None,
                     reason: SkipReason::NestedRepository,
                 });
+                continue;
+            }
+            if linked_deps.iter().any(|e| e == &path)
+                && std::fs::symlink_metadata(wt.join(&path))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
                 continue;
             }
             match std::fs::symlink_metadata(wt.join(&path)) {

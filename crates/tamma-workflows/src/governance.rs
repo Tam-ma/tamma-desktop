@@ -12,10 +12,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub use tamma_decide::matrix::{
-    classify_call, classify_step, effective_level, is_r3_fallback_action, log_fallback_hit,
-    shipped_matrix, ActionAffects, ActionCost, ActionMatrix, ActionScope, ActionUndo,
-    Classification, FactSet, FallbackHit, LevelResolver, LevelSource, MatchContext, MatchedBy,
-    MatrixAction, MatrixError, MatrixFlag, MatrixLookup, MatrixTraits, PlumbingEntry,
+    classify_call, classify_step, effective_level, evaluate_env_facts,
+    evaluate_env_facts_with_decision, is_r3_fallback_action, log_fallback_hit, shipped_matrix,
+    ActionAffects, ActionCost, ActionMatrix, ActionScope, ActionUndo, Classification, EnvFactEntry,
+    EnvFacts, EnvFactsContext, FactSet, FallbackHit, LevelResolver, LevelSource, MatchContext,
+    MatchedBy, MatrixAction, MatrixError, MatrixFlag, MatrixLookup, MatrixTraits, PlumbingEntry,
     ShippedLevels, ToolCall, ACTION_MATRIX_V2_TOML, DIAL_DEFAULT_V2, EXPECTED_SCHEMA,
     R3_FALLBACK_ACTIONS,
 };
@@ -702,6 +703,57 @@ pub fn resolve_threshold_with(
     }
 }
 
+/// Evaluates factual environment capabilities from the shipped v2 action matrix for the
+/// effective [`AutonomyPolicy`]'s dial (already tutorial-gated when loaded via
+/// `policy::load_policy`) and the turn's `sandbox_verified`, `worktree_edits`, and
+/// `confirmed_checks` state — matching the exact shipped-matrix rules enforced by
+/// `tamma_providers::approvals::ReadPolicy::decide`.
+pub fn environment_facts(
+    policy: &AutonomyPolicy,
+    sandbox_verified: bool,
+    worktree_edits: bool,
+    confirmed_checks: bool,
+) -> EnvFacts {
+    environment_facts_with(
+        policy,
+        sandbox_verified,
+        worktree_edits,
+        confirmed_checks,
+        &ShippedLevels,
+    )
+}
+
+/// Like [`environment_facts`], resolving matrix levels through a pluggable [`LevelResolver`].
+pub fn environment_facts_with(
+    policy: &AutonomyPolicy,
+    sandbox_verified: bool,
+    worktree_edits: bool,
+    confirmed_checks: bool,
+    resolver: &dyn LevelResolver,
+) -> EnvFacts {
+    evaluate_env_facts(
+        shipped_matrix(),
+        EnvFactsContext {
+            dial: policy.global_dial,
+            sandbox_verified,
+            worktree_edits,
+            confirmed_checks,
+            has_checkout: true,
+        },
+        resolver,
+    )
+}
+
+/// Renders the short, factual, matrix-driven environment note matching `ReadPolicy::decide`.
+pub fn environment_facts_note(
+    policy: &AutonomyPolicy,
+    sandbox_verified: bool,
+    worktree_edits: bool,
+    confirmed_checks: bool,
+) -> String {
+    environment_facts(policy, sandbox_verified, worktree_edits, confirmed_checks).render()
+}
+
 /// Acceptance routing for a document type: resolves `document-type:<wire>` to its v2
 /// `doc.accept.<snake>` action while honoring any legacy on-disk `DocumentOverride`.
 pub fn resolve_document_acceptance(
@@ -824,10 +876,34 @@ mod tests {
     }
 
     #[test]
+    fn provider_model_tools_resolve_to_level_one_data_read() {
+        use tamma_decide::matrix::{classify_call, MatchContext, ToolCall};
+
+        let matrix = shipped_matrix();
+        let action = matrix
+            .resolve_action("tool:providers.models")
+            .expect("model tool resolves to a matrix action");
+        assert_eq!(action.id, "data.read");
+        assert_eq!(action.level, 1);
+        assert!(action.traits.flags.contains(&MatrixFlag::ReadOnly));
+
+        let mcp = classify_call(
+            matrix,
+            &MatchContext::default(),
+            &ToolCall::Mcp {
+                tool_name: "mcp__tamma__tamma_providers_models".into(),
+            },
+        );
+        assert_eq!(mcp.action_id, "data.read");
+        assert_eq!(mcp.level, 1);
+    }
+
+    #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
-        assert_eq!(cat.descriptors.len(), 271);
+        // One descriptor per matrix action; the matrix's own test pins how many there are.
+        assert_eq!(cat.descriptors.len(), shipped_matrix().actions.len());
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
         for a in tamma_decide::env_floor::EnvAction::ALL {
             assert!(cat.get(a.action_key()).is_some(), "{a:?}");
@@ -998,5 +1074,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn environment_facts_match_effective_dial_sandbox_scope_and_tutorial_gate() {
+        let mut policy = AutonomyPolicy {
+            global_dial: 75,
+            ..AutonomyPolicy::default()
+        };
+
+        // At dial 75 without verified sandbox on an editing turn with confirmed checks:
+        let unsandboxed = environment_facts(&policy, false, true, true);
+        assert!(unsandboxed.entry("fs.read").unwrap().automated);
+        assert!(unsandboxed.entry("fs.write").unwrap().automated);
+        assert!(unsandboxed.entry("test.run").unwrap().automated);
+        assert!(unsandboxed.entry("git.commit").is_none());
+        assert!(unsandboxed.entry("git.push").is_none());
+        assert!(!unsandboxed.entry("shell.run.local").unwrap().automated);
+        assert!(!unsandboxed.entry("shell.run").unwrap().automated);
+        assert!(!unsandboxed.entry("fs.read.outside").unwrap().automated);
+        assert!(!unsandboxed.entry("fs.write.outside").unwrap().automated);
+
+        // Flipping sandbox_verified to true unlocks shell.run.local (40 <= 75).
+        let sandboxed = environment_facts(&policy, true, true, true);
+        assert!(sandboxed.entry("shell.run.local").unwrap().automated);
+        assert!(!sandboxed.entry("shell.run").unwrap().automated);
+
+        // Without confirmed checks on the turn, test.run is omitted rather than advertised.
+        let no_checks = environment_facts(&policy, false, true, false);
+        assert!(no_checks.entry("test.run").is_none());
+        assert!(!no_checks.render().contains("confirmed project checks"));
+
+        // Local provider approvals (`ReadPolicy::decide`) do not apply `action_assignments`
+        // or `group_assignments`; `environment_facts` must stay aligned with runtime rather
+        // than diverging when unused overrides exist in `AutonomyPolicy`.
+        policy.action_assignments.push(ActionAssignment {
+            action_key: "tool:file_write".into(),
+            min_autonomy: Some(80),
+            enabled: None,
+        });
+        let with_unused_override = environment_facts(&policy, false, true, true);
+        assert_eq!(with_unused_override, unsandboxed);
+
+        // Tutorial gate forces dial 0 so every category asks.
+        let gated = crate::policy::tutorial_gated(policy);
+        let gated_facts = environment_facts(&gated, true, true, true);
+        assert!(gated_facts.automated_labels().is_empty());
+        assert!(gated_facts.render().contains("Runs automatically: none."));
     }
 }

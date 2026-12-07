@@ -1,4 +1,5 @@
 //! The socket-level contract used by Composer and Task View.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "../../../../crates/tammad/tests/common/mod.rs"]
 mod common;
@@ -14,6 +15,11 @@ use tamma_desktop_lib::{
     daemon_ops::execute_with_client,
 };
 use tammad::Client;
+
+/// How long one whole golden path may take. It only stops a hung test: the tests in this file
+/// run in parallel, each with its own daemon and fake providers, and on a loaded Windows runner
+/// a healthy run has taken close to a minute (#237).
+const RUN_LIMIT: Duration = Duration::from_secs(240);
 
 async fn host(client: &DaemonClient, op: Value) -> Value {
     execute_with_client(client, &serde_json::from_value(op).unwrap())
@@ -50,38 +56,35 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_request_to_reviewed_local_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(true, false, None))
         .await
         .expect("chat-to-merge timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_decisions_for_a_local_change() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, None))
         .await
         .expect("local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_account_publishes_the_reviewed_commit() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, true, None))
         .await
         .expect("publish timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_autonomy_merges_without_a_human_decision() {
-    tokio::time::timeout(
-        Duration::from_secs(59),
-        golden_path(false, false, Some(100)),
-    )
-    .await
-    .expect("autonomous local workflow timed out");
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(100)))
+        .await
+        .expect("autonomous local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_94_asks_only_for_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, Some(94)))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(94)))
         .await
         .expect("merge approval timed out");
 }
@@ -89,7 +92,7 @@ async fn dial_94_asks_only_for_merge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(75), None, false),
     )
     .await
@@ -99,7 +102,7 @@ async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_75_an_approved_merge_into_a_dirty_root_waits() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(75), None, true),
     )
     .await
@@ -295,7 +298,7 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn green_worktree_with_failing_base_test_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(100), Some("tests_on_base"), false),
     )
     .await
@@ -305,7 +308,7 @@ async fn green_worktree_with_failing_base_test_is_unfinished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partially_fulfilled_request_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(100), Some("ask_completed"), false),
     )
     .await
@@ -433,11 +436,17 @@ async fn verify_completion(
     }
     progress("registering provider fixtures");
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"missing_request": failure == Some("ask_completed"), "diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+        // The Orchestrator, woken because a run is being fixed or is not done, tells the person.
+        {"match":"Tell the person in one","reply":{"message":"Tamma's own checks failed; the run waits for you."}},
+        // The one automatic fix round before merge: this fixture's failure is the checkout's.
+        {"match":"Fix only these checks.","reply":{"changed_files":[],"summary":"check-tests_on_head - Nothing in the change causes it."}},
         {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        // The review fix, matched on the implementer's own instruction: the re-review also
+        // carries the comment (its earlier issue), and must not take this rule.
+        {"match":"Address the review comments","approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
@@ -555,23 +564,16 @@ async fn verify_completion(
     };
     progress("waiting for independent reviews");
 
-    let review_decisions = if dial.is_some() {
-        0
-    } else if revise {
-        2
-    } else {
-        1
-    };
-    for round in 0..review_decisions {
-        progress(&format!("waiting for review round {}", round + 1));
+    if dial.is_none() {
+        let approved_round = usize::from(revise);
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         assert_eq!(
             task["title"],
-            if round == 0 {
-                "Review 1 of the change"
-            } else {
+            if revise {
                 "Review 2 of the change"
+            } else {
+                "Review 1 of the change"
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
@@ -581,26 +583,30 @@ async fn verify_completion(
             .iter()
             .filter(|r| r["kind"] == "diff")
             .collect();
-        assert_eq!(reviews.len(), round + 1);
+        assert_eq!(reviews.len(), approved_round + 1);
         assert_eq!(
-            reviews[round]["reviewers"][0]["account"],
+            reviews[approved_round]["reviewers"][0]["account"],
             "fixture-reviewer"
         );
-        assert_eq!(
-            reviews[round]["verdict"],
-            if revise && round == 0 {
-                "request_changes"
-            } else {
-                "approve"
-            }
-        );
-        if round > 0 {
+        assert_eq!(reviews[approved_round]["verdict"], "approve");
+        if revise {
+            // The first pending review card belongs to the second round. The engine
+            // sent the first round's findings to implementation without asking us.
+            assert_eq!(reviews[0]["verdict"], "request_changes");
+            assert_eq!(reviews[0]["revision_requested"], true);
             assert_eq!(reviews[0]["issues"][0]["description"], comment);
             assert_eq!(reviews[0]["responses"][0]["issueId"], "rounding");
             assert_eq!(
                 reviews[0]["responses"][0]["response"],
                 "Documented how partial pages round up."
             );
+            assert!(status["outputs"]["implement"]["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fix| {
+                    fix["review_id"] == reviews[0]["document_id"] && fix["passed"] == true
+                }));
         }
         let state = &status["outputs"]["implement"];
         let mut cursor = 0;
@@ -623,16 +629,13 @@ async fn verify_completion(
         )
         .await;
         assert!(diff.to_string().contains("regression.test.js"), "{diff}");
-        assert_eq!(
-            diff.to_string().contains("Round up partial pages"),
-            round == 1
-        );
+        assert_eq!(diff.to_string().contains("Round up partial pages"), revise);
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
-        progress(&format!("accepting review round {}", round + 1));
+        progress(&format!("accepting review round {}", approved_round + 1));
         let accept = call(
             &mut c,
             "task.respond",
-            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"}),
+            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{approved_round}"),"response":"accept"}),
         );
         accept.await;
     }
@@ -667,7 +670,17 @@ async fn verify_completion(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    if !remote && !dirty_root {
+    if failure == Some("tests_on_base") {
+        // The test passes in the run's worktree but fails in Tamma's clean checkout of the
+        // change: Tamma's own check before merge catches it, one automatic fix round cannot
+        // fix it, and nothing is merged (checked below).
+        assert!(result["outputs"]["merge"].is_null(), "{result}");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        assert_eq!(result["outputs"]["fix_rounds"], 1, "{result}");
+    } else if !remote && !dirty_root {
         // The merge is allowed (by the dial, or by the person's approval) and the person's
         // checkout is clean and on `main`: Tamma fast-forwards it with `git merge --ff-only`
         // (#217). A run whose own checks then fail is held as not done (checked below).
@@ -737,6 +750,13 @@ async fn verify_completion(
     }
     let check = &result["completion_check"];
     if let Some(failed) = failure {
+        // A test failing outside the run's worktree fails Tamma's check before merge.
+        let failed = if failed == "tests_on_base" {
+            assert_eq!(check["stage"], "before_merge", "{check}");
+            "tests_on_head"
+        } else {
+            failed
+        };
         // Not done: held for the person with the failed checks, never `completed`.
         assert_eq!(result["status"], "escalated", "{result}");
         assert_eq!(result["escalation"]["code"], "not_done", "{result}");
@@ -770,9 +790,9 @@ async fn verify_completion(
     }
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(check["verdict"], "all_done", "{check}");
-    // The seven landing checks and the four done gates (tests kept, test count, acceptance
-    // criteria, named run commands).
-    assert_eq!(check["checks"].as_array().unwrap().len(), 11);
+    // The seven landing checks and the five done gates (tests kept, test count, acceptance
+    // criteria, exact strings, named run commands).
+    assert_eq!(check["checks"].as_array().unwrap().len(), 12);
     assert!(result["escalation"].is_null());
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);

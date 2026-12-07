@@ -178,6 +178,14 @@ describe("Settings → GitHub updates", () => {
     expect(screen.queryByTestId("github-app-repos")).toBeNull();
   });
 
+  it("offers no Disconnect while using another computer's sign-in", async () => {
+    tammaAi.status = { ...READY, borrowedSeat: true };
+    serve({ brain_github_status: [connected()] });
+    render(GithubAppPanel);
+    expect(await screen.findByTestId("github-app-sync")).toBeInTheDocument();
+    expect(screen.queryByTestId("github-app-disconnect")).toBeNull();
+  });
+
   it("says when no project uses GitHub and when the status can't be read", async () => {
     serve({ brain_github_status: [connected({ repos: [], last_event_at_ms: null })] });
     render(GithubAppPanel);

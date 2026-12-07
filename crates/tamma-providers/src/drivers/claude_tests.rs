@@ -203,11 +203,13 @@ fn stream_json_streams_deltas_tools_rate_limits_and_usage() {
         call_id: "t1".into(),
         name: "Bash".into(),
         input: json!({"command": "ls"}),
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
     }));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "ok".into(),
         is_error: false,
+        exit_code: None,
     }));
     assert!(events.iter().any(|e| matches!(e,
         TurnEvent::RateLimitObserved { window_id: Some(w), resets_at_ms: Some(ms), .. }
@@ -228,10 +230,8 @@ fn stream_json_approvals_allow_session_and_deny() {
         assert_eq!(a["response"]["request_id"], "r1");
         assert_eq!(a["response"]["response"]["behavior"], "allow");
         assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
-        assert_eq!(
-            a["response"]["response"]["updatedPermissions"][0]["type"],
-            "addRules"
-        );
+        // Claude's own (wider) rules are never sent: Tamma's gate answers every request.
+        assert!(a["response"]["response"]["updatedPermissions"].is_null());
         m.emit(can_use_tool("r2", "Bash"));
         let b = m.recv();
         assert_eq!(b["response"]["response"]["behavior"], "allow");
@@ -248,7 +248,7 @@ fn stream_json_approvals_allow_session_and_deny() {
     let exec = exec.with_approvals(Arc::new(FnApprovals(move |r: &ApprovalRequest| {
         counter.fetch_add(1, Ordering::SeqCst);
         if r.tool_name == "Bash" {
-            ApprovalDecision::AllowSession
+            ApprovalDecision::AllowOnce
         } else {
             ApprovalDecision::deny("writes need review")
         }
@@ -257,8 +257,8 @@ fn stream_json_approvals_allow_session_and_deny() {
     drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "the second Bash request is covered by AllowSession"
+        3,
+        "every request reaches Tamma's gate"
     );
     let asked = sink
         .events()
@@ -375,7 +375,7 @@ fn stream_json_steer_writes_follow_up_user_frames() {
         m.emit(ok_result("built"));
         m.emit(
             json!({"type": "result", "subtype": "success", "is_error": false,
-            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.25,
+            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.75,
             "usage": {"input_tokens": 1, "output_tokens": 1}}),
         );
         m.wait_eof();
@@ -388,6 +388,37 @@ fn stream_json_steer_writes_follow_up_user_frames() {
     assert_eq!(out.output, "built\n\ntests added");
     assert_eq!(out.reported_cost_micros, Some(750_000));
     assert_eq!(out.usage.input_tokens, 11);
+}
+
+/// A turn whose later result fails still reports every result's tokens, as a running total:
+/// the failed result's tokens are added to the earlier ones', so the hub records them all.
+#[test]
+fn stream_json_usage_is_a_running_total_through_a_failed_result() {
+    let (peer, _) = mock(|m| {
+        assert_eq!(user_text(&m.recv()), "build it");
+        m.recv();
+        m.emit(ok_result("built"));
+        m.emit(
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        );
+        m.wait_eof();
+    });
+    let (sink, mut exec) = collecting();
+    exec.steer_channel().send("also add tests".into()).unwrap();
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("build it")], &exec, limits()).unwrap_err();
+    let totals: Vec<(u64, u64)> = sink
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(10, 5), (13, 6)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (13, 6));
 }
 
 fn error_result(text: &str, errors: Value) -> Value {
@@ -519,14 +550,15 @@ fn bridge_interrupt_deny_and_errors() {
         input: Value::Null,
         tool_use_id: None,
         suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
     };
     assert_eq!(
         wire.approval_frame(&req, &ApprovalDecision::deny("no")),
         json!({"type": "approval", "requestId": "a2", "behavior": "deny", "message": "no"})
     );
-    assert_eq!(
-        wire.approval_frame(&req, &ApprovalDecision::AllowSession)["updatedPermissions"][0]["type"],
-        "addRules"
+    // Claude's suggested rules are never sent back: Tamma's gate answers every request.
+    assert!(
+        wire.approval_frame(&req, &ApprovalDecision::AllowOnce)["updatedPermissions"].is_null()
     );
     assert_eq!(wire.interrupt_frame(1), json!({"type": "interrupt"}));
 
@@ -659,6 +691,16 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
     assert!(!mcp_path.exists(), "removed with the session");
 
     let mut no_resume = TurnRequest::new("wf", "a", "m", "x");
+    let driver = ClaudeDriver::new().with_limits(SessionLimits::default());
+    let sink = Arc::new(CollectingSink::new());
+    let failure = driver
+        .fork_session(&ctx, &no_resume, &TurnExecutionContext::new(sink.clone()))
+        .unwrap_err();
+    assert!(failure.message.contains("native session"));
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
     no_resume.fork_session = true;
     assert!(ClaudeDriver::new().prepare(&ctx, &no_resume).is_err());
     assert!(ClaudeDriver::new()
@@ -667,6 +709,31 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
     let mut bad_thread = TurnRequest::new("wf", "a", "m", "x");
     bad_thread.native_thread_id = Some("--continue".into());
     assert!(ClaudeDriver::new().prepare(&ctx, &bad_thread).is_err());
+}
+
+#[test]
+fn an_orchestrator_turn_disallows_claude_native_agents() {
+    let (_tmp, ctx) = context(json!({}));
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    req.no_native_agents = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let idx = launch
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("expected --disallowedTools in claude CLI args");
+    assert_eq!(
+        launch.args.get(idx + 1).map(String::as_str),
+        Some("Task,Agent")
+    );
+
+    let normal = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    let launch = ClaudeDriver::new().prepare(&ctx, &normal).unwrap();
+    assert!(
+        !launch.args.iter().any(|a| a == "--disallowedTools"),
+        "non-orchestrator turns should not pass --disallowedTools: {:?}",
+        launch.args
+    );
 }
 
 #[test]
@@ -732,7 +799,6 @@ fn missing_binary_is_unavailable_and_legacy_drivers_get_streaming_for_free() {
 #[cfg(unix)]
 #[test]
 fn real_spawn_smoke_with_isolated_env_and_mcp_config() {
-    use std::os::unix::fs::PermissionsExt;
     let scripts = tempfile::tempdir().unwrap();
     let record = scripts.path().join("argv.txt");
     let script = scripts.path().join("claude");
@@ -743,15 +809,14 @@ printf 'CFG=%s\n' "$CLAUDE_CONFIG_DIR" >> '{rec}'
 for a in "$@"; do case "$a" in --mcp-config=*) cat "${{a#--mcp-config=}}" >> '{rec}';; esac; done
 IFS= read -r first
 printf '%s\n' "$first" >> '{rec}'
-echo '{{"type":"system","subtype":"init","session_id":"real-1"}}'
+echo '{{"type":"system","subtype":"init","session_id":"s-0"}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"pong"}}}}}}'
-echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"real-1","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s-0","total_cost_usd":0.75,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
 cat > /dev/null
 "#,
         rec = record.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&script, body).unwrap();
 
     let (_tmp, mut ctx) = context(json!({"binary": script.to_string_lossy()}));
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
@@ -768,7 +833,8 @@ cat > /dev/null
         .run_turn_streaming(&ctx, &req, &exec)
         .unwrap();
     assert_eq!(out.output, "pong");
-    assert_eq!(out.native_thread_id.as_deref(), Some("real-1"));
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-0"));
+    assert_eq!(out.reported_cost_micros, Some(750_000));
     let rec = std::fs::read_to_string(&record).unwrap();
     assert!(rec.contains("--resume=s-0"), "{rec}");
     assert!(rec.contains("--permission-prompt-tool=stdio"));
@@ -786,13 +852,19 @@ cat > /dev/null
         .map(|d| d.count())
         .unwrap_or(0);
     assert_eq!(mcp_left, 0, "per-session MCP config is cleaned up");
+    let events = events.lock().unwrap();
     let n = events
-        .lock()
-        .unwrap()
         .iter()
         .filter(|e| matches!(e, TurnEvent::TextDelta { .. }))
         .count();
     assert_eq!(n, 1);
+    assert!(matches!(
+        events.last(),
+        Some(TurnEvent::TurnCompleted(TurnOutcome {
+            reported_cost_micros: None,
+            ..
+        }))
+    ));
 }
 
 #[test]
@@ -931,14 +1003,14 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
     ] {
         let (tmp, mut ctx) = context(json!({}));
         ctx.instance.account_home = home.clone();
-        // An unrestricted turn: hooks off, Tamma's approval kept.
+        // An unrestricted turn: hooks off, Tamma's approval kept, projects permission gate present.
         let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
         let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true})],
-            "{home:?}"
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert!(s[0].get("fastMode").is_none(), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         assert!(
             launch.args.iter().any(|a| a == "--permission-mode=default"),
             "{home:?}"
@@ -950,27 +1022,33 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
             fast_mode: Some(true),
         });
         let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true, "fastMode": true})],
-            "{home:?}"
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert_eq!(s[0]["fastMode"], json!(true), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         // A restricted turn: the same, and the permission mode said once.
         ctx.cwd = Some(tmp.path().to_path_buf());
         let launch = ClaudeDriver::new()
             .prepare(&ctx, &restricted(Some(&["Read"]), Some(2)))
             .unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true})]
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert!(s[0].get("fastMode").is_none(), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         assert_eq!(modes(&launch.args), 1);
     }
-    // A separate sign-in is Tamma's own folder: unchanged.
+    // A separate sign-in is Tamma's own folder: no disableAllHooks or forced permission mode,
+    // while the ~/.claude*/projects permission gate still rides in `--settings`.
     let (_tmp, ctx) = context(json!({}));
     let req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-    assert!(settings_of(&launch.args).is_empty());
+    let s = settings_of(&launch.args);
+    assert_eq!(s.len(), 1);
+    assert!(s[0].get("disableAllHooks").is_none());
+    assert!(s[0].get("fastMode").is_none());
+    assert!(s[0]["permissions"].is_object());
     assert_eq!(modes(&launch.args), 0);
 }
 
@@ -1050,6 +1128,169 @@ fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
     assert!(free.opening[0].get("maxTurns").is_none());
 }
 
+/// Benchmark run v0.1.48 Tabby (wf-01a24dc3-f97f-74da-8a2e-f0aee46f0544), item 7 (a):
+/// At 00:14:17 (seq 1853/1854, `implement/write-tests`), Claude CLI executed a `Read` on
+/// `~/.claude_msd/projects/.../tool-results/...` without sending `can_use_tool` to Tamma's
+/// approval gate. `LiveTurn::act_tool_started` classified it as `fs.read.outside` level 101, yet
+/// it completed with `status: "ok"` in 21 ms and zero `DECISION.AUDIT.MADE` events because
+/// `ClaudeDriver::prepare` launches unrestricted turns with no `--settings` permission rule
+/// gating `Read` of `~/.claude*/projects` (Claude Code's own default mode auto-allows `Read`).
+#[test]
+fn tabby_unrestricted_claude_launch_does_not_leave_claude_projects_reads_ungated() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = Some(_tmp.path().to_path_buf());
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(None, None))
+        .unwrap();
+    let settings_val = launch
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .and_then(|i| launch.args.get(i + 1))
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let has_projects_permission_rule = settings_val.as_ref().is_some_and(|s| {
+        let perms = &s["permissions"];
+        ["deny", "ask"].iter().any(|k| {
+            perms[k].as_array().is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry
+                        .as_str()
+                        .is_some_and(|pat| pat.contains("Read(") && pat.contains(".claude"))
+                })
+            })
+        })
+    });
+    assert!(
+        has_projects_permission_rule,
+        "unrestricted Claude CLI launches must gate/deny `Read` under `~/.claude*/projects` in `--settings` permissions so level-101 reads cannot run through without asking Tamma; args={:?}",
+        launch.args
+    );
+}
+
+#[test]
+fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = Some(_tmp.path().to_path_buf());
+    ctx.instance.account_home =
+        crate::registry::AccountHome::Custom("/synthetic/claude_msd".into());
+
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
+    req.options = Some(TurnOptions {
+        reasoning_effort: Some("high".into()),
+        fast_mode: Some(true),
+    });
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let settings_indices: Vec<usize> = launch
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--settings")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        settings_indices.len(),
+        1,
+        "must emit a single merged --settings flag: {:?}",
+        launch.args
+    );
+    let settings: Value = serde_json::from_str(&launch.args[settings_indices[0] + 1]).unwrap();
+    assert_eq!(settings["fastMode"], json!(true));
+    assert_eq!(settings["disableAllHooks"], json!(true));
+
+    let ask: Vec<&str> = settings["permissions"]["ask"]
+        .as_array()
+        .expect("permissions.ask array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let deny: Vec<&str> = settings["permissions"]["deny"]
+        .as_array()
+        .expect("permissions.deny array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    // `Read(...)` covers Read/Grep/Glob in Claude Code and is forced to `ask` (calling
+    // `can_use_tool`) so Tamma's gate allows ONLY own-session `tool-results/` while refusing
+    // everything else; it must NOT be broadly denied or own-session `tool-results/` would break.
+    assert!(ask.contains(&"Read(~/.claude*/projects/**)"), "ask={ask:?}");
+    assert!(
+        !deny.contains(&"Read(~/.claude*/projects/**)"),
+        "broad Read deny would block own-session tool-results before can_use_tool: deny={deny:?}"
+    );
+    // `Edit(...)` (covers Edit/Write/NotebookEdit), `.jsonl` transcripts, and `memory/` are
+    // hard-denied directly. Dead Write/Grep/Glob path rules are not emitted.
+    assert!(
+        deny.contains(&"Edit(~/.claude*/projects/**)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        deny.contains(&"Read(~/.claude*/projects/**/*.jsonl)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        deny.contains(&"Read(~/.claude*/projects/**/memory/**)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        ask.iter()
+            .chain(deny.iter())
+            .all(|r| r.starts_with("Read(") || r.starts_with("Edit(")),
+        "only Read(...) and Edit(...) rules are honored by Claude Code: ask={ask:?} deny={deny:?}"
+    );
+
+    // The active absolute `CLAUDE_CONFIG_DIR` (even when outside `~/.claude*`) is gated too.
+    let cfg_dir = ctx
+        .env
+        .get("CLAUDE_CONFIG_DIR")
+        .expect("isolated test context sets CLAUDE_CONFIG_DIR");
+    let expected_prefix =
+        super::claude_abs_projects_prefix(cfg_dir).expect("test CLAUDE_CONFIG_DIR is absolute");
+    assert!(
+        ask.contains(&format!("Read({expected_prefix}/**)").as_str()),
+        "ask={ask:?} expected={expected_prefix}"
+    );
+    assert!(
+        deny.contains(&format!("Edit({expected_prefix}/**)").as_str()),
+        "deny={deny:?} expected={expected_prefix}"
+    );
+
+    // `claude_abs_projects_prefix` accepts Unix and Windows absolute paths and rejects relative,
+    // drive-relative, UNC, or rule-breaking paths.
+    assert_eq!(
+        super::claude_abs_projects_prefix("/home/dev/.claude-work").as_deref(),
+        Some("//home/dev/.claude-work/projects")
+    );
+    assert_eq!(
+        super::claude_abs_projects_prefix(r"C:\work\dev\.claude-work\").as_deref(),
+        Some("//c/work/dev/.claude-work/projects")
+    );
+    assert_eq!(super::claude_abs_projects_prefix("relative/claude"), None);
+    assert_eq!(super::claude_abs_projects_prefix("C:relative"), None);
+    assert_eq!(super::claude_abs_projects_prefix(r"\\server\share"), None);
+    assert_eq!(super::claude_abs_projects_prefix("/bad)path"), None);
+
+    // Restricted turns with `--allowedTools Read` still carry `--settings` permissions so
+    // `ask`/`deny` override `--allowedTools` for `~/.claude*/projects/**`.
+    let restricted_launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(2)))
+        .unwrap();
+    let restricted_settings: Value = restricted_launch
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .and_then(|i| restricted_launch.args.get(i + 1))
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .expect("restricted launch carries --settings");
+    let r_ask: Vec<&str> = restricted_settings["permissions"]["ask"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(r_ask.contains(&"Read(~/.claude*/projects/**)"));
+}
+
 #[test]
 fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
     let (peer, _) = mock(|m| {
@@ -1095,7 +1336,6 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
 #[cfg(unix)]
 #[test]
 fn usage_probe_sends_only_a_usage_control_request() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("claude");
     let response: Value =
@@ -1114,8 +1354,7 @@ esac
 echo 'FIXTURE'
 "#
     .replace("FIXTURE", &response.to_string());
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&binary, script).unwrap();
     let (_dir, ctx) = context(json!({"binary":binary}));
     let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
     assert_eq!(result.windows.len(), 2);
@@ -1148,6 +1387,13 @@ fn builtin_catalog_lists_full_ids_and_each_reaches_the_model_flag() {
 
 #[test]
 fn options_reach_the_stream_json_argv_as_one_argument_each() {
+    let settings_of = |args: &[String]| -> Value {
+        let i = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("expected --settings");
+        serde_json::from_str(&args[i + 1]).unwrap()
+    };
     let (_tmp, ctx) = context(json!({}));
     let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
     req.options = Some(TurnOptions {
@@ -1156,7 +1402,9 @@ fn options_reach_the_stream_json_argv_as_one_argument_each() {
     });
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert!(launch.args.iter().any(|a| a == "--effort=xhigh"));
-    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":true}"#));
+    let s = settings_of(&launch.args);
+    assert_eq!(s["fastMode"], json!(true));
+    assert!(s["permissions"].is_object());
 
     // An explicit Off is sent too, so Claude Code does not keep a Fast setting of its own.
     req.options = Some(TurnOptions {
@@ -1165,12 +1413,17 @@ fn options_reach_the_stream_json_argv_as_one_argument_each() {
     });
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert!(!launch.args.iter().any(|a| a.starts_with("--effort")));
-    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":false}"#));
+    let s = settings_of(&launch.args);
+    assert_eq!(s["fastMode"], json!(false));
+    assert!(s["permissions"].is_object());
 
-    // Nothing chosen: nothing said, Claude Code's own defaults apply.
+    // Nothing chosen: no fastMode key is sent, Claude Code's own fastMode default applies,
+    // while the projects permission gate stays present.
     req.options = None;
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-    assert!(!launch.args.iter().any(|a| a == "--settings"));
+    let s = settings_of(&launch.args);
+    assert!(s.get("fastMode").is_none());
+    assert!(s["permissions"].is_object());
 
     // A level is a plain token: it can never split into another option.
     req.options = Some(TurnOptions {
@@ -1293,4 +1546,139 @@ fn a_reply_without_a_rejected_limit_stays_a_reply() {
     let e = with_rejection(Err(ProviderError::new(ErrorKind::Unknown, "x")), Some(&r)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::QuotaExhausted);
     assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Session));
+}
+
+/// A peer that asks for one tool and finishes as soon as it is answered.
+fn one_ask_then_done() -> (Peer, Arc<AtomicBool>) {
+    mock(|m| {
+        m.recv();
+        m.emit(can_use_tool("r1", "Bash"));
+        let _ = m.rx.recv_timeout(WAIT);
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    })
+}
+
+#[test]
+fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
+    let short = SessionLimits {
+        turn_timeout: Duration::from_millis(200),
+        ..limits()
+    };
+    // The person takes longer than the whole turn limit to answer: their time is left out.
+    let clock = Arc::new(crate::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    let (_, exec) = collecting();
+    let exec = exec
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            std::thread::sleep(Duration::from_millis(400));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        })));
+    let (peer, _) = one_ask_then_done();
+    let wire = StreamJsonWire;
+    let out = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap();
+    assert_eq!(out.output, "done");
+
+    // The same time spent by an automated decision is the turn's own: it runs out.
+    let (_, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        std::thread::sleep(Duration::from_millis(400));
+        ApprovalDecision::AllowOnce
+    })));
+    let (peer, _) = one_ask_then_done();
+    let err = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap_err();
+    assert_eq!(err.message, "turn timed out");
+}
+
+/// Tamma keeps its own sandbox on for every agent command: a request that asked to turn the
+/// sandbox off and was allowed is answered with the flag removed, on both transports, so
+/// Claude Code's own sandbox (when the person has it on) stays on too. Other requests are
+/// answered exactly as before.
+#[test]
+fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
+    let off = ApprovalRequest {
+        request_id: "s1".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}),
+        tool_use_id: None,
+        suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
+    };
+    let plain = ApprovalRequest {
+        request_id: "s2".into(),
+        input: json!({"command": "npm run lint"}),
+        ..off.clone()
+    };
+    {
+        let decision = ApprovalDecision::AllowOnce;
+        let f = StreamJsonWire.approval_frame(&off, &decision);
+        let r = &f["response"]["response"];
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["updatedInput"], json!({"command": "npm run lint"}), "{f}");
+        let b = BridgeWire.approval_frame(&off, &decision);
+        assert_eq!(b["behavior"], "allow");
+        assert_eq!(b["updatedInput"], json!({"command": "npm run lint"}), "{b}");
+    }
+    // A plain request keeps its input on stream-json and sends no `updatedInput` to the bridge.
+    let f = StreamJsonWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        f["response"]["response"]["updatedInput"],
+        json!({"command": "npm run lint"})
+    );
+    let b = BridgeWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        b,
+        json!({"type": "approval", "requestId": "s2", "behavior": "allow", "scope": "once"})
+    );
+    // A deny carries no input at all.
+    let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
+    assert!(d.get("updatedInput").is_none());
+}
+
+/// Each of Claude Code's tools, asked for through the driver's own decoders (the CLI's
+/// `can_use_tool` control request and the SDK bridge's `approval_request`), reaches the gate
+/// with an action: none is `tool:unknown`.
+#[test]
+fn every_claude_tool_decoded_from_its_frame_has_an_action() {
+    use crate::tool_actions::{resolve, Own, ToolAction};
+    let mut tools: Vec<&str> = CLAUDE_TOOLS.to_vec();
+    tools.push("mcp__acme__lookup");
+    for name in tools {
+        let frames = [
+            (
+                "stream-json",
+                StreamJsonWire.decode(
+                    json!({"type": "control_request", "request_id": "r1", "request": {
+                        "subtype": "can_use_tool", "tool_name": name, "input": {}}}),
+                    &mut StreamState::default(),
+                ),
+            ),
+            (
+                "bridge",
+                BridgeWire.decode(
+                    json!({"type": "approval_request", "requestId": "r1", "toolName": name,
+                        "input": {}}),
+                    &mut StreamState::default(),
+                ),
+            ),
+        ];
+        for (wire, out) in frames {
+            let reqs: Vec<&ApprovalRequest> = out
+                .iter()
+                .filter_map(|i| match i {
+                    Inbound::Approval(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reqs.len(), 1, "{wire} `{name}`");
+            assert_ne!(
+                resolve(reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "{wire} `{name}` maps to tool:unknown"
+            );
+        }
+    }
 }
