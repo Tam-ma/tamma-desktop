@@ -1441,60 +1441,43 @@ impl<'a> NaRepo<'a> {
             self.base,
             "--",
         ])?;
-        // ":<mode> <mode> <oid> <oid> <status>\0<path>\0", one path each with --no-renames.
-        let mut fields = raw.split(|b| *b == 0);
-        let mut paths = Vec::new();
-        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
-            // A changed nested repository (a gitlink, mode 160000) shows as a commit id, not
-            // as the lines written in it.
-            if String::from_utf8_lossy(meta)
-                .split(' ')
-                .take(2)
-                .any(|mode| mode.trim_start_matches(':') == "160000")
-            {
-                return None;
-            }
-            paths.push(String::from_utf8(path.to_vec()).ok()?);
-        }
         let mut files = Vec::new();
-        for path in paths {
+        for (path, _) in raw_entries(&raw)? {
             let lines = self.changed_lines(&path)?;
             files.push((path, lines));
         }
         // Files the base commit does not hold and the checkout does not ignore, read as they
         // are on disk: nothing is added to an index, and nothing in git runs for them.
-        let mut new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
-        // A new file the ignore rules cover is still the run's when the checkout's own index
-        // or its `HEAD` holds it (`git add -f`, or a commit), so those additions are read too.
-        // Reading these compares no worktree file: nothing in git runs for them.
-        for args in [
-            &[
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--diff-filter=A",
-                self.base,
-                "--",
-            ][..],
-            &[
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--diff-filter=A",
-                self.base,
-                "HEAD",
-                "--",
-            ][..],
-        ] {
-            new.push(0);
-            new.extend(self.git_out(args)?);
+        let new = self.base_out(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        let mut new: Vec<String> = new
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8(p.to_vec()).ok())
+            .collect::<Option<_>>()?;
+        // What the checkout's own index and its `HEAD` hold against the base is the run's too,
+        // even where the disk now says otherwise (a write staged or committed, then overwritten
+        // or ignored). Their lines come from git's records: no worktree file is compared, so
+        // nothing in git runs. Each path's diff is capped at [`MAX_NA_FILE_BYTES`]. A file
+        // either adds is read from disk as well (an ignored file the run force-added).
+        for side in [&["--cached", self.base][..], &[self.base, "HEAD"][..]] {
+            let raw = self
+                .git_out(&[&["diff", "--raw", "-z", "--no-renames"][..], side, &["--"]].concat())?;
+            for (path, added) in raw_entries(&raw)? {
+                if is_code_path(&path) {
+                    let out =
+                        self.git_out(&[&["diff"][..], &DIFF_TEXT, side, &["--", &path]].concat())?;
+                    if out.len() as u64 > MAX_NA_FILE_BYTES {
+                        return None;
+                    }
+                    files.push((path.clone(), diff_lines(&out)));
+                }
+                if added {
+                    new.push(path);
+                }
+            }
         }
         // A path listed twice is read twice: no harm.
-        for path in new.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = String::from_utf8(path.to_vec()).ok()?;
+        for path in new {
             let lines = self.new_file_lines(&path)?;
             files.push((path, lines));
         }
@@ -1508,60 +1491,52 @@ impl<'a> NaRepo<'a> {
     /// The lines a diff of one path adds or removes, forced to text. (Every pathspec is
     /// literal: `tamma_git` sets `GIT_LITERAL_PATHSPECS`.)
     fn changed_lines(&self, path: &str) -> Option<Vec<String>> {
-        let out = self.base_out(&[
-            "diff",
-            "--text",
-            "--no-textconv",
-            "--no-ext-diff",
-            "--no-color",
-            "-U0",
-            self.base,
-            "--",
-            path,
-        ])?;
-        let text = String::from_utf8_lossy(&out);
-        // Everything before the first hunk is the header (whatever its prefixes); after it,
-        // every `+` or `-` line is a change, an added line that starts with `++` included.
-        Some(
-            text.lines()
-                .skip_while(|l| !l.starts_with("@@"))
-                .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
-                .map(str::to_owned)
-                .collect(),
-        )
+        let out = self.base_out(&[&["diff"][..], &DIFF_TEXT, &[self.base, "--", path]].concat())?;
+        Some(diff_lines(&out))
     }
 
     /// Every line of a new code file: a regular file's text, or a link's target as git would
     /// record it (the link is never followed). Only code files' lines are checked, so another
-    /// file's text is not read. Anything else (a nested repository such as `vendor/sub/` is a
-    /// folder; a pipe is never opened), a file gone from disk, or a code file over
-    /// [`MAX_NA_FILE_BYTES`] cannot be read in full: the change is then unreadable.
+    /// file is never opened. The path must lead down from the root through real folders (no
+    /// `..`, no link on the way). Anything else (a nested repository such as `vendor/sub/` is a
+    /// folder; a pipe is opened without waiting and refused), a file gone from disk, or a code
+    /// file over [`MAX_NA_FILE_BYTES`] cannot be read in full: the change is then unreadable.
     fn new_file_lines(&self, path: &str) -> Option<Vec<String>> {
         use std::io::Read;
-        let full = self.root.join(path);
-        let kind = std::fs::symlink_metadata(&full).ok()?.file_type();
-        if !kind.is_symlink() && !kind.is_file() {
-            return None;
-        }
+        use std::path::Component;
         if !is_code_path(path) {
             return Some(Vec::new());
         }
-        let text = if kind.is_symlink() {
-            std::fs::read_link(&full)
-                .ok()?
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            let mut bytes = Vec::new();
-            std::fs::File::open(&full)
-                .ok()?
-                .take(MAX_NA_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > MAX_NA_FILE_BYTES {
+        let mut full = self.root.to_path_buf();
+        let mut parts = Path::new(path).components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            full.push(name);
+            if parts.peek().is_some() && !std::fs::symlink_metadata(&full).ok()?.is_dir() {
                 return None;
             }
-            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        let text = match open_no_follow(&full) {
+            Some(file) => {
+                if !file.metadata().ok()?.is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_NA_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() as u64 > MAX_NA_FILE_BYTES {
+                    return None;
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            // Not opened: a link (read as its target), or nothing readable.
+            None => std::fs::read_link(&full)
+                .ok()?
+                .to_string_lossy()
+                .into_owned(),
         };
         Some(text.lines().map(str::to_owned).collect())
     }
@@ -1631,6 +1606,76 @@ impl<'a> NaRepo<'a> {
 
 /// Whether a path is in a real test location: a `tests` or `__tests__` folder, or a
 /// `*_test.*`, `*.test.*` or `*.spec.*` file.
+/// The options every per-path diff is read with: forced to text, no textconv, no external
+/// diff, no colour, no context.
+const DIFF_TEXT: [&str; 5] = [
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    "--no-color",
+    "-U0",
+];
+
+/// The lines a diff adds or removes. Everything before the first hunk is the header (whatever
+/// its prefixes); after it, every `+` or `-` line is a change, an added line that starts with
+/// `++` included.
+fn diff_lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .skip_while(|l| !l.starts_with("@@"))
+        .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Each path of a `diff --raw -z --no-renames` and whether the diff adds it
+/// (":<mode> <mode> <oid> <oid> <status>\0<path>\0"). `None` for a nested repository (a
+/// gitlink, mode 160000: its diff is a commit id, not the lines written in it) on either side,
+/// or a path that is not UTF-8 (it could not be handed back to git as it is).
+fn raw_entries(raw: &[u8]) -> Option<Vec<(String, bool)>> {
+    let mut fields = raw.split(|b| *b == 0);
+    let mut entries = Vec::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let meta: Vec<&str> = meta.split(' ').collect();
+        if meta
+            .iter()
+            .take(2)
+            .any(|mode| mode.trim_start_matches(':') == "160000")
+        {
+            return None;
+        }
+        let added = meta.last() == Some(&"A");
+        entries.push((String::from_utf8(path.to_vec()).ok()?, added));
+    }
+    Some(entries)
+}
+
+/// A file opened for reading where the last step is not a link, and without waiting on a pipe.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> Option<std::fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()
+}
+
+/// A file opened for reading. A link is opened as itself (never followed), so it is not a
+/// regular file and is refused.
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, never followed.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .ok()
+}
+
 fn is_test_location(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let file = p.rsplit('/').next().unwrap_or(&p);
@@ -3746,6 +3791,158 @@ mod tests {
         refused(verdict(&repo), write);
         repo.git(&["rm", "-q", "--cached", "local/save.js"]);
         refused(verdict(&repo), write);
+    }
+
+    /// The checkout's index and `HEAD` are read from git's records: a write staged or
+    /// committed and then overwritten on disk is still found, and so is a write on disk in an
+    /// ignored file whose staged copy is benign.
+    #[test]
+    fn a_write_staged_or_committed_then_overwritten_is_found() {
+        let base = [
+            (".gitignore", "local/\n"),
+            ("src/store.js", "module.exports = {};\n"),
+        ];
+        let local = "`local/save.js` changes a line with a write call.";
+        let store = "`src/store.js` changes a line with a write call.";
+        // Staged, then overwritten.
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        refused(repo.verdict(&untouched("data")), local);
+        let repo = Repo::new(&base);
+        repo.write("src/store.js", "db.save(sheet);\n");
+        repo.git(&["add", "src/store.js"]);
+        repo.write("src/store.js", "module.exports = {};\n");
+        refused(repo.verdict(&untouched("data")), store);
+        // A staged deletion is read from git's records only: there is no file left to read.
+        let repo = Repo::new(&base);
+        repo.git(&["rm", "-q", "src/store.js"]);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // Benign when staged, a write on disk.
+        let repo = Repo::new(&base);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.write("local/save.js", "db.save(sheet);\n");
+        refused(repo.verdict(&untouched("data")), local);
+        // Committed, dropped from the index, and overwritten: only `HEAD` holds the write.
+        let repo = Repo::new(&base);
+        let base_oid = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        repo.write("local/save.js", "db.save(sheet);\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        repo.git(&["commit", "-q", "-m", "write"]);
+        repo.git(&["rm", "-q", "--cached", "local/save.js"]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        let at = NaRepo::new(&repo.git, repo.dir.path(), &base_oid).unwrap();
+        refused(
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at)),
+            local,
+        );
+    }
+
+    /// A staged code file's diff over the cap cannot be read in full; a file that is not
+    /// code is never diffed.
+    #[test]
+    fn a_staged_diff_over_the_cap_is_unreadable() {
+        let big = "x".repeat(MAX_NA_FILE_BYTES as usize + 1);
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("docs/big.md", &big);
+        repo.git(&["add", "docs/big.md"]);
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        repo.write("src/big.js", &big);
+        repo.git(&["add", "src/big.js"]);
+        repo.write("src/big.js", "module.exports = 2;\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A nested repository committed in `HEAD`, dropped from the index and replaced on disk
+    /// by a regular file is still a nested repository in the run's change: unreadable.
+    #[test]
+    fn a_committed_nested_repository_replaced_by_a_file_is_unreadable() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let base_oid = String::from_utf8(
+            repo.git
+                .cmd(repo.dir.path())
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("store.js"), "db.save(sheet);\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        repo.git(&["add", "vendor/sub"]);
+        repo.git(&["commit", "-q", "-m", "nested"]);
+        repo.git(&["rm", "-q", "--cached", "vendor/sub"]);
+        std::fs::remove_dir_all(&sub).unwrap();
+        repo.write("vendor/sub", "module.exports = 1;\n");
+        let at = NaRepo::new(&repo.git, repo.dir.path(), &base_oid).unwrap();
+        refused(
+            na_refusal(&untouched("data"), Some(&at.change()), Some(&at)),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A new file is read only down real folders under the root: a folder replaced by a link
+    /// out of the repository, or a path that climbs (`..`), is never read.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_behind_a_linked_folder_is_not_read() {
+        let repo = Repo::new(&[
+            (".gitignore", "local/\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ]);
+        repo.write("local/save.js", "module.exports = 1;\n");
+        repo.git(&["add", "-f", "local/save.js"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("save.js"), "db.save(sheet);\n").unwrap();
+        std::fs::remove_dir_all(repo.dir.path().join("local")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.dir.path().join("local")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+        let at = repo.at();
+        assert!(at.new_file_lines("src/a.js").is_some());
+        assert!(at.new_file_lines("src/../src/a.js").is_none());
+    }
+
+    /// A new link is never followed, even to a file in the repository: its target text is
+    /// what is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_to_a_file_in_the_repository_is_not_followed() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/store.save(x)", "module.exports = 2;\n");
+        std::os::unix::fs::symlink("store.save(x)", repo.dir.path().join("src/link.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/link.js` changes a line with a write call.",
+        );
     }
 
     /// A pipe where the index holds a new file is never opened: the change is unreadable.
