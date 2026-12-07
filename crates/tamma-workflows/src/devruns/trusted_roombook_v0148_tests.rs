@@ -88,6 +88,7 @@ fn counts(http_at_baseline: bool, rerun: Option<&BaselineRerun>) -> RedCounts {
         output_names_red_file: false,
         baseline_rerun: rerun,
         guards: &NO_GUARDS,
+        after_ran: None,
     })
 }
 
@@ -243,6 +244,7 @@ fn r2_guards_the_plan_marks_are_not_counted_as_already_passing() {
         output_names_red_file: false,
         baseline_rerun: None,
         guards: &guards,
+        after_ran: None,
     };
     let rc = red_counts(&inp);
     assert_eq!(

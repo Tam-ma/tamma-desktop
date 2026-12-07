@@ -131,6 +131,7 @@ impl Case {
             output_names_red_file: false,
             baseline_rerun: None,
             guards: &NO_GUARDS,
+            after_ran: None,
         })
     }
 }

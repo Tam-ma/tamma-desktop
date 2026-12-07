@@ -77,12 +77,21 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped`, which is cleared first (it is never serialized when false), so the conversion
-/// cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// `turn_stopped` and the coding receipt's `already_passing`, which are cleared first (neither is
+/// serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell`
+/// fills every field to keep it so.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
-    // Whether the turn was stopped is the local policy's business, not the cell's.
+    // Whether the turn was stopped is the local policy's business, not the cell's; the names of
+    // the new tests that already pass are the project's, and stay on this computer.
     let r = StepReceipt {
         turn_stopped: false,
+        coding: r
+            .coding
+            .clone()
+            .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
+                already_passing: None,
+                ..c
+            }),
         ..r.clone()
     };
     serde_json::to_value(&r)
@@ -437,6 +446,7 @@ mod tests {
             fail_reason: Some("none".into()),
             red_tests_sha256: Some("b".repeat(64)),
             red_change_reason: Some("spec_changed".into()),
+            already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
         };
         let kinds = [
             DocKind::Plan,
@@ -479,6 +489,10 @@ mod tests {
                 .unwrap()
                 .get("missing_tool")
                 .is_none());
+            // The names of new tests that already pass stay on this computer.
+            let wire_json = serde_json::to_value(&wire).unwrap().to_string();
+            assert!(!wire_json.contains("already_passing"), "{wire_json}");
+            assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             assert_eq!(wire.documents.len(), kinds.len());
             assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
             assert_eq!(

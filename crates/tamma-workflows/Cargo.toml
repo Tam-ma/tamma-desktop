@@ -23,6 +23,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shlex = "2.0"
+# The baseline re-run's scratch checkout (devruns::driver): made exclusively, removed on drop.
+tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
@@ -44,7 +46,6 @@ tamma-workflows = { path = ".", features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

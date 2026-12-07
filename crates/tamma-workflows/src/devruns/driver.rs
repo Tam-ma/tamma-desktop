@@ -269,26 +269,33 @@ fn ran(o: &crate::ports::CommandOutcome) -> bool {
 /// The dependency folders a test run needs that git does not hold.
 const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
 
-/// Gives `scratch` the run worktree's dependency folders: an APFS clone (`cp -c`), or else a
-/// symlink to the worktree's folder. Neither working is an error.
+/// Gives `scratch` the run worktree's dependency folders: a copy-on-write clone where the
+/// system can make one, or else a symlink to the worktree's folder. A folder the base commit
+/// already has (one git tracks) is kept. A folder that can be neither cloned nor linked is an
+/// error.
 fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(), String> {
     for name in DEPENDENCY_FOLDERS {
-        let from = root.join(name);
+        let to = scratch.join(name);
+        if to.symlink_metadata().is_ok() {
+            continue;
+        }
+        // Absolute, with any symlink resolved: the clone or link reaches the real folder
+        // wherever the scratch checkout is.
+        let Ok(from) = std::fs::canonicalize(root.join(name)) else {
+            continue;
+        };
         if !from.is_dir() {
             continue;
         }
-        let to = scratch.join(name);
-        let cloned = tamma_core::process::Cmd::new("cp")
-            .arg("-c")
-            .arg("-R")
-            .arg(&from)
-            .arg(&to)
-            .status()
-            .is_ok_and(|s| s.success());
-        if cloned {
+        if clone_dir(&from, &to) {
             continue;
         }
-        let _ = std::fs::remove_dir_all(&to);
+        // A clone that failed part way is removed (as a tree; a link in it is not followed).
+        if to.symlink_metadata().is_ok() {
+            std::fs::remove_dir_all(&to).map_err(|e| {
+                format!("a partial copy of the dependency folder {name} could not be removed: {e}")
+            })?;
+        }
         #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(&from, &to);
         #[cfg(not(unix))]
@@ -296,6 +303,35 @@ fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(
         linked.map_err(|e| format!("the dependency folder {name} could not be linked: {e}"))?;
     }
     Ok(())
+}
+
+/// A copy-on-write clone of the folder `from` at `to` (APFS `cp -c` on macOS, `cp
+/// --reflink=always` on Linux), its output not shown. `false` where the system cannot.
+fn clone_dir(from: &Path, to: &Path) -> bool {
+    let flag = if cfg!(target_os = "macos") {
+        "-c"
+    } else if cfg!(target_os = "linux") {
+        "--reflink=always"
+    } else {
+        return false;
+    };
+    tamma_core::process::Cmd::new("cp")
+        .arg(flag)
+        .arg("-R")
+        .arg(from)
+        .arg(to)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Names and text kept in the run's data: secrets and local paths redacted.
+fn redacted(text: &str) -> String {
+    let t = tamma_core::redact::redact(text);
+    tamma_core::redact::redact_local_paths(&t).into_owned()
+}
+
+fn redacted_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    names.into_iter().map(|n| redacted(n)).collect()
 }
 
 /// The last `max` bytes of `text` at most, cut at a character boundary.
@@ -1471,14 +1507,22 @@ impl Workflows {
         let Some(git) = git else {
             return skipped("no_git", "no git to check out the base commit".into());
         };
-        let tmp = match self.run_temp_dir(run_id) {
+        // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
+        // directory made there exclusively, removed when it goes out of scope (a return or a
+        // panic alike).
+        let parent = match self.run_baseline_dir(run_id) {
+            Ok(p) => p,
+            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
+        };
+        let scratch = match tempfile::Builder::new()
+            .prefix(&format!("baseline-{step_seq}-"))
+            .tempdir_in(&parent)
+        {
             Ok(t) => t,
             Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
         };
-        let scratch = tmp.join(format!("baseline-{step_seq}"));
-        let _ = std::fs::remove_dir_all(&scratch);
         let rerun = (|| {
-            let target = scratch.to_string_lossy().into_owned();
+            let target = scratch.path().to_string_lossy().into_owned();
             git.cmd(root)
                 .args([
                     "clone",
@@ -1495,7 +1539,7 @@ impl Workflows {
                         format!("the scratch checkout could not be made: {e}"),
                     )
                 })?;
-            git.cmd(&scratch)
+            git.cmd(scratch.path())
                 .args(["checkout", "--quiet", "--detach", base])
                 .run()
                 .map_err(|e| {
@@ -1504,12 +1548,13 @@ impl Workflows {
                         format!("the base commit could not be checked out: {e}"),
                     )
                 })?;
-            link_dependency_folders(root, &scratch).map_err(|e| ("dependencies_not_linked", e))?;
+            link_dependency_folders(root, scratch.path())
+                .map_err(|e| ("dependencies_not_linked", e))?;
             let out = self
                 .cfg
                 .ports
                 .runner
-                .run(&scratch, cmd, self.cfg.limits.test_timeout);
+                .run(scratch.path(), cmd, self.cfg.limits.test_timeout);
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -1518,8 +1563,11 @@ impl Workflows {
             }
             Ok(trusted::BaselineRerun::from_outcome(&out))
         })();
-        // Remove the checkout; a linked dependency folder is removed as a link, not followed.
-        let _ = std::fs::remove_dir_all(&scratch);
+        // Remove the checkout (a linked dependency folder is removed as a link, not followed).
+        if let Err(e) = scratch.close() {
+            tracing::warn!(run_id, error = %e, "the baseline checkout could not be removed");
+        }
+        self.remove_run_baseline_dir(run_id);
         rerun.unwrap_or_else(|(reason, detail)| skipped(reason, detail))
     }
 
@@ -2250,6 +2298,7 @@ impl Workflows {
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
                 let guards = self.plan_guards(work);
+                let after_ran = after.as_ref().map(trusted::ran_tests);
                 let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
@@ -2264,6 +2313,7 @@ impl Workflows {
                     output_names_red_file,
                     baseline_rerun: None,
                     guards: &guards,
+                    after_ran: after_ran.as_ref(),
                 };
                 let mut rc = trusted::red_counts(&red_input);
                 let old_failing = match &rc {
@@ -2272,15 +2322,24 @@ impl Workflows {
                 };
                 // Old tests red never touched fail now: run them once more at baseline, in a
                 // scratch checkout, and judge red with that run.
+                // Not when the worktree had changes before red: the base commit does not hold
+                // them, so a failure there would not be the environment's.
                 let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
-                    self.baseline_rerun(
-                        root,
-                        run_id,
-                        step_seq,
-                        git,
-                        &base,
-                        facts.test_command.as_ref(),
-                    )
+                    if facts.dirty_before.is_empty() {
+                        self.baseline_rerun(
+                            root,
+                            run_id,
+                            step_seq,
+                            git,
+                            &base,
+                            facts.test_command.as_ref(),
+                        )
+                    } else {
+                        trusted::BaselineRerun::Skipped {
+                            reason: "changed_before_red",
+                            detail: "the worktree had changes before red that the base commit does not hold".into(),
+                        }
+                    }
                 });
                 let red_input = trusted::RedInput {
                     baseline_rerun: rerun.as_ref(),
@@ -2390,11 +2449,11 @@ impl Workflows {
                     let (rerun_local, rerun_codes) = match &rerun {
                         None => (Value::Null, Value::Null),
                         Some(trusted::BaselineRerun::Ran { failing }) => (
-                            json!({"ran": true, "outcome": outcome, "failing": failing, "environmentFailure": environment}),
+                            json!({"ran": true, "outcome": outcome, "failing": redacted_names(failing), "environmentFailure": redacted_names(environment.iter().copied())}),
                             json!({"ran": true, "outcome": outcome, "environmentFailureCount": environment.len()}),
                         ),
                         Some(trusted::BaselineRerun::Skipped { reason, detail }) => (
-                            json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": detail}),
+                            json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": redacted(detail)}),
                             json!({"ran": false, "outcome": outcome, "skippedReason": reason}),
                         ),
                     };
@@ -2411,8 +2470,8 @@ impl Workflows {
                         json!({
                             "reason": reason,
                             "refused": refused,
-                            "undeclared": undeclared,
-                            "oldFailing": old_failing,
+                            "undeclared": redacted_names(&undeclared),
+                            "oldFailing": redacted_names(&old_failing),
                             "baselineRerun": rerun_local,
                         }),
                         json!({
@@ -2478,7 +2537,7 @@ impl Workflows {
                             o,
                             root,
                             facts,
-                            json!({"failingGuards": failing_guards}),
+                            json!({"failingGuards": redacted_names(&failing_guards)}),
                             json!({"failingGuardCount": failing_guards.len()}),
                         )?;
                     }

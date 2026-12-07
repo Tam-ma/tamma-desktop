@@ -995,6 +995,9 @@ pub struct RedInput<'a> {
     pub baseline_rerun: Option<&'a BaselineRerun>,
     /// The tests the plan marks as guards ([`plan_guards`]): red does not make them fail.
     pub guards: &'a BTreeSet<String>,
+    /// Every test red's run names ([`ran_tests`]), when its runner prints each test it ran:
+    /// then a guard counts as written only when it ran.
+    pub after_ran: Option<&'a BTreeSet<String>>,
 }
 
 /// The run of the test command once more at baseline, in a scratch checkout of the base commit
@@ -1045,9 +1048,18 @@ pub fn failing_guards_note(failing: &[String]) -> String {
 }
 
 impl BaselineRerun {
-    /// The re-run's result: `Ran` only when its failing list is complete by its own count,
+    /// The re-run's result: `Ran` only when it finished and its failing list is complete by its
+    /// own count,
     /// so a test missing from it is one that passed.
     pub fn from_outcome(outcome: &CommandOutcome) -> Self {
+        // A run stopped at its time limit did not finish: a test it never reached is not one
+        // that passed.
+        if outcome.timed_out {
+            return BaselineRerun::Skipped {
+                reason: "timed_out",
+                detail: "the run at baseline hit its time limit".into(),
+            };
+        }
         let counts = parse_counts(outcome);
         let failing = failing_tests(outcome);
         match complete(Some(&failing), counts.failed) {
@@ -1325,7 +1337,7 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         let guards_written = inp
             .guards
             .iter()
-            .filter(|g| declared.names.contains(*g) && !ran_before(g))
+            .filter(|g| guard_written(inp, &declared, g))
             .count();
         let written = written.saturating_sub(u32::try_from(guards_written).unwrap_or(u32::MAX));
         let ours = new
@@ -1363,6 +1375,40 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
 /// The tests red's added lines declare that its run does not show failing, as the test files
 /// name them (a template by its title), for the note that sends red back. A declared name that
 /// ran before red is an old test red touched, not a new one.
+/// Whether red wrote guard `g` as a new test its run counts: declared on a line that is not
+/// a comment, as a test (not a helper function), not run before red (matched as the runner
+/// names it, with a suite prefix), and, when red's run names each test it ran, run there.
+/// Only such a guard is taken out of the tests red wrote; any other would hide a new test
+/// that already passes.
+fn guard_written(inp: &RedInput, declared: &Declared, g: &str) -> bool {
+    let one = Declared {
+        names: BTreeSet::from([g.to_owned()]),
+        templates: BTreeSet::new(),
+    };
+    let ran_in =
+        |set: Option<&BTreeSet<String>>| set.is_some_and(|r| r.iter().any(|n| one.exact(n)));
+    declared.names.contains(g)
+        && declared_on_a_live_line(inp.added_text, g)
+        && declared_as_test(inp.after_text, g)
+        && !ran_in(inp.baseline_ran)
+        && !named_in(g, &declared_tests(inp.before_text))
+        && match inp.after_ran.filter(|r| !r.is_empty()) {
+            Some(ran) => ran_in(Some(ran)),
+            None => true,
+        }
+}
+
+/// Whether `text` declares `name` ([`declared_tests`]) on a line that is not a comment.
+fn declared_on_a_live_line(text: &str, name: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        let comment = ["//", "#", "/*", "*", "--"]
+            .iter()
+            .any(|c| t.starts_with(c) && !t.starts_with("#["));
+        !comment && declared_tests(line).names.contains(name)
+    })
+}
+
 pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
     let declared = declared_tests(inp.added_text);
     let existing = declared_tests(inp.before_text);
@@ -2284,6 +2330,7 @@ mod tests {
             output_names_red_file: false,
             baseline_rerun: Some(&PASSES_AT_BASELINE),
             guards: &NO_GUARDS,
+            after_ran: None,
         };
         // ac1 and ac3 fail; old_rename_kept ran before red, so it is not a new test.
         assert_eq!(
@@ -2575,6 +2622,7 @@ mod tests {
             output_names_red_file: false,
             baseline_rerun: Some(&PASSES_AT_BASELINE),
             guards: &NO_GUARDS,
+            after_ran: None,
         }
     }
 
@@ -2728,6 +2776,7 @@ mod tests {
             output_names_red_file: true,
             baseline_rerun: Some(&PASSES_AT_BASELINE),
             guards: &NO_GUARDS,
+            after_ran: None,
             ..inp
         };
         assert_eq!(red_counts(&inp).reason(), "missing_code");

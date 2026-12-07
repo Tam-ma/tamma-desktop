@@ -515,11 +515,34 @@ impl Workflows {
         remove_run_temp_dir(&self.cfg.dir, run_id);
     }
 
+    /// A private folder of Tamma's for the run's baseline checkouts
+    /// (`<workflows_dir>/runs/<run_id>/baseline`): never the agent's scratch folder.
+    pub(crate) fn run_baseline_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
+        if !plain(run_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid run id for the baseline folder",
+            ));
+        }
+        tamma_core::private_dir::ensure_private_dir(&self.cfg.dir, &["runs", run_id, "baseline"])
+    }
+
+    /// Removes [`Self::run_baseline_dir`], if present.
+    pub(crate) fn remove_run_baseline_dir(&self, run_id: &str) {
+        if plain(run_id) {
+            let _ = tamma_core::private_dir::remove_private_dir(
+                &self.cfg.dir,
+                &["runs", run_id, "baseline"],
+            );
+        }
+    }
+
     /// Removes all private temporary folders belonging to `workflow_id`: both its
     /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
     /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
     pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
         self.remove_run_temp_dir(workflow_id);
+        self.remove_run_baseline_dir(workflow_id);
         if let Some(ws) = self.cfg.ports.workspace.as_ref() {
             if let Ok(rows) = ws.list(None) {
                 for row in rows.into_iter().filter(|r| r.workflow_id == workflow_id) {
