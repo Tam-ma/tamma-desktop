@@ -17,12 +17,14 @@
 //!   its finished lines outweigh the open ones; it is emptied once nothing is open. An answer
 //!   only ever appends a line: it never waits on an fsync or a rewrite.
 //! - **A failed append is retried** with bounded backoff. One that still fails stays queued and is
-//!   retried while the daemon runs; [`StoreWriter::pending`] and the failure hook report it. A
-//!   store or a failure hook that panics does not end the writer.
+//!   tried again every [`Retry::later`] and at every flush (once each), never before each new
+//!   record; [`StoreWriter::pending`] and the failure hook report it. A store or a failure hook
+//!   that panics does not end the writer.
 //! - **A flush is bounded.** Once a flush waits, each record is tried once, with no backoff,
 //!   until [`FLUSH_DEADLINE`]; the caller waits a little longer at most, even for an append that
 //!   hangs. What is left stays in the journal: the writer keeps trying it, and the next start
-//!   replays it.
+//!   replays it. [`StoreWriter::close`], the daemon's last flush, then stops the writer, so it
+//!   never writes to a closed store.
 //! - A journal that cannot be written does not hold up the answer (the owner's rule: a known
 //!   action under the dial is never delayed); the failure hook and [`StoreWriter::journal_trouble`]
 //!   say that a kill could now lose a record.
@@ -33,7 +35,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -590,6 +592,8 @@ enum Write {
     /// Answered once every record sent before it has been tried (the caller stops waiting at
     /// its deadline).
     Flush(mpsc::Sender<()>),
+    /// A flush after which the writer thread ends (the daemon closes the store).
+    Close(mpsc::Sender<()>),
 }
 
 /// Writes records to the store on a thread of its own, after their answers.
@@ -599,6 +603,8 @@ pub struct StoreWriter {
     pending: Arc<Mutex<usize>>,
     /// Records sent (or left by a previous run) and not yet in the store.
     unstored: Arc<AtomicUsize>,
+    /// Set once [`Self::close`] stops waiting: the writer makes no attempt after it.
+    stopped: Arc<AtomicBool>,
     journal_trouble: Mutex<Option<String>>,
 }
 
@@ -635,6 +641,7 @@ impl StoreWriter {
             }));
         }
         let pending = Arc::new(Mutex::new(0usize));
+        let stopped = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             rx,
             inbox: VecDeque::new(),
@@ -645,7 +652,9 @@ impl StoreWriter {
             on_failure,
             pending: pending.clone(),
             unstored: unstored.clone(),
+            stopped: stopped.clone(),
             flushing: false,
+            retry_at: None,
         };
         std::thread::spawn(move || worker.run());
         let writer = Self {
@@ -653,6 +662,7 @@ impl StoreWriter {
             journal,
             pending,
             unstored,
+            stopped,
             journal_trouble: Mutex::default(),
         };
         if let Some(error) = writer.journal.as_ref().and_then(|j| j.take_trouble()) {
@@ -745,6 +755,19 @@ impl StoreWriter {
         self.unstored.load(Ordering::SeqCst)
     }
 
+    /// The last flush, before the store closes: every record sent before is tried once more
+    /// (each record that failed gets one more attempt), for at most about [`FLUSH_DEADLINE`],
+    /// and then the writer thread ends. Once it returns no attempt is started, so the store
+    /// can be closed under it. How many records are not in the store: they stay in the
+    /// journal for the next start.
+    pub fn close(&self) -> usize {
+        let (done, tried) = mpsc::channel();
+        self.post(Write::Close(done));
+        let _ = tried.recv_timeout(FLUSH_DEADLINE + FLUSH_MARGIN);
+        self.stopped.store(true, Ordering::SeqCst);
+        self.unstored.load(Ordering::SeqCst)
+    }
+
     /// How many records failed and wait to be tried again.
     pub fn pending(&self) -> usize {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner())
@@ -771,28 +794,42 @@ struct Worker {
     on_failure: StoreFailure,
     pending: Arc<Mutex<usize>>,
     unstored: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
     /// A flush waits: until it is answered each record is tried once, with no backoff. The
     /// caller stops waiting at its deadline (and a little after), whatever the writer is doing.
     flushing: bool,
+    /// When the records that failed are tried again (every [`Retry::later`], even while new
+    /// records keep coming); a flush tries them too. Never before each new record.
+    retry_at: Option<Instant>,
 }
 
 impl Worker {
     fn run(mut self) {
         loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
             while let Ok(write) = self.rx.try_recv() {
                 self.take(write);
             }
+            if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+                self.retry_failed();
+                continue;
+            }
             let Some(write) = self.inbox.pop_front() else {
-                let next = if self.failed.is_empty() {
-                    self.rx
+                let next = match self.retry_at {
+                    None => self
+                        .rx
                         .recv()
-                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-                } else {
-                    self.rx.recv_timeout(self.retry.later)
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some(at) => self
+                        .rx
+                        .recv_timeout(at.saturating_duration_since(Instant::now())),
                 };
                 match next {
                     Ok(write) => self.take(write),
-                    Err(mpsc::RecvTimeoutError::Timeout) => self.retry_failed(),
+                    // The retry is due: tried at the top of the loop.
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 continue;
@@ -800,25 +837,35 @@ impl Worker {
             match write {
                 Write::Record(entry) => self.store(entry),
                 Write::JournalFailed(error) => self.report(&error),
-                Write::Flush(done) => {
-                    self.retry_failed();
-                    let waiting = self.unstored.load(Ordering::SeqCst);
-                    if waiting > 0 {
-                        tracing::warn!(
-                            waiting,
-                            "records not yet in the store are left in the approval journal"
-                        );
-                    }
-                    let _ = done.send(());
-                    self.flushing = self.inbox.iter().any(|w| matches!(w, Write::Flush(_)));
+                Write::Flush(done) => self.answer(&done),
+                Write::Close(done) => {
+                    self.answer(&done);
+                    break;
                 }
             }
         }
     }
 
+    /// Answers a flush: each record that failed is tried once more first.
+    fn answer(&mut self, done: &mpsc::Sender<()>) {
+        self.retry_failed();
+        let waiting = self.unstored.load(Ordering::SeqCst);
+        if waiting > 0 {
+            tracing::warn!(
+                waiting,
+                "records not yet in the store are left in the approval journal"
+            );
+        }
+        let _ = done.send(());
+        self.flushing = self
+            .inbox
+            .iter()
+            .any(|w| matches!(w, Write::Flush(_) | Write::Close(_)));
+    }
+
     /// Queues `write`; a flush makes the writer skip backoff until it is answered.
     fn take(&mut self, write: Write) {
-        if matches!(write, Write::Flush(_)) {
+        if matches!(write, Write::Flush(_) | Write::Close(_)) {
             self.flushing = true;
         }
         self.inbox.push_back(write);
@@ -880,9 +927,6 @@ impl Worker {
     }
 
     fn store(&mut self, entry: Entry) {
-        if !self.failed.is_empty() {
-            self.retry_failed();
-        }
         let mut result = self.attempt(&entry.record);
         for wait in self.retry.backoff.clone() {
             if result.is_ok() || self.flushing || self.pause(wait) {
@@ -894,6 +938,8 @@ impl Worker {
             Ok(()) => self.stored(entry.seq),
             Err(error) => {
                 self.failed.push_back(entry);
+                self.retry_at
+                    .get_or_insert_with(|| Instant::now() + self.retry.later);
                 self.set_pending();
                 tracing::error!(%error, waiting = self.failed.len(), "a record could not be written to the store; it is kept and tried again");
                 self.report(&error);
@@ -901,16 +947,21 @@ impl Worker {
         }
     }
 
-    /// One more try at each record that failed, in order.
+    /// One more try at each record that failed, in order, until the writer is stopped.
     fn retry_failed(&mut self) {
         let mut left = VecDeque::new();
         while let Some(entry) = self.failed.pop_front() {
+            if self.stopped.load(Ordering::SeqCst) {
+                left.push_back(entry);
+                continue;
+            }
             match self.attempt(&entry.record) {
                 Ok(()) => self.stored(entry.seq),
                 Err(_) => left.push_back(entry),
             }
         }
         self.failed = left;
+        self.retry_at = (!self.failed.is_empty()).then(|| Instant::now() + self.retry.later);
         self.set_pending();
     }
 }
@@ -1229,6 +1280,168 @@ mod tests {
             (0..records).collect::<Vec<_>>(),
             "every record stored once"
         );
+    }
+
+    /// Waits up to 10 s for the writer thread holding `alive`'s clone to end.
+    fn ended(alive: &Arc<()>) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(alive) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Arc::strong_count(alive) == 1
+    }
+
+    /// Closing with the store down: each record is tried once when it comes and once by the
+    /// close (its backoff cut short), and then the writer thread ends.
+    #[test]
+    fn closing_tries_each_failed_record_once_more_and_ends_the_writer() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let attempts = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = attempts.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                let _ = &held;
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..40 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.close(), 40);
+        assert!(ended(&alive), "the writer thread still runs after close");
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 40);
+        assert!(attempts.values().all(|a| *a == 2), "{attempts:?}");
+        drop(writer);
+    }
+
+    /// Once `close` returns, the writer starts no attempt at a record still queued: the store
+    /// can be closed under it (an attempt already started may end).
+    #[test]
+    fn no_record_is_tried_after_close_returns() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let started = Arc::new(AtomicUsize::new(0));
+        let s = started.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |_: &StoreRecord| {
+                let _ = &held;
+                s.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(())
+            }),
+            None,
+            quick(),
+            quiet(),
+        );
+        for i in 0..20 {
+            writer.send(event(i));
+        }
+        let left = writer.close();
+        // An attempt that passed the stop check as `close` returned has started by now.
+        std::thread::sleep(Duration::from_millis(50));
+        let at_close = started.load(Ordering::SeqCst);
+        assert!(left > 0, "every record fit in the close");
+        assert!(ended(&alive), "the writer thread still runs after close");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            at_close,
+            "attempts after close"
+        );
+        drop(writer);
+    }
+
+    /// The same once the close is trying the records that failed: none is started after it
+    /// returns.
+    #[test]
+    fn no_failed_record_is_tried_again_after_close_returns() {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let tried = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = tried.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                let _ = &held;
+                let again = {
+                    let mut tried = seen.lock().unwrap();
+                    let count = tried.entry(n(r)).or_default();
+                    *count += 1;
+                    *count > 1
+                };
+                // The first attempt fails at once, the close's attempt slowly.
+                if again {
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..6 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.close(), 6);
+        // An attempt that passed the stop check as `close` returned has started by now.
+        std::thread::sleep(Duration::from_millis(50));
+        let again = |tried: &HashMap<u64, usize>| tried.values().filter(|a| **a > 1).count();
+        let at_close = again(&tried.lock().unwrap());
+        assert!(
+            at_close < 6,
+            "every failed record was tried again within the close"
+        );
+        assert!(ended(&alive), "the writer thread still runs after close");
+        assert_eq!(
+            again(&tried.lock().unwrap()),
+            at_close,
+            "tried again after close"
+        );
+        drop(writer);
+    }
+
+    /// A record that failed is tried again every `Retry::later`, even while new records keep
+    /// coming, and not before each of them.
+    #[test]
+    fn a_failed_record_is_tried_again_on_its_tick_while_records_keep_coming() {
+        let tries = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = tries.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                if n(r) == 0 {
+                    Err("invalid".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_millis(100),
+            },
+            quiet(),
+        );
+        writer.send(event(0));
+        // A record every 10 ms for a second: the channel is never idle for 100 ms.
+        for i in 1..=100 {
+            writer.send(event(i));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first = tries.lock().unwrap()[&0];
+        // About 10 ticks in a second; one per record would be about 100.
+        assert!((3..=30).contains(&first), "record 0 tried {first} times");
+        drop(writer);
     }
 
     /// A writer dropped while it backs off a failing record stops: no more attempts are made
@@ -1788,5 +2001,326 @@ mod review_r4 {
         let (_, left) = Journal::open(&path)
             .expect("the records a previous run left are replayed even when the tidy-up fails");
         assert_eq!(left, vec![record]);
+    }
+}
+
+/// Review round 5 of #578: probes that pass (compaction, a kill mid-rename, a torn final line,
+/// the finished-key cap, a failed rewrite at open, a replay's receipt).
+#[cfg(test)]
+mod review_r5_probes {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    fn quiet() -> StoreFailure {
+        Arc::new(|_, _| {})
+    }
+
+    fn event(n: u64) -> ProviderEvent {
+        ProviderEvent::new("T", json!({ "n": n }))
+    }
+
+    fn rec(n: u64) -> StoreRecord {
+        StoreRecord::from(event(n))
+    }
+
+    fn n(r: &StoreRecord) -> u64 {
+        r.payload["n"].as_u64().unwrap()
+    }
+
+    /// A journal holding one stuck record (`rec(0)`) and enough finished lines that the next
+    /// `tidy` rewrites it.
+    fn journal_due_for_a_rewrite(path: &Path) -> Journal {
+        let (journal, _) = Journal::open(path).unwrap();
+        journal.append(&rec(0)).unwrap();
+        for i in 1..200 {
+            let seq = journal.append(&rec(i)).unwrap();
+            journal.done(seq);
+        }
+        journal
+    }
+
+    /// R5-2. Lines journaled while the new file is written survive the rename, whatever they
+    /// are: a final record that replaces a running one the snapshot holds, a record stored
+    /// (its done line), a running record under another key.
+    #[test]
+    fn r5_2_a_tidy_keeps_a_final_a_done_and_a_running_record_written_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let journal = Arc::new(journal_due_for_a_rewrite(&path));
+        journal
+            .provisional("k", 1, CommandId::generate(), &rec(900))
+            .unwrap();
+        let in_the_snapshot = journal.append(&rec(901)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        journal
+            .tidy_with(|| {
+                journal
+                    .add_replacing("k", CommandId::generate(), &rec(902))
+                    .unwrap();
+                journal.done(in_the_snapshot);
+                journal
+                    .provisional("k2", 3, CommandId::generate(), &rec(903))
+                    .unwrap();
+            })
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < before / 4, "{before} bytes before, {size} after");
+        drop(journal);
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(
+            left.iter().map(n).collect::<Vec<_>>(),
+            vec![0, 902, 903],
+            "{left:?}"
+        );
+    }
+
+    /// R5-3. A kill between the temporary file's fsync and the rename leaves the journal as it
+    /// was and a temporary file beside it; the next open replays the journal, not the
+    /// temporary file, and tidies without trouble.
+    #[test]
+    fn r5_3_a_kill_before_the_rename_leaves_the_journal_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let temp = dir.path().join("j.jsonl.tmp");
+        let journal = journal_due_for_a_rewrite(&path);
+        let before = std::fs::read(&path).unwrap();
+        let killed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            journal.tidy_with(|| panic!("killed before the rename"))
+        }));
+        assert!(killed.is_err());
+        assert!(temp.exists(), "no temporary file was left");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(journal);
+        let (reopened, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(0)]);
+        assert_eq!(reopened.take_trouble(), None);
+        assert!(!temp.exists(), "the stale temporary file is still there");
+    }
+
+    /// R5-4. A stale temporary file, whatever it holds, is neither replayed nor an obstacle.
+    #[test]
+    fn r5_4_a_stale_temporary_file_at_open_is_neither_replayed_nor_an_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal.append(&rec(1)).unwrap();
+        drop(journal);
+        let stale = r#"{"s":0,"r":{"event_type":"T","payload":{"n":999},"tags":[]}}"#;
+        std::fs::write(dir.path().join("j.jsonl.tmp"), format!("{stale}\n")).unwrap();
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        assert_eq!(journal.take_trouble(), None, "the rewrite failed");
+    }
+
+    /// R5-5. A kill in the middle of the one line that holds a final record and retires the
+    /// running one: wherever it is cut, the next start replays one record. The running one
+    /// when the line is torn, the final one once it is whole.
+    #[test]
+    fn r5_5_a_final_line_cut_anywhere_replays_exactly_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal
+            .provisional("k", 1, CommandId::generate(), &rec(1))
+            .unwrap();
+        journal
+            .add_replacing("k", CommandId::generate(), &rec(2))
+            .unwrap();
+        drop(journal);
+        let bytes = std::fs::read(&path).unwrap();
+        let end = bytes.len() - 1;
+        let start = bytes[..end].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        let whole = end - start;
+        for cut in [0, 1, whole / 4, whole / 2, whole - 2, whole - 1, whole] {
+            let case = dir.path().join(format!("cut-{cut}.jsonl"));
+            std::fs::write(&case, &bytes[..start + cut]).unwrap();
+            let (_, left) = Journal::open(&case).unwrap();
+            let want = if cut == whole { rec(2) } else { rec(1) };
+            assert_eq!(left, vec![want], "cut {cut} of {whole} bytes");
+        }
+    }
+
+    /// R5-6. A key finished again after its marker was evicted is remembered once, and a
+    /// running record journaled late under it is dropped.
+    #[test]
+    fn r5_6_a_key_finished_again_after_its_marker_was_evicted_is_remembered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal
+            .add_replacing("first", CommandId::generate(), &rec(1))
+            .unwrap();
+        for turn in 0..FINISHED_KEPT {
+            journal
+                .add_replacing(&format!("turn-{turn}"), CommandId::generate(), &rec(1))
+                .unwrap();
+        }
+        assert!(!journal.lock().provisional.contains_key("first"));
+        journal
+            .add_replacing("first", CommandId::generate(), &rec(2))
+            .unwrap();
+        {
+            let j = journal.lock();
+            assert_eq!(j.finished.len(), FINISHED_KEPT);
+            assert_eq!(j.finished.iter().filter(|k| *k == "first").count(), 1);
+            assert_eq!(j.provisional.len(), FINISHED_KEPT);
+            assert_eq!(j.provisional.get("first"), Some(&Running::Finished));
+        }
+        journal
+            .provisional("first", 9, CommandId::generate(), &rec(3))
+            .unwrap();
+        let j = journal.lock();
+        assert_eq!(j.provisional.get("first"), Some(&Running::Finished));
+        assert!(
+            !j.open
+                .values()
+                .any(|l| l.windows(5).any(|w| w == b"\"n\":3")),
+            "a late running record was journaled"
+        );
+    }
+
+    /// R5-7. A journal whose rewrite failed at open takes what is appended to the old file,
+    /// marks the replayed records done in it, and is reported; the next start finds nothing
+    /// open.
+    #[test]
+    fn r5_7_a_journal_whose_rewrite_failed_marks_replayed_records_done_in_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal.append(&rec(1)).unwrap();
+        drop(journal);
+        std::fs::create_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        let stored = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let sink = stored.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                sink.lock().unwrap().push(n(r));
+                Ok(())
+            }),
+            Some(journal),
+            Retry::default(),
+            quiet(),
+        );
+        writer.send(event(2));
+        assert_eq!(writer.flush(), 0);
+        assert!(
+            writer
+                .journal_trouble()
+                .is_some_and(|t| t.contains("rewrite")),
+            "{:?}",
+            writer.journal_trouble()
+        );
+        drop(writer);
+        assert_eq!(*stored.lock().unwrap(), vec![1, 2]);
+        std::fs::remove_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (_, left) = Journal::open(&path).unwrap();
+        assert!(left.is_empty(), "records still open: {left:?}");
+    }
+
+    /// R5-8. The same entry replayed is the same command: a record whose acknowledgement was
+    /// lost (the store took it, the writer was told it failed) comes back from the journal at
+    /// the next start under the receipt it had, so a store that keeps commands once stores it
+    /// once.
+    #[test]
+    fn r5_8_a_replayed_record_is_stored_once_under_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let store = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let appends = Arc::new(AtomicUsize::new(0));
+        let first = |ack_lost: bool| {
+            let (store, appends) = (store.clone(), appends.clone());
+            Arc::new(move |r: &StoreRecord| -> Result<(), String> {
+                appends.fetch_add(1, Ordering::SeqCst);
+                let receipt = r.receipt.expect("a record carries its receipt").to_string();
+                store.lock().unwrap().insert(receipt);
+                if ack_lost {
+                    Err("the acknowledgement was lost".into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let (journal, _) = Journal::open(&path).unwrap();
+        let retry = Retry {
+            backoff: Vec::new(),
+            later: Duration::from_secs(3600),
+        };
+        let writer = StoreWriter::spawn(first(true), Some(journal), retry.clone(), quiet());
+        writer.send(event(1));
+        assert_eq!(writer.flush(), 1);
+        drop(writer);
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        let writer = StoreWriter::spawn(first(false), Some(journal), retry, quiet());
+        assert_eq!(writer.flush(), 0);
+        drop(writer);
+        assert!(appends.load(Ordering::SeqCst) >= 3, "{appends:?}");
+        assert_eq!(
+            store.lock().unwrap().len(),
+            1,
+            "stored under several receipts"
+        );
+        let (_, left) = Journal::open(&path).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// Review round 5 of #578: failing before the fix.
+#[cfg(test)]
+mod review_r5 {
+    use super::*;
+    use serde_json::json;
+
+    fn quiet() -> StoreFailure {
+        Arc::new(|_, _| {})
+    }
+
+    fn event(n: u64) -> ProviderEvent {
+        ProviderEvent::new("T", json!({ "n": n }))
+    }
+
+    fn n(r: &StoreRecord) -> u64 {
+        r.payload["n"].as_u64().unwrap()
+    }
+
+    /// R5-1. The writer's contract (module doc, PR body): a record that fails is "retried
+    /// later, after the records behind it", "at every flush" and every `Retry::later`, and a
+    /// flush gives each record one attempt. `store` instead retries every record that has
+    /// failed before it tries each new one, so with the store down the attempts grow with the
+    /// square of the queue: the first record is tried once for every record behind it. With
+    /// `giving_up` deleted nothing else ends it, in a flush or out of one (a flush's caller
+    /// stops waiting at 2.5 s, the writer does not). F13's backlog is 3000 records: about
+    /// 4.5 million attempts at a store that refuses. Counted, not timed.
+    #[test]
+    fn r5_1_a_store_that_is_down_is_not_retried_for_every_record_queued_behind_it() {
+        let attempts = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = attempts.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                // Never, in this test: only the first try and the flush's retry remain.
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..40 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.flush(), 40);
+        let attempts = attempts.lock().unwrap();
+        let (most, record) = attempts.iter().map(|(r, a)| (*a, *r)).max().unwrap();
+        let total: usize = attempts.values().sum();
+        assert!(
+            most <= 2,
+            "record {record} was tried {most} times by one flush ({total} attempts for 40 records)"
+        );
     }
 }

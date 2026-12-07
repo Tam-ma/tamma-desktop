@@ -2022,10 +2022,18 @@ impl ActiveTurnRegistry {
         }
     }
 
-    /// Waits until every record sent to the store has been tried (the daemon calls it before
-    /// it closes the store); how many still wait.
+    /// Waits until every record sent to the store has been tried (at most about
+    /// [`store_writer::FLUSH_DEADLINE`]); how many still wait.
+    #[cfg(test)]
     pub fn flush_store(&self) -> usize {
         self.store_writer.as_ref().map_or(0, |w| w.flush())
+    }
+
+    /// The last flush before the daemon closes the store: every record is tried once more, for
+    /// at most about [`store_writer::FLUSH_DEADLINE`], and then the writer stops, so it never
+    /// writes to a closed store. How many records wait in the journal for the next start.
+    pub fn close_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.close())
     }
 
     /// Why the approval journal is in trouble (it could not be opened, tidied when opened, or

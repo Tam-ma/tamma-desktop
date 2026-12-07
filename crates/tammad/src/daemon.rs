@@ -950,7 +950,7 @@ async fn cleanup_failed_start(
 /// (what it refuses stays in the journal for the next start).
 async fn close_store(state: &Arc<ServerState>) {
     let turns = state.turns.clone();
-    let _ = tokio::task::spawn_blocking(move || turns.flush_store()).await;
+    let _ = tokio::task::spawn_blocking(move || turns.close_store()).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
 }
