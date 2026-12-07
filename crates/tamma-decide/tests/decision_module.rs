@@ -359,7 +359,7 @@ fn tighten_only_overrides_looser_and_invalid_decider_choices() {
     let escalate_tool = ScriptedDecider::new(
         DeciderKind::LocalModel,
         DeciderOutcome::Escalate {
-            reason: DecisionReason::new(ReasonCode::DeciderEscalated),
+            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
         },
     );
     let d = DecisionModule::new(90, escalate_tool, sink.clone()).decide(&req);

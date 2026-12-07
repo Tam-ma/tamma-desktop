@@ -997,11 +997,7 @@ pub struct ApprovalRequest {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
-    /// Allow, and auto-allow the same tool for the rest of this session.
-    AllowSession,
-    Deny {
-        reason: String,
-    },
+    Deny { reason: String },
 }
 
 impl ApprovalDecision {
@@ -1179,11 +1175,6 @@ pub trait ApprovalHandler: Send + Sync {
         let decision = self.decide(req);
         let may_change = decision.is_allow() && !reads_files_only(req);
         (decision, may_change)
-    }
-    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
-    /// with a policy re-checks refusals and requests that must ask a person.
-    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
-        true
     }
 }
 
@@ -1784,19 +1775,6 @@ impl TurnExecutionContext {
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 
-    /// Whether an earlier session grant may answer `req` (no handler: never).
-    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
-        let applies = self
-            .approvals
-            .as_ref()
-            .is_some_and(|h| h.session_grant_applies(req));
-        // The driver allows the call on a person's earlier grant, without asking again.
-        if applies {
-            self.side_effects_allowed.store(true, Ordering::Relaxed);
-        }
-        applies
-    }
-
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
     pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
@@ -2042,9 +2020,9 @@ mod streaming_tests {
         );
 
         let yes = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
-            |_: &ApprovalRequest| ApprovalDecision::AllowSession,
+            |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
         )));
-        assert_eq!(yes.decide(&req), ApprovalDecision::AllowSession);
+        assert_eq!(yes.decide(&req), ApprovalDecision::AllowOnce);
     }
 
     #[test]
@@ -2112,8 +2090,7 @@ mod streaming_tests {
 
     /// Tabby v0.1.48 round 2: what an attempt was allowed decides whether its work can be
     /// called read-only. A handler that cannot tell how a call was allowed counts all but a
-    /// file read; a reused session grant (a person's earlier allow) always counts; a new
-    /// attempt starts with nothing allowed.
+    /// file read; a new attempt starts with nothing allowed.
     #[test]
     fn an_attempt_remembers_whether_it_was_allowed_a_change() {
         let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
@@ -2139,14 +2116,11 @@ mod streaming_tests {
         assert!(exec.allowed_side_effects());
         exec.reset_tool_activity();
         assert!(!exec.allowed_side_effects());
-        assert!(exec.session_grant_applies(&read));
-        assert!(exec.allowed_side_effects());
         // Nothing allowed, nothing changed.
         let denied = TurnExecutionContext::default();
         assert!(!denied
             .decide(&req("Bash", serde_json::json!({"command": "rm x"})))
             .is_allow());
-        assert!(!denied.session_grant_applies(&read));
         assert!(!denied.allowed_side_effects());
     }
 

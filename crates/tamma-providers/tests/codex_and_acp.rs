@@ -586,7 +586,7 @@ fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
         out
     };
 
-    // A handler that allows shell once and file edits for the session.
+    // A handler that allows shell and file edits, once each.
     let picky =
         TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
             FnApprovals(|r: &ApprovalRequest| match r.tool_name.as_str() {
@@ -595,10 +595,10 @@ fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
                     assert_eq!(r.tool_use_id.as_deref(), Some("c1"));
                     ApprovalDecision::AllowOnce
                 }
-                _ => ApprovalDecision::AllowSession,
+                _ => ApprovalDecision::AllowOnce,
             }),
         ));
-    assert_eq!(run(picky), vec!["accept", "acceptForSession"]);
+    assert_eq!(run(picky), vec!["accept", "accept"]);
 
     let deny = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
         FnApprovals(|_: &ApprovalRequest| ApprovalDecision::deny("no")),
@@ -1470,12 +1470,6 @@ fn acp_permission_requests_preserve_native_option_ids_and_fail_closed() {
     let selected = |v: Value| v["outcome"]["optionId"].as_str().unwrap().to_owned();
     assert_eq!(
         selected(run(with(ApprovalDecision::AllowOnce))),
-        "proceed-once-7"
-    );
-    // A shell request is never remembered for the session: "Approve and remember" keeps only
-    // that exact command in Tamma, so the harness is answered with its allow-once option.
-    assert_eq!(
-        selected(run(with(ApprovalDecision::AllowSession))),
         "proceed-once-7"
     );
     assert_eq!(

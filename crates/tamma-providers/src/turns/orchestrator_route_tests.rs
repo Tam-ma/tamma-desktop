@@ -514,7 +514,7 @@ fn the_agents_question_to_the_person_is_an_agent_question_the_person_answers() {
     assert_eq!(a["routing"]["kind"], "agent_question", "{a}");
     // The person's answer records why it was asked too (shepherd's call on #578 round 3).
     run.registry
-        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None)
+        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None, "desktop")
         .unwrap();
     let answer = run.audits().pop().unwrap();
     assert_eq!(answer["decider"], "user", "{answer}");
@@ -1000,7 +1000,13 @@ fn f12_the_persons_answer_to_an_agent_question_carries_its_routing() {
         .on_event(TurnEvent::ApprovalRequested(ask_person_request()));
     assert!(carded(&turn, "ask-person"));
     run.registry
-        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None)
+        .respond(
+            &turn.turn_id,
+            "ask-person",
+            ApprovalChoice::AllowOnce,
+            None,
+            "desktop",
+        )
         .unwrap();
     let answers: Vec<Value> = run
         .audits()

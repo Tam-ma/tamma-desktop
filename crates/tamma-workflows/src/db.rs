@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -710,6 +710,16 @@ fn migrate_17(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 18: remembered approval decisions, per project ([`crate::approval_memory`]). Early
+/// builds of #581 stored this table at version 16 or 17, which skipped main's version 16
+/// indexes and version 17 budget tables; both are idempotent, so ensure them here.
+fn migrate_18(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    migrate_16(tx, now)?;
+    migrate_17(tx, now)?;
+    tx.execute_batch(crate::approval_memory::SCHEMA)?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -728,6 +738,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (15, migrate_15),
     (16, migrate_16),
     (17, migrate_17),
+    (18, migrate_18),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -948,6 +959,78 @@ mod tests {
         drop(conn);
         let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// Does `name` exist in the database, as a table or an index?
+    fn has(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Main's schema 17 (the Juice budget tables) gains the approval memory table at 18.
+    #[test]
+    fn schema_17_gains_the_approval_memory_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP TABLE approval_memory;
+             UPDATE meta SET value = '17' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        assert!(!has(&conn, "approval_memory"));
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(has(&conn, "approval_memory"));
+        assert!(has(&conn, "approval_memory_active"));
+        assert!(has(&conn, "design_budgets"));
+    }
+
+    /// Early builds of #581 stored the approval memory table at 16 or 17, so such a file has
+    /// the table but not main's side-quest indexes (16) or Juice budget tables (17): 18 adds
+    /// them and keeps the remembered rows.
+    #[test]
+    fn an_early_approval_memory_database_gains_main_s_16_and_17() {
+        for early in ["16", "17"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("workflows.sqlite");
+            let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+            conn.execute_batch(&format!(
+                "DROP INDEX outbox_side_quests;
+                 DROP INDEX outbox_side_quests_by_project;
+                 DROP TABLE design_budgets;
+                 DROP TABLE design_spend;
+                 DROP TABLE design_price;
+                 DROP TABLE design_held;
+                 UPDATE meta SET value = '{early}' WHERE key = 'schema_version';"
+            ))
+            .unwrap();
+            let rows = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM approval_memory", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = rows(&conn);
+            drop(conn);
+            let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+            assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION, "{early}");
+            for name in [
+                "outbox_side_quests",
+                "outbox_side_quests_by_project",
+                "design_budgets",
+                "design_spend",
+                "design_spend_period",
+                "design_price",
+                "design_held",
+            ] {
+                assert!(has(&conn, name), "{early}: {name}");
+            }
+            assert_eq!(rows(&conn), before, "{early}");
+        }
     }
 
     #[test]

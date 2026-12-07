@@ -121,6 +121,7 @@ fn ask_at(
                     &req.request_id,
                     ApprovalChoice::Deny,
                     Some("the person said no"),
+                    "desktop",
                 );
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -31,6 +31,7 @@ pub mod stream;
 pub mod timing;
 pub mod tui;
 pub mod unattended;
+mod watch_commands;
 
 use serde_json::json;
 use tamma_core::StateRoot;
@@ -166,6 +167,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::ExportDecisions { index, consent }) => {
                 decision_export::export(&ctx, &index, consent).await
             }
+            Some(Command::WatchCommands { from }) => watch_commands::run(&ctx, &from).await,
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
             Some(Command::Timing(args)) => timing::timing(&ctx, &args).await,
             Some(Command::Run(args)) => ops::run(&ctx, &args).await,
