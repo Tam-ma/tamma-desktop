@@ -303,6 +303,7 @@ fn run_owned_denying_asks(
                                                     rid,
                                                     tamma_providers::turns::ApprovalChoice::Deny,
                                                     Some("denied-in-test"),
+                                                    "desktop",
                                                 )
                                                 .is_ok()
                                             {

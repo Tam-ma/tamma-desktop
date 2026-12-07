@@ -108,7 +108,6 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         NoLegalChoice,
         BaselineIllegal,
         DeciderTightened,
-        DeciderEscalated,
         DeciderRefused,
         DeciderOverrodeLooser,
         DeciderOverrodeInvalid,
@@ -127,6 +126,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         CompletionNeedsVerification,
         OutsideProject,
         ActionMissing,
+        RememberedDecision,
         BudgetRule,
         OrchestratorAllowed,
         OrchestratorRefused,
@@ -167,7 +167,6 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             NoLegalChoice => "no automatic choice is allowed at your automation level",
             BaselineIllegal => "the standard choice is not allowed at your automation level",
             DeciderTightened => "Tamma chose a more careful option",
-            DeciderEscalated => "Tamma asked you to decide",
             DeciderRefused => "Tamma refused this action",
             DeciderOverrodeLooser => "Tamma kept the more careful standard choice",
             DeciderOverrodeInvalid => {
@@ -194,6 +193,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             ActionMissing => {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
             }
+            RememberedDecision => "answered from a decision you remembered for this project",
             BudgetRule => "your monthly Juice budget answered this",
             OrchestratorAllowed => "Tamma allowed it for the agent because it fits the step",
             OrchestratorRefused => {
@@ -348,4 +348,45 @@ fn replay_labels_retry_stages_and_preserves_the_linked_pull_request() {
     assert_eq!(link["kind"], "pr");
     assert_eq!(link["number"], 3);
     assert_eq!(link["url"], "https://forge.example.invalid/project/pull/3");
+}
+
+/// Since #578 the Orchestrator answers agents' asks too. An answer from an entry it
+/// remembered is Tamma's, never "a decision you remembered".
+#[test]
+fn a_remembered_answer_says_who_remembered_it() {
+    let (_dir, store) = fixture();
+    append(
+        &store,
+        ["person", "orchestrator"]
+            .iter()
+            .map(|source| {
+                case(
+                    "DECISION.AUDIT.MADE",
+                    json!({
+                        "reasonCode": "remembered_decision", "level": 81, "dial": 53,
+                        "remembered": {"entryId": "e", "decision": "allow", "source": source},
+                    }),
+                )
+            })
+            .collect(),
+    );
+    let page = call(
+        &store,
+        "activity.list",
+        Some(json!({"project_id":"p1","limit":10})),
+    )
+    .unwrap();
+    let reasons: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["decision"]["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "answered from a decision Tamma remembered for this project",
+            "answered from a decision you remembered for this project",
+        ]
+    );
 }

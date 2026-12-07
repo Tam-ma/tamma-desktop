@@ -1950,7 +1950,7 @@ fn sed_script_word(words: &[&str], n: usize) -> bool {
 }
 
 /// The interpreter's flag whose value is inline code.
-fn inline_code_flag(interpreter: &str, w: &str) -> bool {
+pub(crate) fn inline_code_flag(interpreter: &str, w: &str) -> bool {
     match interpreter {
         "node" => matches!(w, "-e" | "--eval" | "-pe"),
         "python" | "python3" => w == "-c",

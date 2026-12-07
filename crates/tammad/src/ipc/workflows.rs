@@ -105,6 +105,8 @@ pub(super) fn call(
         "governance.hosts.grant" => wf.governance_hosts_grant(raw, principal),
         "governance.hosts.revoke" => wf.governance_hosts_revoke(raw, principal),
         "governance.hosts.clear" => wf.governance_hosts_clear(raw, principal),
+        "governance.memory.list" => wf.governance_memory_list(raw),
+        "governance.memory.remove" => wf.governance_memory_remove(raw, principal),
         // The optional Juice budget (per project, per calendar month): anyone reads used and
         // remaining; only the person sets it (see `governance::required_action`).
         "governance.design_budget.get" => wf.design_budget_get(raw),
