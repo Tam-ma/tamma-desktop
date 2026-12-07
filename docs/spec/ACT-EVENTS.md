@@ -135,11 +135,11 @@ threads. Older events aren't retagged.
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
 | `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. This holds for the rest of the turn: once any answer was dropped, every later call with no answer on record reads `unknown`, since the dropped one may have been its. |
-| `decidedBy` | `tamma` (Tamma's gate decided), `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
+| `decidedBy` | `tamma` (Tamma's gate decided, or a person answered its card), `orchestrator` (an agent's ask the Orchestrator answered itself, bound by a rule: `decision` is `auto` when it allowed and `denied` when it refused; no person was asked, see [AGENT-ASKS.md](AGENT-ASKS.md)); a change a read-only step's run makes to the worktree is recorded as `STEP.WORKTREE.CHANGED`, see the same page, `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
 
 | event | gate fields |
 |---|---|
-| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.SANDBOX.LOOSENED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
 | Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
@@ -349,9 +349,8 @@ These carry `toolCallId: null` and no gate fields.
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
-| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles}`, `verified`, `hash` |
+| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles, localServers, localServersUnavailable?}`, `verified`, `hash`. `localServers` is what every command of the turn gets for local servers (`net.listen.local`, never asked): `host_loopback` (macOS: listen, and reach this computer's loopback and Unix sockets in the run and scratch folders), `private` (Linux: the turn's own network, shared by its commands), `unsupported` (the sandbox doesn't limit commands' network), or `off` (the person's setting). `localServersUnavailable` (only then, with `localServers: off`) is the closed code for why the turn's commands got the plain sandbox although the setting is on: the turn's own network could not start (Linux) |
 | `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's gate fields |
-| `ACT.SANDBOX.LOOSENED` | (on a tool call, after its completion) Tamma gave the call an allowance beyond the turn's sandbox: `allowance: "local_server"` (the project's confirmed test command may listen and reach this computer's loopback, `net.listen.local`); `ticketSpent`: the launcher spent the call's one-use ticket. That does not say the allowance was given: a spent ticket gives it only to that exact command run from the run folder. Carries `net.listen.local`'s gate fields with the call's decision. The person's answer to the card is the call's own `ACT.TOOL.STARTED` gate (`actionId: net.listen.local`) |
 
 **Configuration is stored once per thread.** The four configuration events carry `hash`, a
 fingerprint of their body. When a later turn of the same thread has the same configuration, the
@@ -396,7 +395,9 @@ Call sites never record by hand; the shared helpers do:
   `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
   import is caught too. `open::that`, `open::with`, `open::that_detached` and `open::with_detached`
   are refused the same way (clippy's `disallowed-methods`; the Desktop app opens links through
-  `external::open_recorded`, which records the act and then calls `open::that_detached`), and the site lint
+  `external::open_recorded`, which records the act and then calls `open::that_detached`, or on
+  macOS hands the link to LaunchServices in-process, so no program has the URL in its
+  arguments), and the site lint
   (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
   `tokio::process::Command`'s included.
 - The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.

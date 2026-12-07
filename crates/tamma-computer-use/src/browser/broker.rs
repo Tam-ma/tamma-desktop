@@ -90,6 +90,10 @@ pub struct OpenSession {
     pub grant_id: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Set only by Tamma (never read from a request): a header the headless tab adds to one
+    /// origin's requests before it opens `url`.
+    #[serde(skip)]
+    pub origin_secret: Option<OriginSecret>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -296,7 +300,19 @@ impl BrowserBroker {
             };
             let handle = self.profiles.open_profile(&pid)?;
             self.open_profile_event(&handle);
-            match backend.open_tab(TabTarget::Profile(&handle)) {
+            let opened = backend
+                .open_tab(TabTarget::Profile(&handle))
+                .and_then(|tab| match &req.origin_secret {
+                    Some(secret) => match backend.add_origin_header(&tab, secret) {
+                        Ok(()) => Ok(tab),
+                        Err(e) => {
+                            backend.close_tab(&tab);
+                            Err(e)
+                        }
+                    },
+                    None => Ok(tab),
+                });
+            match opened {
                 Ok(tab) => (tab, Some(handle), None),
                 Err(e) => {
                     let _ = self.profiles.close(&handle);
@@ -781,6 +797,17 @@ impl BrowserBroker {
         thread_id: &str,
         url: Option<String>,
     ) -> Result<SessionView> {
+        self.open_headless_session_with_secret(thread_id, url, None)
+    }
+
+    /// [`Self::open_headless_session`], with `secret`'s header on every request the tab sends to
+    /// its origin, starting before `url` opens.
+    pub fn open_headless_session_with_secret(
+        &self,
+        thread_id: &str,
+        url: Option<String>,
+        origin_secret: Option<OriginSecret>,
+    ) -> Result<SessionView> {
         let caps = self.backend(BackendKind::HeadlessChromium).capabilities();
         if !caps.headless {
             return Err(CuError::forbidden(
@@ -795,6 +822,7 @@ impl BrowserBroker {
                 profile: Some(super::profile::EPHEMERAL.to_owned()),
                 grant_id: None,
                 url,
+                origin_secret,
             },
         )
     }

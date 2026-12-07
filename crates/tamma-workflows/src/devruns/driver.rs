@@ -357,19 +357,25 @@ pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
 const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
 
-/// Whether the run holds its step: the last turn's outcome is unknown, so it may have changed
-/// the workspace, and the step is not replayed until the person runs it again
-/// (`devruns.retry`). The drive loop stops on it and `devruns.retry` lifts only this hold.
+/// Whether the run holds its step until the person runs it again (`devruns.retry`): the last
+/// turn's outcome is unknown, so it may have changed the workspace, or only a much weaker
+/// model was left for it ([`crate::ports::WEAKER_MODEL_ONLY`]), which the person decides on, or
+/// the prompt fits no available model's window ([`crate::ports::CONTEXT_TOO_SMALL`]).
+/// The drive loop stops on it and `devruns.retry` lifts only this hold.
 fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     Ok(row.status == status::ACTIVE
         && row.phase == phase::STEP
         && row.pending_receipt.is_none()
         && row.last_error.is_some()
-        && store::data(conn, &row.run_id)?
-            .facts
-            .last_error_code
-            .as_deref()
-            == Some(RECONCILE_TURN))
+        && matches!(
+            store::data(conn, &row.run_id)?
+                .facts
+                .last_error_code
+                .as_deref(),
+            Some(
+                RECONCILE_TURN | crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL
+            )
+        ))
 }
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
@@ -1885,6 +1891,13 @@ impl Workflows {
         let env_note = approval_policy.environment_facts_note(Some(&root));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // Verify and self-review report what a read-only step changed in the run folder.
+        if kind == Kind::Coding && matches!(stage.as_str(), coding::VERIFY | coding::SELF_REVIEW) {
+            if let Some(note) = self.read(|c| crate::read_only_watch::brief_note(c, &work_id))? {
+                prompt.push_str("\n\n");
+                prompt.push_str(&note);
+            }
+        }
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -1912,7 +1925,31 @@ impl Workflows {
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let before = (!turn.approval_policy.worktree_edits)
+            .then(|| {
+                git.as_ref()
+                    .and_then(|g| crate::read_only_watch::Snapshot::take(g, &root))
+            })
+            .flatten();
         let reply = agent.turn(&turn);
+        if let (Some(before), Some(g)) = (&before, git.as_ref()) {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &turn.workflow_id,
+                            project_id: &turn.project_id,
+                            stage: &turn.stage,
+                            dev_run_id: Some(&row.run_id),
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
         // Cancelled during the turn: nothing is measured or recorded.
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
@@ -1941,6 +1978,26 @@ impl Workflows {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
+            // Only a much weaker model is left, or the prompt fits no model's window: the step
+            // holds, with the reason, until the person runs it again ([`held`]); it is never an
+            // empty reply or a failed attempt.
+            Err(e)
+                if matches!(
+                    e.reason.as_deref(),
+                    Some(crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL)
+                ) =>
+            {
+                let code = if e.reason.as_deref() == Some(crate::ports::WEAKER_MODEL_ONLY) {
+                    crate::ports::WEAKER_MODEL_ONLY
+                } else {
+                    crate::ports::CONTEXT_TOO_SMALL
+                };
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    code,
                     e.message,
                 ));
             }

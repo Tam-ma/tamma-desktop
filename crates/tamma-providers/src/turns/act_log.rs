@@ -120,6 +120,8 @@ struct Gate {
     action_id: String,
     level: u8,
     decision: Decision,
+    /// `tamma` (the gate's rules or a person), or `orchestrator` (it answered an agent's ask).
+    by: &'static str,
 }
 
 /// A turn's act-event state (inside [`super::TurnState`]).
@@ -142,17 +144,6 @@ pub(super) struct ActState {
     sandbox_created: bool,
     /// Configuration events left out because unchanged: their key and fingerprint.
     unchanged: BTreeMap<&'static str, String>,
-    /// Calls that went out with a local test server ticket: gate key → request id.
-    loosened: HashMap<String, String>,
-}
-
-impl ActState {
-    /// `req` went out with a local test server ticket: its completion records
-    /// `ACT.SANDBOX.LOOSENED`. Takes the state its caller already holds locked.
-    pub(super) fn loosened(&mut self, req: &ApprovalRequest) {
-        self.loosened
-            .insert(gate_key(req).to_owned(), req.request_id.clone());
-    }
 }
 
 /// The key a request's gate answer is remembered under: the tool call's id when the harness
@@ -393,8 +384,11 @@ impl LiveTurn {
     }
 
     fn act_classify(&self, req: &ApprovalRequest) -> (String, u8) {
-        let confirmed = self.lock().confirmed_checks.clone();
-        let policy = self.effective_policy(confirmed.as_ref());
+        let (confirmed, session_id) = {
+            let st = self.lock();
+            (st.confirmed_checks.clone(), st.harness_session_id.clone())
+        };
+        let policy = self.effective_policy(confirmed.as_ref(), session_id.as_deref());
         let decision = policy.classify_decision(
             self.project_id.as_deref().unwrap_or(""),
             &self.workflow_id,
@@ -526,11 +520,13 @@ impl LiveTurn {
         action_id: &str,
         level: u8,
         decision: Decision,
+        by: &'static str,
     ) {
         let gate = Gate {
             action_id: action_id.to_owned(),
             level,
             decision,
+            by,
         };
         let key = gate_key(req).to_owned();
         let mut st = self.lock();
@@ -600,7 +596,7 @@ impl LiveTurn {
         let id = (!call_id.is_empty()).then_some(call_id);
         let gate = id.and_then(|id| self.lock().act.gates.get(id).cloned());
         let (decision, by) = match &gate {
-            Some(g) => (g.decision, "tamma"),
+            Some(g) => (g.decision, g.by),
             None => (Decision::Pending, "harness"),
         };
         let (aid, lvl) = gate.as_ref().map_or((action_id.clone(), level), |g| {
@@ -675,7 +671,7 @@ impl LiveTurn {
                 ((o.action_id.clone(), o.level), o.sandbox_off)
             });
         let (action_id, level, decision, by) = match &gate {
-            Some(g) => (g.action_id.clone(), g.level, g.decision, "tamma"),
+            Some(g) => (g.action_id.clone(), g.level, g.decision, g.by),
             None if evicted => (open_action.0, open_action.1, Decision::Unknown, "unknown"),
             None => (open_action.0, open_action.1, Decision::Auto, "harness"),
         };
@@ -733,26 +729,6 @@ impl LiveTurn {
                 act::SANDBOX_BYPASSED,
                 id,
                 GateFields::Full("shell.run.unsandboxed", level, decision, by),
-                body,
-            );
-        }
-        let loosened = id.and_then(|id| self.lock().act.loosened.remove(id));
-        if let Some(spent) = loosened.and_then(|r| self.sandbox.local_server_ticket_spent(&r)) {
-            let mut body = Map::new();
-            body.insert("allowance".into(), json!("local_server"));
-            // The launcher spent the ticket: not that it gave the allowance, which it does only
-            // for exactly the ticket's command from the run root.
-            body.insert("ticketSpent".into(), json!(spent));
-            let (local_level, _) = crate::approvals::local_server_action();
-            self.act_emit(
-                act::SANDBOX_LOOSENED,
-                id,
-                GateFields::Full(
-                    crate::approvals::LOCAL_SERVER_ACTION,
-                    local_level,
-                    decision,
-                    by,
-                ),
                 body,
             );
         }

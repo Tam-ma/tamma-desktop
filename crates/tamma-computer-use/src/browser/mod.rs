@@ -12,16 +12,14 @@ pub mod profile;
 pub mod visual_audit;
 
 pub use backend::{
-    Appearance, BackendCapabilities, BackendKind, BrowserBackend, PreviewOp, ScreenshotCapture,
-    ScreenshotInfo, UnattachedBackend, Viewport,
+    Appearance, BackendCapabilities, BackendKind, BrowserBackend, OriginSecret, PreviewOp,
+    ScreenshotCapture, ScreenshotInfo, UnattachedBackend, Viewport,
 };
 pub use broker::{BrowserBroker, BrowserCounts, OpenSession, ReaderSession, SessionView};
 pub use external::{AttachGrant, AttachRequest, ExternalBrowser};
 #[cfg(feature = "test-fixtures")]
 pub use fake::FakeBrowserBackend;
-pub use headless::{
-    active_cdp_ports, find_chromium_binary, headless_launch_args, HeadlessChromiumBackend,
-};
+pub use headless::{find_chromium_binary, headless_launch_args, HeadlessChromiumBackend};
 pub use profile::{ProfileHandle, ProfileKind, ProfileRegistry};
 pub use visual_audit::{
     parse_page_audit, BrokenImage, BrokenLink, ContrastIssue, LayoutIssue, PageVisualAudit,

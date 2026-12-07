@@ -1001,6 +1001,18 @@ fn npm_shim_checked_target(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many `git` commands [`build_command_no_window`] has built on this thread (tests count
+/// the processes an approval starts).
+#[cfg(test)]
+pub(crate) fn git_spawns() -> usize {
+    GIT_SPAWNS.with(std::cell::Cell::get)
+}
+
 /// Builds a `std::process::Command` for `program` ([`launch_target`]: resolved, and an npm
 /// `.cmd` shim replaced by what it runs) and applies `CREATE_NO_WINDOW` on Windows so
 /// background probes never flash a console window. Fails when the program isn't found, or
@@ -1010,6 +1022,10 @@ pub fn build_command_no_window(
     args: &[String],
     env: &[(String, String)],
 ) -> std::io::Result<Cmd> {
+    #[cfg(test)]
+    if program == "git" {
+        GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+    }
     let (resolved, args) = launch_target(program, args, env, cfg!(windows))?;
     // Rust's Windows launcher wraps .cmd/.bat with cmd /d /c and escapes the
     // entire command tail, including paths containing spaces.

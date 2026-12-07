@@ -703,6 +703,8 @@ async fn idempotent_explicit_credit_redemption() {
     daemon.shutdown().await;
 }
 
+/// While its first account is under its threshold, a company's accounts switch only on
+/// exhaustion or a manual pick, and a recovered account does not take the work back.
 #[tokio::test]
 async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let home = Home::new();
@@ -745,7 +747,8 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let turn = || json!({"workflow_id": "wf-x", "input": "continue"});
     let work = factory.account("claude-work");
     let checked = now_ms();
-    work.set_probe(Ok(weekly(95.0, checked)));
+    // Under its threshold: a sibling with room does not take the work.
+    work.set_probe(Ok(weekly(50.0, checked)));
     c.call(
         "provider.quota.probe",
         json!({"instance_id": "claude-work"}),
@@ -825,6 +828,57 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     assert_eq!(r["status"], "suspended");
     assert_eq!(r["suspension"]["reason"], "all_candidates_unavailable");
     assert_eq!(r["suspension"]["next_eligible_at_ms"], resets);
+    daemon.shutdown().await;
+}
+
+/// An account past its usage threshold ranks behind a same-company account under its
+/// threshold, or with no reading (supervisor's ruling on `preferred`; the unread sibling is
+/// the shepherd's call): an account near its limit takes no work while a sibling has room.
+#[tokio::test]
+async fn an_account_past_its_threshold_gives_turns_to_a_sibling_with_room() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-work", "driver": "claude"}),
+    )
+    .await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated"}),
+    )
+    .await;
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "solo", "scope": {"role": "orchestrator"}, "entries": [
+            {"instance_id": "claude-work", "model": "claude-opus-5-5"},
+            {"instance_id": "claude-personal", "model": "claude-opus-5-5"}
+        ], "policy": {"mode": "auto_any_in_chain"}}}),
+    )
+    .await
+    .unwrap();
+    let work = factory.account("claude-work");
+    work.set_probe(Ok(weekly(95.0, now_ms())));
+    c.call(
+        "provider.quota.probe",
+        json!({"instance_id": "claude-work"}),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let r = c
+            .call(
+                "provider.turn.run",
+                json!({"workflow_id": "wf-x", "input": "continue"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], "claude-personal", "{r}");
+    }
+    assert_eq!(work.counters().turns, 0);
     daemon.shutdown().await;
 }
 

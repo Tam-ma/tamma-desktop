@@ -46,6 +46,8 @@ tamma-workflows = { path = ".", features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
+socket2.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

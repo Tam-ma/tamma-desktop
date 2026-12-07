@@ -58,7 +58,7 @@ export type DaemonOp =
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
-  // Whether the confirmed test command may run a local test server; only the person sets it.
+  // Whether agent commands may run local servers (on by default, never asked); only the person sets it.
   | { op: "sandbox_local_server_get" }
   | { op: "sandbox_local_server_set"; enabled: boolean }
   | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
@@ -157,6 +157,8 @@ export type DaemonOp =
       binary?: string;
       models?: string[];
       default_model?: string;
+      /** The context window Tamma assumes for this account's models (at most 10,000,000); 0 clears it. */
+      context_tokens?: number;
     }
   | { op: "provider_acp_verify"; instance_id: string }
   | { op: "provider_acp_agents" }

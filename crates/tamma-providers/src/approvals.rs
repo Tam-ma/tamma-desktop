@@ -11,8 +11,8 @@ use tamma_decide::{
     decision::{
         AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent,
         AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
-        DecisionModule, DecisionReason, DecisionRequest, LocalContext, ReasonCode, RulesDecider,
-        ALWAYS_HUMAN,
+        DecisionModule, DecisionReason, DecisionRequest, LocalContext, OrchestratorAnswer,
+        ReasonCode, RulesDecider, ALWAYS_HUMAN,
     },
     matrix::{
         classify_call, classify_call_with_map, classify_step,
@@ -69,10 +69,6 @@ pub enum AskReason {
     AccessFloor,
     /// The project is past its monthly spend limit.
     SpendOverLimit,
-    /// Fast decisions tightened a call the rules would run.
-    FastDecisions,
-    /// The decision model escalated a call the rules would run.
-    DeciderEscalated,
 }
 
 impl AskReason {
@@ -96,10 +92,28 @@ impl AskReason {
             Self::CheckChanged => "check_changed",
             Self::AccessFloor => "access_floor",
             Self::SpendOverLimit => "spend_over_limit",
-            Self::FastDecisions => "fast_decisions",
-            Self::DeciderEscalated => "decider_escalated",
         }
     }
+}
+
+/// A request as the rules classified it ([`ReadPolicy::classify`]).
+#[derive(Debug, Clone)]
+pub struct Classified {
+    pub request: DecisionRequest,
+    /// Why the rules ask, when they do.
+    pub reason: Option<AskReason>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLASSIFIER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a request has been classified on this thread (tests count the classifier
+/// runs one approval makes).
+#[cfg(test)]
+pub(crate) fn classifier_runs() -> usize {
+    CLASSIFIER_RUNS.with(std::cell::Cell::get)
 }
 
 /// What the rules do with a tool call before any decider: run it, or ask and why.
@@ -196,7 +210,7 @@ pub struct ReadPolicy {
     /// Known worktrees of the project for pre-existing project-server recognition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_worktrees: Vec<PathBuf>,
-    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay ports).
     #[serde(skip)]
     pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
     /// When the run started (in the same monotonic unit as the listener probe).
@@ -217,6 +231,21 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`, so custom
+    /// Claude config directories outside `~/.claude*` are also fenced by the transcript floor
+    /// and eligible for the active session's own read-only `tool-results/` carve-out.
+    #[serde(default, skip)]
+    pub claude_config_dir: Option<PathBuf>,
+    /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
+    /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
+    /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
+    /// while keeping all other transcript paths refused at level 101.
+    #[serde(default, skip)]
+    pub harness_session_id: Option<String>,
+    /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
+    /// turn, so one approval does not start `git` for each place that asks it.
+    #[serde(default, skip)]
+    pub checkout_memo: crate::project_checks::CheckoutMemo,
 }
 
 impl ReadPolicy {
@@ -269,13 +298,31 @@ impl ReadPolicy {
 
     /// Whether the rules run the request within the dial, or ask, and which guard asked.
     pub fn baseline(&self, root: Option<&Path>, req: &ApprovalRequest) -> Baseline {
-        let (decision_req, reason) = self.classify_decision_inner("", "", root, req);
-        let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
+        self.baseline_of(&self.classify("", "", root, req))
+    }
+
+    /// [`Self::baseline`] of a request already classified.
+    pub fn baseline_of(&self, classified: &Classified) -> Baseline {
+        let decision = DecisionModule::with_rules(self.dial).decide(&classified.request);
         if decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once()) {
             Baseline::Run
         } else {
-            Baseline::Ask(reason)
+            Baseline::Ask(classified.reason)
         }
+    }
+
+    /// One classification of `req` ([`Self::classify_decision`]) and, when the rules ask, why.
+    /// The approval path classifies a request once and reads its baseline and its audit from
+    /// this.
+    pub fn classify(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Classified {
+        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
+        Classified { request, reason }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -345,6 +392,8 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> (DecisionRequest, Option<AskReason>) {
+        #[cfg(test)]
+        CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
@@ -1098,6 +1147,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, target),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1188,15 +1239,30 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         ) {
-            MountedTmpRequest::PassThrough(r) => {
-                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
-            }
-            MountedTmpRequest::Translated(r) => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
-            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
+            MountedTmpRequest::PassThrough(r) => crate::env_access::denied(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
@@ -1301,52 +1367,6 @@ impl ReadPolicy {
         grant_ok && !self.floor_holds(root, req)
     }
 
-    /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
-    /// else, from the run folder: the only request a local test server (`net.listen.local`)
-    /// may go with. One plain command: no variable in front, no pipe, no second command, no
-    /// redirection, nothing that asks for more than the sandbox. Returns the command's full
-    /// text, which a ticket is minted for.
-    pub fn confirmed_test_command(
-        &self,
-        root: Option<&Path>,
-        req: &ApprovalRequest,
-    ) -> Option<String> {
-        let req = &*crate::tool_actions::canonical(req);
-        if !crate::env_access::is_shell(req)
-            || !posix_shell(req)
-            || shell_forces_human(req)
-            || self.refused(root, req)
-        {
-            return None;
-        }
-        // The full text, never a shortened one: a long command can't hide a second one past
-        // the cut.
-        let canonical_root = root.and_then(|r| tamma_core::paths::canonicalize(r).ok())?;
-        let command = crate::env_access::shell_command_text(req)?;
-        let words = shlex::split(&command)?;
-        let one_plain = matches!(
-            command_list(&command, true).as_deref(),
-            Some([(Condition::Always, stages)]) if stages.len() == 1 && stages[0] == words.join(" ")
-        );
-        if !one_plain
-            || words.first().is_none_or(|w| is_env_assignment(w))
-            || !self
-                .confirmed_commands(&canonical_root)
-                .iter()
-                .any(|c| same_command(c, &words))
-        {
-            return None;
-        }
-        // The matcher agrees: every entry is `test.run` (so the command ran from the run
-        // folder itself, where a confirmed command counts), none refused or out of scope.
-        let decision = self.classify_decision("", "", root, req);
-        let all_test_run = decision
-            .action
-            .all_entries()
-            .all(|e| e.action_id == "test.run" && !e.refused && !e.out_of_scope && !e.force_human);
-        all_test_run.then_some(command)
-    }
-
     /// True when the environment floor puts this request before a person at this policy's
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
@@ -1375,6 +1395,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
@@ -1382,6 +1404,8 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
@@ -1400,6 +1424,120 @@ impl ReadPolicy {
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let req = &*crate::tool_actions::canonical(req);
         self.scope_kind(root, req) != ScopeKind::OutOfScope
+    }
+
+    /// The Orchestrator's answer when the read-only step is the only thing that keeps `req`
+    /// out of scope: the same request would be in scope for a step that may edit. `None` when
+    /// the step may edit, or when some other guard (a path outside the run, a changed check, a
+    /// revision the run does not own) also holds.
+    ///
+    /// A write that lands only in the run's temp folder, or a local run that writes nothing
+    /// outside it, fits a read-only step. A write to a project file does not.
+    pub fn read_only_step_answer(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<OrchestratorAnswer> {
+        if self.worktree_edits {
+            return None;
+        }
+        let req = &*crate::tool_actions::canonical(req);
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        if editing.scope_kind(root, req) != ScopeKind::Mutating {
+            return None;
+        }
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => scoped_path(&root, &root, s)?,
+            None => root.clone(),
+        };
+        let scratch = self.validated_scratch(&root);
+        let in_scratch = |p: &str| {
+            scratch.as_deref().is_some_and(|s| writable(s, &cwd, p))
+                || (self.sandbox_verified
+                    && self.private_tmp_mounted
+                    && looks_like_tmp_path(p)
+                    && !targets_known_root(p, Some(&root), scratch.as_deref(), &[])
+                    && writable_sandboxed_tmp(scratch.as_deref(), p))
+        };
+        let project_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" => {
+                !req.input["file_path"].as_str().is_some_and(in_scratch)
+            }
+            "apply_patch" => req.input["changes"].as_array().is_none_or(|changes| {
+                changes.iter().any(|change| {
+                    let outside =
+                        |v: &serde_json::Value| !v.is_null() && !v.as_str().is_some_and(in_scratch);
+                    outside(&change["path"])
+                        || ["move_path", "movePath"]
+                            .iter()
+                            .any(|key| outside(&change["kind"][*key]))
+                })
+            }),
+            // Only the shell is left: `scope_kind` is `Mutating` for nothing else.
+            _ => {
+                let command = req.input["command"].as_str()?;
+                self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
+            }
+        };
+        // A shell line that writes nothing outside the temp folder and runs nothing (its parts
+        // are file actions, none executes) only writes scratch files.
+        let scratch_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" | "apply_patch" => true,
+            _ => {
+                let parts = editing.classify_decision("", "", Some(&root), req);
+                let actions: Option<Vec<_>> = parts
+                    .action
+                    .all_entries()
+                    .map(|e| shipped_matrix().action_by_id(&e.action_id))
+                    .collect();
+                actions.is_some_and(|actions| {
+                    let verbs = || actions.iter().flat_map(|a| a.verb.iter());
+                    verbs().all(|v| *v != ActionVerb::Execute)
+                        && verbs().any(|v| matches!(v, ActionVerb::Write | ActionVerb::Delete))
+                })
+            }
+        };
+        Some(if project_write {
+            OrchestratorAnswer::ProjectWrite
+        } else if scratch_write {
+            OrchestratorAnswer::ScratchWrite
+        } else {
+            OrchestratorAnswer::LocalRun
+        })
+    }
+
+    /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
+    /// classified again as if the temp folder were the whole run, so a write into the checkout
+    /// lands outside it. With no temp folder, any write counts.
+    fn shell_writes_outside_scratch(
+        &self,
+        cwd: &Path,
+        scratch: Option<&Path>,
+        command: &str,
+        editing: &ReadPolicy,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+            .with_cwd(cwd)
+            .with_sandbox_verified(editing.effective_sandbox_verified(req))
+            .with_net(self.net.policy());
+        if let Some(raw) = run {
+            ctx = ctx.with_scratch_root(raw);
+        }
+        let cls = self.classify_shell(&ctx, command);
+        shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix().action_by_id(id).is_none_or(|a| {
+                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                        && (run.is_none() || *w != ActionWhere::In)
+                })
+            })
+        })
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
@@ -1541,14 +1679,13 @@ impl ReadPolicy {
         let Some(base_oid) = checks.base_oid.as_deref() else {
             return false;
         };
-        if let Some(reviewed) = checks.reviewed_checkout.as_ref() {
-            return reviewed.matches(root);
-        }
-        crate::project_checks::worktree_clean_at_base(
-            root,
-            base_oid,
-            checks.ignored_baseline.as_ref(),
-        )
+        let reviewed = checks.reviewed_checkout.as_deref();
+        let baseline = checks.ignored_baseline.as_ref();
+        self.checkout_memo
+            .clean(root, base_oid, baseline, reviewed, || match reviewed {
+                Some(reviewed) => reviewed.matches(root),
+                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+            })
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
@@ -1605,9 +1742,10 @@ impl ReadPolicy {
     }
 
     /// The run's validated scratch folder relative to a canonical run `root`: never a folder
-    /// that holds `root`.
+    /// that holds `root`, nor one inside it (that is project files).
     fn validated_scratch(&self, root: &Path) -> Option<PathBuf> {
-        self.scratch().filter(|s| !root.starts_with(s))
+        self.scratch()
+            .filter(|s| !root.starts_with(s) && !s.starts_with(root))
     }
 
     /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto
@@ -2280,12 +2418,18 @@ impl ReadPolicy {
                 tamma_core::paths::canonicalize(&s)
                     .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
             });
-        self.read_roots
+        let mut out: Vec<PathBuf> = self
+            .read_roots
             .iter()
+            .cloned()
+            .chain(crate::env_access::own_session_tool_results_dirs(
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ))
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
-                let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
+                let real = tamma_core::paths::canonicalize(&r).ok()?;
+                (real == tamma_core::paths::simplified(&r) && real.is_dir()).then_some(real)
             })
             .filter(|r| {
                 if root.starts_with(r) || r.starts_with(root) {
@@ -2298,7 +2442,10 @@ impl ReadPolicy {
                     Some(_) => true,
                 }
             })
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The read roots the state-root floor lets a request name: for a tool that only reads,
@@ -2585,20 +2732,6 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
         })
     };
     paid(&entry.action_id) || parts.iter().any(|p| paid(&p.action_id))
-}
-
-/// The action a local test server for the confirmed test command is.
-pub const LOCAL_SERVER_ACTION: &str = "net.listen.local";
-
-/// `net.listen.local`'s level and label from the shipped matrix (always ask if it is missing).
-pub fn local_server_action() -> (u8, String) {
-    shipped_matrix().action_by_id(LOCAL_SERVER_ACTION).map_or(
-        (
-            tamma_decide::decision::ALWAYS_HUMAN,
-            LOCAL_SERVER_ACTION.to_owned(),
-        ),
-        |a| (a.level, a.about.clone()),
-    )
 }
 
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox
@@ -8704,6 +8837,8 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+#[cfg(test)]
+mod read_only_step_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -9288,85 +9423,11 @@ mod ask_reasons {
             AskReason::CheckChanged,
             AskReason::AccessFloor,
             AskReason::SpendOverLimit,
-            AskReason::FastDecisions,
-            AskReason::DeciderEscalated,
         ];
         let codes: BTreeSet<&str> = all.iter().map(|r| r.code()).collect();
         assert_eq!(codes.len(), all.len());
         for r in all {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
-        }
-    }
-}
-
-#[cfg(test)]
-mod local_server_command_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn bash(command: &str) -> ApprovalRequest {
-        ApprovalRequest {
-            request_id: "r".into(),
-            tool_name: "Bash".into(),
-            input: json!({"command": command}),
-            tool_use_id: None,
-            suggestions: None,
-            tool_set: None,
-        }
-    }
-
-    /// A run root with an npm test script and a `pyproject.toml`, and a policy that confirmed
-    /// `commands`.
-    fn confirmed(commands: &[&[&str]]) -> (tempfile::TempDir, PathBuf, ReadPolicy) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            json!({"scripts": {"test": "node --test"}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
-        let policy = ReadPolicy {
-            dial: 50,
-            worktree_edits: true,
-            commands: commands
-                .iter()
-                .map(|c| c.iter().map(|w| (*w).to_owned()).collect())
-                .collect(),
-            ..Default::default()
-        };
-        (tmp, root, policy)
-    }
-
-    #[test]
-    fn the_ticket_is_for_the_full_command_text() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"]]);
-        let long = format!("npm test{}", " ".repeat(20_000));
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash(&long))
-                .as_deref(),
-            Some(long.as_str()),
-            "the text a ticket is minted for is the whole command, never a shortened one"
-        );
-    }
-
-    #[test]
-    fn only_one_plain_command_gets_a_ticket() {
-        let (_tmp, root, policy) = confirmed(&[&["npm", "test"], &["pytest", "-k", "a or b"]]);
-        // The guard is what refuses these: each still splits into the confirmed words.
-        assert_eq!(
-            policy
-                .confirmed_test_command(Some(&root), &bash("npm test"))
-                .as_deref(),
-            Some("npm test")
-        );
-        for command in ["npm test # hi", "npm test\n", "pytest -k 'a or b'"] {
-            assert_eq!(
-                policy.confirmed_test_command(Some(&root), &bash(command)),
-                None,
-                "{command:?} is not one plain command"
-            );
         }
     }
 }

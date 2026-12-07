@@ -31,9 +31,9 @@ use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, AskReason, Baseline, Disposition};
 use tamma_decide::decision::{
-    ActionShape, ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
-    DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
-    ReasonCode, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, DeciderKind, DecisionKind,
+    DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, OrchestratorAnswer,
+    ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -271,69 +271,11 @@ struct PendingApproval {
     /// the card words it as that action, not an ordinary command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox_off: bool,
-    /// The card asks to let the confirmed test command run a local test server for the rest
-    /// of the run (`net.listen.local`): the answer is recorded for the run.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    local_server: bool,
-    /// The confirmed test command an allowed answer gives a local test server ticket for (the
-    /// run already allowed one, or this card asks for it).
-    #[serde(skip)]
-    local_server_ticket: Option<String>,
+    /// The Orchestrator passed this ask to the person: the rule that bound it, the guard, and
+    /// which agent and step asked. The card is the main chat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<Routing>,
 }
-
-/// Each run's answer to "run a local test server" (`net.listen.local`), by workflow id. The
-/// answer holds for the rest of the run. Kept in memory: after a restart Tamma asks again.
-#[derive(Debug, Default)]
-pub(crate) struct LocalServerAnswers(Mutex<HashMap<String, bool>>);
-
-impl LocalServerAnswers {
-    fn get(&self, workflow_id: &str) -> Option<bool> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(workflow_id)
-            .copied()
-    }
-
-    fn set(&self, workflow_id: &str, allowed: bool) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(workflow_id.to_owned(), allowed);
-    }
-}
-
-/// What a request does about a local test server. `Ticket` and `Ask` carry the confirmed test
-/// command, which a ticket is minted for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LocalServerStep {
-    /// Nothing: not the confirmed test command, no allowance possible in this turn, the run
-    /// said no, or no listen was refused yet.
-    None,
-    /// The run allowed one: an allowed request gets a ticket.
-    Ticket(String),
-    /// A listen was refused and the run has no answer yet: ask, unless the dial allows it.
-    Ask(String),
-}
-
-impl LocalServerStep {
-    fn asks(&self) -> bool {
-        matches!(self, LocalServerStep::Ask(_))
-    }
-
-    /// The command an allowed request gets a ticket for, if any.
-    fn ticket_command(&self) -> Option<&String> {
-        match self {
-            LocalServerStep::None => None,
-            LocalServerStep::Ticket(command) | LocalServerStep::Ask(command) => Some(command),
-        }
-    }
-}
-
-/// What the agent hears when the person said no to a local test server.
-pub const LOCAL_SERVER_DENIED: &str = "The person did not allow a local test server for this \
-run. Run the confirmed test command again: it runs without one (tests that need a server will \
-fail), and Tamma won't ask again in this run. Don't write a shim or another workaround.";
 
 struct Steer {
     id: String,
@@ -347,6 +289,8 @@ struct DecisionMeta {
     action_id: String,
     action_label: String,
     level: u8,
+    /// How the Orchestrator routed the request when it was an agent's ask.
+    routing: Option<Routing>,
     /// The request's shell parts, for the answer audit's shape and the request's shape key.
     parts: Vec<tamma_decide::matrix::PartDecision>,
 }
@@ -358,6 +302,22 @@ impl DecisionMeta {
             &self.action_id,
             &self.parts,
         ))
+    }
+}
+
+/// Milliseconds since `since`.
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The Orchestrator's own answer to a routed ask: `None` when it passed the ask to the person.
+fn orchestrator_disposition(routing: &Routing) -> Option<Disposition> {
+    match (routing.to, routing.answer) {
+        (RouteTo::Orchestrator, Some(OrchestratorAnswer::ProjectWrite)) => {
+            Some(Disposition::Refuse)
+        }
+        (RouteTo::Orchestrator, Some(_)) => Some(Disposition::Run),
+        _ => None,
     }
 }
 
@@ -380,29 +340,18 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         action_id: winning.action_id.clone(),
         action_label: winning.label.clone(),
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
+        routing: None,
         parts: decision_req.action.parts.clone(),
-    }
-}
-
-#[derive(Debug)]
-struct FastDecisionsTighten;
-
-impl Decider for FastDecisionsTighten {
-    fn kind(&self) -> DeciderKind {
-        DeciderKind::FastDecisions
-    }
-
-    fn choose(&self, _req: &DecisionRequest, _dial: u8, _baseline: &ChoiceId) -> DeciderOutcome {
-        DeciderOutcome::Escalate {
-            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
-        }
     }
 }
 
 struct ReviewSlot {
     fingerprint: [u8; 32],
     /// The review, the gate's metadata, and why the call asks (set whenever it asks).
-    review: Arc<OnceLock<(ApprovalReview, DecisionMeta, Option<AskReason>)>>,
+    review: Arc<OnceLock<Reviewed>>,
+    /// The Orchestrator's routing when its allow no longer held at dispatch time: it replaces
+    /// the routing in `review`.
+    rechecked: Option<Routing>,
     published: bool,
     consumed: bool,
 }
@@ -412,7 +361,8 @@ struct TurnState {
     /// Per-turn aggregation of auto-allowed read-only tool calls:
     /// `(action_id, action_label, decider) -> (level, count)`. Flushed as one summary audit event
     /// when the turn finishes so read-heavy turns do not flood the event store.
-    readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32)>,
+    /// The value is `(level, count, slowest answer in ms)`.
+    readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32, u64)>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
     next_seq: u64,
@@ -421,6 +371,9 @@ struct TurnState {
     /// The project checks as a person last confirmed them in this turn, in place of the
     /// policy's pin.
     confirmed_checks: Option<crate::project_checks::ProjectChecks>,
+    /// The provider harness's native session ID for this turn, learned from
+    /// `TurnEvent::SessionStarted`.
+    harness_session_id: Option<String>,
     /// Receivers of approvals announced (and answerable) before the driver blocks on them.
     parked: HashMap<String, mpsc::Receiver<ApprovalDecision>>,
     consumed_steers: Vec<String>,
@@ -476,12 +429,15 @@ struct LiveTurn {
     notify: Mutex<Option<TurnNotifier>>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`.
+    claude_config_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// The provider CLI the hub found for the turn's dispatch ([`crate::driver::CliSlot`]).
     cli: crate::driver::CliSlot,
     store: EventSink,
+    /// Writes `store`'s events after the answers they record, when the registry has one: the
+    /// turn waits for it once it finishes.
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
     approvals_listener: ApprovalsListenerSlot,
-    /// The registry's per-run local test server answers.
-    local_servers: Arc<LocalServerAnswers>,
     /// The configuration each thread's turns last recorded, shared by the registry's turns.
     act_seen: act_log::SharedSeen,
 }
@@ -570,6 +526,10 @@ fn turn_servers<'a>(
     out
 }
 
+/// A turn's live event when the store keeps refusing records: they are kept and tried again.
+/// Live only: the store is what failed.
+pub const STORE_WRITE_FAILED: &str = "store_write_failed";
+
 /// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
 /// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
 /// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
@@ -579,7 +539,8 @@ fn turn_servers<'a>(
 /// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
 /// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
 /// the order of statuses within a turn have no other record.
-pub const LIVE_ONLY: [&str; 6] = [
+pub const LIVE_ONLY: [&str; 7] = [
+    STORE_WRITE_FAILED,
     "text_delta",
     "thinking_delta",
     "session_started",
@@ -597,8 +558,37 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
+    /// Records `audit`. `answered_in` is set for an automatic answer (no person): the time
+    /// from the request reaching the turn to the answer, recorded as `delayMs`; one over the
+    /// accepted delay is logged.
+    fn emit_decision_audit(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) {
+        (self.store)(self.decision_event(audit, request_id, answered_in));
+        self.tell_agent(audit, request_id);
+    }
+
+    /// The `DECISION.AUDIT.MADE` event for `audit`.
+    fn decision_event(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) -> ProviderEvent {
         let mut payload = audit.to_payload();
+        if let Some(delay_ms) = answered_in {
+            payload["delayMs"] = json!(delay_ms);
+            if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                tracing::warn!(
+                    delay_ms,
+                    action = %audit.action_id,
+                    "an automatic approval took longer than the accepted delay"
+                );
+            }
+        }
         // The approval this decides, so its request (`DECISION.APPROVAL.REQUESTED`) and the
         // turn's other events can be found from it.
         if let (Some(id), Some(fields)) = (request_id, payload.as_object_mut()) {
@@ -614,7 +604,57 @@ impl LiveTurn {
         if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
             event = event.tag(ev::TAG_PROJECT, pid);
         }
-        (self.store)(event);
+        event
+    }
+
+    /// The read-only summary of `key` with `summed` (level, count, slowest) so far.
+    fn readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) -> ProviderEvent {
+        let (action_id, action_label, decider) = key;
+        let (level, count, slowest) = summed;
+        let audit = AuditEvent::read_only_summary(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            action_id.clone(),
+            action_label.clone(),
+            level,
+            self.policy.dial,
+            count,
+        )
+        .with_decider(*decider);
+        self.decision_event(&audit, None, Some(slowest))
+    }
+
+    /// The journal's key for this turn's running read-only summary of `key`.
+    fn readonly_key(&self, key: &(String, String, DeciderKind)) -> String {
+        format!(
+            "{}\u{0}{}\u{0}{}\u{0}{:?}",
+            self.turn_id, key.0, key.1, key.2
+        )
+    }
+
+    /// Journals the running read-only summary of `key`. It replaces the one before unless
+    /// that one counts more: two answers count under the turn's lock and journal after it, so
+    /// the one that counted second can get here first.
+    fn journal_readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) {
+        if let Some(writer) = &self.store_writer {
+            writer.provisional(
+                &self.readonly_key(key),
+                u64::from(summed.1),
+                self.readonly_summary(key, summed),
+            );
+        }
+    }
+
+    /// The project's Tamma records the decision in its `agent` channel, when attached.
+    fn tell_agent(&self, audit: &AuditEvent, request_id: Option<&str>) {
         if let Some(agent) = &self.agent {
             agent.tool_approval(AgentToolApproval {
                 project_id: self.project_id.clone().unwrap_or_default(),
@@ -626,6 +666,124 @@ impl LiveTurn {
                 audit: audit.clone(),
             });
         }
+    }
+
+    /// Which agent and step this turn is: role names and ids only.
+    fn asked_by(&self) -> AskedBy {
+        AskedBy {
+            role: self.role.clone(),
+            sub_thread_id: self.sub_thread_id.clone(),
+            stage_id: self.stage_id.clone(),
+            phase: self.phase.clone(),
+        }
+    }
+
+    /// Hands an ask the rules escalated to the Orchestrator ([`crate::orchestrator_route`]).
+    /// Returns the audit to record and the routing. When the Orchestrator answers, the audit
+    /// is its decision (`decider: orchestrator`, its answer and reason); when it passes the
+    /// ask to the person, the rules' audit stands with the routing added.
+    fn route_to_orchestrator(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        mut audit: AuditEvent,
+    ) -> (AuditEvent, Routing) {
+        let ask = crate::orchestrator_route::Ask::from_rules(
+            policy,
+            self.cwd.as_deref(),
+            req,
+            &audit,
+            self.asked_by(),
+        );
+        let routing = crate::orchestrator_route::route(&ask);
+        if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
+            let allow = answer != OrchestratorAnswer::ProjectWrite;
+            audit.decider = DeciderKind::Orchestrator;
+            audit.escalate = false;
+            audit.outcome = if allow {
+                DecisionOutcome::Proceed
+            } else {
+                DecisionOutcome::Refuse
+            };
+            audit.choice = Some(if allow {
+                ChoiceId::allow_once()
+            } else {
+                ChoiceId::deny()
+            });
+            audit.reason = DecisionReason::orchestrator(answer);
+        }
+        audit.routing = Some(routing.clone());
+        (audit, routing)
+    }
+
+    /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
+    /// asked. When the ask goes to the person instead, the rules' audit and its routing come
+    /// back, not yet recorded, for the full review to use.
+    fn orchestrator_answers(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        classified: &crate::approvals::Classified,
+        asked_at: Instant,
+    ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
+        let (_, audit) =
+            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit);
+        if orchestrator_disposition(&routing).is_none() {
+            return Err(Box::new((audit, routing)));
+        }
+        self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
+        let mut meta = decision_meta(&classified.request);
+        meta.routing = Some(routing);
+        Ok((
+            ApprovalReview {
+                disposition: Disposition::Ask,
+                hint: None,
+            },
+            meta,
+            None,
+        ))
+    }
+
+    /// The Orchestrator's routing of `req` again, when it allowed `req` and that allow no
+    /// longer holds: the request changed under it since (a scratch file became a link out of
+    /// the run). The new decision is recorded. `None` when the allow still holds.
+    fn recheck_orchestrator_allow(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        routing: Option<&Routing>,
+        asked_at: Instant,
+    ) -> Option<Routing> {
+        let routing = routing?;
+        if orchestrator_disposition(routing)? != Disposition::Run
+            || policy.read_only_step_answer(self.cwd.as_deref(), req) == routing.answer
+        {
+            return None;
+        }
+        let (_, audit) = policy.decide_with_audit(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            self.cwd.as_deref(),
+            req,
+        );
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit);
+        let automatic = orchestrator_disposition(&routing).map(|_| elapsed_ms(asked_at));
+        self.emit_decision_audit(&audit, Some(&req.request_id), automatic);
+        Some(routing)
+    }
+
+    /// The Orchestrator's refusal of `req`, as the agent reads it: what it may do instead.
+    fn orchestrator_refusal(&self, req: &ApprovalRequest) -> Option<String> {
+        let st = self.lock();
+        let slot = st.reviews.get(&req.request_id)?;
+        let routing = match &slot.rechecked {
+            Some(routing) => routing,
+            None => slot.review.get()?.1.routing.as_ref()?,
+        };
+        let answer = routing.answer?;
+        (orchestrator_disposition(routing)? == Disposition::Refuse)
+            .then(|| DecisionReason::orchestrator(answer).message().to_owned())
     }
 
     /// Records that a tool call's approval card was put to a person: the start of the wait
@@ -701,6 +859,7 @@ impl LiveTurn {
     fn effective_policy<'a>(
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
+        harness_session_id: Option<&str>,
     ) -> std::borrow::Cow<'a, crate::approvals::ReadPolicy> {
         // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
         // incoming `policy.sandbox_verified = true` can never override an inactive controller,
@@ -709,9 +868,16 @@ impl LiveTurn {
         let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
+        let claude_dir = self.claude_config_dir.lock().ok().and_then(|g| g.clone());
+        let claude_dir_changed =
+            claude_dir.is_some() && claude_dir != self.policy.claude_config_dir;
+        let session_changed = harness_session_id.is_some()
+            && harness_session_id != self.policy.harness_session_id.as_deref();
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
             && !xdg_changed
+            && !claude_dir_changed
+            && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
         {
             std::borrow::Cow::Borrowed(&self.policy)
@@ -722,33 +888,13 @@ impl LiveTurn {
                     .or_else(|| self.policy.project_checks.clone()),
                 agent_anchor: agent_anchor.or(self.policy.agent_anchor),
                 xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
+                claude_config_dir: claude_dir.or_else(|| self.policy.claude_config_dir.clone()),
+                harness_session_id: harness_session_id
+                    .map(str::to_owned)
+                    .or_else(|| self.policy.harness_session_id.clone()),
                 sandbox_verified,
                 ..self.policy.clone()
             })
-        }
-    }
-
-    /// Whether `req` goes with a local test server: only the confirmed test command, in a turn
-    /// whose sandbox can give one (the setting is on, macOS), after a refused listen or once
-    /// the run allowed it.
-    fn local_server_step(
-        &self,
-        policy: &crate::approvals::ReadPolicy,
-        req: &ApprovalRequest,
-    ) -> LocalServerStep {
-        let command = self
-            .sandbox
-            .local_server_armed()
-            .then(|| policy.confirmed_test_command(self.cwd.as_deref(), req))
-            .flatten();
-        let Some(command) = command else {
-            return LocalServerStep::None;
-        };
-        match self.local_servers.get(&self.workflow_id) {
-            Some(true) => LocalServerStep::Ticket(command),
-            Some(false) => LocalServerStep::None,
-            None if self.sandbox.listen_refused_seen() => LocalServerStep::Ask(command),
-            None => LocalServerStep::None,
         }
     }
 
@@ -760,6 +906,8 @@ impl LiveTurn {
         timeout: Option<Duration>,
         consume: bool,
     ) -> Disposition {
+        let asked_at = Instant::now();
+        self.policy.checkout_memo.asking(&req.request_id);
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -772,13 +920,17 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = self.effective_policy(state.confirmed_checks.as_ref());
+            let policy = self.effective_policy(
+                state.confirmed_checks.as_ref(),
+                state.harness_session_id.as_deref(),
+            );
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
                 .or_insert_with(|| ReviewSlot {
                     fingerprint,
                     review: Arc::default(),
+                    rechecked: None,
                     published: false,
                     consumed: false,
                 });
@@ -788,90 +940,73 @@ impl LiveTurn {
             slot.consumed |= consume;
             (slot.review.clone(), policy)
         };
-        let refused = policy.refused(self.cwd.as_deref(), req);
-        let (local_level, local_label) = crate::approvals::local_server_action();
-        let mut local = if refused {
-            LocalServerStep::None
-        } else {
-            self.local_server_step(&policy, req)
-        };
-        if let LocalServerStep::Ask(command) = &local {
-            if local_level <= self.policy.dial {
-                // The dial allows it without a person: the run has its answer.
-                self.local_servers.set(&self.workflow_id, true);
-                local = LocalServerStep::Ticket(command.clone());
-            }
+        // H6: flagged data to a site on the warn list moves the site to the block list, before
+        // the request is checked and classified (the classifier refuses such a send by itself
+        // too). Once per request.
+        if entry.get().is_none() {
+            self.net_flagged_to_warned(&policy, req);
         }
+        let refused = policy.refused(self.cwd.as_deref(), req);
+        // The request is classified once for this approval: its baseline, its audit and its
+        // card all read the same classification.
+        let classified = std::cell::OnceCell::new();
+        let classify = || {
+            classified.get_or_init(|| {
+                policy.classify(
+                    self.project_id.as_deref().unwrap_or(""),
+                    &self.workflow_id,
+                    self.cwd.as_deref(),
+                    req,
+                )
+            })
+        };
         let (baseline, baseline_reason) = if timeout.is_none() || refused {
             (Disposition::Refuse, None)
-        } else if local.asks() {
-            // Still a card only when `net.listen.local` is above the dial (else a ticket).
-            (Disposition::Ask, Some(AskReason::AboveDial))
         } else {
-            match policy.baseline(self.cwd.as_deref(), req) {
+            match policy.baseline_of(classify()) {
                 Baseline::Run => (Disposition::Run, None),
                 Baseline::Ask(reason) => (Disposition::Ask, reason),
             }
         };
+        let evaluated_now = std::cell::Cell::new(false);
         let (review, meta, ask_reason) = entry.get_or_init(|| {
-            // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
-            // reflected accurately in the emitted decision audit.
-            let mut review = ApprovalReview::evaluate(
-                self.decisions.as_ref(),
-                &crate::tool_actions::canonical(req),
-                baseline,
-                self.policy.dial,
-            );
-            let mut final_disposition = if review.disposition == Disposition::Run {
+            evaluated_now.set(true);
+            // An ask the Orchestrator answers itself is decided by the rules alone, at once: no
+            // model (the fast-decisions point) is asked on that path.
+            let mut routed = None;
+            if baseline == Disposition::Ask && timeout.is_some() {
+                match self.orchestrator_answers(&policy, req, classify(), asked_at) {
+                    Ok(answered) => return answered,
+                    Err(to_person) => routed = Some(*to_person),
+                }
+            }
+            // A known action under the dial that the rules allow runs at once: nothing delays it
+            // (owner's rule, 2026-12-06). So no model (the fast-decisions point or its acting
+            // decider) is asked (supervisor's option-A ruling on #578). The model may still
+            // tighten what the rules do not allow.
+            let review = if baseline == Disposition::Run {
+                ApprovalReview {
+                    disposition: Disposition::Run,
+                    hint: None,
+                }
+            } else {
+                ApprovalReview::evaluate(
+                    self.decisions.as_ref(),
+                    &crate::tool_actions::canonical(req),
+                    baseline,
+                    self.policy.dial,
+                )
+            };
+            let final_disposition = if review.disposition == Disposition::Run {
                 baseline
             } else {
                 review.disposition
             };
-            let tightened_by_fast_decisions =
-                baseline == Disposition::Run && review.disposition == Disposition::Ask;
-            // Why it asks: the rules' guard, or what tightened a call the rules would run.
-            let mut ask_reason = if tightened_by_fast_decisions {
-                Some(AskReason::FastDecisions)
-            } else {
-                baseline_reason
-            };
+            // Why it asks: the rules' guard. No model tightens a call the rules would run.
+            let ask_reason = baseline_reason;
 
-            let project_id = self.project_id.as_deref().unwrap_or("");
-            // H6: flagged data to a site on the warn list moves the site to the block list.
-            self.net_flagged_to_warned(&policy, req);
-            let mut decision_req =
-                policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
-            let meta = if local.asks() {
-                // A person answering this card answers `net.listen.local`.
-                DecisionMeta {
-                    action_id: crate::approvals::LOCAL_SERVER_ACTION.to_owned(),
-                    action_label: local_label.clone(),
-                    level: local_level,
-                    parts: Vec::new(),
-                }
-            } else {
-                decision_meta(&decision_req)
-            };
-
-            let mut jev_decision_audit: Option<AuditEvent> = None;
-            if final_disposition == Disposition::Run && self.decisions.decision_module_act_enabled()
-            {
-                let decider = Arc::new(tamma_decide::decision::JevDecider::from_engine(
-                    self.decisions.clone(),
-                ));
-                let (governed, audit) =
-                    DecisionModule::new(self.policy.dial, decider, Arc::new(NoopAuditSink))
-                        .decide_with_audit(&decision_req);
-                if governed.escalate {
-                    final_disposition = Disposition::Ask;
-                    review.disposition = Disposition::Ask;
-                    ask_reason = Some(AskReason::DeciderEscalated);
-                } else if governed.is_refused() {
-                    final_disposition = Disposition::Refuse;
-                    review.disposition = Disposition::Refuse;
-                }
-                jev_decision_audit = Some(audit);
-            }
+            let mut decision_req = classify().request.clone();
+            let mut meta = decision_meta(&decision_req);
 
             let is_readonly_auto_allowed = final_disposition == Disposition::Run
                 && decision_req
@@ -880,23 +1015,26 @@ impl LiveTurn {
                     .contains(&ActionTrait::ReadOnly);
 
             if is_readonly_auto_allowed {
-                let ro_decider = jev_decision_audit
-                    .as_ref()
-                    .map_or(DeciderKind::Rules, |a| a.decider);
-                let mut st = self.lock();
-                let entry = st
-                    .readonly_auto_allowed
-                    .entry((
-                        meta.action_id.clone(),
-                        meta.action_label.clone(),
-                        ro_decider,
-                    ))
-                    .or_insert((meta.level, 0));
-                entry.1 = entry.1.saturating_add(1);
+                let key = (
+                    meta.action_id.clone(),
+                    meta.action_label.clone(),
+                    DeciderKind::Rules,
+                );
+                let summed = {
+                    let mut st = self.lock();
+                    let entry = st
+                        .readonly_auto_allowed
+                        .entry(key.clone())
+                        .or_insert((meta.level, 0, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.2 = entry.2.max(elapsed_ms(asked_at));
+                    *entry
+                };
+                // Journaled before the answer, as every other answer is: the summary so far,
+                // stored only if the process ends before the turn writes the final one.
+                self.journal_readonly_summary(&key, summed);
             } else {
-                let audit = if let Some(audit) = jev_decision_audit {
-                    audit
-                } else if final_disposition == Disposition::Refuse {
+                let audit = if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
                     if !decision_req.action.all_entries().any(|e| e.refused) {
                         decision_req.action.primary.refused = true;
@@ -906,28 +1044,48 @@ impl LiveTurn {
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
                         .1
-                } else if tightened_by_fast_decisions {
-                    DecisionModule::new(
-                        self.policy.dial,
-                        Arc::new(FastDecisionsTighten),
-                        Arc::new(NoopAuditSink),
-                    )
-                    .decide_with_audit(&decision_req)
-                    .1
                 } else {
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
                         .1
                 };
-                self.emit_decision_audit(&audit, Some(&req.request_id));
+                let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
+                    // Routed already when the Orchestrator was asked first: the same audit.
+                    let (audit, routing) =
+                        routed.unwrap_or_else(|| self.route_to_orchestrator(&policy, req, audit));
+                    meta.routing = Some(routing);
+                    audit
+                } else {
+                    audit
+                };
+                // No person answers it: the rules ran or refused it, or the Orchestrator did.
+                let automatic = meta
+                    .routing
+                    .as_ref()
+                    .map_or(final_disposition != Disposition::Ask, |r| {
+                        orchestrator_disposition(r).is_some()
+                    });
+                self.emit_decision_audit(
+                    &audit,
+                    Some(&req.request_id),
+                    automatic.then(|| elapsed_ms(asked_at)),
+                );
             }
 
             (review, meta, ask_reason)
         });
-        let disposition = if review.disposition == Disposition::Run {
-            baseline
+        // An Orchestrator allow is checked again at dispatch, as the rules' own allow is.
+        let rechecked = if evaluated_now.get() {
+            None
         } else {
-            review.disposition
+            self.recheck_orchestrator_allow(&policy, req, meta.routing.as_ref(), asked_at)
+        };
+        let routing = rechecked.as_ref().or(meta.routing.as_ref());
+        let orchestrator_answer = routing.and_then(orchestrator_disposition);
+        let disposition = match orchestrator_answer {
+            Some(answered) => answered,
+            None if review.disposition == Disposition::Run => baseline,
+            None => review.disposition,
         };
         self.act_gate(
             req,
@@ -937,6 +1095,11 @@ impl LiveTurn {
                 Disposition::Run => tamma_core::act_events::Decision::Auto,
                 Disposition::Ask => tamma_core::act_events::Decision::Asked,
                 Disposition::Refuse => tamma_core::act_events::Decision::Denied,
+            },
+            if orchestrator_answer.is_some() {
+                "orchestrator"
+            } else {
+                "tamma"
             },
         );
         // A project check that changed since it was pinned: the card shows what changed.
@@ -951,36 +1114,30 @@ impl LiveTurn {
             Vec::new()
         };
         let sandbox_off = crate::approvals::disables_sandbox(req);
-        let local_server_card = disposition == Disposition::Ask && local.asks();
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
         }
         if disposition == Disposition::Run {
-            if let LocalServerStep::Ticket(command) = &local {
-                if self
-                    .sandbox
-                    .mint_local_server_ticket(&req.request_id, command)
-                {
-                    state.act.loosened(req);
-                } else {
-                    tracing::warn!(
-                        "could not write a local test server ticket; the command runs without one"
-                    );
-                }
-            }
             return disposition;
         }
         let Some(slot) = state.reviews.get_mut(&req.request_id) else {
             return Disposition::Refuse;
         };
+        if rechecked.is_some() {
+            slot.rechecked = rechecked.clone();
+        }
+        // Answered by the Orchestrator: nothing for a person to answer, and nothing published,
+        // so an answer that no longer holds at dispatch can still put a card to the person.
+        if orchestrator_answer.is_some() {
+            return disposition;
+        }
         if slot.published {
             return disposition;
         }
         slot.published = true;
         if refused {
-            // Refused by the environment access floor or the project's own scope: nothing for
-            // a person to answer.
+            // Refused by the environment access floor or the project's own scope.
             return disposition;
         }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
@@ -999,8 +1156,7 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
-                        local_server: local_server_card,
-                        local_server_ticket: local.ticket_command().cloned(),
+                        routing: routing.cloned(),
                     },
                     tx,
                 ),
@@ -1025,8 +1181,8 @@ impl LiveTurn {
             if sandbox_off {
                 event["sandbox_off"] = json!(true);
             }
-            if local_server_card {
-                event["local_server"] = json!(true);
+            if let Some(routing) = &meta.routing {
+                event["routing"] = json!(routing);
             }
             self.push(event);
         }
@@ -1208,6 +1364,9 @@ fn stored_view(event: &Value) -> Value {
     v
 }
 
+/// An approval as the turn decided it: its review, what it was about, and why it asks.
+type Reviewed = (ApprovalReview, DecisionMeta, Option<AskReason>);
+
 /// Streams driver events into the live turn.
 struct RegistrySink {
     turn: Arc<LiveTurn>,
@@ -1228,6 +1387,7 @@ impl TurnEventSink for RegistrySink {
                 input,
                 tool_set,
             } => {
+                self.turn.policy.checkout_memo.tool_started(call_id, name);
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
                 self.turn.act_tool_started(call_id, name, input, *tool_set);
@@ -1238,12 +1398,16 @@ impl TurnEventSink for RegistrySink {
                 is_error,
                 exit_code,
             } => {
+                self.turn.policy.checkout_memo.tool_completed(call_id);
                 self.turn.lock().shell.completed(call_id, output, *is_error);
                 self.turn.net_watch_end(call_id, output);
                 self.turn
                     .act_tool_completed(call_id, output.len(), *is_error, *exit_code);
             }
             TurnEvent::SessionStarted { native_thread_id } => {
+                if !native_thread_id.is_empty() {
+                    self.turn.lock().harness_session_id = Some(native_thread_id.clone());
+                }
                 self.turn.act_session_started(native_thread_id);
             }
             TurnEvent::SessionInventory(inventory) => {
@@ -1400,9 +1564,12 @@ impl ApprovalHandler for RegistryApprovals {
         if crate::shell_git_guard::commits_or_pushes(req) {
             return false;
         }
-        let confirmed = self.turn.lock().confirmed_checks.clone();
+        let (confirmed, session_id) = {
+            let st = self.turn.lock();
+            (st.confirmed_checks.clone(), st.harness_session_id.clone())
+        };
         self.turn
-            .effective_policy(confirmed.as_ref())
+            .effective_policy(confirmed.as_ref(), session_id.as_deref())
             .session_grant_applies(self.turn.cwd.as_deref(), req)
     }
 
@@ -1417,19 +1584,27 @@ impl ApprovalHandler for RegistryApprovals {
                 return decision;
             }
             Disposition::Refuse => {
+                if let Some(reason) = self.turn.orchestrator_refusal(req) {
+                    return ApprovalDecision::deny(reason);
+                }
                 let cwd = self.turn.cwd.as_deref();
+                let (confirmed, session_id) = {
+                    let st = self.turn.lock();
+                    (st.confirmed_checks.clone(), st.harness_session_id.clone())
+                };
+                let policy = self
+                    .turn
+                    .effective_policy(confirmed.as_ref(), session_id.as_deref());
                 return crate::shell_git_guard::steer(
-                    ApprovalDecision::deny(
-                        if self.turn.policy.outside_project(cwd, req).is_some() {
-                            OUTSIDE_REFUSAL
-                        } else if self.turn.policy.env_denied(cwd, req) {
-                            ENV_REFUSAL
-                        } else if self.turn.policy.net_refused(cwd, req) {
-                            NET_REFUSAL
-                        } else {
-                            "the request is no longer available"
-                        },
-                    ),
+                    ApprovalDecision::deny(if policy.outside_project(cwd, req).is_some() {
+                        OUTSIDE_REFUSAL
+                    } else if policy.env_denied(cwd, req) {
+                        ENV_REFUSAL
+                    } else if policy.net_refused(cwd, req) {
+                        NET_REFUSAL
+                    } else {
+                        "the request is no longer available"
+                    }),
                     req,
                 );
             }
@@ -1509,6 +1684,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    routing: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),
@@ -1525,7 +1701,8 @@ impl ApprovalHandler for RegistryApprovals {
                     decider: DeciderKind::Rules,
                     count: 1,
                 };
-                self.turn.emit_decision_audit(&audit, Some(&req.request_id));
+                self.turn
+                    .emit_decision_audit(&audit, Some(&req.request_id), None);
             }
             self.turn.push(json!({
                 "type": "approval_resolved", "request_id": req.request_id,
@@ -1540,15 +1717,16 @@ impl ApprovalHandler for RegistryApprovals {
 pub struct ActiveTurnRegistry {
     // One control spans the short gaps between turns of an in-progress workflow drive.
     drives: Mutex<HashMap<String, TurnControl>>,
-    turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
+    turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>>,
     store: EventSink,
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
+    /// Why the approval journal could not be opened, when it could not.
+    journal_unopened: Option<String>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
     approvals_listener: ApprovalsListenerSlot,
-    /// Each run's answer to "run a local test server", shared with its turns.
-    local_servers: Arc<LocalServerAnswers>,
     act_seen: act_log::SharedSeen,
 }
 
@@ -1565,14 +1743,98 @@ impl ActiveTurnRegistry {
     pub fn new(store: EventSink) -> Self {
         ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::default(),
             store,
+            store_writer: None,
+            journal_unopened: None,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
-            local_servers: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
         }
+    }
+
+    /// [`Self::new`], with each record journaled at `journal` and then written to the store
+    /// by `append` on a thread of its own ([`store_writer`]): an automatic approval is answered
+    /// before its record reaches the store, and a process kill loses nothing. Records a previous
+    /// run journaled and never stored are written first. When an append keeps failing, each
+    /// running turn's live stream says so (`store_write_failed`) and [`Self::store_pending`]
+    /// counts what waits. A journal that cannot be opened or written is logged and reported
+    /// ([`Self::journal_trouble`]): records then live only in memory until stored.
+    pub fn recording_after_answers(
+        append: store_writer::StoreAppend,
+        journal: Option<&std::path::Path>,
+        retry: store_writer::Retry,
+    ) -> Self {
+        let (journal, journal_unopened) = match journal.map(store_writer::Journal::open) {
+            Some(Ok((journal, left))) => {
+                if !left.is_empty() {
+                    tracing::info!(
+                        records = left.len(),
+                        "storing the records a previous run journaled and never stored"
+                    );
+                }
+                (Some(journal), None)
+            }
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "the approval journal could not be opened; answered approvals are kept in memory until stored, and a process kill could lose one");
+                (None, Some(e.to_string()))
+            }
+            None => (None, None),
+        };
+        let turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>> = Arc::default();
+        let live = Arc::downgrade(&turns);
+        let on_failure: store_writer::StoreFailure = Arc::new(move |error: &str, waiting| {
+            let Some(turns) = live.upgrade() else {
+                return;
+            };
+            let running: Vec<_> = turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for turn in running {
+                turn.push(json!({"type": STORE_WRITE_FAILED, "waiting": waiting, "error": error}));
+            }
+        });
+        let writer = Arc::new(store_writer::StoreWriter::spawn(
+            append, journal, retry, on_failure,
+        ));
+        let queued = writer.clone();
+        ActiveTurnRegistry {
+            store_writer: Some(writer),
+            journal_unopened,
+            turns,
+            ..Self::new(Arc::new(move |event| queued.send(event)))
+        }
+    }
+
+    /// Waits until every record sent to the store has been tried (at most about
+    /// [`store_writer::FLUSH_DEADLINE`]); how many still wait.
+    #[cfg(test)]
+    pub fn flush_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.flush())
+    }
+
+    /// The last flush before the daemon closes the store: every record is tried once more, for
+    /// at most about [`store_writer::FLUSH_DEADLINE`], and then the writer stops, so it never
+    /// writes to a closed store. How many records wait in the journal for the next start.
+    pub fn close_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.close())
+    }
+
+    /// Why the approval journal is in trouble (it could not be opened, tidied when opened, or
+    /// written): a process kill could lose a record. It stays until the daemon restarts.
+    pub fn journal_trouble(&self) -> Option<String> {
+        self.journal_unopened
+            .clone()
+            .or_else(|| self.store_writer.as_ref()?.journal_trouble())
+    }
+
+    /// How many records failed to reach the store and wait to be tried again.
+    pub fn store_pending(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.pending())
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved
@@ -1879,6 +2141,8 @@ impl ActiveTurnRegistry {
         let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
         let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
+        let claude_dir_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
+            Arc::new(Mutex::new(spec.approval_policy.claude_config_dir.clone()));
         let cli_slot = crate::driver::CliSlot::default();
         let turn = Arc::new(LiveTurn {
             decisions,
@@ -1909,6 +2173,7 @@ impl ActiveTurnRegistry {
                 dropped: 0,
                 pending: HashMap::new(),
                 confirmed_checks: None,
+                harness_session_id: spec.approval_policy.harness_session_id.clone(),
                 parked: HashMap::new(),
                 consumed_steers: Vec::new(),
                 steer: None,
@@ -1922,10 +2187,11 @@ impl ActiveTurnRegistry {
             changed: Condvar::new(),
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
+            claude_config_dir: claude_dir_slot.clone(),
             cli: cli_slot.clone(),
             store: self.store.clone(),
+            store_writer: self.store_writer.clone(),
             approvals_listener: self.approvals_listener.clone(),
-            local_servers: self.local_servers.clone(),
             act_seen: self.act_seen.clone(),
         });
         let sink = RegistrySink {
@@ -1939,6 +2205,7 @@ impl ActiveTurnRegistry {
             .with_sandbox_controller(sandbox)
             .with_agent_anchor(agent_anchor)
             .with_xdg_config_home_slot(xdg_slot)
+            .with_claude_config_dir_slot(claude_dir_slot)
             .with_cli_slot(cli_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
@@ -2010,8 +2277,9 @@ impl ActiveTurnRegistry {
             std::mem::take(&mut st.readonly_auto_allowed)
         };
         let project_id = turn.project_id.as_deref().unwrap_or("");
-        for ((action_id, action_label, decider), (level, count)) in readonly_summary {
+        for (key, (level, count, slowest)) in readonly_summary {
             if count > 0 {
+                let (action_id, action_label, decider) = key.clone();
                 let audit = AuditEvent::read_only_summary(
                     project_id,
                     &turn.workflow_id,
@@ -2022,12 +2290,31 @@ impl ActiveTurnRegistry {
                     count,
                 )
                 .with_decider(decider);
-                turn.emit_decision_audit(&audit, None);
+                match &turn.store_writer {
+                    // One journal line holds the final summary and retires the running one.
+                    Some(writer) => {
+                        writer.send_final(
+                            &turn.readonly_key(&key),
+                            turn.decision_event(&audit, None, Some(slowest)),
+                        );
+                        turn.tell_agent(&audit, None);
+                    }
+                    None => turn.emit_decision_audit(&audit, None, Some(slowest)),
+                }
             }
         }
         turn.act_finish(status);
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
+        // A reader woken by `turn_finished` finds the turn's records in the store, and the
+        // turn's own last record is there once it is done.
+        let flush = || {
+            if let Some(writer) = &turn.store_writer {
+                writer.flush();
+            }
+        };
+        flush();
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
+        flush();
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
@@ -2167,7 +2454,6 @@ impl ActiveTurnRegistry {
         decision: ApprovalDecision,
         reason: Option<&str>,
     ) -> Result<Value, HubError> {
-        let mut decision = decision;
         let (tx, meta) = {
             let mut st = turn.lock();
             let meta = st
@@ -2184,27 +2470,6 @@ impl ActiveTurnRegistry {
                         st.confirmed_checks = Some(confirmed);
                     }
                 }
-                // "Run a local test server": the answer holds for the rest of the run.
-                if approval.local_server {
-                    let allowed = matches!(choice, ApprovalChoice::AllowOnce);
-                    turn.local_servers.set(&turn.workflow_id, allowed);
-                    if let ApprovalDecision::Deny { reason } = &mut decision {
-                        *reason = format!("{LOCAL_SERVER_DENIED} ({reason})");
-                    }
-                }
-                let ticket_command = approval
-                    .local_server_ticket
-                    .as_deref()
-                    .filter(|_| matches!(choice, ApprovalChoice::AllowOnce));
-                if let Some(command) = ticket_command {
-                    if turn.sandbox.mint_local_server_ticket(request_id, command) {
-                        st.act.loosened(&approval.request);
-                    } else {
-                        tracing::warn!(
-                            "could not write a local test server ticket; the command runs without one"
-                        );
-                    }
-                }
                 tx
             });
             (tx, meta)
@@ -2214,38 +2479,41 @@ impl ActiveTurnRegistry {
                 "no pending approval with that request_id (it may have timed out)",
             ));
         };
+        // Recorded (journaled) before the tool call gets the answer: a kill between the two
+        // never leaves an answer the agent acted on without its record.
+        let (choice_id, outcome) = match choice {
+            ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
+            ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
+        };
+        let (action_id, action_label, level, parts, routing) = meta
+            .map(|m| (m.action_id, m.action_label, m.level, m.parts, m.routing))
+            .unwrap_or_else(|| {
+                (
+                    "tool:unknown".to_owned(),
+                    "Run tool".to_owned(),
+                    ALWAYS_HUMAN,
+                    Vec::new(),
+                    None,
+                )
+            });
+        // The request's shape, so an answered row groups with the request it answers.
+        let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
+        let mut audit = AuditEvent::human_resolution(
+            turn.project_id.as_deref().unwrap_or(""),
+            &turn.workflow_id,
+            DecisionKind::ToolApproval,
+            action_id,
+            action_label,
+            level,
+            turn.policy.dial,
+            outcome,
+            choice_id,
+        )
+        .with_shape(shape);
+        // How the ask reached the person (the agent's question, above the dial, ...).
+        audit.routing = routing;
+        turn.emit_decision_audit(&audit, Some(request_id), None);
         let delivered = tx.send(decision.clone()).is_ok();
-        if delivered {
-            let (choice_id, outcome) = match choice {
-                ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
-                ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
-            };
-            let (action_id, action_label, level, parts) = meta
-                .map(|m| (m.action_id, m.action_label, m.level, m.parts))
-                .unwrap_or_else(|| {
-                    (
-                        "tool:unknown".to_owned(),
-                        "Run tool".to_owned(),
-                        ALWAYS_HUMAN,
-                        Vec::new(),
-                    )
-                });
-            // The request's shape, so an answered row groups with the request it answers.
-            let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
-            let audit = AuditEvent::human_resolution(
-                turn.project_id.as_deref().unwrap_or(""),
-                &turn.workflow_id,
-                DecisionKind::ToolApproval,
-                action_id,
-                action_label,
-                level,
-                turn.policy.dial,
-                outcome,
-                choice_id,
-            )
-            .with_shape(shape);
-            turn.emit_decision_audit(&audit, Some(request_id));
-        }
         let mut resolved = json!({
             "type": "approval_resolved", "request_id": request_id,
             "decision": decision, "cause": if delivered { "operator" } else { "disconnected" },
@@ -2969,94 +3237,6 @@ mod tests {
         }
     }
 
-    /// A call the rules would run that the acting decider escalates names the decider.
-    #[test]
-    fn a_call_the_decider_escalates_names_the_decider() {
-        #[derive(Debug)]
-        struct EscalatingJev;
-        impl DecisionEngine for EscalatingJev {
-            fn decision_module_act_enabled(&self) -> bool {
-                true
-            }
-            fn evaluate(
-                &self,
-                point: &tamma_decide::DecisionPoint,
-                _state: &tamma_decide::DecisionState,
-            ) -> tamma_decide::Evaluation {
-                let answers = BTreeMap::from([(
-                    "escalate".into(),
-                    tamma_decide::Answer::Choice {
-                        choice: "escalate".into(),
-                        confidence: 0.9,
-                        probabilities: BTreeMap::from([
-                            ("proceed".into(), 0.1),
-                            ("escalate".into(), 0.9),
-                        ]),
-                    },
-                )]);
-                tamma_decide::Evaluation {
-                    point_id: point.id.clone(),
-                    inputs_hash: "fake".into(),
-                    answers,
-                    option_order: BTreeMap::new(),
-                    chosen_action: "escalate".into(),
-                    engine: "jev".into(),
-                    fallback_reason: None,
-                    model: Some(tamma_decide::MODEL.into()),
-                    latency_ms: 1,
-                    input_tokens: 10,
-                    output_tokens: None,
-                    cost_usd: 0.0,
-                }
-            }
-        }
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("a.txt"), "x").unwrap();
-        let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
-        let cap = stored.clone();
-        let registry = ActiveTurnRegistry::new(Arc::new(move |e| {
-            cap.lock().unwrap().push(e);
-        }));
-        let mut spec = serde_json::from_value::<TurnStartSpec>(
-            json!({"workflow_id": "wf-esc", "input": "read"}),
-        )
-        .unwrap()
-        .turn_spec();
-        spec.cwd = Some(root.path().to_path_buf());
-        spec.approval_policy = crate::approvals::ReadPolicy {
-            dial: 80,
-            ..Default::default()
-        };
-        let (_turn, exec) = registry
-            .register(
-                Arc::new(EscalatingJev),
-                &spec,
-                None,
-                true,
-                Duration::from_secs(2),
-                None,
-                None,
-            )
-            .unwrap();
-        exec.sink
-            .on_event(TurnEvent::ApprovalRequested(ApprovalRequest {
-                request_id: "req-esc".into(),
-                tool_name: "Read".into(),
-                input: json!({"file_path": root.path().join("a.txt")}),
-                tool_use_id: None,
-                suggestions: None,
-                tool_set: None,
-            }));
-        let request = stored
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| e.event_type == ev::APPROVAL_REQUESTED)
-            .map(|e| e.payload.clone())
-            .expect("the escalated call is put to the person");
-        assert_eq!(request["reasonCode"], "decider_escalated", "{request}");
-    }
-
     /// The card names the guard that put it to the person even when the audit's level is within
     /// the dial, says where in the run it asked, and carries the shape key its answer groups by.
     /// The answer keeps the person's "Allow once" reason (redacted) and the request's parts.
@@ -3081,7 +3261,9 @@ mod tests {
         spec.stage_id = Some("implement".into());
         spec.place.step_id = Some("produce:r0:a1".into());
         spec.place.step_role = Some("tester".into());
-        // A read-only step: an edit inside the checkout is within the dial but out of scope.
+        // A read-only step. A plain `rm` of a project file there the Orchestrator refuses
+        // itself; one whose path the shell and Windows read differently (a backslash) is not
+        // clear to the rules, so it goes to the person within the dial (`guard_needs_person`).
         spec.approval_policy = crate::approvals::ReadPolicy {
             dial: 80,
             worktree_edits: false,
@@ -3101,7 +3283,7 @@ mod tests {
         let req = ApprovalRequest {
             request_id: "req-rm".into(),
             tool_name: "Bash".into(),
-            input: json!({"command": "rm -f a.txt"}),
+            input: json!({"command": r"rm -f a\b.txt"}),
             tool_use_id: Some("toolu-rm".into()),
             suggestions: None,
             tool_set: None,
@@ -3124,7 +3306,7 @@ mod tests {
         };
         // The audit alone reads as within the dial; the card says which guard asked.
         assert!(asked["level"].as_u64().is_some_and(|l| l <= 80), "{asked}");
-        assert_eq!(request["reasonCode"], "read_only_step", "{request}");
+        assert_eq!(request["reasonCode"], "shell_outside_checkout", "{request}");
         assert_eq!(request["stageId"], "implement", "{request}");
         assert_eq!(request["phase"], "implement", "{request}");
         assert_eq!(request["stepId"], "produce:r0:a1", "{request}");
@@ -3146,7 +3328,7 @@ mod tests {
                 &parts
             ))
         );
-        assert!(key.starts_with("rm -f") && !key.contains("a.txt"), "{key}");
+        assert!(key.starts_with("rm -f") && !key.contains("b.txt"), "{key}");
 
         let note = format!("ship it, {token} {}", "x".repeat(4000));
         registry
@@ -3190,18 +3372,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_approval_audits_reflect_fast_decisions_tightening_human_resolution_and_readonly_batching(
-    ) {
+    fn tool_approval_audits_reflect_no_model_under_the_dial_human_resolution_and_readonly_batching()
+    {
         use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
 
-        #[derive(Debug)]
-        struct TightenToAskEngine;
+        #[derive(Debug, Default)]
+        struct TightenToAskEngine(std::sync::atomic::AtomicUsize);
         impl DecisionEngine for TightenToAskEngine {
             fn configure(&self, point: &mut DecisionPoint) {
                 point.mode = DecisionMode::Act;
                 point.thresholds.insert("ask".into(), 0.5);
             }
             fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 let mut answers = BTreeMap::new();
                 answers.insert(
                     "disposition".into(),
@@ -3236,8 +3419,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), "hello").unwrap();
 
-        // 1. Fast decisions tightening Run -> Ask records escalate + decider=fast_decisions,
-        //    and human resolution records decider=user + choice=allow_session without leaking reason.
+        // 1. A known action under the dial that the rules allow runs at once (owner's rule,
+        //    2026-12-06): the model is not asked, so it cannot tighten it (supervisor's
+        //    option-A ruling on #578). An ask the rules escalate is
+        //    resolved by the person: decider=user, without leaking the person's comment.
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
         let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -3256,9 +3441,10 @@ mod tests {
             commands: Vec::new(),
             ..Default::default()
         };
+        let engine = Arc::new(TightenToAskEngine::default());
         let (turn, exec) = registry
             .register(
-                Arc::new(TightenToAskEngine),
+                engine.clone(),
                 &spec,
                 None,
                 true,
@@ -3267,16 +3453,30 @@ mod tests {
                 None,
             )
             .unwrap();
-        let req = ApprovalRequest {
-            request_id: "req-tighten".into(),
+        let in_scope = ApprovalRequest {
+            request_id: "req-in-scope".into(),
             tool_name: "Read".into(),
             input: json!({"file_path": root.path().join("a.txt")}),
             tool_use_id: Some("toolu-tighten".into()),
             suggestions: None,
             tool_set: None,
         };
+        assert_eq!(exec.decide(&in_scope), ApprovalDecision::AllowOnce);
+        assert_eq!(engine.0.load(Ordering::SeqCst), 0, "a model was asked");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("b.txt"), "x").unwrap();
+        let req = ApprovalRequest {
+            request_id: "req-tighten".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": outside.path().join("b.txt")}),
+            tool_use_id: Some("toolu-outside".into()),
+            suggestions: None,
+            tool_set: None,
+        };
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(req.clone()));
+        // Above the dial: the model may still review what the rules do not allow.
+        assert!(engine.0.load(Ordering::SeqCst) > 0);
 
         // The card put to the person is recorded with its request id, so the wait can be
         // measured from the store alone.
@@ -3292,11 +3492,11 @@ mod tests {
             let r = &requests[0];
             assert_eq!(r["requestId"], "req-tighten");
             assert_eq!(r["turnId"], turn.turn_id.as_str());
-            assert_eq!(r["toolCallId"], "toolu-tighten");
+            assert_eq!(r["toolCallId"], "toolu-outside");
             assert_eq!(r["timeoutMs"], 2000);
             assert!(r["actionId"].as_str().is_some_and(|a| !a.is_empty()), "{r}");
             assert!(r.get("input").is_none(), "no tool input: {r}");
-            assert_eq!(r["reasonCode"], "fast_decisions", "{r}");
+            assert_eq!(r["reasonCode"], "dial", "{r}");
         }
 
         {
@@ -3311,8 +3511,8 @@ mod tests {
             assert_eq!(audits[0].payload["projectId"], "proj-real");
             assert_eq!(audits[0].payload["outcome"], "escalate");
             assert_eq!(audits[0].payload["escalate"], true);
-            assert_eq!(audits[0].payload["decider"], "fast_decisions");
-            assert_eq!(audits[0].payload["reasonCode"], "fast_decisions_tightened");
+            assert_eq!(audits[0].payload["decider"], "rules");
+            assert_eq!(audits[0].payload["reasonCode"], "exceeds_dial");
             assert!(audits[0].payload.get("choice").is_none());
         }
 
@@ -3417,6 +3617,8 @@ mod tests {
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+        // The slowest of the batched automatic answers.
+        assert!(summary_events[0].payload["delayMs"].is_u64());
         assert!(
             summary_events[0].payload.get("requestId").is_none(),
             "a summary of many calls answers no one request"
@@ -3521,7 +3723,8 @@ mod tests {
             .collect();
         assert_eq!(jev_ro_summary.len(), 1);
         assert_eq!(jev_ro_summary[0].payload["count"], 4);
-        assert_eq!(jev_ro_summary[0].payload["decider"], "fast_decisions");
+        // Acting fast decisions are not asked about a read the rules allow.
+        assert_eq!(jev_ro_summary[0].payload["decider"], "rules");
         assert_eq!(jev_ro_summary[0].payload["reasonCode"], "read_only_summary");
 
         // 3. Non-interactive turn (timeout=None) records outcome=refuse, escalate=false, choice=deny.
@@ -3690,258 +3893,6 @@ mod tests {
             by_request("edit-out").audit.outcome,
             DecisionOutcome::Escalate
         );
-    }
-
-    /// `net.listen.local`: a turn whose sandbox can give a local test server asks once per run,
-    /// only for the confirmed test command, and only after the sandbox refused a listen. The
-    /// answer holds for the run; a refusal tells the agent why. No other command gets a ticket.
-    #[test]
-    fn a_refused_listen_asks_once_per_run_and_only_for_the_confirmed_test_command() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            json!({"scripts": {"test": "node --test"}}).to_string(),
-        )
-        .unwrap();
-        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let keep = stored.clone();
-        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
-            keep.lock().unwrap().push(serde_json::to_value(&e).unwrap());
-        })));
-        let weak = Arc::downgrade(&registry);
-        let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let answer = Arc::new(Mutex::new(ApprovalChoice::AllowOnce));
-        let (seen, choice) = (cards.clone(), answer.clone());
-        let notify: TurnNotifier = Arc::new(move |id, event| {
-            if kind_of(&event.event) == "approval_requested" {
-                seen.lock().unwrap().push(event.event.clone());
-                let request = event.event["request_id"].as_str().unwrap().to_owned();
-                let c = *choice.lock().unwrap();
-                weak.upgrade()
-                    .unwrap()
-                    .respond(id, &request, c, None)
-                    .unwrap();
-            }
-        });
-        let start = |workflow: &str, dial: u8| {
-            let mut spec = serde_json::from_value::<TurnStartSpec>(
-                json!({"workflow_id": workflow, "role": "implementer", "input": "fix"}),
-            )
-            .unwrap()
-            .turn_spec();
-            spec.cwd = Some(root.clone());
-            spec.approval_policy = crate::approvals::ReadPolicy {
-                dial,
-                worktree_edits: true,
-                commands: vec![vec!["npm".into(), "test".into()]],
-                ..Default::default()
-            };
-            let (turn, exec) = registry
-                .register(
-                    Arc::new(tamma_decide::RulesEngine),
-                    &spec,
-                    None,
-                    true,
-                    Duration::from_secs(2),
-                    None,
-                    Some(notify.clone()),
-                )
-                .unwrap();
-            let files = crate::sandbox::LocalServerFiles {
-                tickets_dir: root.join(format!("{workflow}-tickets")),
-                refused_marker: root.join(format!("{workflow}-refused")),
-            };
-            std::fs::create_dir(&files.tickets_dir).unwrap();
-            exec.sandbox_controller().arm_for_tests(files.clone());
-            (turn, exec, files)
-        };
-        // A ticketed command's ticket file: `TAMMA_LOCAL_SERVER_TICKET=<nonce> <command>`.
-        let ticket_file =
-            |files: &crate::sandbox::LocalServerFiles, ticketed: &str, command: &str| {
-                let nonce = ticketed
-                    .strip_prefix(&format!("{}=", crate::sandbox::LOCAL_SERVER_TICKET_ENV))
-                    .and_then(|rest| rest.strip_suffix(&format!(" {command}")))
-                    .expect("the approved command with its ticket in front");
-                files.tickets_dir.join(nonce)
-            };
-        // Decides `command`; returns (allowed, the ticketed command it runs, cards so far).
-        let run = |exec: &TurnExecutionContext, id: &str, command: &str| {
-            let req = bash(id, command);
-            exec.sink
-                .on_event(TurnEvent::ApprovalRequested(req.clone()));
-            let d = exec.decide(&req);
-            let ticket = exec
-                .sandbox_controller()
-                .take_local_server_ticket(id, d.is_allow());
-            (d, ticket, cards.lock().unwrap().len())
-        };
-
-        let (turn, exec, files) = start("wf-deny", 75);
-        // Before any refused listen: the test command runs as before, without a ticket.
-        let (d, ticket, n) = run(&exec, "t0", "npm test");
-        assert!(d.is_allow());
-        assert_eq!((ticket, n), (None, 0));
-        std::fs::write(&files.refused_marker, b"1").unwrap();
-        // A command other than the confirmed test command never goes with a server.
-        for (i, other) in [
-            "npm test && node server.js",
-            "PORT=1 npm test",
-            "node server.js",
-            "npm test | tee log",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (_, ticket, _) = run(&exec, &format!("o{i}"), other);
-            assert_eq!(ticket, None, "{other}");
-        }
-        assert!(
-            cards
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|c| c.get("local_server").is_none()),
-            "{:?}",
-            cards.lock().unwrap()
-        );
-        let before = cards.lock().unwrap().len();
-        // The confirmed test command asks, with the local server card. The person says no.
-        *answer.lock().unwrap() = ApprovalChoice::Deny;
-        let (d, ticket, n) = run(&exec, "t1", "npm test");
-        assert_eq!(n, before + 1);
-        assert_eq!(cards.lock().unwrap()[before]["local_server"], json!(true));
-        // Its request names the action asked about and why: above the dial.
-        let request = stored
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| {
-                e["event_type"] == ev::APPROVAL_REQUESTED && e["payload"]["requestId"] == "t1"
-            })
-            .map(|e| e["payload"].clone())
-            .expect("the local server card is recorded");
-        assert_eq!(
-            (&request["actionId"], &request["reasonCode"]),
-            (&json!("net.listen.local"), &json!("dial")),
-            "{request}"
-        );
-        let ApprovalDecision::Deny { reason } = d else {
-            panic!("the person said no");
-        };
-        assert!(reason.starts_with(LOCAL_SERVER_DENIED), "{reason}");
-        assert_eq!(ticket, None);
-        // The answer holds for the run: no more cards, the tests run without a server.
-        let (d, ticket, n) = run(&exec, "t2", "npm test");
-        assert!(d.is_allow());
-        assert_eq!((ticket, n), (None, before + 1));
-        assert_eq!(turn.local_servers.get("wf-deny"), Some(false));
-
-        // Another run: the person allows it; that run and every later one carry a ticket.
-        *answer.lock().unwrap() = ApprovalChoice::AllowOnce;
-        let (_turn2, exec2, files2) = start("wf-allow", 75);
-        std::fs::write(&files2.refused_marker, b"1").unwrap();
-        let before = cards.lock().unwrap().len();
-        let (d, ticket, n) = run(&exec2, "a1", "npm test");
-        assert!(d.is_allow());
-        assert_eq!(n, before + 1);
-        assert_eq!(cards.lock().unwrap()[before]["local_server"], json!(true));
-        let ticket = ticket.expect("an allowed card gives this run its ticket");
-        assert!(ticket_file(&files2, &ticket, "npm test").is_file());
-        let (d, again, n) = run(&exec2, "a2", "npm run test");
-        assert!(d.is_allow());
-        assert_eq!(n, before + 1, "asked once per run");
-        let again = again.expect("every later run of the command carries a ticket");
-        assert_ne!(
-            ticket_file(&files2, &again, "npm run test"),
-            ticket_file(&files2, &ticket, "npm test"),
-            "a new ticket for every run of the command"
-        );
-        let (_, other, _) = run(&exec2, "a3", "npm test; node server.js");
-        assert_eq!(other, None);
-        // Each call that went out with a ticket records ACT.SANDBOX.LOOSENED when it completes:
-        // the person's answer for the first, the run's for the next; `ticketSpent` once the launcher
-        // spent the ticket (here: its file is gone).
-        std::fs::remove_file(ticket_file(&files2, &again, "npm run test")).unwrap();
-        let call = |exec: &TurnExecutionContext, id: &str, command: &str| {
-            exec.sink.on_event(TurnEvent::ToolCallStarted {
-                call_id: id.into(),
-                name: "Bash".into(),
-                input: json!({ "command": command }),
-                tool_set: None,
-            });
-            exec.sink.on_event(TurnEvent::ToolCallCompleted {
-                call_id: id.into(),
-                output: String::new(),
-                is_error: false,
-                exit_code: Some(0),
-            });
-        };
-        for (id, command) in [
-            ("a1", "npm test"),
-            ("a2", "npm run test"),
-            ("a3", "npm test; node server.js"),
-        ] {
-            call(&exec2, id, command);
-        }
-        call(&exec, "t2", "npm test");
-        let act = |event_type: &str, id: &str| -> Vec<Value> {
-            stored
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|e| e["event_type"] == event_type && e["payload"]["toolCallId"] == id)
-                // As a reader sees it: the defaults stored events leave out filled back in.
-                .map(|e| tamma_core::act_events::full(event_type, &e["payload"]))
-                .collect()
-        };
-        let loosened = |id: &str| act(tamma_core::act_events::SANDBOX_LOOSENED, id);
-        let fields = |p: &Value| {
-            (
-                p["actionId"].clone(),
-                p["level"].clone(),
-                p["decision"].clone(),
-                p["allowance"].clone(),
-                p["ticketSpent"].clone(),
-            )
-        };
-        let listen_level = crate::approvals::local_server_action().0;
-        assert_eq!(
-            loosened("a1").iter().map(fields).collect::<Vec<_>>(),
-            [(
-                json!("net.listen.local"),
-                json!(listen_level),
-                json!("asked"),
-                json!("local_server"),
-                json!(false)
-            )]
-        );
-        assert_eq!(
-            loosened("a2").iter().map(fields).collect::<Vec<_>>(),
-            [(
-                json!("net.listen.local"),
-                json!(listen_level),
-                json!("auto"),
-                json!("local_server"),
-                json!(true)
-            )]
-        );
-        assert!(loosened("a3").is_empty() && loosened("t2").is_empty());
-        // The person's answer is the call's own gate.
-        let started = act(tamma_core::act_events::TOOL_STARTED, "a1");
-        assert_eq!(
-            (&started[0]["actionId"], &started[0]["decision"]),
-            (&json!("net.listen.local"), &json!("asked"))
-        );
-
-        // At a dial that covers `net.listen.local`, nobody is asked.
-        let (_turn3, exec3, files3) = start("wf-dial", 90);
-        std::fs::write(&files3.refused_marker, b"1").unwrap();
-        let before = cards.lock().unwrap().len();
-        let (d, ticket, n) = run(&exec3, "d1", "npm test");
-        assert!(d.is_allow());
-        assert!(ticket.is_some());
-        assert_eq!(n, before);
     }
 
     /// #244: a project check whose script changed since the pin asks, and the card shows the
@@ -4527,6 +4478,15 @@ mod tests {
             "a blocked site is refused"
         );
         assert!(hosts.lists().blocked.iter().any(|k| k.host == NET_HOST));
+        // Refused when asked, not only at dispatch: no person is shown a card for it.
+        assert!(
+            !cards
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| { kind_of(c) == "approval_requested" && c["request_id"] == "flagged" }),
+            "the flagged send was carded before the block"
+        );
         // An auth challenge from another site (curl -v output): block.
         run(
             "challenge",
@@ -4586,9 +4546,206 @@ mod tests {
             .unwrap()
             .contains(token.as_str()));
     }
+
+    #[test]
+    fn session_started_plumbs_harness_session_id_for_own_tool_results_only() {
+        static TEST_STATE: std::sync::LazyLock<std::path::PathBuf> =
+            std::sync::LazyLock::new(|| {
+                let dir = tempfile::tempdir().unwrap().keep();
+                let root = tamma_core::paths::canonicalize(&dir).unwrap();
+                tamma_decide::env_floor::set_state_root(&root);
+                root
+            });
+        std::sync::LazyLock::force(&TEST_STATE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let own_session = "ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7";
+        let other_session = "11111111-2222-3333-4444-555555555555";
+        let proj = home
+            .join(".claude_msd")
+            .join("projects")
+            .join("-synthetic-tabby-worktree");
+        let own_spill_dir = proj.join(own_session).join("tool-results");
+        let other_spill_dir = proj.join(other_session).join("tool-results");
+        let memory_dir = proj.join("memory");
+        std::fs::create_dir_all(&own_spill_dir).unwrap();
+        std::fs::create_dir_all(&other_spill_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let own_spill = own_spill_dir.join("toolu_01synthetic.txt");
+        let other_spill = other_spill_dir.join("toolu_01other.txt");
+        let own_transcript = proj.join(format!("{own_session}.jsonl"));
+        let memory_file = memory_dir.join("MEMORY.md");
+        std::fs::write(&own_spill, "spilled output\n").unwrap();
+        std::fs::write(&other_spill, "other output\n").unwrap();
+        std::fs::write(&own_transcript, "{}\n").unwrap();
+        std::fs::write(&memory_file, "notes\n").unwrap();
+
+        let worktree = home.join("synthetic-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let keep = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            keep.lock().unwrap().push(serde_json::to_value(&e).unwrap());
+        })));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf", "project_id": "p1", "input": "test"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(worktree.clone());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let make_req = |id: &str, tool: &str, input: Value| ApprovalRequest {
+            request_id: id.into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: Some(id.into()),
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+
+        let approvals = RegistryApprovals {
+            turn: turn.clone(),
+            timeout: Duration::from_secs(1),
+            clock: Arc::new(crate::driver::PersonWaitClock::default()),
+        };
+        let decide_on_thread = |req: &ApprovalRequest| -> ApprovalDecision {
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            approvals.decide(req)
+        };
+
+        crate::env_access::with_transcripts_home_for_test(Some(&home), || {
+            // Before `SessionStarted`, harness_session_id is unknown -> refused fail-closed.
+            let pre = make_req(
+                "pre",
+                "Read",
+                json!({"file_path": own_spill.to_string_lossy()}),
+            );
+            assert_eq!(decide_on_thread(&pre), ApprovalDecision::deny(ENV_REFUSAL));
+
+            // Once `SessionStarted` arrives, `harness_session_id` is plumbed into `effective_policy`.
+            exec.sink.on_event(TurnEvent::SessionStarted {
+                native_thread_id: own_session.into(),
+            });
+
+            // Own-session `tool-results/` read-only is allowed automatically at dial 75.
+            let own_read = make_req(
+                "own-read",
+                "Read",
+                json!({"file_path": own_spill.to_string_lossy()}),
+            );
+            assert_eq!(decide_on_thread(&own_read), ApprovalDecision::AllowOnce);
+
+            // `ACT.TOOL.STARTED` also sees the plumbed session id and classifies as `fs.read` (level 1).
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: "own-read".into(),
+                name: "Read".into(),
+                input: json!({"file_path": own_spill.to_string_lossy()}),
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            });
+
+            // All negative boundaries remain refused with `ENV_REFUSAL`:
+            let mut refused_reqs = vec![
+                make_req(
+                    "other-read",
+                    "Read",
+                    json!({"file_path": other_spill.to_string_lossy()}),
+                ),
+                make_req(
+                    "own-write",
+                    "Write",
+                    json!({"file_path": own_spill.to_string_lossy(), "content": "tamper"}),
+                ),
+                make_req(
+                    "own-edit",
+                    "Edit",
+                    json!({
+                        "file_path": own_spill.to_string_lossy(),
+                        "old_string": "spilled",
+                        "new_string": "tamper",
+                    }),
+                ),
+                make_req(
+                    "own-jsonl",
+                    "Read",
+                    json!({"file_path": own_transcript.to_string_lossy()}),
+                ),
+                make_req(
+                    "memory-read",
+                    "Read",
+                    json!({"file_path": memory_file.to_string_lossy()}),
+                ),
+                make_req(
+                    "traversal",
+                    "Read",
+                    json!({"file_path": format!("{}/../../{own_session}.jsonl", own_spill_dir.display())}),
+                ),
+            ];
+            #[cfg(unix)]
+            {
+                let link = own_spill_dir.join("escape.txt");
+                std::os::unix::fs::symlink(&own_transcript, &link).unwrap();
+                refused_reqs.push(make_req(
+                    "symlink-escape",
+                    "Read",
+                    json!({"file_path": link.to_string_lossy()}),
+                ));
+            }
+            for r in &refused_reqs {
+                assert_eq!(
+                    decide_on_thread(r),
+                    ApprovalDecision::deny(ENV_REFUSAL),
+                    "must be refused via live turn gate: {}",
+                    r.request_id
+                );
+            }
+        });
+
+        drop(turn);
+        let started_own = stored
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e["event_type"] == tamma_core::act_events::TOOL_STARTED
+                    && e["payload"]["toolCallId"] == "own-read"
+            })
+            .cloned()
+            .expect("ACT.TOOL.STARTED for own-read");
+        assert_eq!(started_own["payload"]["actionId"], "fs.read");
+        assert_eq!(started_own["payload"]["level"], 1);
+        assert_eq!(started_own["payload"]["decision"], "auto");
+        assert_eq!(started_own["payload"]["decidedBy"], "tamma");
+    }
 }
 
 mod act_log;
 
 #[cfg(test)]
 mod registry_contract_tests;
+
+#[cfg(test)]
+mod orchestrator_route_tests;
+
+#[cfg(test)]
+mod approval_gate_tests;
+pub mod store_writer;
