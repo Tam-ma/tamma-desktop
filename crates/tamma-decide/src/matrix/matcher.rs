@@ -6331,20 +6331,25 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
 }
 
 /// The words [`build_command_shape`] counts as `positional`, as written: after the program
-/// (and its subcommand, when the shape names one), every word that is not an option, and every
-/// word after `--`.
+/// (and its subcommand, when the shape names one), every word that is not an option, every
+/// word after `--`, and the value of a `--name=value` option.
 fn positional_words(argv: &[String], has_subcommand: bool) -> Vec<String> {
     let mut after_dd = false;
     argv.iter()
         .skip(if has_subcommand { 2 } else { 1 })
-        .filter(|tok| {
-            if !after_dd && *tok == "--" {
+        .filter_map(|tok| {
+            if !after_dd && tok == "--" {
                 after_dd = true;
-                return false;
+                return None;
             }
-            after_dd || !tok.starts_with('-') || *tok == "-"
+            if after_dd || !tok.starts_with('-') || tok == "-" {
+                return Some(tok.clone());
+            }
+            // A value after `=` (`--target-dir=sub`) is an argument too.
+            tok.strip_prefix("--")
+                .and_then(|t| t.split_once('='))
+                .map(|(_, v)| v.to_owned())
         })
-        .cloned()
         .collect()
 }
 

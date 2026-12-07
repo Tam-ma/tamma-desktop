@@ -447,8 +447,13 @@ fn without_a_memory_the_card_offers_nothing_and_always_is_refused() {
     let t = turn("p1", ApprovalMemory::default(), always_allow);
     ask(&t, &bash("a", "git status"));
     ask(&t, &bash("b", "git status"));
-    // The shape could be remembered, but nothing would keep it: still asks each time.
-    assert_eq!(t.cards.lock().unwrap().len(), 2);
+    // The shape could be remembered, but nothing would keep it: still asks each time, and the
+    // card offers no "Always" its answer could not keep.
+    let cards = t.cards.lock().unwrap().clone();
+    assert_eq!(cards.len(), 2);
+    for card in &cards {
+        assert!(card.get("remember").is_none(), "{card}");
+    }
     assert!(t
         .answers
         .lock()
@@ -851,23 +856,16 @@ fn remembering_one_rm_never_answers_another() {
 }
 
 /// Round 2 of the #581 review, finding 3. Owner rule: every approval is recorded with why it
-/// asked. A request a person was asked about carries its reason on `DECISION.APPROVAL.REQUESTED`
-/// (`read_only_step`: the step may not change the checkout). The request a remembered decision
-/// answers puts no card up, so no such event exists, and its `DECISION.AUDIT.MADE` carries the
-/// reason `remembered_decision` in place of the rules' own reason. For a read-only step's
-/// out-of-scope command the level is within the dial (`touch` is 25, the dial is 75), so nothing
-/// in the record says why it would have asked.
+/// asked. A request a person was asked about carries its reason on `DECISION.APPROVAL.REQUESTED`.
+/// The request a remembered decision answers puts no card up, so no such event exists, and its
+/// `DECISION.AUDIT.MADE` carries the reason `remembered_decision` in place of the rules' own
+/// reason, so it must say why the gate would have asked (`askReason`). (Since #578 a read-only
+/// step's below-dial ask is the Orchestrator's to answer, so the person is asked, and memory
+/// consulted, only for what the Orchestrator passes on: here, above the dial.)
 #[test]
 fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
     let rows = Arc::new(Rows::default());
-    let t = turn_in_step(
-        "p1",
-        project_memory(&rows, "p1"),
-        Some(always_allow),
-        Arc::new(tamma_decide::RulesEngine),
-        75,
-        false,
-    );
+    let t = turn("p1", project_memory(&rows, "p1"), always_allow);
     // The first ask is a card; the person says "always allow".
     assert_eq!(
         ask(&t, &bash("first", "touch a")),
@@ -883,7 +881,7 @@ fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
         .map(|e| e["payload"].clone())
         .collect();
     assert!(
-        asked.iter().any(|a| a["reasonCode"] == "read_only_step"),
+        asked.iter().any(|a| a["reasonCode"] == "dial"),
         "control: the card records why it asked: {asked:#?}"
     );
     // The second is answered from memory, with no card.
@@ -897,8 +895,8 @@ fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
         .filter(|a| a["reasonCode"] == "remembered_decision")
         .collect();
     assert_eq!(remembered.len(), 1, "{remembered:#?}");
-    assert!(
-        remembered[0].to_string().contains("read_only_step"),
+    assert_eq!(
+        remembered[0]["askReason"], "dial",
         "the remembered answer does not say why it would have asked: {}",
         remembered[0]
     );

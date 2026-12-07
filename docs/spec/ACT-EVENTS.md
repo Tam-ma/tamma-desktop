@@ -135,7 +135,7 @@ threads. Older events aren't retagged.
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
 | `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. This holds for the rest of the turn: once any answer was dropped, every later call with no answer on record reads `unknown`, since the dropped one may have been its. |
-| `decidedBy` | `tamma` (Tamma's gate decided), `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
+| `decidedBy` | `tamma` (Tamma's gate decided, or a person answered its card), `orchestrator` (an agent's ask the Orchestrator answered itself, bound by a rule: `decision` is `auto` when it allowed and `denied` when it refused; no person was asked, see [AGENT-ASKS.md](AGENT-ASKS.md)); a change a read-only step's run makes to the worktree is recorded as `STEP.WORKTREE.CHANGED`, see the same page, `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
 
 | event | gate fields |
 |---|---|
@@ -553,7 +553,8 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 - an option the shape can't read;
 - a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
 - a part no command-map entry reads (a `map.*` reason);
-- an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.` or `..`, `~` or a `$` variable, or a folder on disk (`rm -r src`).
+- an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.`, any path through `..` (`../package.json`), a git magic pathspec (`:/`, `:(top)`), `~` or a `$` variable, or a folder on disk (`rm -r src`). The value of a `--name=value` option counts as an argument;
+- inline code for an interpreter (`python3 -c`, `node -e`, `perl -e`).
 
 The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
 

@@ -851,6 +851,12 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::RememberedDecision) => {
             "answered from a decision you remembered for this project".into()
         }
+        Some(ReasonCode::OrchestratorAllowed) => {
+            "Tamma allowed it for the agent because it fits the step".into()
+        }
+        Some(ReasonCode::OrchestratorRefused) => {
+            "Tamma refused it for the agent because it does not fit the step".into()
+        }
         None => "the reason was not recorded.".into(),
     }
 }
@@ -1396,6 +1402,13 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            // An Orchestrator entry answers only the Orchestrator's asks: not "you".
+            let remembered_by = p.get("remembered").and_then(|r| r.get("source"));
+            let reason = if remembered_by.and_then(Value::as_str) == Some("orchestrator") {
+                "answered from a decision Tamma remembered for this project".to_owned()
+            } else {
+                reason
+            };
             let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",

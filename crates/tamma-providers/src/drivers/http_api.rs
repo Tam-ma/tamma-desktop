@@ -847,20 +847,6 @@ fn mentions_context_overflow(lc: &str) -> bool {
     .any(|m| lc.contains(m))
 }
 
-fn mentions_quota(lc: &str) -> bool {
-    [
-        "insufficient_quota",
-        "quota",
-        "billing",
-        "credit balance",
-        "out of credits",
-        "insufficient credits",
-        "exceeded your current",
-    ]
-    .iter()
-    .any(|m| lc.contains(m))
-}
-
 /// A key or token the provider refused, reported as a 400 (Gemini's `API_KEY_INVALID`).
 fn mentions_bad_credentials(lc: &str) -> bool {
     [
@@ -952,14 +938,18 @@ fn classify_http_for(
     let mut e = match status {
         401 | 403 => ProviderError::new(ErrorKind::AuthExpired, &msg),
         402 => quota_error(&msg),
-        429 if mentions_quota(&lc) => quota_error(&msg),
+        429 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
         429 => ProviderError::new(ErrorKind::RateLimited, &msg),
         413 => ProviderError::new(ErrorKind::ContextOverflow, &msg),
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
         // A 400 about this account (credit, key, model), not the request itself.
-        400 | 422 if mentions_quota(&lc) => quota_error(&msg),
+        400 | 422 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
         400 | 422 if mentions_bad_credentials(&lc) => {
             ProviderError::new(ErrorKind::AuthExpired, &msg)
         }
@@ -1917,6 +1907,44 @@ mod tests {
         );
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
+    }
+
+    /// A 429 body is read by the same rule as a tool's error text: OpenAI's free-tier body
+    /// (a retry in seconds, and a link to `/account/billing`) is a rate limit either way, and
+    /// a per-day window with credits to add is used up either way.
+    #[test]
+    fn a_429_body_is_read_as_its_text_would_be() {
+        for (text, kind) in super::super::harness::LIMIT_CASES {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(classify_http(429, &[], &body).kind, *kind, "{text}");
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        // Gemini's per-minute body, in its JSON shape: a rate limit.
+        let gemini = serde_json::json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s.",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
+                    "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                    "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "36s"}]}});
+        assert_eq!(
+            classify_http(429, &[], &gemini.to_string()).kind,
+            ErrorKind::RateLimited
+        );
+        // A 400 that names a limit word only inside an identifier is about the request.
+        for text in super::super::harness::NOT_LIMITS {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(
+                classify_http(400, &[], &body).kind,
+                ErrorKind::InvalidRequest,
+                "{text}"
+            );
+        }
+        // A 402 is used up whatever its body says.
+        assert_eq!(
+            classify_http(402, &[], "Insufficient credits").kind,
+            ErrorKind::QuotaExhausted
+        );
     }
 
     /// Only an error that names the requested model moves the work to another model (and keeps

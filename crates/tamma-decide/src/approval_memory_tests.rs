@@ -197,15 +197,63 @@ fn a_wildcard_or_dot_argument_is_never_remembered() {
         req.action.parts[0].positionals = words.iter().map(|w| (*w).to_owned()).collect();
         req
     };
-    ok(&with(&["a", "sub/b.js", "-"]));
+    ok(&with(&["a", "sub/b.js", "-", "a..b", "x:y", "./a"]));
     for word in [
-        "*", "b*", "a?", "[ab]", ".", "..", "./", "../..", "sub/*.js", "{a,b}", "a{1..9}", "~",
-        "~/x", "$DIR", "${DIR}/a",
+        "*",
+        "b*",
+        "a?",
+        "[ab]",
+        ".",
+        "..",
+        "./",
+        "../..",
+        "sub/*.js",
+        "{a,b}",
+        "a{1..9}",
+        "~",
+        "~/x",
+        "$DIR",
+        "${DIR}/a",
+        ":/",
+        ":(top)",
+        ":/src",
+        "../a",
+        "../package.json",
+        "sub/../../a",
+        "..\\a",
     ] {
         assert_eq!(
             refused_because(&with(&[word])),
             NotRememberable::WideArgument,
             "{word}"
+        );
+    }
+}
+
+/// Inline code is a value the shape can't see: `python3 -c 'print(1)'` keys as `python3 -c
+/// <1 arg>`, as any other program would.
+#[test]
+fn inline_code_is_never_remembered() {
+    let with = |program: &str, option: &str| {
+        let mut req = shell();
+        req.action.parts[0].command = program.to_owned();
+        req.action.parts[0].options = vec![option.to_owned()];
+        req
+    };
+    ok(&with("python3", "-v"));
+    ok(&with("node", "-c"));
+    for (program, option) in [
+        ("python3", "-c"),
+        ("python", "-c"),
+        ("node", "-e"),
+        ("node", "--eval"),
+        ("perl", "-e"),
+        ("perl", "-E"),
+    ] {
+        assert_eq!(
+            refused_because(&with(program, option)),
+            NotRememberable::InlineCode,
+            "{program} {option}"
         );
     }
 }

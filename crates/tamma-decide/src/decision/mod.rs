@@ -126,6 +126,8 @@ pub enum DeciderKind {
     LocalModel,
     FastDecisions,
     User,
+    /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
+    Orchestrator,
 }
 
 impl DeciderKind {
@@ -135,6 +137,7 @@ impl DeciderKind {
             Self::LocalModel => "local_model",
             Self::FastDecisions => "fast_decisions",
             Self::User => "user",
+            Self::Orchestrator => "orchestrator",
         }
     }
 }
@@ -188,6 +191,10 @@ pub enum ReasonCode {
     ActionMissing,
     /// Answered from a decision remembered for the project ([`crate::approval_memory`]).
     RememberedDecision,
+    /// The Orchestrator allowed an agent's ask below the dial: the act fits the step.
+    OrchestratorAllowed,
+    /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
+    OrchestratorRefused,
 }
 
 impl ReasonCode {
@@ -227,6 +234,10 @@ impl ReasonCode {
             }
             Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
             Self::RememberedDecision => "answered from a decision remembered for this project",
+            Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
+            Self::OrchestratorRefused => {
+                "the Orchestrator refused it: the act does not fit the step"
+            }
         }
     }
 }
@@ -293,6 +304,32 @@ impl DecisionReason {
         Self {
             code: ReasonCode::HumanResolved,
             message: format!("resolved by user with choice '{token}'"),
+        }
+    }
+
+    /// The Orchestrator's answer to an agent's ask, from a closed set of plain-English reasons
+    /// the agent can act on.
+    pub fn orchestrator(answer: OrchestratorAnswer) -> Self {
+        let (code, message) = match answer {
+            OrchestratorAnswer::ScratchWrite => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a scratch file in the run's temp folder fits a \
+                 read-only step",
+            ),
+            OrchestratorAnswer::LocalRun => (
+                ReasonCode::OrchestratorAllowed,
+                "the Orchestrator allowed it: a local run to check the work fits a read-only step",
+            ),
+            OrchestratorAnswer::ProjectWrite => (
+                ReasonCode::OrchestratorRefused,
+                "the Orchestrator refused it: this step is read-only and may not change project \
+                 files. Write scratch files under $TMPDIR instead, or leave the change to the \
+                 implement step",
+            ),
+        };
+        Self {
+            code,
+            message: message.to_owned(),
         }
     }
 
@@ -1196,6 +1233,99 @@ impl PlanForecast {
     }
 }
 
+/// What the Orchestrator answered when it answered an agent's ask itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorAnswer {
+    /// Allowed: a write into the run's own temp folder.
+    ScratchWrite,
+    /// Allowed: a local run (tests, a script, a check) that changes no project file.
+    LocalRun,
+    /// Refused: a read-only step tried to change project files.
+    ProjectWrite,
+}
+
+/// The rule that bound the Orchestrator's routing of an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRule {
+    /// At or below the dial, a read-only step's guard fired: the Orchestrator answers.
+    ReadOnlyStep,
+    /// Above the dial: the person answers.
+    AboveDial,
+    /// An always-ask action (level 101), an unknown action or a program the command map does
+    /// not know: the person answers.
+    AlwaysAsk,
+    /// At or below the dial, a guard other than the read-only step fired (a changed project
+    /// check, a policy that names the person, a revision or folder the run does not own): the
+    /// person answers. The model is not asked: these are policy and scope guards.
+    GuardNeedsPerson,
+    /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
+    /// the rules weigh, nor one a model judged. The owner's rule: the agent asks the
+    /// Orchestrator, which decides whether a person is needed and asks in the main chat (a
+    /// follow-up); until then, the person answers (supervisor's ruling on #578).
+    AgentQuestion,
+}
+
+/// Who answers an agent's ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTo {
+    Orchestrator,
+    Person,
+}
+
+/// Which agent and step asked: role names and ids only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskedBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
+/// guard (the rules' own reason code) that made the request an ask.
+///
+/// Every ask records its `rule`; an ask of a kind the router tells apart by what it is (not by
+/// its level) also records its `kind` ([`RouteKind`]). The same shape as #587, which adds the
+/// model's `judge` record and more kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routing {
+    pub to: RouteTo,
+    pub rule: RouteRule,
+    pub guard: ReasonCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<OrchestratorAnswer>,
+    #[serde(default)]
+    pub asked_by: AskedBy,
+    /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
+    /// rather than by level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RouteKind>,
+}
+
+/// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
+/// ruling). This branch builds two; #587 adds `unclear` and `unseeable_value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers.
+    AlwaysAsk,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]).
+    AgentQuestion,
+}
+
+/// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
+/// an automatic answer carries `delayMs`, from the request reaching the turn to the answer.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
+
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).
 ///
@@ -1238,17 +1368,12 @@ pub struct AuditEvent {
     /// code, such as `dial` or `read_only_step`), kept beside `remembered_decision`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_reason: Option<String>,
-    /// How long an automated answer took, from the request reaching Tamma to the decision
-    /// (the slowest one, for a per-turn read-only summary). `None` when a person answers.
+    /// For an agent's ask the Orchestrator routed: who answers, the rule and the guard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delay_ms: Option<u64>,
+    pub routing: Option<Routing>,
 }
 
-/// Under automation, the accepted delay for an approval. An automated answer slower than this
-/// is recorded with the reason `slow_auto_approval`.
-pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
-
-/// The reason an automated answer over [`AUTO_APPROVAL_BUDGET_MS`] carries.
+/// The reason an automatic answer over [`AUTO_APPROVAL_BUDGET_MS`] carries (`delayReason`).
 pub const SLOW_AUTO_APPROVAL: &str = "slow_auto_approval";
 
 fn default_count() -> u32 {
@@ -1347,13 +1472,13 @@ impl AuditEvent {
             choice: Some(choice),
             shape: None,
             net_target: None,
+            routing: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
             remembered: None,
             remembered_as: None,
             ask_reason: None,
-            delay_ms: None,
         }
     }
 
@@ -1387,9 +1512,9 @@ impl AuditEvent {
             remembered: None,
             remembered_as: None,
             ask_reason: None,
-            delay_ms: None,
             shape: None,
             net_target: None,
+            routing: None,
         }
     }
 
@@ -1402,12 +1527,6 @@ impl AuditEvent {
     /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
     pub const fn with_decider(mut self, decider: DeciderKind) -> Self {
         self.decider = decider;
-        self
-    }
-
-    /// Records how long this automated answer took ([`AUTO_APPROVAL_BUDGET_MS`]).
-    pub const fn with_delay_ms(mut self, ms: u64) -> Self {
-        self.delay_ms = Some(ms);
         self
     }
 
@@ -1458,11 +1577,11 @@ impl AuditEvent {
         if let Some(code) = &self.ask_reason {
             obj["askReason"] = serde_json::Value::String(code.clone());
         }
-        if let Some(ms) = self.delay_ms {
-            obj["delayMs"] = ms.into();
-            if ms > AUTO_APPROVAL_BUDGET_MS {
-                obj["delayReason"] = SLOW_AUTO_APPROVAL.into();
+        if let Some(routing) = &self.routing {
+            if let Ok(v) = serde_json::to_value(routing) {
+                obj["routing"] = v;
             }
+            obj["guard"] = serde_json::to_value(routing.guard).unwrap_or_default();
         }
         obj
     }
@@ -1532,24 +1651,38 @@ where
 mod audit_sink;
 
 #[cfg(test)]
-mod delay_tests {
+mod routing_tests {
     use super::*;
 
-    /// Every automated answer records its delay; one over the 100 ms budget says so.
+    /// `routing.kind` is written as recorded (the router sets it for the kinds it tells apart;
+    /// the other rules carry none), and a written routing reads back the same.
     #[test]
-    fn an_automated_answer_records_its_delay_and_a_slow_one_says_so() {
-        let audit = || AuditEvent::read_only_summary("p", "r", "fs.read", "Read", 1, 75, 3);
-        assert!(audit().to_payload().get("delayMs").is_none());
-
-        let fast = audit().with_delay_ms(AUTO_APPROVAL_BUDGET_MS).to_payload();
-        assert_eq!(fast["delayMs"], 100);
-        assert!(fast.get("delayReason").is_none());
-
-        let slow = audit()
-            .with_delay_ms(AUTO_APPROVAL_BUDGET_MS + 1)
-            .to_payload();
-        assert_eq!(slow["delayMs"], 101);
-        assert_eq!(slow["delayReason"], SLOW_AUTO_APPROVAL);
-        assert_eq!(slow["reasonCode"], "read_only_summary");
+    fn a_routing_is_written_with_its_kind_and_reads_back() {
+        for (rule, kind) in [
+            (RouteRule::ReadOnlyStep, None),
+            (RouteRule::AboveDial, None),
+            (RouteRule::GuardNeedsPerson, None),
+            (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk)),
+            (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
+        ] {
+            let routing = Routing {
+                to: RouteTo::Person,
+                rule,
+                guard: ReasonCode::AlwaysHuman,
+                answer: None,
+                asked_by: AskedBy::default(),
+                kind,
+            };
+            let written = serde_json::to_value(&routing).unwrap();
+            assert_eq!(
+                written.get("kind").cloned(),
+                kind.map(|k| serde_json::to_value(k).unwrap()),
+                "{written}"
+            );
+            assert_eq!(written["rule"], serde_json::to_value(rule).unwrap());
+            assert!(written.get("answer").is_none(), "{written}");
+            let read: Routing = serde_json::from_value(written).unwrap();
+            assert_eq!(read, routing);
+        }
     }
 }

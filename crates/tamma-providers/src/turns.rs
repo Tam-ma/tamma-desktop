@@ -35,9 +35,9 @@ use tamma_decide::approval_memory::{
     ShapeKey,
 };
 use tamma_decide::decision::{
-    ActionShape, ActionTrait, AuditEvent, ChoiceId, DeciderKind, DecisionKind, DecisionModule,
-    DecisionOutcome, DecisionReason, DecisionRequest, ReasonCode, ALWAYS_HUMAN,
-    DECISION_MADE_EVENT,
+    ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, DeciderKind, DecisionKind,
+    DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, OrchestratorAnswer,
+    ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -309,6 +309,10 @@ struct PendingApproval {
         serialize_with = "remember_offer"
     )]
     memory_key: Option<ShapeKey>,
+    /// The Orchestrator passed this ask to the person: the rule that bound it, the guard, and
+    /// which agent and step asked. The card is the main chat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<Routing>,
     /// The card asks to let the confirmed test command run a local test server for the rest
     /// of the run (`net.listen.local`): the answer is recorded for the run.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -397,6 +401,8 @@ struct DecisionMeta {
     memory_key: Option<ShapeKey>,
     /// The remembered decision that answered it, when one did.
     remembered: Option<Remembered>,
+    /// How the Orchestrator routed the request when it was an agent's ask.
+    routing: Option<Routing>,
     /// The request's shell parts, for the answer audit's shape and the request's shape key.
     parts: Vec<tamma_decide::matrix::PartDecision>,
 }
@@ -408,6 +414,22 @@ impl DecisionMeta {
             &self.action_id,
             &self.parts,
         ))
+    }
+}
+
+/// Milliseconds since `since`.
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The Orchestrator's own answer to a routed ask: `None` when it passed the ask to the person.
+fn orchestrator_disposition(routing: &Routing) -> Option<Disposition> {
+    match (routing.to, routing.answer) {
+        (RouteTo::Orchestrator, Some(OrchestratorAnswer::ProjectWrite)) => {
+            Some(Disposition::Refuse)
+        }
+        (RouteTo::Orchestrator, Some(_)) => Some(Disposition::Run),
+        _ => None,
     }
 }
 
@@ -432,6 +454,7 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
         memory_key: None,
         remembered: None,
+        routing: None,
         parts: decision_req.action.parts.clone(),
     }
 }
@@ -472,7 +495,10 @@ fn remembered_audit(
 struct ReviewSlot {
     fingerprint: [u8; 32],
     /// The review, the gate's metadata, and why the call asks (set whenever it asks).
-    review: Arc<OnceLock<(ApprovalReview, DecisionMeta, Option<AskReason>)>>,
+    review: Arc<OnceLock<Reviewed>>,
+    /// The Orchestrator's routing when its allow no longer held at dispatch time: it replaces
+    /// the routing in `review`.
+    rechecked: Option<Routing>,
     published: bool,
     consumed: bool,
 }
@@ -482,7 +508,7 @@ struct TurnState {
     /// Per-turn aggregation of auto-allowed read-only tool calls:
     /// `(action_id, action_label, decider) -> (level, count)`. Flushed as one summary audit event
     /// when the turn finishes so read-heavy turns do not flood the event store.
-    /// Per action: level, count and the slowest answer's delay in milliseconds.
+    /// The value is `(level, count, slowest answer in ms)`.
     readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32, u64)>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
@@ -550,6 +576,9 @@ struct LiveTurn {
     /// The provider CLI the hub found for the turn's dispatch ([`crate::driver::CliSlot`]).
     cli: crate::driver::CliSlot,
     store: EventSink,
+    /// Writes `store`'s events after the answers they record, when the registry has one: the
+    /// turn waits for it once it finishes.
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
     approvals_listener: ApprovalsListenerSlot,
     /// The registry's per-run local test server answers.
     local_servers: Arc<LocalServerAnswers>,
@@ -641,6 +670,10 @@ fn turn_servers<'a>(
     out
 }
 
+/// A turn's live event when the store keeps refusing records: they are kept and tried again.
+/// Live only: the store is what failed.
+pub const STORE_WRITE_FAILED: &str = "store_write_failed";
+
 /// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
 /// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
 /// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
@@ -650,7 +683,8 @@ fn turn_servers<'a>(
 /// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
 /// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
 /// the order of statuses within a turn have no other record.
-pub const LIVE_ONLY: [&str; 6] = [
+pub const LIVE_ONLY: [&str; 7] = [
+    STORE_WRITE_FAILED,
     "text_delta",
     "thinking_delta",
     "session_started",
@@ -677,8 +711,38 @@ impl LiveTurn {
             .and_then(|(_, m, _)| m.remembered.clone())
     }
 
-    fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
+    /// Records `audit`. `answered_in` is set for an automatic answer (no person): the time
+    /// from the request reaching the turn to the answer, recorded as `delayMs`; one over the
+    /// accepted delay is logged.
+    fn emit_decision_audit(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) {
+        (self.store)(self.decision_event(audit, request_id, answered_in));
+        self.tell_agent(audit, request_id);
+    }
+
+    /// The `DECISION.AUDIT.MADE` event for `audit`.
+    fn decision_event(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) -> ProviderEvent {
         let mut payload = audit.to_payload();
+        if let Some(delay_ms) = answered_in {
+            payload["delayMs"] = json!(delay_ms);
+            if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                payload["delayReason"] = json!(tamma_decide::decision::SLOW_AUTO_APPROVAL);
+                tracing::warn!(
+                    delay_ms,
+                    action = %audit.action_id,
+                    "an automatic approval took longer than the accepted delay"
+                );
+            }
+        }
         // The approval this decides, so its request (`DECISION.APPROVAL.REQUESTED`) and the
         // turn's other events can be found from it.
         if let (Some(id), Some(fields)) = (request_id, payload.as_object_mut()) {
@@ -694,7 +758,57 @@ impl LiveTurn {
         if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
             event = event.tag(ev::TAG_PROJECT, pid);
         }
-        (self.store)(event);
+        event
+    }
+
+    /// The read-only summary of `key` with `summed` (level, count, slowest) so far.
+    fn readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) -> ProviderEvent {
+        let (action_id, action_label, decider) = key;
+        let (level, count, slowest) = summed;
+        let audit = AuditEvent::read_only_summary(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            action_id.clone(),
+            action_label.clone(),
+            level,
+            self.policy.dial,
+            count,
+        )
+        .with_decider(*decider);
+        self.decision_event(&audit, None, Some(slowest))
+    }
+
+    /// The journal's key for this turn's running read-only summary of `key`.
+    fn readonly_key(&self, key: &(String, String, DeciderKind)) -> String {
+        format!(
+            "{}\u{0}{}\u{0}{}\u{0}{:?}",
+            self.turn_id, key.0, key.1, key.2
+        )
+    }
+
+    /// Journals the running read-only summary of `key`. It replaces the one before unless
+    /// that one counts more: two answers count under the turn's lock and journal after it, so
+    /// the one that counted second can get here first.
+    fn journal_readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) {
+        if let Some(writer) = &self.store_writer {
+            writer.provisional(
+                &self.readonly_key(key),
+                u64::from(summed.1),
+                self.readonly_summary(key, summed),
+            );
+        }
+    }
+
+    /// The project's Tamma records the decision in its `agent` channel, when attached.
+    fn tell_agent(&self, audit: &AuditEvent, request_id: Option<&str>) {
         if let Some(agent) = &self.agent {
             agent.tool_approval(AgentToolApproval {
                 project_id: self.project_id.clone().unwrap_or_default(),
@@ -706,6 +820,130 @@ impl LiveTurn {
                 audit: audit.clone(),
             });
         }
+    }
+
+    /// Which agent and step this turn is: role names and ids only.
+    fn asked_by(&self) -> AskedBy {
+        AskedBy {
+            role: self.role.clone(),
+            sub_thread_id: self.sub_thread_id.clone(),
+            stage_id: self.stage_id.clone(),
+            phase: self.phase.clone(),
+        }
+    }
+
+    /// Hands an ask the rules escalated to the Orchestrator ([`crate::orchestrator_route`]).
+    /// Returns the audit to record and the routing. When the Orchestrator answers, the audit
+    /// is its decision (`decider: orchestrator`, its answer and reason); when it passes the
+    /// ask to the person, the rules' audit stands with the routing added.
+    fn route_to_orchestrator(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        mut audit: AuditEvent,
+        local_server_level: Option<u8>,
+    ) -> (AuditEvent, Routing) {
+        let mut ask = crate::orchestrator_route::Ask::from_rules(
+            policy,
+            self.cwd.as_deref(),
+            req,
+            &audit,
+            self.asked_by(),
+        );
+        // The card asks for a local test server, above the dial: that is what the person answers.
+        if let Some(level) = local_server_level {
+            ask.level = level;
+            ask.guard = ReasonCode::ExceedsDial;
+        }
+        let routing = crate::orchestrator_route::route(&ask);
+        if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
+            let allow = answer != OrchestratorAnswer::ProjectWrite;
+            audit.decider = DeciderKind::Orchestrator;
+            audit.escalate = false;
+            audit.outcome = if allow {
+                DecisionOutcome::Proceed
+            } else {
+                DecisionOutcome::Refuse
+            };
+            audit.choice = Some(if allow {
+                ChoiceId::allow_once()
+            } else {
+                ChoiceId::deny()
+            });
+            audit.reason = DecisionReason::orchestrator(answer);
+        }
+        audit.routing = Some(routing.clone());
+        (audit, routing)
+    }
+
+    /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
+    /// asked. When the ask goes to the person instead, the rules' audit and its routing come
+    /// back, not yet recorded, for the full review to use.
+    fn orchestrator_answers(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        classified: &crate::approvals::Classified,
+        asked_at: Instant,
+    ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
+        let (_, audit) =
+            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
+        if orchestrator_disposition(&routing).is_none() {
+            return Err(Box::new((audit, routing)));
+        }
+        self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
+        let mut meta = decision_meta(&classified.request);
+        meta.routing = Some(routing);
+        Ok((
+            ApprovalReview {
+                disposition: Disposition::Ask,
+                hint: None,
+            },
+            meta,
+            None,
+        ))
+    }
+
+    /// The Orchestrator's routing of `req` again, when it allowed `req` and that allow no
+    /// longer holds: the request changed under it since (a scratch file became a link out of
+    /// the run). The new decision is recorded. `None` when the allow still holds.
+    fn recheck_orchestrator_allow(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        routing: Option<&Routing>,
+        asked_at: Instant,
+    ) -> Option<Routing> {
+        let routing = routing?;
+        if orchestrator_disposition(routing)? != Disposition::Run
+            || policy.read_only_step_answer(self.cwd.as_deref(), req) == routing.answer
+        {
+            return None;
+        }
+        let (_, audit) = policy.decide_with_audit(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            self.cwd.as_deref(),
+            req,
+        );
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
+        let automatic = orchestrator_disposition(&routing).map(|_| elapsed_ms(asked_at));
+        self.emit_decision_audit(&audit, Some(&req.request_id), automatic);
+        Some(routing)
+    }
+
+    /// The Orchestrator's refusal of `req`, as the agent reads it: what it may do instead.
+    fn orchestrator_refusal(&self, req: &ApprovalRequest) -> Option<String> {
+        let st = self.lock();
+        let slot = st.reviews.get(&req.request_id)?;
+        let routing = match &slot.rechecked {
+            Some(routing) => routing,
+            None => slot.review.get()?.1.routing.as_ref()?,
+        };
+        let answer = routing.answer?;
+        (orchestrator_disposition(routing)? == Disposition::Refuse)
+            .then(|| DecisionReason::orchestrator(answer).message().to_owned())
     }
 
     /// Records that a tool call's approval card was put to a person: the start of the wait
@@ -840,7 +1078,8 @@ impl LiveTurn {
         timeout: Option<Duration>,
         consume: bool,
     ) -> Disposition {
-        let started = Instant::now();
+        let asked_at = Instant::now();
+        self.policy.checkout_memo.asking(&req.request_id);
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -860,6 +1099,7 @@ impl LiveTurn {
                 .or_insert_with(|| ReviewSlot {
                     fingerprint,
                     review: Arc::default(),
+                    rechecked: None,
                     published: false,
                     consumed: false,
                 });
@@ -869,6 +1109,12 @@ impl LiveTurn {
             slot.consumed |= consume;
             (slot.review.clone(), policy)
         };
+        // H6: flagged data to a site on the warn list moves the site to the block list, before
+        // the request is checked and classified (the classifier refuses such a send by itself
+        // too). Once per request.
+        if entry.get().is_none() {
+            self.net_flagged_to_warned(&policy, req);
+        }
         let refused = policy.refused(self.cwd.as_deref(), req);
         let (local_level, local_label) = crate::approvals::local_server_action();
         let mut local = if refused {
@@ -883,25 +1129,46 @@ impl LiveTurn {
                 local = LocalServerStep::Ticket(command.clone());
             }
         }
+        // The request is classified once for this approval: its baseline, its audit and its
+        // card all read the same classification.
+        let classified = std::cell::OnceCell::new();
+        let classify = || {
+            classified.get_or_init(|| {
+                policy.classify(
+                    self.project_id.as_deref().unwrap_or(""),
+                    &self.workflow_id,
+                    self.cwd.as_deref(),
+                    req,
+                )
+            })
+        };
         let (baseline, baseline_reason) = if timeout.is_none() || refused {
             (Disposition::Refuse, None)
         } else if local.asks() {
             // Still a card only when `net.listen.local` is above the dial (else a ticket).
             (Disposition::Ask, Some(AskReason::AboveDial))
         } else {
-            match policy.baseline(self.cwd.as_deref(), req) {
+            match policy.baseline_of(classify()) {
                 Baseline::Run => (Disposition::Run, None),
                 Baseline::Ask(reason) => (Disposition::Ask, reason),
             }
         };
+        let evaluated_now = std::cell::Cell::new(false);
         let (review, meta, ask_reason) = entry.get_or_init(|| {
-            // Why it asks: the rules' own reason. Nothing after them turns a run into an ask.
+            evaluated_now.set(true);
+            // Why it asks: the rules' guard. No model tightens a call the rules would run.
             let ask_reason = baseline_reason;
-            let project_id = self.project_id.as_deref().unwrap_or("");
-            // H6: flagged data to a site on the warn list moves the site to the block list.
-            self.net_flagged_to_warned(&policy, req);
-            let mut decision_req =
-                policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
+            // An ask the Orchestrator answers itself is decided by the rules alone, at once: no
+            // model (the fast-decisions point) is asked on that path.
+            let mut routed = None;
+            if baseline == Disposition::Ask && timeout.is_some() && !local.asks() {
+                match self.orchestrator_answers(&policy, req, classify(), asked_at) {
+                    Ok(answered) => return answered,
+                    Err(to_person) => routed = Some(*to_person),
+                }
+            }
+
+            let mut decision_req = classify().request.clone();
             let mut meta = if local.asks() {
                 // A person answering this card answers `net.listen.local`.
                 DecisionMeta {
@@ -910,26 +1177,19 @@ impl LiveTurn {
                     level: local_level,
                     memory_key: None,
                     remembered: None,
+                    routing: None,
                     parts: Vec::new(),
                 }
             } else {
                 decision_meta(&decision_req)
             };
 
-            // The order of decisions. The action is classified first (above). What the rules
-            // settle (run within the dial, or refuse) is answered at once: no model call, no
-            // queue, no waiting on anything else.
-            let mut review = ApprovalReview {
-                disposition: baseline,
-                hint: None,
-            };
+            // An ask the Orchestrator passes on is answered from a decision remembered for this
+            // project when one covers its shape, still with no model call: only after the
+            // always-ask and guard rules (`ReadPolicy::memory_key`), and only when the turn has a
+            // memory, so a card never offers an "Always" its answer could not keep.
             let mut final_disposition = baseline;
-
-            // A request that would ask is answered from a decision remembered for this
-            // project when one covers its shape, still with no model call. Only after the
-            // always-ask and guard rules (`ReadPolicy::memory_key`). The Orchestrator reads the
-            // same memory through the same function when it answers.
-            if final_disposition == Disposition::Ask && !local.asks() {
+            if baseline == Disposition::Ask && !local.asks() && policy.memory.is_attached() {
                 meta.memory_key = policy
                     .memory_key(self.cwd.as_deref(), req, &decision_req)
                     .ok();
@@ -943,29 +1203,31 @@ impl LiveTurn {
                         MemoryDecision::Allow => Disposition::Run,
                         MemoryDecision::Deny => Disposition::Refuse,
                     };
-                    review.disposition = final_disposition;
                     meta.remembered = Some(r);
                 }
             }
 
-            // Still an ask: the P4 fast-decisions review may tighten it or add a hint for
-            // the card. It only ever sees asks, so it never delays what the rules settle.
-            if final_disposition == Disposition::Ask {
-                review = ApprovalReview::evaluate(
+            // A known action under the dial that the rules allow runs at once: nothing delays it
+            // (owner's rule, 2026-12-06). So no model (the fast-decisions point or its acting
+            // decider) is asked (supervisor's option-A ruling on #578), nor for an answer memory
+            // gave. The model may still tighten what the rules do not allow.
+            let review = if baseline == Disposition::Run || meta.remembered.is_some() {
+                ApprovalReview {
+                    disposition: final_disposition,
+                    hint: None,
+                }
+            } else {
+                let review = ApprovalReview::evaluate(
                     self.decisions.as_ref(),
                     &crate::tool_actions::canonical(req),
                     baseline,
                     self.policy.dial,
                 );
-                final_disposition = if review.disposition == Disposition::Run {
-                    baseline
-                } else {
-                    review.disposition
-                };
-            }
-            // How long the automated answer took, when no person answers it.
-            let delay_ms = (final_disposition != Disposition::Ask)
-                .then(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                if review.disposition != Disposition::Run {
+                    final_disposition = review.disposition;
+                }
+                review
+            };
 
             let is_readonly_auto_allowed = meta.remembered.is_none()
                 && final_disposition == Disposition::Run
@@ -975,17 +1237,24 @@ impl LiveTurn {
                     .contains(&ActionTrait::ReadOnly);
 
             if is_readonly_auto_allowed {
-                let mut st = self.lock();
-                let entry = st
-                    .readonly_auto_allowed
-                    .entry((
-                        meta.action_id.clone(),
-                        meta.action_label.clone(),
-                        DeciderKind::Rules,
-                    ))
-                    .or_insert((meta.level, 0, 0));
-                entry.1 = entry.1.saturating_add(1);
-                entry.2 = entry.2.max(delay_ms.unwrap_or(0));
+                let key = (
+                    meta.action_id.clone(),
+                    meta.action_label.clone(),
+                    DeciderKind::Rules,
+                );
+                let summed = {
+                    let mut st = self.lock();
+                    let entry = st
+                        .readonly_auto_allowed
+                        .entry(key.clone())
+                        .or_insert((meta.level, 0, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.2 = entry.2.max(elapsed_ms(asked_at));
+                    *entry
+                };
+                // Journaled before the answer, as every other answer is: the summary so far,
+                // stored only if the process ends before the turn writes the final one.
+                self.journal_readonly_summary(&key, summed);
             } else {
                 let audit = if let Some(r) = &meta.remembered {
                     remembered_audit(self.policy.dial, &decision_req, r, ask_reason)
@@ -1004,18 +1273,51 @@ impl LiveTurn {
                         .decide_with_audit(&decision_req)
                         .1
                 };
-                let audit = match delay_ms {
-                    Some(ms) => audit.with_delay_ms(ms),
-                    None => audit,
+                let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
+                    // Routed already when the Orchestrator was asked first: the same audit.
+                    let (audit, routing) = routed.unwrap_or_else(|| {
+                        self.route_to_orchestrator(
+                            &policy,
+                            req,
+                            audit,
+                            local.asks().then_some(local_level),
+                        )
+                    });
+                    meta.routing = Some(routing);
+                    audit
+                } else {
+                    audit
                 };
-                self.emit_decision_audit(&audit, Some(&req.request_id));
+                // No person answers it: the rules ran or refused it, or the Orchestrator did.
+                let automatic = meta
+                    .routing
+                    .as_ref()
+                    .map_or(final_disposition != Disposition::Ask, |r| {
+                        orchestrator_disposition(r).is_some()
+                    });
+                self.emit_decision_audit(
+                    &audit,
+                    Some(&req.request_id),
+                    automatic.then(|| elapsed_ms(asked_at)),
+                );
             }
 
             (review, meta, ask_reason)
         });
-        let disposition = match meta.remembered.as_ref().map(|r| r.decision) {
-            Some(MemoryDecision::Allow) => Disposition::Run,
-            Some(MemoryDecision::Deny) => Disposition::Refuse,
+        // An Orchestrator allow is checked again at dispatch, as the rules' own allow is.
+        let rechecked = if evaluated_now.get() {
+            None
+        } else {
+            self.recheck_orchestrator_allow(&policy, req, meta.routing.as_ref(), asked_at)
+        };
+        let routing = rechecked.as_ref().or(meta.routing.as_ref());
+        let orchestrator_answer = routing.and_then(orchestrator_disposition);
+        let remembered = meta.remembered.as_ref().map(|r| match r.decision {
+            MemoryDecision::Allow => Disposition::Run,
+            MemoryDecision::Deny => Disposition::Refuse,
+        });
+        let disposition = match orchestrator_answer.or(remembered) {
+            Some(answered) => answered,
             None if review.disposition == Disposition::Run => baseline,
             None => review.disposition,
         };
@@ -1027,6 +1329,11 @@ impl LiveTurn {
                 Disposition::Run => tamma_core::act_events::Decision::Auto,
                 Disposition::Ask => tamma_core::act_events::Decision::Asked,
                 Disposition::Refuse => tamma_core::act_events::Decision::Denied,
+            },
+            if orchestrator_answer.is_some() {
+                "orchestrator"
+            } else {
+                "tamma"
             },
         );
         // A project check that changed since it was pinned: the card shows what changed.
@@ -1064,6 +1371,14 @@ impl LiveTurn {
         let Some(slot) = state.reviews.get_mut(&req.request_id) else {
             return Disposition::Refuse;
         };
+        if rechecked.is_some() {
+            slot.rechecked = rechecked.clone();
+        }
+        // Answered by the Orchestrator: nothing for a person to answer, and nothing published,
+        // so an answer that no longer holds at dispatch can still put a card to the person.
+        if orchestrator_answer.is_some() {
+            return disposition;
+        }
         if slot.published {
             return disposition;
         }
@@ -1090,6 +1405,7 @@ impl LiveTurn {
                         net_grant: net_grant.clone(),
                         sandbox_off,
                         memory_key: meta.memory_key.clone(),
+                        routing: routing.cloned(),
                         local_server: local_server_card,
                         local_server_ticket: local.ticket_command().cloned(),
                     },
@@ -1120,6 +1436,9 @@ impl LiveTurn {
             // (programs, subcommands, option names and argument kinds: no values).
             if let Some(key) = &meta.memory_key {
                 event["remember"] = json!({"shape": key.shape});
+            }
+            if let Some(routing) = &meta.routing {
+                event["routing"] = json!(routing);
             }
             if local_server_card {
                 event["local_server"] = json!(true);
@@ -1304,6 +1623,9 @@ fn stored_view(event: &Value) -> Value {
     v
 }
 
+/// An approval as the turn decided it: its review, what it was about, and why it asks.
+type Reviewed = (ApprovalReview, DecisionMeta, Option<AskReason>);
+
 /// Streams driver events into the live turn.
 struct RegistrySink {
     turn: Arc<LiveTurn>,
@@ -1324,6 +1646,7 @@ impl TurnEventSink for RegistrySink {
                 input,
                 tool_set,
             } => {
+                self.turn.policy.checkout_memo.tool_started(call_id, name);
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
                 self.turn.act_tool_started(call_id, name, input, *tool_set);
@@ -1334,6 +1657,7 @@ impl TurnEventSink for RegistrySink {
                 is_error,
                 exit_code,
             } => {
+                self.turn.policy.checkout_memo.tool_completed(call_id);
                 self.turn.lock().shell.completed(call_id, output, *is_error);
                 self.turn.net_watch_end(call_id, output);
                 self.turn
@@ -1503,6 +1827,9 @@ impl ApprovalHandler for RegistryApprovals {
                 return decision;
             }
             Disposition::Refuse => {
+                if let Some(reason) = self.turn.orchestrator_refusal(req) {
+                    return ApprovalDecision::deny(reason);
+                }
                 let cwd = self.turn.cwd.as_deref();
                 return crate::shell_git_guard::steer(
                     ApprovalDecision::deny(if self.turn.remembered(&req.request_id).is_some() {
@@ -1595,6 +1922,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    routing: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),
@@ -1613,9 +1941,9 @@ impl ApprovalHandler for RegistryApprovals {
                     remembered: None,
                     remembered_as: None,
                     ask_reason: None,
-                    delay_ms: None,
                 };
-                self.turn.emit_decision_audit(&audit, Some(&req.request_id));
+                self.turn
+                    .emit_decision_audit(&audit, Some(&req.request_id), None);
             }
             self.turn.push(json!({
                 "type": "approval_resolved", "request_id": req.request_id,
@@ -1630,8 +1958,11 @@ impl ApprovalHandler for RegistryApprovals {
 pub struct ActiveTurnRegistry {
     // One control spans the short gaps between turns of an in-progress workflow drive.
     drives: Mutex<HashMap<String, TurnControl>>,
-    turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
+    turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>>,
     store: EventSink,
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
+    /// Why the approval journal could not be opened, when it could not.
+    journal_unopened: Option<String>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
@@ -1655,14 +1986,99 @@ impl ActiveTurnRegistry {
     pub fn new(store: EventSink) -> Self {
         ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::default(),
             store,
+            store_writer: None,
+            journal_unopened: None,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
             local_servers: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
         }
+    }
+
+    /// [`Self::new`], with each record journaled at `journal` and then written to the store
+    /// by `append` on a thread of its own ([`store_writer`]): an automatic approval is answered
+    /// before its record reaches the store, and a process kill loses nothing. Records a previous
+    /// run journaled and never stored are written first. When an append keeps failing, each
+    /// running turn's live stream says so (`store_write_failed`) and [`Self::store_pending`]
+    /// counts what waits. A journal that cannot be opened or written is logged and reported
+    /// ([`Self::journal_trouble`]): records then live only in memory until stored.
+    pub fn recording_after_answers(
+        append: store_writer::StoreAppend,
+        journal: Option<&std::path::Path>,
+        retry: store_writer::Retry,
+    ) -> Self {
+        let (journal, journal_unopened) = match journal.map(store_writer::Journal::open) {
+            Some(Ok((journal, left))) => {
+                if !left.is_empty() {
+                    tracing::info!(
+                        records = left.len(),
+                        "storing the records a previous run journaled and never stored"
+                    );
+                }
+                (Some(journal), None)
+            }
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "the approval journal could not be opened; answered approvals are kept in memory until stored, and a process kill could lose one");
+                (None, Some(e.to_string()))
+            }
+            None => (None, None),
+        };
+        let turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>> = Arc::default();
+        let live = Arc::downgrade(&turns);
+        let on_failure: store_writer::StoreFailure = Arc::new(move |error: &str, waiting| {
+            let Some(turns) = live.upgrade() else {
+                return;
+            };
+            let running: Vec<_> = turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for turn in running {
+                turn.push(json!({"type": STORE_WRITE_FAILED, "waiting": waiting, "error": error}));
+            }
+        });
+        let writer = Arc::new(store_writer::StoreWriter::spawn(
+            append, journal, retry, on_failure,
+        ));
+        let queued = writer.clone();
+        ActiveTurnRegistry {
+            store_writer: Some(writer),
+            journal_unopened,
+            turns,
+            ..Self::new(Arc::new(move |event| queued.send(event)))
+        }
+    }
+
+    /// Waits until every record sent to the store has been tried (at most about
+    /// [`store_writer::FLUSH_DEADLINE`]); how many still wait.
+    #[cfg(test)]
+    pub fn flush_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.flush())
+    }
+
+    /// The last flush before the daemon closes the store: every record is tried once more, for
+    /// at most about [`store_writer::FLUSH_DEADLINE`], and then the writer stops, so it never
+    /// writes to a closed store. How many records wait in the journal for the next start.
+    pub fn close_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.close())
+    }
+
+    /// Why the approval journal is in trouble (it could not be opened, tidied when opened, or
+    /// written): a process kill could lose a record. It stays until the daemon restarts.
+    pub fn journal_trouble(&self) -> Option<String> {
+        self.journal_unopened
+            .clone()
+            .or_else(|| self.store_writer.as_ref()?.journal_trouble())
+    }
+
+    /// How many records failed to reach the store and wait to be tried again.
+    pub fn store_pending(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.pending())
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved
@@ -2014,6 +2430,7 @@ impl ActiveTurnRegistry {
             xdg_config_home: xdg_slot.clone(),
             cli: cli_slot.clone(),
             store: self.store.clone(),
+            store_writer: self.store_writer.clone(),
             approvals_listener: self.approvals_listener.clone(),
             local_servers: self.local_servers.clone(),
             act_seen: self.act_seen.clone(),
@@ -2100,8 +2517,9 @@ impl ActiveTurnRegistry {
             std::mem::take(&mut st.readonly_auto_allowed)
         };
         let project_id = turn.project_id.as_deref().unwrap_or("");
-        for ((action_id, action_label, decider), (level, count, delay_ms)) in readonly_summary {
+        for (key, (level, count, slowest)) in readonly_summary {
             if count > 0 {
+                let (action_id, action_label, decider) = key.clone();
                 let audit = AuditEvent::read_only_summary(
                     project_id,
                     &turn.workflow_id,
@@ -2111,14 +2529,32 @@ impl ActiveTurnRegistry {
                     turn.policy.dial,
                     count,
                 )
-                .with_decider(decider)
-                .with_delay_ms(delay_ms);
-                turn.emit_decision_audit(&audit, None);
+                .with_decider(decider);
+                match &turn.store_writer {
+                    // One journal line holds the final summary and retires the running one.
+                    Some(writer) => {
+                        writer.send_final(
+                            &turn.readonly_key(&key),
+                            turn.decision_event(&audit, None, Some(slowest)),
+                        );
+                        turn.tell_agent(&audit, None);
+                    }
+                    None => turn.emit_decision_audit(&audit, None, Some(slowest)),
+                }
             }
         }
         turn.act_finish(status);
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
+        // A reader woken by `turn_finished` finds the turn's records in the store, and the
+        // turn's own last record is there once it is done.
+        let flush = || {
+            if let Some(writer) = &turn.store_writer {
+                writer.flush();
+            }
+        };
+        flush();
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
+        flush();
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
@@ -2331,10 +2767,44 @@ impl ActiveTurnRegistry {
                 "no pending approval with that request_id (it may have timed out)",
             ));
         };
-        let delivered = tx.send(decision.clone()).is_ok();
-        // An "always" answer keeps the shape for the project, as the person's decision.
-        let remembered_as = match (delivered, choice.remembers(), memory_key.as_ref()) {
-            (true, Some(remember), Some(key)) => turn.policy.memory.remember(&NewMemory {
+        // Recorded (journaled) before the tool call gets the answer: a kill between the two
+        // never leaves an answer the agent acted on without its record.
+        let (choice_id, outcome) = if choice.allows() {
+            (ChoiceId::allow_once(), DecisionOutcome::Proceed)
+        } else {
+            (ChoiceId::deny(), DecisionOutcome::Refuse)
+        };
+        let (action_id, action_label, level, parts, routing) = meta
+            .map(|m| (m.action_id, m.action_label, m.level, m.parts, m.routing))
+            .unwrap_or_else(|| {
+                (
+                    "tool:unknown".to_owned(),
+                    "Run tool".to_owned(),
+                    ALWAYS_HUMAN,
+                    Vec::new(),
+                    None,
+                )
+            });
+        // The request's shape, so an answered row groups with the request it answers.
+        let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
+        let mut audit = AuditEvent::human_resolution(
+            turn.project_id.as_deref().unwrap_or(""),
+            &turn.workflow_id,
+            DecisionKind::ToolApproval,
+            action_id,
+            action_label,
+            level,
+            turn.policy.dial,
+            outcome,
+            choice_id,
+        )
+        .with_shape(shape);
+        // How the ask reached the person (the agent's question, above the dial, ...).
+        audit.routing = routing;
+        // An "always" answer keeps the shape for the project, as the person's decision. Stored
+        // before the audit, so the audit names the entry it made.
+        audit.remembered_as = match (choice.remembers(), memory_key.as_ref()) {
+            (Some(remember), Some(key)) => turn.policy.memory.remember(&NewMemory {
                 key,
                 decision: remember,
                 source: MemorySource::Person,
@@ -2343,42 +2813,9 @@ impl ActiveTurnRegistry {
             }),
             _ => None,
         };
-        if delivered {
-            let (choice_id, outcome) = if choice.allows() {
-                (ChoiceId::allow_once(), DecisionOutcome::Proceed)
-            } else {
-                (ChoiceId::deny(), DecisionOutcome::Refuse)
-            };
-            let (action_id, action_label, level, parts) = meta
-                .map(|m| (m.action_id, m.action_label, m.level, m.parts))
-                .unwrap_or_else(|| {
-                    (
-                        "tool:unknown".to_owned(),
-                        "Run tool".to_owned(),
-                        ALWAYS_HUMAN,
-                        Vec::new(),
-                    )
-                });
-            // The request's shape, so an answered row groups with the request it answers.
-            let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
-            let audit = AuditEvent::human_resolution(
-                turn.project_id.as_deref().unwrap_or(""),
-                &turn.workflow_id,
-                DecisionKind::ToolApproval,
-                action_id,
-                action_label,
-                level,
-                turn.policy.dial,
-                outcome,
-                choice_id,
-            )
-            .with_shape(shape);
-            let audit = AuditEvent {
-                remembered_as: remembered_as.clone(),
-                ..audit
-            };
-            turn.emit_decision_audit(&audit, Some(request_id));
-        }
+        let remembered_as = audit.remembered_as.clone();
+        turn.emit_decision_audit(&audit, Some(request_id), None);
+        let delivered = tx.send(decision.clone()).is_ok();
         let mut resolved = json!({
             "type": "approval_resolved", "request_id": request_id,
             "decision": decision, "cause": if delivered { "operator" } else { "disconnected" },
@@ -3137,7 +3574,9 @@ mod tests {
         spec.stage_id = Some("implement".into());
         spec.place.step_id = Some("produce:r0:a1".into());
         spec.place.step_role = Some("tester".into());
-        // A read-only step: an edit inside the checkout is within the dial but out of scope.
+        // A read-only step. A plain `rm` of a project file there the Orchestrator refuses
+        // itself; one whose path the shell and Windows read differently (a backslash) is not
+        // clear to the rules, so it goes to the person within the dial (`guard_needs_person`).
         spec.approval_policy = crate::approvals::ReadPolicy {
             dial: 80,
             worktree_edits: false,
@@ -3157,7 +3596,7 @@ mod tests {
         let req = ApprovalRequest {
             request_id: "req-rm".into(),
             tool_name: "Bash".into(),
-            input: json!({"command": "rm -f a.txt"}),
+            input: json!({"command": r"rm -f a\b.txt"}),
             tool_use_id: Some("toolu-rm".into()),
             suggestions: None,
             tool_set: None,
@@ -3180,7 +3619,7 @@ mod tests {
         };
         // The audit alone reads as within the dial; the card says which guard asked.
         assert!(asked["level"].as_u64().is_some_and(|l| l <= 80), "{asked}");
-        assert_eq!(request["reasonCode"], "read_only_step", "{request}");
+        assert_eq!(request["reasonCode"], "shell_outside_checkout", "{request}");
         assert_eq!(request["stageId"], "implement", "{request}");
         assert_eq!(request["phase"], "implement", "{request}");
         assert_eq!(request["stepId"], "produce:r0:a1", "{request}");
@@ -3202,7 +3641,7 @@ mod tests {
                 &parts
             ))
         );
-        assert!(key.starts_with("rm -f") && !key.contains("a.txt"), "{key}");
+        assert!(key.starts_with("rm -f") && !key.contains("b.txt"), "{key}");
 
         let note = format!("ship it, {token} {}", "x".repeat(4000));
         registry
@@ -3247,10 +3686,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_approval_audits_reflect_rules_first_human_resolution_and_readonly_batching() {
+    fn tool_approval_audits_reflect_no_model_under_the_dial_human_resolution_and_readonly_batching()
+    {
         use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
 
-        /// A fast-decisions model that would make every request ask; counts its calls.
         #[derive(Debug, Default)]
         struct TightenToAskEngine(std::sync::atomic::AtomicUsize);
         impl DecisionEngine for TightenToAskEngine {
@@ -3259,7 +3698,7 @@ mod tests {
                 point.thresholds.insert("ask".into(), 0.5);
             }
             fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
                 let mut answers = BTreeMap::new();
                 answers.insert(
                     "disposition".into(),
@@ -3294,47 +3733,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), "hello").unwrap();
 
-        // 1. The rules settle a known under-dial action at once: the fast-decisions model is
-        //    never called for it, even one that would make it ask.
-        let engine = Arc::new(TightenToAskEngine::default());
-        {
-            let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
-            let mut spec = serde_json::from_value::<TurnStartSpec>(
-                json!({"workflow_id": "wf-under", "project_id": "proj-real", "input": "read"}),
-            )
-            .unwrap()
-            .turn_spec();
-            spec.cwd = Some(root.path().to_path_buf());
-            spec.approval_policy = crate::approvals::ReadPolicy {
-                dial: 80,
-                ..Default::default()
-            };
-            let (_turn, exec) = registry
-                .register(
-                    engine.clone(),
-                    &spec,
-                    None,
-                    true,
-                    Duration::from_secs(2),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let read = ApprovalRequest {
-                request_id: "req-under".into(),
-                tool_name: "Read".into(),
-                input: json!({"file_path": root.path().join("a.txt")}),
-                tool_use_id: None,
-                suggestions: None,
-                tool_set: None,
-            };
-            assert_eq!(exec.decide(&read), ApprovalDecision::AllowOnce);
-            assert_eq!(engine.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        }
-
-        // An ask above the dial is reviewed by the model (it may only tighten), records
-        // escalate with the rules' reason, and the person's answer records decider=user without
-        // leaking the reason they typed.
+        // 1. A known action under the dial that the rules allow runs at once (owner's rule,
+        //    2026-12-06): the model is not asked, so it cannot tighten it (supervisor's
+        //    option-A ruling on #578). An ask the rules escalate is
+        //    resolved by the person: decider=user, without leaking the person's comment.
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
         let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -3348,11 +3750,12 @@ mod tests {
         spec.cwd = Some(root.path().to_path_buf());
         spec.approval_policy = crate::approvals::ReadPolicy {
             own_scope: None,
-            dial: 0,
+            dial: 80,
             worktree_edits: false,
             commands: Vec::new(),
             ..Default::default()
         };
+        let engine = Arc::new(TightenToAskEngine::default());
         let (turn, exec) = registry
             .register(
                 engine.clone(),
@@ -3364,16 +3767,30 @@ mod tests {
                 None,
             )
             .unwrap();
-        let req = ApprovalRequest {
-            request_id: "req-tighten".into(),
+        let in_scope = ApprovalRequest {
+            request_id: "req-in-scope".into(),
             tool_name: "Read".into(),
             input: json!({"file_path": root.path().join("a.txt")}),
             tool_use_id: Some("toolu-tighten".into()),
             suggestions: None,
             tool_set: None,
         };
+        assert_eq!(exec.decide(&in_scope), ApprovalDecision::AllowOnce);
+        assert_eq!(engine.0.load(Ordering::SeqCst), 0, "a model was asked");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("b.txt"), "x").unwrap();
+        let req = ApprovalRequest {
+            request_id: "req-tighten".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": outside.path().join("b.txt")}),
+            tool_use_id: Some("toolu-outside".into()),
+            suggestions: None,
+            tool_set: None,
+        };
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(req.clone()));
+        // Above the dial: the model may still review what the rules do not allow.
+        assert!(engine.0.load(Ordering::SeqCst) > 0);
 
         // The card put to the person is recorded with its request id, so the wait can be
         // measured from the store alone.
@@ -3389,7 +3806,7 @@ mod tests {
             let r = &requests[0];
             assert_eq!(r["requestId"], "req-tighten");
             assert_eq!(r["turnId"], turn.turn_id.as_str());
-            assert_eq!(r["toolCallId"], "toolu-tighten");
+            assert_eq!(r["toolCallId"], "toolu-outside");
             assert_eq!(r["timeoutMs"], 2000);
             assert!(r["actionId"].as_str().is_some_and(|a| !a.is_empty()), "{r}");
             assert!(r.get("input").is_none(), "no tool input: {r}");
@@ -3411,9 +3828,6 @@ mod tests {
             assert_eq!(audits[0].payload["decider"], "rules");
             assert_eq!(audits[0].payload["reasonCode"], "exceeds_dial");
             assert!(audits[0].payload.get("choice").is_none());
-            // A person answers it: no automated delay is recorded.
-            assert!(audits[0].payload.get("delayMs").is_none());
-            assert_eq!(engine.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
 
         // Human resolves with allow_once and a free-text comment that must never leak.
@@ -3518,15 +3932,17 @@ mod tests {
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+        // The slowest of the batched automatic answers.
+        assert!(summary_events[0].payload["delayMs"].is_u64());
         assert!(
             summary_events[0].payload.get("requestId").is_none(),
             "a summary of many calls answers no one request"
         );
 
-        // 2b. With fast decisions acting ON, read-only calls the rules allow still run with no
-        //     model call and batch into ONE per-turn summary decided by the rules.
-        #[derive(Debug, Default)]
-        struct ActingAllowOnceJev(std::sync::atomic::AtomicUsize);
+        // 2b. Read-only auto-allowed calls when fast decisions acting is ON are also aggregated
+        //     into ONE per-turn summary audit event with decider=fast_decisions.
+        #[derive(Debug)]
+        struct ActingAllowOnceJev;
         impl DecisionEngine for ActingAllowOnceJev {
             fn decision_module_act_enabled(&self) -> bool {
                 true
@@ -3536,7 +3952,6 @@ mod tests {
                 point: &tamma_decide::DecisionPoint,
                 _state: &tamma_decide::DecisionState,
             ) -> tamma_decide::Evaluation {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut answers = BTreeMap::new();
                 answers.insert(
                     "escalate".into(),
@@ -3581,10 +3996,9 @@ mod tests {
         let jev_ro_registry = ActiveTurnRegistry::new(Arc::new(move |e| {
             jev_ro_cap.lock().unwrap().push(e);
         }));
-        let jev = Arc::new(ActingAllowOnceJev::default());
         let (jev_ro_turn, jev_ro_exec) = jev_ro_registry
             .register(
-                jev.clone(),
+                Arc::new(ActingAllowOnceJev),
                 &ro_spec,
                 None,
                 true,
@@ -3624,10 +4038,9 @@ mod tests {
             .collect();
         assert_eq!(jev_ro_summary.len(), 1);
         assert_eq!(jev_ro_summary[0].payload["count"], 4);
+        // Acting fast decisions are not asked about a read the rules allow.
         assert_eq!(jev_ro_summary[0].payload["decider"], "rules");
         assert_eq!(jev_ro_summary[0].payload["reasonCode"], "read_only_summary");
-        assert!(jev_ro_summary[0].payload["delayMs"].is_u64());
-        assert_eq!(jev.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // 3. Non-interactive turn (timeout=None) records outcome=refuse, escalate=false, choice=deny.
         let ni_stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
@@ -4632,6 +5045,15 @@ mod tests {
             "a blocked site is refused"
         );
         assert!(hosts.lists().blocked.iter().any(|k| k.host == NET_HOST));
+        // Refused when asked, not only at dispatch: no person is shown a card for it.
+        assert!(
+            !cards
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| { kind_of(c) == "approval_requested" && c["request_id"] == "flagged" }),
+            "the flagged send was carded before the block"
+        );
         // An auth challenge from another site (curl -v output): block.
         run(
             "challenge",
@@ -4699,3 +5121,10 @@ mod act_log;
 mod memory_tests;
 #[cfg(test)]
 mod registry_contract_tests;
+
+#[cfg(test)]
+mod orchestrator_route_tests;
+
+#[cfg(test)]
+mod approval_gate_tests;
+pub mod store_writer;

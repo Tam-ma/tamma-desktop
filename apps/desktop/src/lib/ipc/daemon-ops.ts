@@ -161,6 +161,8 @@ export type DaemonOp =
       binary?: string;
       models?: string[];
       default_model?: string;
+      /** The context window Tamma assumes for this account's models (at most 10,000,000); 0 clears it. */
+      context_tokens?: number;
     }
   | { op: "provider_acp_verify"; instance_id: string }
   | { op: "provider_acp_agents" }

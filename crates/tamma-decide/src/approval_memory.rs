@@ -101,9 +101,14 @@ pub enum NotRememberable {
     /// A part no command-map entry reads (`shell.run` with a `map.*` reason): only its program
     /// and argument count are known, so `node /tmp/a.js` can't be told from `node a.js`.
     Unmapped,
-    /// A wildcard, `.` or `..`, or a folder, as an argument: it stands for every file it
-    /// matches or holds, so `rm -r *` or `git restore .` must not share a key with one file.
+    /// A wildcard, `.` or `..`, a path through `..`, a git magic pathspec (`:/`), or a
+    /// folder, as an argument: it stands for every file it matches or holds, or for a place
+    /// outside the folder the key names, so `rm -r *` or `git restore :/` must not share a key
+    /// with one file.
     WideArgument,
+    /// Inline code for an interpreter (`python3 -c`, `node -e`, `perl -e`): the code is a value
+    /// the shape can't see, so `python3 -c 'print(1)'` must not answer any other program.
+    InlineCode,
 }
 
 impl NotRememberable {
@@ -121,6 +126,7 @@ impl NotRememberable {
             Self::Prefixed => "prefixed",
             Self::Unmapped => "unmapped",
             Self::WideArgument => "wide_argument",
+            Self::InlineCode => "inline_code",
         }
     }
 }
@@ -161,15 +167,15 @@ pub fn escalation_is_rememberable(
 const UNMAPPED_REASON: &str = "map.";
 
 /// A word that may name many files, or a place the shape doesn't show: a wildcard or brace
-/// group (`*`, `a{1..9}`), the current or parent folder, or a word the shell expands (`~/x`,
-/// `$DIR`).
+/// group (`*`, `a{1..9}`), the current folder, any path through the parent folder (`..`,
+/// `../package.json`: outside the folder the key names), a git magic pathspec (`:/`,
+/// `:(top)`: the whole repository), or a word the shell expands (`~/x`, `$DIR`).
 pub fn names_many(word: &str) -> bool {
+    let mut parts = word.split(['/', '\\']).filter(|s| !s.is_empty());
     word.contains(['*', '?', '[', '{', '}', '$'])
-        || word.starts_with('~')
-        || word
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .all(|s| s == "." || s == "..")
+        || word.starts_with(['~', ':'])
+        || parts.clone().any(|s| s == "..")
+        || parts.all(|s| s == ".")
 }
 
 /// What the command map writes for an option it could not read safely.
@@ -254,6 +260,12 @@ pub fn shape_key(
         }
         if p.positionals.iter().any(|w| names_many(w)) {
             return Err(NotRememberable::WideArgument);
+        }
+        if p.options
+            .iter()
+            .any(|o| crate::matrix::inline_code_flag(&p.command, o))
+        {
+            return Err(NotRememberable::InlineCode);
         }
         if p.reason.starts_with(UNMAPPED_REASON) {
             return Err(NotRememberable::Unmapped);
