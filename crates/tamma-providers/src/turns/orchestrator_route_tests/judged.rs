@@ -184,12 +184,10 @@ fn a_policy_escalation_never_calls_the_judge() {
             },
             "agent_question",
         ),
-        // Turning the sandbox off, on a command that is otherwise unclear.
+        // A known level-101 action: editing the agent's own permissions
+        // (`fs.write.agent_permissions`, locked).
         (
-            ApprovalRequest {
-                input: json!({"command": DISQUALIFIED, "dangerouslyDisableSandbox": true}),
-                ..bash("unsandboxed", DISQUALIFIED)
-            },
+            bash("agent-permissions", "echo {} > .claude/settings.json"),
             "always_ask",
         ),
         // An unclear part beside a part whose own action is above the dial.
@@ -883,10 +881,7 @@ fn every_ask_records_one_reason_it_asked() {
         ),
         implement(
             "always-ask",
-            |_| ApprovalRequest {
-                input: json!({"command": DISQUALIFIED, "dangerouslyDisableSandbox": true}),
-                ..bash("unsandboxed", DISQUALIFIED)
-            },
+            |_| bash("agent-permissions", "echo {} > .claude/settings.json"),
             "always_ask",
         ),
         implement(
