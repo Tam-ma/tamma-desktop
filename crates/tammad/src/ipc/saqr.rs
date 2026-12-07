@@ -569,6 +569,9 @@ pub struct SaqrHost {
     /// The relay origin while the relay is turned on; peer messages fall back to it.
     relay_base: Mutex<Option<String>>,
     pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
+    /// The start-up open running in the background (the root key is read from the OS
+    /// keychain, which may wait on a prompt); the drain waits for it before the store closes.
+    warming: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -589,6 +592,33 @@ impl SaqrHost {
             slot: Mutex::new(None),
             relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
+            warming: Mutex::new(None),
+        }
+    }
+
+    /// Opens the runtime on a blocking thread without holding up the caller, so a keychain
+    /// prompt (or a locked keychain) never delays daemon start-up. A failure is logged without
+    /// a path and the next call tries again; remote access stays off meanwhile.
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
+        let host = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            if let Err(e) = host.runtime() {
+                tracing::warn!(code = e.code, "saqr deferred: state failed to open");
+            }
+        });
+        if let Ok(mut warming) = self.warming.lock() {
+            *warming = Some(task);
+        }
+    }
+
+    /// Waits (at most `limit`) for a background start-up open, so it never writes the store
+    /// after the drain has closed it.
+    pub(crate) async fn wait_warm(&self, limit: std::time::Duration) {
+        let task = self.warming.lock().ok().and_then(|mut w| w.take());
+        if let Some(task) = task {
+            if tokio::time::timeout(limit, task).await.is_err() {
+                tracing::warn!("saqr start-up open still running at shutdown");
+            }
         }
     }
 
@@ -1625,6 +1655,37 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The start-up open in the background: the drain's wait leaves the runtime open (or the
+    /// open given up), and a call during it waits on the same open instead of a second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_start_up_open_is_waited_for_and_shared() {
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let cfg = crate::DaemonConfig::new(root).saqr_config();
+        let first = std::sync::Arc::new(super::SaqrHost::new(cfg.clone(), store.clone()));
+        let id = first
+            .runtime()
+            .expect("provision")
+            .host_id()
+            .expect("host id");
+        drop(first);
+
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        assert!(host.provisioned());
+        host.warm_in_background();
+        let early = host.clone();
+        let called = tokio::task::spawn_blocking(move || early.runtime().and_then(|s| s.host_id()));
+        host.wait_warm(std::time::Duration::from_secs(10)).await;
+        let opened = host.opened().expect("the background open finished");
+        assert_eq!(opened.host_id().unwrap(), id);
+        assert_eq!(called.await.unwrap().unwrap(), id);
+        assert!(std::sync::Arc::ptr_eq(&opened, &host.runtime().unwrap()));
+        // Nothing left to wait for.
+        host.wait_warm(std::time::Duration::from_millis(1)).await;
+        store.shutdown();
+    }
+
     #[test]
     fn closed_store_does_not_acknowledge_a_saqr_event() {
         let dir = tempfile::tempdir().expect("create Saqr fixture");

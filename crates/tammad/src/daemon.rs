@@ -956,6 +956,9 @@ async fn cleanup_failed_start(
     if let Some(l) = state.lawh.clone() {
         let _ = tokio::task::spawn_blocking(move || l.flush()).await;
     }
+    if let Some(host) = state.saqr.as_ref() {
+        host.wait_warm(drain_timeout).await;
+    }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
@@ -1493,8 +1496,9 @@ async fn open_connectors(
 }
 
 /// Binds the Saqr host to the store. When Saqr state already exists (remote access was used
-/// before) the runtime opens now so restart recovery and outbox redelivery run before any
-/// request; otherwise no identity is minted until the first Saqr call. Opening reads the root
+/// before) the runtime opens at start so restart recovery and outbox redelivery run early: in
+/// the background when the root key is in the OS keychain (a prompt never holds up start-up;
+/// the first call waits on the same open), inline otherwise; otherwise no identity is minted until the first Saqr call. Opening reads the root
 /// key from the OS keychain (moving an older `saqr.key` file into it once). A corrupt Saqr state
 /// or a keychain that can't be read (locked, headless) is logged and retried on the next call
 /// instead of failing the daemon; remote access stays off meanwhile.
@@ -1503,7 +1507,12 @@ async fn open_saqr(store: &Store, config: &DaemonConfig) -> Option<Arc<crate::ip
         config.saqr_config(),
         store.clone(),
     ));
-    if host.provisioned() {
+    // In the OS keychain the read may wait on the macOS access check or a prompt: open in
+    // the background, never holding up start-up (an early call waits on the same open).
+    let in_os_keychain = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
+    if host.provisioned() && in_os_keychain {
+        host.warm_in_background();
+    } else if host.provisioned() {
         let h = host.clone();
         match tokio::task::spawn_blocking(move || h.runtime().map(|_| ())).await {
             Ok(Ok(())) => {}
@@ -1955,6 +1964,9 @@ async fn serve(
     }
     if let Some(l) = state.lawh.clone() {
         let _ = tokio::task::spawn_blocking(move || l.flush()).await;
+    }
+    if let Some(host) = state.saqr.as_ref() {
+        host.wait_warm(config.drain_timeout).await;
     }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
