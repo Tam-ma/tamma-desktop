@@ -2012,7 +2012,7 @@ fn each_exact_string_mutation_run_is_listed_with_its_cost() {
         t.mutations,
         [
             Mutation {
-                recorded_at_ms: 30_000,
+                recorded_at_ms: t.started_at_ms + 30_000,
                 origin: "ASK-28".into(),
                 occurrence: 1,
                 point: "first".into(),
@@ -2021,7 +2021,7 @@ fn each_exact_string_mutation_run_is_listed_with_its_cost() {
                 ms: 4_000,
             },
             Mutation {
-                recorded_at_ms: 30_000,
+                recorded_at_ms: t.started_at_ms + 30_000,
                 origin: "ASK-28".into(),
                 occurrence: 1,
                 point: "last".into(),

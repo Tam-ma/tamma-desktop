@@ -6450,6 +6450,22 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(&file, &mutated)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(&file, &original).map_err(|_| {"
+    },
+    {
+      "count": 1,
       "events": [
         "(event via helper)"
       ],
