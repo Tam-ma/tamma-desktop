@@ -32,11 +32,16 @@ fn red_only_counts_a_new_runner_failure_when_its_name_matches_the_added_test() {
         let names=trusted::failing_tests(&last);
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(),[name]);
         let baseline_failures=trusted::failing_tests(&first);
+        let no_guards=std::collections::BTreeSet::new();
         let red=trusted::RedInput{baseline:&baseline,after:&later,baseline_failing:Some(&baseline_failures),baseline_ran:None,
-            after_failing:&names,added_markers:1,added_text:declaration,before_text:"",after_text:declaration,only_tests_changed:true,output_names_red_file:true};
+            after_failing:&names,added_markers:1,added_text:declaration,before_text:"",after_text:declaration,only_tests_changed:true,output_names_red_file:true,baseline_rerun:None,guards:&no_guards};
         let counted=trusted::red_counts(&red);
         assert_eq!(counted,trusted::RedCounts::Counted{written:1,failed:1,reason:trusted::Counted::Assertion},"{later:?}");
-        let wrong=trusted::red_counts(&trusted::RedInput{added_text:"fn totals() {}",..red});
+        // Not a test red declared: the old test is run again at baseline, where it passes.
+        let rerun_needed=trusted::red_counts(&trusted::RedInput{added_text:"fn totals() {}",..red});
+        assert_eq!(rerun_needed.reason(),"rerun_needed");
+        let passes_at_baseline=trusted::BaselineRerun::Ran{failing:Default::default()};
+        let wrong=trusted::red_counts(&trusted::RedInput{added_text:"fn totals() {}",baseline_rerun:Some(&passes_at_baseline),..red});
         assert_eq!(wrong.reason(),"old_test_broke");
         assert!(trusted::refusal_note(&wrong).unwrap().contains(&format!("there before red and now fail: `{name}`")));
     }

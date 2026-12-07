@@ -547,8 +547,15 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
     );
     render_shape(schemas::body_shape(key), 1, &mut out);
     out.push_str("Deterministic rules: identifiers are unique, references resolve, ranks are contiguous from 1, dependency graphs are acyclic; violations are returned with stable codes for repair.\n");
+    if key == DocumentTypeKey::Plan {
+        out.push_str(PLAN_CONSTRAINT_RULE);
+        out.push('\n');
+    }
     out
 }
+
+/// How a plan marks a guard: only an entry the plan marks is one, nothing infers it.
+pub(crate) const PLAN_CONSTRAINT_RULE: &str = "An acceptanceTests entry whose criterion holds before the change as well (existing files left unchanged, a lint or the whole suite passing) carries `\"constraint\": true`, for example {\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. Its test is a guard: red does not make it fail, and it must pass after green. Every entry without the mark is a test red writes failing.";
 
 fn render_shape(s: &shape::Shape, depth: usize, out: &mut String) {
     use shape::Shape;
@@ -648,6 +655,19 @@ mod tests {
             }
         }
         assert_eq!(LifecycleOutcome::ALL.len(), 5);
+    }
+
+    #[test]
+    fn the_plan_contract_says_how_a_guard_is_marked() {
+        let plan = prompt_contract(DocumentTypeKey::Plan);
+        assert!(plan.contains(PLAN_CONSTRAINT_RULE), "{plan}");
+        assert!(plan.contains("    constraint?: literal "), "{plan}");
+        for k in DocumentTypeKey::ALL
+            .iter()
+            .filter(|k| **k != DocumentTypeKey::Plan)
+        {
+            assert!(!prompt_contract(*k).contains(PLAN_CONSTRAINT_RULE), "{k:?}");
+        }
     }
 
     #[test]

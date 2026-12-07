@@ -266,6 +266,38 @@ fn ran(o: &crate::ports::CommandOutcome) -> bool {
     o.exit_code.is_some() || o.timed_out
 }
 
+/// The dependency folders a test run needs that git does not hold.
+const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
+
+/// Gives `scratch` the run worktree's dependency folders: an APFS clone (`cp -c`), or else a
+/// symlink to the worktree's folder. Neither working is an error.
+fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(), String> {
+    for name in DEPENDENCY_FOLDERS {
+        let from = root.join(name);
+        if !from.is_dir() {
+            continue;
+        }
+        let to = scratch.join(name);
+        let cloned = tamma_core::process::Cmd::new("cp")
+            .arg("-c")
+            .arg("-R")
+            .arg(&from)
+            .arg(&to)
+            .status()
+            .is_ok_and(|s| s.success());
+        if cloned {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&to);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&from, &to);
+        #[cfg(not(unix))]
+        let linked = std::os::windows::fs::symlink_dir(&from, &to);
+        linked.map_err(|e| format!("the dependency folder {name} could not be linked: {e}"))?;
+    }
+    Ok(())
+}
+
 /// The last `max` bytes of `text` at most, cut at a character boundary.
 fn tail_bytes(text: &str, max: usize) -> &str {
     let mut start = text.len().saturating_sub(max);
@@ -1386,6 +1418,155 @@ impl Workflows {
         )))
     }
 
+    /// The tests the work run's accepted plan marks as guards (`"constraint": true`).
+    fn plan_guards(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+    ) -> std::collections::BTreeSet<String> {
+        let Some(wf) = work else {
+            return Default::default();
+        };
+        let plan_stages: Vec<String> = wf
+            .graph
+            .iter()
+            .filter_map(|s| match s {
+                crate::engine::StageDef::Implement { plan_stage, .. } => Some(plan_stage.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut guards = std::collections::BTreeSet::new();
+        for stage in plan_stages {
+            let Some(id) = wf.accepted.get(&stage) else {
+                continue;
+            };
+            if let Ok(body) =
+                self.read(|c| crate::docs::require_document(c, id).map(|d| d.envelope.body))
+            {
+                guards.extend(trusted::plan_guards(&body));
+            }
+        }
+        guards
+    }
+
+    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
+    /// private temp folder, never in the run worktree, with the worktree's dependency folders
+    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
+    /// The scratch checkout is removed after the run.
+    fn baseline_rerun(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        base: &str,
+        cmd: Option<&Vec<String>>,
+    ) -> trusted::BaselineRerun {
+        let skipped = |reason: &'static str, detail: String| trusted::BaselineRerun::Skipped {
+            reason,
+            detail,
+        };
+        let Some(cmd) = cmd.filter(|c| !c.is_empty()) else {
+            return skipped("no_test_command", "no test command".into());
+        };
+        let Some(git) = git else {
+            return skipped("no_git", "no git to check out the base commit".into());
+        };
+        let tmp = match self.run_temp_dir(run_id) {
+            Ok(t) => t,
+            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
+        };
+        let scratch = tmp.join(format!("baseline-{step_seq}"));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let rerun = (|| {
+            let target = scratch.to_string_lossy().into_owned();
+            git.cmd(root)
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--shared",
+                    "--no-checkout",
+                    ".",
+                    &target,
+                ])
+                .run()
+                .map_err(|e| {
+                    (
+                        "checkout_failed",
+                        format!("the scratch checkout could not be made: {e}"),
+                    )
+                })?;
+            git.cmd(&scratch)
+                .args(["checkout", "--quiet", "--detach", base])
+                .run()
+                .map_err(|e| {
+                    (
+                        "base_checkout_failed",
+                        format!("the base commit could not be checked out: {e}"),
+                    )
+                })?;
+            link_dependency_folders(root, &scratch).map_err(|e| ("dependencies_not_linked", e))?;
+            let out = self
+                .cfg
+                .ports
+                .runner
+                .run(&scratch, cmd, self.cfg.limits.test_timeout);
+            if !ran(&out) {
+                return Err((
+                    "did_not_start",
+                    "the test command did not start at baseline".to_owned(),
+                ));
+            }
+            Ok(trusted::BaselineRerun::from_outcome(&out))
+        })();
+        // Remove the checkout; a linked dependency folder is removed as a link, not followed.
+        let _ = std::fs::remove_dir_all(&scratch);
+        rerun.unwrap_or_else(|(reason, detail)| skipped(reason, detail))
+    }
+
+    /// Keeps what Tamma read from one of its own test runs in the run's data, with `local` (what
+    /// the stage judged, names included), and records `DEVRUN.TESTS.MEASURED` with the counts
+    /// and `codes` only: events never carry a test name or the output.
+    #[allow(clippy::too_many_arguments)]
+    fn record_measured(
+        &self,
+        run_id: &str,
+        stage: &str,
+        step_seq: u32,
+        out: &crate::ports::CommandOutcome,
+        root: &Path,
+        facts: &mut Facts,
+        local: Value,
+        codes: Value,
+    ) -> Result<()> {
+        let mut inputs = trusted::measured_inputs(out, root);
+        let mut payload = json!({
+            "measuredStage": stage,
+            "measuredStepSeq": step_seq,
+            "measured": trusted::measured_counts(&inputs),
+        });
+        for (target, extra) in [(&mut inputs, &local), (&mut payload, &codes)] {
+            if let (Some(t), Some(e)) = (target.as_object_mut(), extra.as_object()) {
+                for (k, v) in e {
+                    t.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        facts.measured.push(store::MeasuredRecord {
+            step_seq,
+            stage: stage.to_owned(),
+            inputs,
+        });
+        let over = facts
+            .measured
+            .len()
+            .saturating_sub(store::MeasuredRecord::MAX_KEPT);
+        facts.measured.drain(..over);
+        self.tx(|tx| {
+            let row = store::load(tx, run_id)?;
+            event(tx, "DEVRUN.TESTS.MEASURED", &row, payload.clone())
+        })
+    }
+
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
@@ -2068,6 +2249,7 @@ impl Workflows {
                 let baseline_ran: Option<std::collections::BTreeSet<String>> =
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
+                let guards = self.plan_guards(work);
                 let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
@@ -2080,8 +2262,33 @@ impl Workflows {
                     after_text: &after_text,
                     only_tests_changed,
                     output_names_red_file,
+                    baseline_rerun: None,
+                    guards: &guards,
                 };
-                let rc = trusted::red_counts(&red_input);
+                let mut rc = trusted::red_counts(&red_input);
+                let old_failing = match &rc {
+                    trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
+                    _ => Vec::new(),
+                };
+                // Old tests red never touched fail now: run them once more at baseline, in a
+                // scratch checkout, and judge red with that run.
+                let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
+                    self.baseline_rerun(
+                        root,
+                        run_id,
+                        step_seq,
+                        git,
+                        &base,
+                        facts.test_command.as_ref(),
+                    )
+                });
+                let red_input = trusted::RedInput {
+                    baseline_rerun: rerun.as_ref(),
+                    ..red_input
+                };
+                if rerun.is_some() {
+                    rc = trusted::red_counts(&red_input);
+                }
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 // New tests that already pass are named in the note that sends red back.
                 c.already_passing = match rc {
@@ -2163,6 +2370,59 @@ impl Workflows {
                             .into(),
                     });
                 }
+                if let Some(out) = &after {
+                    // The old tests that failed at baseline too: `environment_failure`, not red's.
+                    let environment: Vec<&String> = match &rerun {
+                        Some(trusted::BaselineRerun::Ran { failing }) => old_failing
+                            .iter()
+                            .filter(|n| failing.contains(*n))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let outcome = match &rerun {
+                        Some(trusted::BaselineRerun::Ran { .. })
+                            if rc.reason() != "old_test_broke" =>
+                        {
+                            "environment_failure"
+                        }
+                        _ => "old_test_broke",
+                    };
+                    let (rerun_local, rerun_codes) = match &rerun {
+                        None => (Value::Null, Value::Null),
+                        Some(trusted::BaselineRerun::Ran { failing }) => (
+                            json!({"ran": true, "outcome": outcome, "failing": failing, "environmentFailure": environment}),
+                            json!({"ran": true, "outcome": outcome, "environmentFailureCount": environment.len()}),
+                        ),
+                        Some(trusted::BaselineRerun::Skipped { reason, detail }) => (
+                            json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": detail}),
+                            json!({"ran": false, "outcome": outcome, "skippedReason": reason}),
+                        ),
+                    };
+                    let refused = facts.red_refused.as_ref().map(trusted::RedRefusal::code);
+                    let reason = rc.reason();
+                    let undeclared = rc.undeclared().to_vec();
+                    self.record_measured(
+                        run_id,
+                        stage,
+                        step_seq,
+                        out,
+                        root,
+                        facts,
+                        json!({
+                            "reason": reason,
+                            "refused": refused,
+                            "undeclared": undeclared,
+                            "oldFailing": old_failing,
+                            "baselineRerun": rerun_local,
+                        }),
+                        json!({
+                            "reason": reason,
+                            "refused": refused,
+                            "undeclaredCount": undeclared.len(),
+                            "baselineRerun": rerun_codes,
+                        }),
+                    )?;
+                }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
@@ -2201,10 +2461,44 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
-                match stage {
-                    coding::GREEN => {
-                        stages::set_check(receipt, facts, stage, "red_tests_pass", passed, &output)
+                // A test the plan marks as a guard must still pass after the step.
+                let guards = self.plan_guards(work);
+                let failing_guards = match &run {
+                    Some(o) if !guards.is_empty() => {
+                        trusted::failing_guards(&guards, &trusted::failing_tests(o))
                     }
+                    _ => Vec::new(),
+                };
+                if let Some(o) = &run {
+                    if matches!(stage, coding::GREEN | coding::VERIFY) {
+                        self.record_measured(
+                            run_id,
+                            stage,
+                            step_seq,
+                            o,
+                            root,
+                            facts,
+                            json!({"failingGuards": failing_guards}),
+                            json!({"failingGuardCount": failing_guards.len()}),
+                        )?;
+                    }
+                }
+                if !failing_guards.is_empty() {
+                    let note = trusted::failing_guards_note(&failing_guards);
+                    facts.notes = Some(match facts.notes.take() {
+                        Some(n) if !n.trim().is_empty() => format!("{n}\n\n{note}"),
+                        _ => note,
+                    });
+                }
+                match stage {
+                    coding::GREEN => stages::set_check(
+                        receipt,
+                        facts,
+                        stage,
+                        "red_tests_pass",
+                        passed && failing_guards.is_empty(),
+                        &output,
+                    ),
                     coding::REFACTOR => {
                         stages::set_check(receipt, facts, stage, "behaviour_kept", passed, &output)
                     }

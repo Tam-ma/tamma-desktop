@@ -411,6 +411,23 @@ impl RedRefusalRecord {
     pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 }
 
+/// What Tamma read from one of its own test runs ([`super::trusted::measured_inputs`]), kept
+/// in the run's data so a refusal or a failed check can be proven from the store. Its event
+/// (`DEVRUN.TESTS.MEASURED`) carries only the counts and closed codes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredRecord {
+    pub step_seq: u32,
+    pub stage: String,
+    /// The tests by name and count, the source and the output's redacted end, plus what the
+    /// stage judged from them (red's undeclared tests and re-run, green's failing guards).
+    pub inputs: serde_json::Value,
+}
+
+impl MeasuredRecord {
+    /// The most records a run keeps (the newest).
+    pub const MAX_KEPT: usize = 32;
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -498,6 +515,9 @@ pub struct Facts {
     /// Every red result Tamma did not accept, oldest first.
     #[serde(default)]
     pub red_refusals: Vec<RedRefusalRecord>,
+    /// What Tamma read from its own test runs at red, green and verify, newest last.
+    #[serde(default)]
+    pub measured: Vec<MeasuredRecord>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]
