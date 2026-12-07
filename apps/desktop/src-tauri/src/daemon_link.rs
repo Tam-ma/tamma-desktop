@@ -2859,18 +2859,25 @@ exit 0
         let link = DaemonLink::default();
         link.inner.lock().await.client = Some(client.clone());
 
-        let receipt = link
-            .submit(completed_event("shop", true).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(receipt.state, ReceiptState::Committed, "{receipt:?}");
+        // Marked completed, then not completed again: both are committed, in that order.
+        for completed in [true, false] {
+            let receipt = link
+                .submit(completed_event("shop", completed).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ReceiptState::Committed, "{receipt:?}");
+        }
         let events = client.replay(0, 128).await.unwrap().events;
-        let flagged = events
+        let flagged: Vec<_> = events
             .iter()
-            .find(|e| e["type"] == "PROJECT.COMPLETION.FLAGGED")
-            .expect("the completion event");
-        assert_eq!(flagged["payload"]["projectId"], "shop");
-        assert_eq!(flagged["payload"]["completed"], true);
+            .filter(|e| e["type"] == "PROJECT.COMPLETION.FLAGGED")
+            .collect();
+        assert_eq!(flagged.len(), 2, "{events:?}");
+        for (event, completed) in flagged.iter().zip([true, false]) {
+            assert_eq!(event["payload"]["project_id"], "shop");
+            assert_eq!(event["payload"]["projectId"], "shop");
+            assert_eq!(event["payload"]["completed"], completed);
+        }
         daemon.shutdown().await;
     }
 
