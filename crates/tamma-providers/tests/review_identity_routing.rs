@@ -7,6 +7,7 @@
 //! - the signed-in identity is stored only as a salted hash.
 //!
 //! Who reviews whom is covered in `roles_routing.rs` (a review never blocks).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -146,7 +147,10 @@ fn claude_builtin_catalog_lists_full_model_ids_next_to_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let (_factory, hub) = open(dir.path());
     add(&hub, "claude-1", "claude");
-    let refreshed = hub.models_refresh("claude-1").unwrap();
+    assert!(
+        hub.models_refresh("claude-1").is_ok(),
+        "the model catalog refresh failed"
+    );
     let models: Vec<String> = hub.list(false)["accounts"][0]["models"]
         .as_array()
         .unwrap()
@@ -164,7 +168,7 @@ fn claude_builtin_catalog_lists_full_model_ids_next_to_aliases() {
     ] {
         assert!(
             models.iter().any(|m| m == id),
-            "{id} missing: {models:?} ({refreshed})"
+            "expected model {id} missing"
         );
     }
     // A role rule naming a full id (`claude/claude-fable-5-2`) admits that model.

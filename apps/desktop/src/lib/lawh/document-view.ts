@@ -36,7 +36,7 @@ export interface DecisionDetailRow {
   value: string;
 }
 
-const RAW_ID_RE = /^(?:task|wt|doc|wf|bm|pg|dc|lawh)-[a-z0-9-]+$/i;
+const RAW_ID_RE = /^(?:task|wt|doc|wf|bm|pg|dc|lawh|local)-[a-z0-9-]+$/i;
 const HEX_OR_UUID_RE = /^(?:[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 const STEP_FIELD_TEMPLATES: readonly (readonly [string, string])[] = [
@@ -65,7 +65,7 @@ function atSentenceStart(prefix: string): boolean {
 }
 
 function capitalizeFirst(text: string): string {
-  return text.length > 0 ? text[0]!.toUpperCase() + text.slice(1) : text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function replaceStepRefs(input: string, id: string, title: string): string {

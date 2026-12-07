@@ -14,7 +14,7 @@ use crate::forge;
 use crate::http::{Api, Auth};
 use crate::ids::{
     account_identity, normalize_host, validate_account_id, validate_remote_id, validate_repo,
-    ConnectorKind, Principal,
+    ConnectorKind, Principal, LINEAR_GRAPHQL_URL,
 };
 use crate::vault::{Secret, SecretRef};
 
@@ -350,11 +350,11 @@ impl Connectors {
             budgets: &self.budgets,
             budget_key: format!("{kind}|{host}|probe"),
         };
+        // Every forge kind has an adapter; the other kinds are probed here.
+        if let Some(a) = forge::adapter(kind) {
+            return Ok((a.whoami(&api)?, None));
+        }
         match kind {
-            k if k.is_forge() => {
-                let a = forge::adapter(k).ok_or_else(|| ConnectorError::internal("no adapter"))?;
-                Ok((a.whoami(&api)?, None))
-            }
             ConnectorKind::Linear => {
                 let r = api.graphql(api_base, "Viewer", crate::linear::VIEWER, json!({}), false)?;
                 let id = r.data["viewer"]["id"]
@@ -876,10 +876,7 @@ impl Connectors {
                 }
             }
             ConnectorKind::Linear => {
-                let url = account
-                    .kind
-                    .graphql_url(&account.host)
-                    .ok_or_else(|| ConnectorError::internal("account has no GraphQL endpoint"))?;
+                let url = LINEAR_GRAPHQL_URL.to_owned();
                 const DISCOVER: &str = "query DiscoverResources { teams(first: 50) { nodes { id key name } } projects(first: 50) { nodes { id name } } }";
                 let summary = match self.with_api(&account, Some(&url), |api| {
                     api.graphql(&url, "DiscoverResources", DISCOVER, json!({}), false)
@@ -991,16 +988,16 @@ impl Connectors {
                         .into_iter()
                         .filter(|a| kinds.contains(&a.kind))
                         .collect();
-                    match candidates.len() {
-                        1 => candidates.into_iter().next().ok_or_else(|| ConnectorError::internal("empty"))?,
-                        0 => {
+                    match <[Account; 1]>::try_from(candidates) {
+                        Ok([only]) => only,
+                        Err(candidates) if candidates.is_empty() => {
                             return Err(ConnectorError::coded(
                                 ErrorCode::NotFound,
                                 codes::ACCOUNT_NOT_FOUND,
                                 format!("no connector account is bound for `{purpose}`"),
                             ))
                         }
-                        _ => {
+                        Err(candidates) => {
                             return Err(ConnectorError::coded(
                                 ErrorCode::InvalidParams,
                                 codes::ACCOUNT_AMBIGUOUS,
@@ -1043,3 +1040,7 @@ impl Connectors {
         Ok(account)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service_accounts_recovery.rs"]
+mod service_accounts_recovery;

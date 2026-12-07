@@ -1,0 +1,107 @@
+# Shell write-then-read (S1 / H17)
+
+**Code:** `crates/tamma-decide/src/matrix/matcher.rs`, the S1 loop in the Bash classifier.
+**Tests:** `crates/tamma-decide/tests/run_private_temp.rs`,
+`crates/tamma-providers/tests/run_private_temp.rs`, `crates/tamma-providers/tests/shell_read_chains.rs`,
+`crates/tamma-sandbox/tests/macos.rs`, `crates/tamma-sandbox/tests/linux.rs`.
+
+A shell line can change files and then read them in the same line. The change may have put a
+link where the read looks, so the read may follow it to a file the agent may not read. The rule
+below keeps a person in the loop for that.
+
+## The rule
+
+After a part of the line changes files or git state, every later part that names a file floors
+at `shell.run` (85). That is above the default dial (75), so the line asks.
+
+These later parts are exempt:
+- A part that reads no file (`| tail -5`, `echo done`): there is no path for a link to redirect.
+- A trailing `git commit …` and verified `git push <remote> tamma/…`, when every earlier change
+  was `git add` or `git commit`.
+
+These changes don't count as changes for the rule:
+- A write or delete inside the run's own folder (`fs.write`, `fs.delete`,
+  `fs.delete.untracked`, `git.commit` at run scope, not elevated), unless the part makes a link or
+  moves files (`ln`, `mv`, `git mv`).
+
+Running code counts as a change: a script, a build, or the confirmed check after a write in the
+run (it runs what was just written). After it, a part that names a file is floored even inside
+the verified sandbox.
+
+## Inside the verified sandbox: the confirmed check's redirect
+
+**Ruling:** accepted with conditions, PR #579. This is the supervisor's call, not the owner's.
+
+When all of these hold, the confirmed check also does not count as a change:
+- The part is the confirmed check (`test.run`, the project's test or lint command).
+- It does not run what the line writes. A check after a write in the run counts as running
+  code (above). Nothing else in the line changes files or git state or runs code, before or
+  after the check: in a loop, in the background (`&`) or across a pipe, a part after the check
+  in the text can run before it (`while …; do npm test > "$TMPDIR/o"; printf x > package.json;
+  done`, `…; node gen.js`, `cd . > package.json`). With any of those in the line, the read
+  after the check keeps the floor, with reason `map.s1_write_then_read`.
+- Every output redirect of that part writes inside the private scratch folder Tamma made for
+  this run (the sandbox's `$TMPDIR`, or its literal path), with links followed. The run folder
+  itself is not enough: in a loop or in the background the check can run what it wrote
+  (`while true; do npm test > index.js; cat index.js; done`), and a link left in scratch can
+  point at such a file. A target with more than one name (a hard link) is not scratch either:
+  following links does not reveal it. `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never
+  means:
+  - a shared temp folder (`/tmp`, `/var/tmp`, the person's own `TMPDIR`), even where the
+    sandbox mounts the scratch folder on `/tmp`;
+  - another run's scratch folder;
+  - a `TMPDIR` the command sets itself (`TMPDIR=/tmp npm test > "$TMPDIR/x"`,
+    `export TMPDIR=…`, `env TMPDIR=…`).
+
+  Including scratch is the supervisor's ruling, with this condition.
+- Every input redirect is `/dev/null` or `/dev/stdin`.
+- The sandbox is verified for this command (`sandbox_verified`):
+  - the turn's policy passed its check (`verify_turn`);
+  - the agent's binary ran its commands through the wrapper;
+  - no confinement failure has latched;
+  - the command did not ask for extra network or permission grants (`additionalPermissions`, `networkApprovalContext`); Tamma strips `dangerouslyDisableSandbox` before execution, so that flag does not turn the sandbox off.
+
+  When the command runs, the wrapper repeats the self-test and spawns it through the probe. The
+  probe checks its own confinement before the command starts. A failure refuses the command and
+  latches the turn unverified.
+- The platform is macOS or Linux, where the confinement below is proven. Elsewhere (Windows) the
+  floor stays, verified or not.
+
+So `npm test > "$TMPDIR/out.txt" 2>&1; grep -c ok "$TMPDIR/out.txt"` runs.
+
+The check's own redirect into scratch is not "a write in the run" either: no check runs a file
+of scratch. So the same check repeated, in a loop or in the background, each into scratch, reads
+as the one check does (`for i in 1 2; do npm test > "$TMPDIR/o$i" 2>&1 & done; wait; grep -c ok
+"$TMPDIR"/o*`, roombook v0.1.51).
+
+**Without a verified sandbox** the floor stays, and the line asks. When the check's redirect was
+the only change before the floored read, the audit's `<script>` part says why: reason
+`map.s1_sandbox_unverified`, raised by `no_sandbox`. Every other floor keeps
+`map.s1_write_then_read`.
+
+**Why the sandbox matters.** Inside it, the check can write only in the run's folders and cannot
+reach the network. Reads are limited to the read roots, and a link resolves to its target before
+the check. So a link the check makes, or one already in the run, cannot lead the read after it to
+a file outside the run or to a secret outside it. The sandbox still lets the run read its own
+secret files (`.env*`); closing that is the follow-up PR #585.
+
+**Proof.** `tamma-sandbox`, `a_script_written_into_the_run_reads_nothing_outside_even_through_links`
+(`tests/macos.rs`, and `tests/linux.rs` at both levels; CI requires both levels). The confined
+command:
+1. writes a script into the run;
+2. links to a file outside the run, a secret, and the outside folder;
+3. runs the script.
+
+The script reads each one directly and through the links, plus a link placed before the command.
+The OS denies every read, and the script's own read of a file in the run succeeds.
+
+**Still floored with the sandbox on:**
+- other code before the read (`node scripts/x.mjs > "$TMPDIR/x"; grep … "$TMPDIR/x"`);
+- the check writing outside the run, or to the shared `/tmp` even when the private `/tmp` is
+  mounted (`npm test > /tmp/x`);
+- the check after a write in the run (`sed -i …; npm test > "$TMPDIR/x"; grep …`): it runs what
+  was just written;
+- any other change or code run in the line, after the check too (`npm test > "$TMPDIR/o" &
+  printf x > package.json; wait; cat "$TMPDIR/o"`, `…; node gen.js`);
+- the check writing into the run folder rather than scratch (`npm test > index.js`);
+- a part with a file redirect of its own, after code ran.

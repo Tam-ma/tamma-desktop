@@ -92,6 +92,7 @@ impl KeychainItems for SystemKeychainItems {
     fn exists(&self, service: &str, deadline: std::time::Instant) -> Lookup {
         #[cfg(target_os = "macos")]
         {
+            tamma_core::os_keychain::forbid_in_tests("existing sign-in lookup");
             macos_item_exists(service, deadline)
         }
         #[cfg(not(target_os = "macos"))]
@@ -104,10 +105,11 @@ impl KeychainItems for SystemKeychainItems {
 
 #[cfg(target_os = "macos")]
 fn macos_item_exists(service: &str, deadline: std::time::Instant) -> Lookup {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
+    use tamma_core::process::Cmd;
     // Without `-w` or `-g`, `security` reads only the item's attributes: no prompt, no secret.
-    let Ok(mut child) = Command::new("/usr/bin/security")
+    let Ok(mut child) = Cmd::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

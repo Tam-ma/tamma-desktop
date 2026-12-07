@@ -1,5 +1,5 @@
 //! Local decision service. Credential operations and evaluation run on blocking workers.
-mod keychain;
+pub(crate) mod keychain;
 use crate::{
     ipc::{
         router::{params, ServerState},
@@ -134,6 +134,7 @@ impl DecisionService {
             .connectors
             .vault
             .clone()
+            .or_else(|| config.decision_vault.clone())
             .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
         Self {
             vault,
@@ -204,13 +205,16 @@ impl DecisionService {
             Err(e) => Err(e),
         }
     }
+    /// Loads the key into the cache unless a save, clear or use already filled it.
     pub fn initialize(&self) {
         let loaded = self.key().ok().flatten();
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = match loaded {
-            Some(secret) => KeyCache::Loaded(secret),
-            None => KeyCache::Absent,
-        };
+        if matches!(*cache, KeyCache::Unloaded) {
+            *cache = match loaded {
+                Some(secret) => KeyCache::Loaded(secret),
+                None => KeyCache::Absent,
+            };
+        }
     }
     fn cached_key(&self) -> Option<Secret> {
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -1424,6 +1428,7 @@ retry_budget = 1
             input: json!({"command": "cargo test"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
     }
@@ -1756,6 +1761,7 @@ retry_budget = 1
             input: json!({"command": command}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let disposition = tamma_providers::approvals::ApprovalReview::evaluate(
             f.service.as_ref(),
@@ -2151,3 +2157,6 @@ retry_budget = 1
 
 #[cfg(test)]
 mod gate_tests;
+
+#[cfg(test)]
+mod recovery_tests;

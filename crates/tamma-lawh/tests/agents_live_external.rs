@@ -1,5 +1,6 @@
 //! D10-5: agent pairing and revocation, live tickets and fences, durable cursors and the
 //! external Lawh connector.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -490,3 +491,6 @@ fn external_source_binding() {
     );
     link("https://lawh-one.example").unwrap();
 }
+
+#[path = "agents_live_external/listing.rs"]
+mod listing;

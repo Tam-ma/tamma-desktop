@@ -104,11 +104,32 @@ pub(crate) async fn dispatch(
             "threads are unavailable: thread state failed to open at daemon start",
         )
     })?;
+    if matches!(
+        method,
+        "thread.messages" | "thread.get" | "thread.list" | "thread.tree"
+    ) {
+        let has_token = raw
+            .as_ref()
+            .and_then(|v| v.get("agent_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty());
+        if !has_token && super::governance::peer_is_agent(state, peer).await {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "agent sessions must present a valid agent_token to read threads",
+            )
+            .with_data(json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
+        }
+    }
     let changes_config = matches!(
         method,
         "config.set_local" | "config.reset_section" | "project.jev_reasoning.set"
     );
     let changes_projects = matches!(method, "project.add" | "project.remove");
+    let changes_hooks = matches!(
+        method,
+        "project.add" | "project.remove" | "project.git_init"
+    );
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
     let is_add = method == "project.add";
@@ -156,6 +177,10 @@ pub(crate) async fn dispatch(
                 {
                     tracing::warn!("the weekly repository check was not stopped");
                 }
+            }
+            // The pre-commit secret check: in a new (or newly Git) project, out of a removed one.
+            if r.is_ok() && changes_hooks {
+                super::secret_hooks::sync_projects(state);
             }
             // A project added or removed: bind or unbind its GitHub repository for updates.
             if r.is_ok() && changes_projects {
@@ -214,7 +239,7 @@ mod settings_tests {
                     &root,
                     tamma_core::agent_pids::AgentPidRegistry::new(),
                 ),
-                Arc::new(|_| Ok(())),
+                tamma_workflows::null_sink(),
             )
             .unwrap(),
         );

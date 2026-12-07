@@ -7,6 +7,7 @@
 //! add that folder as its own account.
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use tamma_core::process::Cmd;
 use tamma_core::tool_folders::{default_folder, is_tool_folder_var, TOOL_FOLDER_VARS};
 
 /// The launch environment without any tool account-folder variable. Values that are not valid
@@ -19,7 +20,7 @@ pub fn launch_env() -> Vec<(String, String)> {
 }
 
 /// Removes every tool account-folder variable from a child command's environment.
-pub fn scrub(cmd: &mut std::process::Command) {
+pub fn scrub(cmd: &mut Cmd) {
     for (var, _) in TOOL_FOLDER_VARS {
         cmd.env_remove(var);
     }
@@ -221,7 +222,7 @@ mod tests {
 
     #[test]
     fn spawned_processes_never_inherit_tool_folders() {
-        let mut cmd = std::process::Command::new("true");
+        let mut cmd = tamma_core::process::Cmd::new("true");
         cmd.env("CLAUDE_CONFIG_DIR", "/elsewhere");
         scrub(&mut cmd);
         let envs: Vec<_> = cmd.get_envs().collect();
@@ -319,4 +320,25 @@ mod tests {
         assert_eq!(options.start, Some(PathBuf::from("/home/someone")));
         assert_eq!(options.shows_hidden, cfg!(target_os = "macos"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_launch_variables_keep_the_first_nonempty_value() {
+    let vars = [
+        ("CLAUDE_CONFIG_DIR", ""),
+        ("claude_config_dir", "first"),
+        ("CLAUDE_CONFIG_DIR", "second"),
+        ("CODEX_HOME", "other"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        inherited_tool_folders(&vars),
+        [
+            ("CLAUDE_CONFIG_DIR".into(), "first".into()),
+            ("CODEX_HOME".into(), "other".into())
+        ]
+    );
 }

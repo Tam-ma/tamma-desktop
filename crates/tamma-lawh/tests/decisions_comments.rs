@@ -1,5 +1,6 @@
 //! D10-3: decision revision lifecycle, compare-and-swap answers, agreement / Inbox and
 //! section-anchored comments.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -435,4 +436,38 @@ fn comment_anchor_and_authority() {
         (t["deleted"].as_bool(), t["body"].as_str()),
         (Some(true), Some(""))
     );
+}
+
+#[test]
+fn status_filters_follow_answers_in_page_and_workspace_views() {
+    let h = H::new();
+    let ws = h.personal("alice");
+    h.publish(
+        "alice",
+        &ws,
+        "default",
+        "plan",
+        &page("plan", &[]),
+        json!([
+            decision("one", "Ready?", &["yes", "no"]),
+            decision("two", "Proceed?", &["yes", "no"])
+        ]),
+    );
+    let before = decisions(&h, "alice", &ws, "plan");
+    answer(&h, "alice", &ws, by_key(&before, "one"), "yes");
+    let after = decisions(&h, "alice", &ws, "plan");
+    let one = by_key(&after, "one");
+    let two = by_key(&after, "two");
+    assert_ne!(one["status"], two["status"]);
+    for scope in [
+        json!({"workspace":ws}),
+        json!({"workspace":ws,"page":"plan"}),
+    ] {
+        for expected in [one, two] {
+            let mut params = scope.clone();
+            params["status"] = expected["status"].clone();
+            let selected = h.call("alice", "lawh.decisions", params);
+            assert_eq!(selected["decisions"], json!([expected]));
+        }
+    }
 }

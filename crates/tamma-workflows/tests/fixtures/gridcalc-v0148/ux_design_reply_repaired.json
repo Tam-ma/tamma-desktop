@@ -1,0 +1,383 @@
+{
+ "screens": [
+  {
+   "id": "sheet",
+   "name": "Gridcalc sheet with Sort A→Z / Sort Z→A",
+   "purpose": "The app's only page: edit cells in the grid and run editing operations on the current selection. This change adds two toolbar buttons that reorder whole rows of the selected rectangle by the active cell's column, in Excel order (numbers, then text ignoring case, then FALSE, TRUE; Z→A reverses that; errors come after booleans; empty cells always go last; ties keep their order). A text-only first row stays in place as a header when a number sits below it. The page shows recomputed values right away and matches npm run calc after any edit, sort or delete.",
+   "layout": "Keep the existing stack unchanged: sticky header.bar (h1 Gridcalc, label.formula with #selected-name and #editor, Export, Import), then nav.tools, then p#message, then main.grid-wrap holding table.grid. In nav.tools, after the Delete column button, add one span.sep and then two buttons in this order: Sort A→Z, Sort Z→A. The span.hint stays last. Same 8px gap, same 6px 12px button padding, no icons. After a sort, the selected rectangle (td.in-selection) and the active cell (td.selected) stay on the same coordinates, so the reordered rows show inside the highlight.",
+   "components": [
+    "bar",
+    "formula",
+    "editor",
+    "button",
+    "import",
+    "tools",
+    "sep",
+    "hint",
+    "message",
+    "grid-wrap",
+    "grid",
+    "num",
+    "err",
+    "bool",
+    "selected",
+    "in-selection",
+    {
+     "name": "SortButtons",
+     "new": true,
+     "reason": "The toolbar has no sort control. Two native buttons, sort-a-z ('Sort A→Z') and sort-z-a ('Sort Z→A'), reuse the existing button style and follow CONTRIBUTING.md's rule of a visible label and a kebab-case data-testid."
+    }
+   ],
+   "copy": "Button labels: 'Sort A→Z' and 'Sort Z→A'. Title tooltips, in the same style as Undo's: 'Sort selected rows A→Z by the active cell's column' and 'Sort selected rows Z→A by the active cell's column'. Keep the hint text 'Ctrl/Cmd+C, Ctrl/Cmd+V to copy and paste cells'. Add no new success messages: the reordered grid is the feedback. A deleted range shrinks silently, e.g. =SUM(A1:A10) becomes =SUM(A1:A9) with a value and no #CYCLE!.",
+   "states": {
+    "empty": {
+     "description": "Selection is a single cell, or every key cell is blank: the buttons stay enabled, like every existing tools button. A sort leaves the cell values unchanged and shows no error in #message. In a brand-new sheet the empty grid renders as it does today, with the selection outline on A1."
+    },
+    "loading": {
+     "description": "Sorting and recalculating run synchronously in the page, so there is no spinner, skeleton or disabled-while-busy state. The grid re-renders once with the sorted rows and the dependents recomputed in dependency order. Stale values must never show for even one frame: totals above lists and bottom-up chains show their final values on the first render after the edit."
+    },
+    "error": {
+     "description": "Cells holding error values (#DIV/0!, #REF!, #CYCLE! and others) keep the td.err style (#b3261e, weight 600). They sort after TRUE and before empty cells in both directions and keep their original order among themselves. A failed operation reports in p#message (role=status, color #b3261e) as other operations do today. After the last rows or columns of a range are deleted, the total shows a number, never #CYCLE!. #REF! appears only when the whole range is deleted."
+    },
+    "longContent": {
+     "description": "Long text keeps the td rules: max-width 160px, white-space nowrap, text-overflow ellipsis. Sort keys use the full value, not the truncated text. Large selections (hundreds of rows, up to the 1,300-cell chain) sort in one step; main.grid-wrap keeps overflow:auto, and the sticky th headers stay visible. With the two new buttons, nav.tools wraps onto a second line on narrow windows (it already has flex-wrap: wrap) and must not clip or overflow horizontally."
+    },
+    "rtl": {
+     "notApplicable": true,
+     "reason": "index.html declares lang=\"en\" with no dir attribute, style.css has no direction or logical-property rules, and column letters and A→Z ordering are LTR spreadsheet conventions. The project does not support RTL today, and this change does not add it."
+    }
+   },
+   "accessibility": "Both sort buttons are native <button type=\"button\"> elements whose visible text is the accessible name (Sort A→Z, Sort Z→A). The title attribute adds the active-column detail. They sit inside nav[aria-label=Editing], so screen readers announce them in the Editing toolbar. After a sort, the grid keeps role=grid and the selection keeps its coordinates. Error cells must not rely on colour alone: they always show their error text."
+  }
+ ],
+ "flows": [
+  {
+   "id": "sort-a-z",
+   "name": "Sort a selected list A→Z with a header row",
+   "steps": [
+    {
+     "screenId": "sheet",
+     "action": "Select A1:B5, where A1=Name and B1=Score are text headers and B2:B5 hold numbers. Click B2 last, so the active cell is in column B."
+    },
+    {
+     "screenId": "sheet",
+     "action": "Activate the Sort A→Z button (data-testid sort-a-z). Row 1 stays in place. Rows 2–5 move whole, ordered by column B ascending, and empty B cells go last."
+    },
+    {
+     "screenId": "sheet",
+     "action": "Check that a total outside the selection (e.g. B6 =SUM(B2:B5)) keeps its formula text and value, and that a formula inside a moved row still computes its own row."
+    },
+    {
+     "screenId": "sheet",
+     "action": "Press Undo once: the sheet returns exactly to its earlier state, formulas included. Press Redo: the sort is applied again. Reload: the sorted sheet is still there."
+    }
+   ]
+  },
+  {
+   "id": "sort-z-a",
+   "name": "Sort mixed values Z→A",
+   "steps": [
+    {
+     "screenId": "sheet",
+     "action": "Select A1:A7 holding TRUE, b, 3, FALSE, (empty), A, 1."
+    },
+    {
+     "screenId": "sheet",
+     "action": "Activate the Sort Z→A button (data-testid sort-z-a). A1:A7 shows TRUE, FALSE, b, A, 3, 1, (empty)."
+    }
+   ]
+  },
+  {
+   "id": "delete-last-row-of-range",
+   "name": "Delete the last row of a summed range",
+   "steps": [
+    {
+     "screenId": "sheet",
+     "action": "With A1:A10 holding numbers and A11 =SUM(A1:A10), select a cell in row 10 and activate Delete row."
+    },
+    {
+     "screenId": "sheet",
+     "action": "The total moves to A10, its formula reads =SUM(A1:A9), and it shows the new sum, not #CYCLE!."
+    }
+   ]
+  },
+  {
+   "id": "edit-bottom-up-sheet",
+   "name": "Edit a sheet whose total is above its list",
+   "steps": [
+    {
+     "screenId": "sheet",
+     "action": "In a sheet with a total formula in row 1 summing formula cells below it, edit an input cell in the editor and press Enter."
+    },
+    {
+     "screenId": "sheet",
+     "action": "The total and every dependent show the new values at once, with no stale values or 0, and match npm run calc on the saved sheet."
+    }
+   ]
+  }
+ ],
+ "designSystem": {
+  "summary": "Plain, utilitarian spreadsheet UI: system-ui 14px/1.4 text in #1d2430 on a #f6f7f9 page with white surfaces. Borders are 1px light grey (#d9dde3, #c6ccd4, #e3e6ea) with a 4px radius. A single green accent (#1a7f4b) marks the title and the active cell outline, a pale green (#e7f4ec) fills the selection, and red (#b3261e) is used for errors and messages. Buttons are text-only, white, bordered and have no icons. The project has no CSS custom properties or component files; the sort controls reuse the existing button and .tools styles unchanged.",
+  "sourceFiles": [
+   "public/style.css",
+   "public/index.html"
+  ],
+  "tokens": [
+   {
+    "name": "body font",
+    "value": "14px/1.4 system-ui, sans-serif"
+   },
+   {
+    "name": "body color",
+    "value": "#1d2430"
+   },
+   {
+    "name": "body background",
+    "value": "#f6f7f9"
+   },
+   {
+    "name": ".bar background",
+    "value": "#fff"
+   },
+   {
+    "name": ".bar border-bottom",
+    "value": "1px solid #d9dde3"
+   },
+   {
+    "name": ".bar h1 color",
+    "value": "#1a7f4b"
+   },
+   {
+    "name": ".bar h1 font-size",
+    "value": "18px"
+   },
+   {
+    "name": "#editor font",
+    "value": "14px ui-monospace, monospace"
+   },
+   {
+    "name": "button padding",
+    "value": "6px 12px"
+   },
+   {
+    "name": "button border",
+    "value": "1px solid #c6ccd4"
+   },
+   {
+    "name": "button border-radius",
+    "value": "4px"
+   },
+   {
+    "name": "button background",
+    "value": "#fff"
+   },
+   {
+    "name": "#message color",
+    "value": "#b3261e"
+   },
+   {
+    "name": "#message min-height",
+    "value": "20px"
+   },
+   {
+    "name": ".tools gap",
+    "value": "8px"
+   },
+   {
+    "name": ".tools padding",
+    "value": "8px 16px"
+   },
+   {
+    "name": ".tools flex-wrap",
+    "value": "wrap"
+   },
+   {
+    "name": ".tools .sep background",
+    "value": "#d9dde3"
+   },
+   {
+    "name": ".tools .sep width",
+    "value": "1px"
+   },
+   {
+    "name": ".tools .sep height",
+    "value": "22px"
+   },
+   {
+    "name": ".tools .hint color",
+    "value": "#6b7380"
+   },
+   {
+    "name": ".tools .hint font-size",
+    "value": "12px"
+   },
+   {
+    "name": ".grid th background",
+    "value": "#eef0f3"
+   },
+   {
+    "name": ".grid td border",
+    "value": "1px solid #e3e6ea"
+   },
+   {
+    "name": ".grid td max-width",
+    "value": "160px"
+   },
+   {
+    "name": ".grid td.err color",
+    "value": "#b3261e"
+   },
+   {
+    "name": ".grid td.selected outline",
+    "value": "2px solid #1a7f4b"
+   },
+   {
+    "name": ".grid td.in-selection background",
+    "value": "#e7f4ec"
+   }
+  ],
+  "components": [
+   "bar",
+   "formula",
+   "editor",
+   "button",
+   "import",
+   "tools",
+   "sep",
+   "hint",
+   "message",
+   "grid-wrap",
+   "grid",
+   "num",
+   "err",
+   "bool",
+   "selected",
+   "in-selection"
+  ]
+ },
+ "accessibility": {
+  "contrast": "Meet WCAG AA with the existing colours: button text #1d2430 on #fff (well above 4.5:1); .hint #6b7380 on #f6f7f9 (about 4.5:1, keep at least AA and do not lighten it); error text #b3261e on #fff (about 6:1); in-selection #1d2430 on #e7f4ec (above 12:1). The active-cell outline #1a7f4b against white is above 3:1 for a non-text indicator. The sort buttons add no new colours.",
+  "focusOrder": "DOM and tab order: #editor, Export, Import file input, then nav.tools: Undo, Redo, Insert row, Delete row, Insert column, Delete column, Sort A→Z, Sort Z→A, then main.grid-wrap (tabindex 0). The new buttons go after Delete column in DOM order, so no tabindex values are needed.",
+  "keyboard": "The sort buttons work with Enter and Space as native buttons. Activating one keeps the current selection and active cell, so the user can tab back to the grid and see the result in place. Undo/Redo shortcuts (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z) reverse or repeat a sort as one step. No new sort shortcut is added, and existing grid keys and copy/paste shortcuts behave as before."
+ },
+ "responsive": {
+  "breakpoints": [
+   {
+    "name": "narrow",
+    "range": "< 640px viewport width",
+    "layout": "nav.tools wraps through its existing flex-wrap, so Sort A→Z / Sort Z→A may move to a second line together with the hint. Buttons keep their full labels and are never truncated. main.grid-wrap scrolls horizontally, and the sticky .bar stays on top."
+   },
+   {
+    "name": "medium",
+    "range": "640px – 1023px",
+    "layout": "The header bar stays on one line, with the #editor flexing. The tools row may wrap the hint after the sort buttons, and the buttons stay on the first line where space allows."
+   },
+   {
+    "name": "wide",
+    "range": ">= 1024px",
+    "layout": "The whole tools row, from Undo through Sort Z→A plus the hint, fits on one line with 8px gaps. The grid shows more columns with no layout change. No media queries are added, and behaviour comes from existing flex rules."
+   }
+  ]
+ },
+ "avoid": [
+  "Purple or blue gradients, or any new accent colour: the only accent is #1a7f4b green.",
+  "Emoji or icon-only sort buttons (🔼, ⇅, arrow glyph icons without text): keep the text labels 'Sort A→Z' and 'Sort Z→A' as with the other text-only buttons.",
+  "Centred hero sections, cards, modals or a sort dialog with column pickers: the key is the active cell's column, and the sort runs in one click from the toolbar.",
+  "Toasts or success banners after a sort: #message is for errors only, and the reordered grid is the feedback.",
+  "Loading spinners or disabled-while-busy states for synchronous operations.",
+  "Showing a stale value or 0 for a frame before the correct recalculated value appears.",
+  "Moving the selection highlight to follow a sorted row: the selection stays on the same coordinates."
+ ],
+ "checkableItems": [
+  {
+   "id": "ds-buttons-reuse-style",
+   "section": "design_system",
+   "expectation": "Sort A→Z and Sort Z→A use the computed button styles exactly: background #fff, border 1px solid #c6ccd4, radius 4px, padding 6px 12px, and the inherited system-ui 14px font."
+  },
+  {
+   "id": "ds-no-new-colours",
+   "section": "design_system",
+   "expectation": "style.css has no new colour values or gradients. The only accent shown is #1a7f4b."
+  },
+  {
+   "id": "a11y-tab-order",
+   "section": "accessibility",
+   "expectation": "Tabbing from Delete column reaches Sort A→Z, then Sort Z→A, then the grid. Each button has a visible focus ring and runs its sort on Enter or Space."
+  },
+  {
+   "id": "a11y-names",
+   "section": "accessibility",
+   "expectation": "The accessible names are 'Sort A→Z' and 'Sort Z→A', inside the navigation landmark named 'Editing'."
+  },
+  {
+   "id": "resp-narrow-wrap",
+   "section": "responsive",
+   "expectation": "At 480px wide, nav.tools wraps onto several lines, both sort buttons are fully visible with their labels, and the page has no horizontal scrollbar outside main.grid-wrap."
+  },
+  {
+   "id": "resp-wide-one-line",
+   "section": "responsive",
+   "expectation": "At 1280px wide, Undo through Sort Z→A and the hint sit on one line."
+  },
+  {
+   "id": "sheet-layout-placement",
+   "section": "layout",
+   "screenId": "sheet",
+   "expectation": "In nav.tools, a span.sep follows the delete-col button, then sort-a-z, then sort-z-a, and span.hint is still last."
+  },
+  {
+   "id": "sheet-layout-selection-kept",
+   "section": "layout",
+   "screenId": "sheet",
+   "expectation": "After a sort, the same rectangle keeps the td.in-selection highlight and the same cell keeps td.selected."
+  },
+  {
+   "id": "sheet-components-testids",
+   "section": "components",
+   "screenId": "sheet",
+   "expectation": "Buttons with data-testid sort-a-z and sort-z-a exist and are type=button."
+  },
+  {
+   "id": "sheet-copy-labels",
+   "section": "copy",
+   "screenId": "sheet",
+   "expectation": "The visible labels read exactly 'Sort A→Z' and 'Sort Z→A', and the titles mention the active cell's column."
+  },
+  {
+   "id": "sheet-empty-noop",
+   "section": "empty",
+   "screenId": "sheet",
+   "expectation": "Sorting a selection of blank cells leaves every cell value unchanged and #message empty."
+  },
+  {
+   "id": "sheet-loading-no-stale",
+   "section": "loading",
+   "screenId": "sheet",
+   "expectation": "After editing an input of a sheet with the total above its list, the first render shows the correct total, never a stale value or 0, and it matches npm run calc output."
+  },
+  {
+   "id": "sheet-error-order",
+   "section": "error",
+   "screenId": "sheet",
+   "expectation": "An A→Z or Z→A sort places #DIV/0! cells (shown red, bold) after TRUE and before empty cells."
+  },
+  {
+   "id": "sheet-error-no-cycle",
+   "section": "error",
+   "screenId": "sheet",
+   "expectation": "With A11 =SUM(A1:A10), deleting row 10 shows the sum in A10 with formula =SUM(A1:A9), not #CYCLE!."
+  },
+  {
+   "id": "sheet-long-ellipsis",
+   "section": "long_content",
+   "screenId": "sheet",
+   "expectation": "A cell holding 200 characters stays at most 160px wide with an ellipsis after sorting, and its row is placed by the full text."
+  },
+  {
+   "id": "sheet-long-many-rows",
+   "section": "long_content",
+   "screenId": "sheet",
+   "expectation": "Sorting 500 selected rows completes in one step, and one Undo restores the original order."
+  }
+ ]
+}

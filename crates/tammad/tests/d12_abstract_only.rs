@@ -5,6 +5,7 @@
 //! - `full` context mode: every point sends it only as untrusted data, under the request
 //!   state's `untrusted` field, never in a question or an option. P1 and P2 call Jev only in
 //!   this mode: in `abstract` mode they stay local and send nothing.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
@@ -115,6 +116,7 @@ struct PlainChat;
 impl ChatModel for PlainChat {
     fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
+            models: Default::default(),
             text: "Acknowledged.".into(),
             tool_calls: vec![],
             provider_instance_id: None,
@@ -314,6 +316,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &bash_req, Disposition::Ask, 75);
 
@@ -323,6 +326,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         input: json!({"path": format!("src/{MARKER}/db.rs"), "query": MARKER}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &mcp_req, Disposition::Ask, 75);
 
@@ -332,6 +336,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         input: json!({"target": format!("prod-{MARKER}"), "args": [MARKER]}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &custom_req, Disposition::Ask, 75);
     assert_eq!(

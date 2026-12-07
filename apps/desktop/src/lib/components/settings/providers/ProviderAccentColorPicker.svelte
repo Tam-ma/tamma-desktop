@@ -3,6 +3,7 @@
   custom #rrggbb hex input, and Clear action.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { Popover } from "bits-ui";
   import Icon from "../../primitives/Icon.svelte";
   import { ACCENT_COLOR_PRESETS } from "./providerDriverMeta";
@@ -85,12 +86,11 @@
           commitHex();
         }}
       >
-        <input data-testid="provider-accent-hex"
+        <input {...plainText} data-testid="provider-accent-hex"
           type="text"
           class="field !h-7 flex-1 font-mono text-xs"
           placeholder="#2563eb"
           aria-label="Custom hex accent color"
-          spellcheck="false"
           bind:value={hexDraft}
         />
         <button data-testid="provider-accent-hex-apply" type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>Set</button>

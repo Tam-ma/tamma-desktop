@@ -2,7 +2,7 @@
 //! seat token and given the Fast-decisions key and consent without Tamma Desktop. Refused on
 //! the default home and on any unmarked folder; secrets never come from argv and never reach
 //! output, logs, events or any file but the seat session Desktop also keeps.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -41,24 +41,17 @@ const SETUP: [&[&str]; 8] = [
 ];
 
 /// Answering what waits for a person (allowed after sealing too).
-const ANSWERING: [&[&str]; 4] = [
+const ANSWERING: [&[&str]; 3] = [
     &["approvals", "list"],
     &["approvals", "answer", "task-missing", "allow"],
     &["approve-start", "--project", "p-missing", "m-missing"],
-    &[
-        "test-command",
-        "--repo",
-        "/nonexistent-project",
-        "--",
-        "node",
-        "--test",
-    ],
 ];
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
 /// throwaway folder) and `--home` only when given.
 fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tamma"));
+    c.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     if let Some(home) = home {
         c.arg("--home").arg(home);
     }
@@ -81,11 +74,11 @@ fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
 async fn run(mut c: Command, stdin: Option<String>) -> Output {
     tokio::task::spawn_blocking(move || {
         let mut child = c.spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
-        if let Some(s) = stdin {
-            input.write_all(s.as_bytes()).unwrap();
-        }
-        drop(input);
+        // A refused command exits without reading its stdin.
+        give_stdin(
+            child.stdin.take().unwrap(),
+            stdin.as_deref().unwrap_or_default().as_bytes(),
+        );
         child.wait_with_output().unwrap()
     })
     .await
@@ -772,54 +765,13 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
         &step(&["approvals", "answer", "task-missing", "deny"]).await,
         NOT_FOUND,
     );
-    // #247: so do approving a start and confirming a project's test command.
+    // #247: so does approving a start. A kit never sets a test command itself: that command
+    // is gone, and the person answers Tamma's question instead.
     let out = step(&["approve-start", "--project", "p-missing", "m-missing"]).await;
     assert_ne!(code(&out), 0, "{}", text(&out));
     assert_ne!(code(&out), REFUSED, "{}", text(&out));
-    let project = tmp.path().join("p");
-    std::fs::create_dir(&project).unwrap();
-    let project_arg = project.display().to_string();
-    let out = run(
-        cmd(
-            &fake_home,
-            Some(&home),
-            &[
-                "test-command",
-                "--repo",
-                &project_arg,
-                "--",
-                "node",
-                "--test",
-            ],
-        ),
-        None,
-    )
-    .await;
-    let v = expect(&out, 0);
-    assert_eq!(v["test_command"], json!(["node", "--test"]));
-    assert!(!text(&out).contains(&project_arg), "{}", text(&out));
-    let resolved = kit
-        .call(
-            "config.resolve",
-            json!({"repo_path": std::fs::canonicalize(&project).unwrap(), "section": "project"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resolved["value"]["test_command"], json!(["node", "--test"]));
-    assert!(!project.join(".tamma").exists());
-    // Nothing to confirm is a usage error, before the daemon is asked.
-    expect(
-        &run(
-            cmd(
-                &fake_home,
-                Some(&home),
-                &["test-command", "--repo", &project_arg, "--", ""],
-            ),
-            None,
-        )
-        .await,
-        USAGE,
-    );
+    let out = step(&["test-command", "--repo", ".", "--", "node", "--test"]).await;
+    assert_ne!(code(&out), 0, "{}", text(&out));
     daemon.shutdown().await;
 }
 
@@ -1475,7 +1427,7 @@ async fn a_quiet_check_cannot_approve_a_start() {
     let out = tmp.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let approve = format!(
-        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 '{tamma}' --home '{home}' --json \
+        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 TAMMA_TEST_NO_OS_KEYCHAIN=1 '{tamma}' --home '{home}' --json \
          unattended approve-start --project p-missing m-missing",
         fake = fake_home.display(),
         tamma = env!("CARGO_BIN_EXE_tamma"),
@@ -1545,5 +1497,321 @@ async fn a_quiet_check_cannot_approve_a_start() {
     )
     .await;
     assert_ne!(code(&out), REFUSED, "{}", text(&out));
+    daemon.shutdown().await;
+}
+
+/// `tamma unattended enroll`: an owner-made test seat signs in on this folder's own device key
+/// with a one-time code from a file or stdin. The code is never taken from argv, never echoed
+/// and written to no file; a used or malformed code is a bad secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_seat_enrolls_with_a_one_time_code_from_a_file_or_stdin() {
+    use tamma_brain_client::mock::SeatLedger;
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+
+    let auth = MockAuthServer::start(SeatLedger::default(), MockAuthOptions::default())
+        .await
+        .unwrap();
+    let root = StateRoot::open(&home).unwrap();
+    let mut cfg = tammad::DaemonConfig::new(root);
+    cfg.brain.auth_url_override = Some(auth.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    // On the command line: refused before anything is read, and never echoed.
+    for args in [
+        &["enroll", "tse_argv-code-must-not-echo"][..],
+        &["enroll", "--code-stdin=tse_argv-code-must-not-echo"][..],
+    ] {
+        let out = run(cmd(&fake_home, Some(&home), args), None).await;
+        expect(&out, USAGE);
+        assert!(
+            !text(&out).contains("argv-code-must-not-echo"),
+            "{}",
+            text(&out)
+        );
+    }
+    // Not shaped like a code: a bad secret, and the portal is never asked.
+    let out = run(
+        cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+        Some("not-a-code\n".into()),
+    )
+    .await;
+    expect(&out, BAD_SECRET);
+    assert_eq!(
+        auth.count(tamma_brain_client::auth_flow::auth_paths::TEST_SEAT_ENROLL),
+        0
+    );
+
+    // From a file: signed in as a test seat on this folder's device key.
+    let code = auth.issue_enrollment_code();
+    let code_file = tmp.path().join("enrollment-code");
+    std::fs::write(&code_file, format!("{code}\n")).unwrap();
+    let out = run(
+        cmd(
+            &fake_home,
+            Some(&home),
+            &[
+                "enroll",
+                "--code-file",
+                code_file.to_str().unwrap(),
+                "--label",
+                "bench setup 2",
+            ],
+        ),
+        None,
+    )
+    .await;
+    let v = expect(&out, 0);
+    assert_eq!(v["command"], "unattended.enroll");
+    assert_eq!(v["test_seat"], true, "{v}");
+    assert_eq!(v["signed_in"], true, "{v}");
+    assert_eq!(v["seat_tier"], "pro", "{v}");
+    assert!(!text(&out).contains(&code));
+    assert!(home.join("brain").join("session.dat").is_file());
+
+    // The same code again, from stdin: used up, so a bad secret.
+    let out = run(
+        cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+        Some(format!("{code}\n")),
+    )
+    .await;
+    expect(&out, BAD_SECRET);
+    assert!(!text(&out).contains(&code));
+
+    daemon.shutdown().await;
+    let mut files = Vec::new();
+    files_under(&home, &mut files);
+    for f in files {
+        let bytes = std::fs::read(&f).unwrap();
+        assert!(
+            !bytes.windows(code.len()).any(|w| w == code.as_bytes()),
+            "the enrollment code was written to {}",
+            f.display()
+        );
+    }
+}
+
+/// Free test seat (`seat_tier: free, tamma_ai_enabled: true`) works end-to-end via the
+/// unattended CLI both when `brain-configure --tamma-ai on` + `workflow-consent` run before
+/// `enroll` and when `enroll` runs first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_order() {
+    use tamma_brain_client::mock::{MockBrain, SeatLedger};
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+    use tamma_brain_client::protocol::SeatTier;
+
+    for enroll_first in [false, true] {
+        let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+        let fake_home = tmp.path().join("u");
+        std::fs::create_dir(&fake_home).unwrap();
+        let home = tmp.path().join("h");
+        expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+
+        let ledger = SeatLedger::default();
+        let brain = MockBrain::start_with_ledger(ledger.clone(), "SENTINEL-free-lite-unattended")
+            .await
+            .unwrap();
+        let auth = MockAuthServer::start(
+            ledger,
+            MockAuthOptions {
+                seat_tier: SeatTier::Free,
+                tamma_ai_enabled: true,
+                brain_url: Some(brain.url()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (mut cfg, _) = scripted_config(&home);
+        cfg.brain.auth_url_override = Some(auth.url());
+        let daemon = tammad::start(cfg).await.unwrap();
+        let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+            .await
+            .unwrap();
+
+        // Prepare provider ranking + tutorial so `brain.run.start` can reach the Brain.
+        expect(
+            &run(
+                cmd(&fake_home, Some(&home), &["tutorial", "--complete"]),
+                None,
+            )
+            .await,
+            0,
+        );
+        kit.call(
+            "provider.account.register",
+            json!({"instance_id": "work", "driver": "claude", "account": "work", "models": ["opus"]}),
+        )
+        .await
+        .unwrap();
+        expect(
+            &run(
+                cmd(&fake_home, Some(&home), &["ranking", "--accept-suggested"]),
+                None,
+            )
+            .await,
+            0,
+        );
+
+        let code = auth.issue_enrollment_code();
+        if enroll_first {
+            let v = expect(
+                &run(
+                    cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+                    Some(format!("{code}\n")),
+                )
+                .await,
+                0,
+            );
+            assert_eq!(v["seat_tier"], "free", "{v}");
+            assert_eq!(v["device_registered"], false, "{v}");
+            assert_eq!(brain.request_count(), 0);
+
+            let cfg_out = expect(
+                &run(
+                    cmd(
+                        &fake_home,
+                        Some(&home),
+                        &["brain-configure", "--tamma-ai", "on"],
+                    ),
+                    None,
+                )
+                .await,
+                0,
+            );
+            assert_eq!(cfg_out["device_registered"], false, "{cfg_out}");
+            assert_eq!(brain.request_count(), 0, "consent not yet accepted");
+
+            expect(
+                &run(cmd(&fake_home, Some(&home), &["engine", "lite"]), None).await,
+                0,
+            );
+            assert_eq!(brain.request_count(), 0, "consent still not accepted");
+
+            let consent = expect(
+                &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+                0,
+            );
+            assert_eq!(consent["accepted"], true, "{consent}");
+            assert_eq!(consent["device_registered"], true, "{consent}");
+        } else {
+            let cfg_out = expect(
+                &run(
+                    cmd(
+                        &fake_home,
+                        Some(&home),
+                        &["brain-configure", "--tamma-ai", "on"],
+                    ),
+                    None,
+                )
+                .await,
+                0,
+            );
+            assert_eq!(cfg_out["device_registered"], false, "{cfg_out}");
+            expect(
+                &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+                0,
+            );
+            let v = expect(
+                &run(
+                    cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+                    Some(format!("{code}\n")),
+                )
+                .await,
+                0,
+            );
+            assert_eq!(v["seat_tier"], "free", "{v}");
+            assert_eq!(v["device_registered"], true, "{v}");
+        }
+
+        let st = kit.call("brain.status", json!({})).await.unwrap();
+        assert_eq!(st["signed_in"], true, "{st}");
+        assert_eq!(st["seat_tier"], "free", "{st}");
+        assert_eq!(st["tamma_ai_entitled"], true, "{st}");
+        assert_eq!(st["engine"], "lite", "{st}");
+        assert_eq!(st["device_registered"], true, "{st}");
+        assert_eq!(brain.count("/v1/devices/register"), 1);
+        assert_eq!(brain.count("/v1/lite/devices/register"), 0);
+
+        let started = kit
+            .call(
+                "brain.run.start",
+                json!({
+                    "workflow_id": "feature.v1",
+                    "issue": {"title": "Free seat Lite run"},
+                    "wait": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(started["run_id"].is_string(), "{started}");
+        assert_eq!(brain.count("/v1/workflows/start"), 1);
+        assert_eq!(brain.count("/v1/lite/workflows/start"), 0);
+
+        daemon.shutdown().await;
+    }
+
+    // Unreachable Brain during `tamma unattended workflow-consent`: consent still persists and
+    // returns `accepted: true` with `auto_register_error` (never fails consent).
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    let auth = MockAuthServer::start(
+        SeatLedger::default(),
+        MockAuthOptions {
+            seat_tier: SeatTier::Free,
+            tamma_ai_enabled: true,
+            brain_url: Some(format!("http://127.0.0.1:{dead_port}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (mut cfg, _) = scripted_config(&home);
+    cfg.brain.auth_url_override = Some(auth.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let code = auth.issue_enrollment_code();
+    expect(
+        &run(
+            cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+            Some(format!("{code}\n")),
+        )
+        .await,
+        0,
+    );
+    expect(
+        &run(
+            cmd(
+                &fake_home,
+                Some(&home),
+                &["brain-configure", "--tamma-ai", "on"],
+            ),
+            None,
+        )
+        .await,
+        0,
+    );
+    let consent = expect(
+        &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+        0,
+    );
+    assert_eq!(consent["accepted"], true, "{consent}");
+    assert!(consent["auto_register_error"].is_string(), "{consent}");
+    let st = kit.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["workflow_consent"], true, "{st}");
     daemon.shutdown().await;
 }

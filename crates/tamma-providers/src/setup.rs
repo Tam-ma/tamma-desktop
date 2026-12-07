@@ -855,14 +855,7 @@ pub fn run_cli_login(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
-    cmd.env_clear()
-        .envs(ctx.env.vars())
-        .current_dir(&ctx.profile_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
+    let not_started = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProviderError::new(
                 ErrorKind::Unavailable,
@@ -874,7 +867,16 @@ pub fn run_cli_login(
                 format!("could not start the official login: {}", e.kind()),
             )
         }
-    })?;
+    };
+    let mut cmd =
+        crate::detect::build_command_no_window(program, args, &env_vec).map_err(not_started)?;
+    cmd.env_clear()
+        .envs(ctx.env.vars())
+        .current_dir(&ctx.profile_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn_retrying().map_err(not_started)?;
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         spawn_lines(out, tx.clone());
@@ -1405,3 +1407,6 @@ mod tests {
         assert!(!plain_arg(""));
     }
 }
+
+#[cfg(test)]
+mod session_history_tests;

@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS event_outbox (
     delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON event_outbox(delivered_at, id);
+
+-- The hook setup of an agent's checkout when it was made (`git-commit-push` compares against
+-- it). Local only: hook names and digests, the checkout it was made from.
+CREATE TABLE IF NOT EXISTS thread_hook_baselines (
+    thread_id TEXT PRIMARY KEY,
+    original_path TEXT,
+    baseline TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS threads (
     thread_id TEXT PRIMARY KEY,
@@ -343,10 +352,24 @@ pub fn open(path: &Path) -> Result<Connection> {
             WHEN OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL BEGIN
               INSERT INTO thread_transcript(thread_id,kind,entry_id) VALUES(NEW.thread_id,'attempt',NEW.attempt_id);
             END;")?;
-    } else if version != SCHEMA_VERSION {
+    } else if !(3..=SCHEMA_VERSION).contains(&version) {
         return Err(crate::error::ThreadsError::internal(
             "unsupported thread schema version",
         ));
+    }
+    if version < 4 {
+        // Who answered an approval, and on which computer or phone.
+        let columns: Vec<String> = tx
+            .prepare("SELECT name FROM pragma_table_info('thread_approvals')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for column in ["answered_by", "answered_on_device_id"] {
+            if !columns.iter().any(|c| c == column) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE thread_approvals ADD COLUMN {column} TEXT"
+                ))?;
+            }
+        }
     }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { toTransportError } from "../../../ipc/transport";
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "../../../i18n/i18n.svelte";
@@ -159,7 +160,7 @@
     {/if}
     {#if typeof home === "object"}
       <div class="flex gap-2">
-        <input data-testid="account-folder-path" class="field flex-1 font-mono" aria-label={t("provider.path")} value={home.custom}
+        <input {...plainText} data-testid="account-folder-path" class="field flex-1 font-mono" aria-label={t("provider.path")} value={home.custom}
           oninput={(e) => { home = {custom: e.currentTarget.value}; onPick?.(); }} />
         <button data-testid="account-folder-browse" type="button" class="btn btn-sm" onclick={browse}>{t("provider.browse")}</button>
       </div>

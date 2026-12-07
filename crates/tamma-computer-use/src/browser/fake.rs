@@ -56,6 +56,10 @@ struct FakeState {
     fail_open_tab: Option<CuError>,
     /// URLs passed to `navigate` (test evidence).
     navigated_urls: Vec<String>,
+    /// Origins given a header (`add_origin_header`), with how many navigations came before.
+    origin_secrets: Vec<(OriginSecret, usize)>,
+    /// When set, `add_origin_header` fails with this error.
+    fail_origin_header: Option<CuError>,
 }
 
 /// The fake backend; clones share state.
@@ -172,6 +176,16 @@ impl FakeBrowserBackend {
         lock(&self.state).fail_open_tab = err;
     }
 
+    /// Causes `add_origin_header` to return `err`.
+    pub fn set_fail_origin_header(&self, err: Option<CuError>) {
+        lock(&self.state).fail_origin_header = err;
+    }
+
+    /// The origin headers added, each with the number of navigations before it.
+    pub fn origin_secrets(&self) -> Vec<(OriginSecret, usize)> {
+        lock(&self.state).origin_secrets.clone()
+    }
+
     /// Returns all URLs passed to `navigate` (in order).
     pub fn navigated_urls(&self) -> Vec<String> {
         lock(&self.state).navigated_urls.clone()
@@ -196,7 +210,7 @@ impl FakeBrowserBackend {
                     .or_default()
                     .insert(name.to_owned());
                 let bytes = serde_json::to_vec(&jar)
-                    .map_err(|_| CuError::internal("cookie jar encode failed"))?;
+                    .expect("invariant: cookie jar JSON serialization is infallible");
                 std::fs::write(Self::cookies_path(store), bytes)?;
             }
             None => {
@@ -318,6 +332,16 @@ impl BrowserBackend for FakeBrowserBackend {
 
     fn document(&self, tab: &str) -> Result<DocumentInfo> {
         self.with_tab(tab, |t| Ok(Self::doc(tab, t)))
+    }
+
+    fn add_origin_header(&self, _tab: &str, secret: &OriginSecret) -> Result<()> {
+        let mut st = lock(&self.state);
+        if let Some(err) = st.fail_origin_header.clone() {
+            return Err(err);
+        }
+        let before = st.navigated_urls.len();
+        st.origin_secrets.push((secret.clone(), before));
+        Ok(())
     }
 
     fn navigate(&self, tab: &str, url: &str) -> Result<DocumentInfo> {

@@ -20,6 +20,53 @@ export const DEFAULT_MAX_BYTES = 1_000_000;
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const UTF8 = new TextEncoder();
+
+type EscapeState = "normal" | "esc" | "csi_param" | "csi_inter" | "osc" | "osc_esc";
+
+function isStrippedControl(code: number): boolean {
+  return code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f) || code === 0x7f;
+}
+
+function utf8ByteLength(text: string): number {
+  return UTF8.encode(text).byteLength;
+}
+
+function codePointUtf8Bytes(cp: number): number {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function trimStartToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  let used = 0;
+  let start = text.length;
+  while (start > 0) {
+    let step = 1;
+    let cp = text.charCodeAt(start - 1);
+    if (cp >= 0xdc00 && cp <= 0xdfff && start >= 2) {
+      const hi = text.charCodeAt(start - 2);
+      if (hi >= 0xd800 && hi <= 0xdbff) {
+        cp = ((hi - 0xd800) << 10) + (cp - 0xdc00) + 0x10000;
+        step = 2;
+      }
+    }
+    const size = codePointUtf8Bytes(cp);
+    if (used + size > maxBytes) break;
+    used += size;
+    start -= step;
+  }
+  return text.slice(start);
+}
+
+function collapseCarriageReturns(raw: string): string {
+  if (!raw.includes("\r")) return raw;
+  const trailingCr = raw.endsWith("\r");
+  const last = raw.split("\r").filter(Boolean).at(-1) ?? "";
+  return trailingCr ? `${last}\r` : last;
+}
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI, "").replace(CONTROL, "");
@@ -33,6 +80,7 @@ export interface RingLine {
 export class ScrollbackRing {
   private lines: RingLine[] = [];
   private partial = "";
+  private escapeState: EscapeState = "normal";
   private bytes = 0;
   private nextId = 1;
   /** Lines evicted to honour the caps (shown as a "trimmed" marker). */
@@ -43,21 +91,113 @@ export class ScrollbackRing {
     readonly maxBytes = DEFAULT_MAX_BYTES,
   ) {}
 
+  private consumeEscapes(chunk: string): string {
+    let out = "";
+    let i = 0;
+    const len = chunk.length;
+    while (i < len) {
+      if (this.escapeState === "normal") {
+        const start = i;
+        while (i < len) {
+          const code = chunk.charCodeAt(i);
+          if (code === 0x1b || isStrippedControl(code)) break;
+          i += 1;
+        }
+        if (i > start) out += chunk.slice(start, i);
+        if (i >= len) break;
+        const code = chunk.charCodeAt(i);
+        i += 1;
+        if (code === 0x1b) this.escapeState = "esc";
+        continue;
+      }
+
+      const code = chunk.charCodeAt(i);
+      switch (this.escapeState) {
+        case "esc":
+          i += 1;
+          if (code === 0x5b) {
+            this.escapeState = "csi_param";
+          } else if (code === 0x5d) {
+            this.escapeState = "osc";
+          } else if ((code >= 0x40 && code <= 0x5a) || code === 0x5c || code === 0x5e || code === 0x5f) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "csi_param":
+          i += 1;
+          if (code >= 0x30 && code <= 0x3f) {
+            // Parameter byte; stay in csi_param.
+          } else if (code >= 0x20 && code <= 0x2f) {
+            this.escapeState = "csi_inter";
+          } else if (code >= 0x40 && code <= 0x7e) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "csi_inter":
+          i += 1;
+          if (code >= 0x20 && code <= 0x2f) {
+            // Intermediate byte; stay in csi_inter.
+          } else if (code >= 0x40 && code <= 0x7e) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "osc":
+          while (i < len) {
+            const c = chunk.charCodeAt(i);
+            i += 1;
+            if (c === 0x07) {
+              this.escapeState = "normal";
+              break;
+            }
+            if (c === 0x1b) {
+              this.escapeState = "osc_esc";
+              break;
+            }
+          }
+          break;
+        case "osc_esc":
+          i += 1;
+          if (code === 0x5c) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "esc";
+            i -= 1;
+          }
+          break;
+      }
+    }
+    return out;
+  }
+
   append(chunk: string): void {
-    const text = stripAnsi(chunk.replace(/\r\n/g, "\n"));
+    const text = this.consumeEscapes(chunk).replace(/\r\n/g, "\n");
     const parts = (this.partial + text).split("\n");
-    this.partial = parts.pop() ?? "";
+    this.partial = collapseCarriageReturns(parts.pop()!);
     for (const raw of parts) {
       // A bare \r rewrites the line (progress bars): keep the last frame.
       const line = raw.includes("\r") ? (raw.split("\r").filter(Boolean).at(-1) ?? "") : raw;
       this.lines.push({ id: this.nextId++, text: line });
-      this.bytes += line.length + 1;
+      this.bytes += utf8ByteLength(line) + 1;
     }
-    while (this.lines.length > this.maxLines || this.bytes > this.maxBytes) {
+    let partialBytes = utf8ByteLength(this.partial);
+    while (this.lines.length > this.maxLines || this.bytes + partialBytes > this.maxBytes) {
       const gone = this.lines.shift();
       if (!gone) break;
-      this.bytes -= gone.text.length + 1;
+      this.bytes -= utf8ByteLength(gone.text) + 1;
       this.dropped += 1;
+    }
+    if (partialBytes > this.maxBytes) {
+      this.partial = trimStartToUtf8Bytes(this.partial, this.maxBytes);
+      partialBytes = utf8ByteLength(this.partial);
     }
   }
 
@@ -72,12 +212,13 @@ export class ScrollbackRing {
   }
 
   get byteSize(): number {
-    return this.bytes + this.partial.length;
+    return this.bytes + utf8ByteLength(this.partial);
   }
 
   clear(): void {
     this.lines = [];
     this.partial = "";
+    this.escapeState = "normal";
     this.bytes = 0;
   }
 }

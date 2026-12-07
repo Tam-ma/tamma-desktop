@@ -6,6 +6,7 @@
   confirmation, sent as `confirmed: true`.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { isStale, normalizeChecks, normalizePr, normalizeStack, postable, rollup, type CheckView, type PrView, type ReviewComment, type StackLayer } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -29,33 +30,45 @@
   let posting = $state(false);
   let postMsg = $state<{ ok: boolean; text: string } | null>(null);
   let seq = 0;
+  let loadSeq = 0;
 
   const ready = $derived(postable(comments, headSha));
   const ciState = $derived(rollup(checks));
 
   async function load(): Promise<void> {
-    if (!repo) return;
+    const gen = ++loadSeq;
+    const currentRepo = repo;
+    const currentNumber = number;
+    const currentStackId = stackId;
+    if (!currentRepo) {
+      loading = false;
+      return;
+    }
     loading = true;
     error = null;
     try {
       const [p, c] = await Promise.all([
-        daemon.request("daemon_call", { op: { op: "pr_read", repo, number } }),
-        daemon.request("daemon_call", { op: { op: "ci_checks", repo, number } }),
+        daemon.request("daemon_call", { op: { op: "pr_read", repo: currentRepo, number: currentNumber } }),
+        daemon.request("daemon_call", { op: { op: "ci_checks", repo: currentRepo, number: currentNumber } }),
       ]);
+      if (gen !== loadSeq) return;
       pr = normalizePr(p);
       const ci = normalizeChecks(c);
       checks = ci.checks;
       headSha = ci.headSha || pr?.headSha || "";
     } catch (e) {
+      if (gen !== loadSeq) return;
       error = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
+      if (gen === loadSeq) loading = false;
     }
     try {
-      const st = normalizeStack(await daemon.request("daemon_call", { op: { op: "stack_status", stack_id: stackId } }));
+      const st = normalizeStack(await daemon.request("daemon_call", { op: { op: "stack_status", stack_id: currentStackId } }));
+      if (gen !== loadSeq) return;
       stack = { health: st.health, layers: st.layers };
       stackError = null;
     } catch (e) {
+      if (gen !== loadSeq) return;
       stack = null;
       stackError = e instanceof Error ? e.message : String(e);
     }
@@ -63,6 +76,9 @@
   $effect(() => {
     void [repo, number, stackId];
     void load();
+    return () => {
+      loadSeq += 1;
+    };
   });
 
   function addComment(e: SubmitEvent): void {
@@ -76,17 +92,20 @@
 
   async function post(): Promise<void> {
     if (!repo || !confirm || ready.length === 0) return;
+    const batch = ready.slice();
+    const batchSha = headSha;
+    const submittedSummary = summary;
+    const sent = new Set(batch.map((c) => c.id));
     posting = true;
     postMsg = null;
     try {
       await daemon.request("daemon_call", {
-        op: { op: "pr_review", repo, number, commit_sha: headSha, body: summary.trim(), comments: ready.map((c) => ({ path: c.path, line: c.line, body: c.body })), confirmed: true },
+        op: { op: "pr_review", repo, number, commit_sha: batchSha, body: submittedSummary.trim(), comments: batch.map((c) => ({ path: c.path, line: c.line, body: c.body })), confirmed: true },
       });
-      const sent = new Set(ready.map((c) => c.id));
       comments = comments.filter((c) => !sent.has(c.id));
-      postMsg = { ok: true, text: `Posted ${sent.size} comment${sent.size === 1 ? "" : "s"} on ${headSha.slice(0, 7)}.` };
+      postMsg = { ok: true, text: `Posted ${sent.size} comment${sent.size === 1 ? "" : "s"} on ${batchSha.slice(0, 7)}.` };
       confirm = false;
-      summary = "";
+      if (summary === submittedSummary) summary = "";
     } catch (e) {
       postMsg = { ok: false, text: e instanceof Error ? e.message : String(e) };
     } finally {
@@ -150,9 +169,9 @@
 
     <h4 class="eyebrow mt-3 mb-1">Review comments</h4>
     <form class="grid grid-cols-[1fr_4rem] gap-1.5" onsubmit={addComment} aria-label="Add review comment">
-      <input class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
-      <input class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
-      <textarea class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
+      <input {...plainText} class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
+      <input {...plainText} class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
+      <textarea {...plainText} class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
       <button type="submit" class="btn btn-sm col-span-2 justify-center" disabled={!headSha}>Add comment on {headSha ? headSha.slice(0, 7) : "…"}</button>
     </form>
     {#if comments.length}
@@ -164,7 +183,7 @@
           </li>
         {/each}
       </ul>
-      <textarea class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
+      <textarea {...plainText} class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
       <label class="mt-1.5 flex items-center gap-2 text-xs text-muted"><input type="checkbox" bind:checked={confirm} /> Post {ready.length} comment{ready.length === 1 ? "" : "s"} to the forge as me</label>
       <button type="button" class="btn btn-sm btn-primary mt-1.5" disabled={!confirm || posting || ready.length === 0} onclick={() => void post()}>{posting ? "Posting…" : "Post review"}</button>
     {/if}

@@ -59,11 +59,32 @@ pub enum LocalOp {
     HygieneApprove,
     HygieneApply,
     HygieneReport,
+    /// `git-commit-push` (see [`crate::git_commit_push`]).
+    CommitStage,
+    CommitCheck,
+    CommitApprove,
+    CommitRun,
+    CommitPush,
+    CommitReport,
 }
 
 impl LocalOp {
     pub fn mutating(self) -> bool {
-        matches!(self, LocalOp::HygieneApply)
+        matches!(
+            self,
+            LocalOp::HygieneApply | LocalOp::CommitRun | LocalOp::CommitPush
+        )
+    }
+
+    /// The step's governing action key.
+    pub fn action_key(self) -> &'static str {
+        use crate::git_commit_push as cp;
+        match self {
+            LocalOp::CommitStage => cp::STAGE_KEY,
+            LocalOp::CommitApprove | LocalOp::CommitRun => cp::COMMIT_KEY,
+            LocalOp::CommitPush => cp::PUSH_KEY,
+            _ => cp::CHECK_KEY,
+        }
     }
 }
 
@@ -162,6 +183,7 @@ impl Workflows {
             LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
+            _ => self.run_commit_push(wf, stage_id, op),
         }
     }
 
