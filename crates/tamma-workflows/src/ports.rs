@@ -687,12 +687,16 @@ fn step_turn_spec(fields: Value) -> tamma_providers::hub::TurnSpec {
 }
 
 /// Report shutdown consistently so stage drivers can park an interrupted turn.
+///
+/// Every workflow step's turn starts here, so its agent may never put itself to sleep
+/// ([`tamma_providers::approvals::ReadPolicy::workflow_step`]).
 fn run_provider_turn(
     hub: &tamma_providers::ProviderHub,
     turns: &tamma_providers::turns::ActiveTurnRegistry,
-    spec: tamma_providers::hub::TurnSpec,
+    mut spec: tamma_providers::hub::TurnSpec,
     sub_thread_id: Option<&str>,
 ) -> Result<Value, PortError> {
+    spec.approval_policy.workflow_step = true;
     let stopping = |e: PortError| {
         if turns.is_stopping() {
             PortError {

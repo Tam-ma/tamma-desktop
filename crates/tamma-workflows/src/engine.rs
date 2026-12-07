@@ -5602,6 +5602,10 @@ impl Workflows {
             memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
+            // Every turn on this policy is a workflow step's (stages, the completion check,
+            // requirements and dev-run steps), never the Orchestrator's chat: its agent may
+            // never put itself to sleep.
+            workflow_step: true,
             ..Default::default()
         })
     }
