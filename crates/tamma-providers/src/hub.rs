@@ -8204,17 +8204,24 @@ impl ProviderHub {
             // Only fail over on empty zero-work output for strictly tool-disabled turns or
             // read-only review turns where we have positive proof that no tool activity ran.
             // Never replay a turn that may have executed side-effecting tools.
-            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+            let tool_events = exec.is_some_and(TurnExecutionContext::take_tool_activity)
                 || matches!(&result, Ok(o) if o.tool_activity);
-            let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
+            // A call the attempt was allowed that may change something counts as work done,
+            // even when no tool event streamed before the turn ended.
+            let tool_activity =
+                tool_events || exec.is_some_and(TurnExecutionContext::allowed_side_effects);
+            let safe_to_replay =
+                spec.allowed_tools.as_deref() == Some(&[]) || is_read_only_review(&spec, exec);
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
             // A reply that is only a tool call never fails: the turn ran tools. Output tokens
             // with no text and no tool call is a silent reply (the budget went to hidden
             // reasoning, or the reply was cut off or filtered).
+            // An allowed change with no tool event is not a tool-only reply: it fails, and as
+            // it may have changed something it stops rather than replays.
             let empty_reply =
-                !tool_activity && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+                !tool_events && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(

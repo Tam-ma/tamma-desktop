@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_providers::driver::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, ErrorKind, FnApprovals,
-    ProviderError, TurnEvent, TurnExecutionContext,
+    ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome,
 };
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::usage::WindowKind;
@@ -1291,37 +1291,89 @@ fn a_review_that_only_read_still_moves_on_when_it_ended_without_a_result() {
     }
 }
 
-/// A call allowed before any tool event streamed (a driver may ask first) counts too: the
-/// attempt is not read-only, so its unknown outcome is never handed to another reviewer.
+/// A call allowed before any tool event streamed (a driver may answer the approval first, or
+/// never stream the call) counts as tool activity: the attempt is not read-only, so whatever
+/// it ends with (an unknown outcome, a known error, a used-up account, an empty reply) it is
+/// never handed to another reviewer, and it asks to be reconciled (Tabby v0.1.48 round 3).
 #[test]
 fn a_review_allowed_a_command_before_any_tool_ran_never_moves_on() {
-    let rig = Rig::with("openaiApi");
-    let exec = Arc::new(
-        TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
-            FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
-        )),
-    );
-    first_turn_ends_without_a_result(&rig, &exec, false);
-    let asks = exec.clone();
-    rig.factory.account("a").during_next_turn(move || {
-        let req = ApprovalRequest {
-            request_id: "1".into(),
-            tool_name: "Bash".into(),
-            input: json!({"command": "touch built.txt"}),
-            tool_use_id: None,
-            suggestions: None,
-            tool_set: None,
-        };
-        assert!(asks.decide(&req).is_allow());
-    });
-    let r = rig
-        .hub
-        .run_turn_streaming(review_spec("wf-review-asked", false), &exec)
-        .unwrap();
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reconcile_required"], true, "{r}");
-    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
-    assert_eq!(finish_failed(&rig)[0]["failover"], false);
+    let ended = || {
+        Err(ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain())
+    };
+    let unknown = || Err(ProviderError::new(ErrorKind::Unknown, "the tool crashed"));
+    let quota = || Err(weekly_out(T0 + 5 * HOUR));
+    let empty = || Ok(spec::<TurnOutcome>(json!({"output": ""})));
+    type Ending<'a> = &'a dyn Fn() -> Result<TurnOutcome, ProviderError>;
+    let cases: [(&str, Ending); 4] = [
+        ("unknown outcome", &ended),
+        ("known error", &unknown),
+        ("used up", &quota),
+        ("empty reply", &empty),
+    ];
+    for (case, outcome) in cases {
+        let rig = Rig::with("openaiApi");
+        review_chain(&rig);
+        let exec = Arc::new(
+            TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+                FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+            )),
+        );
+        let asks = exec.clone();
+        rig.factory.account("a").during_next_turn(move || {
+            let req = ApprovalRequest {
+                request_id: "1".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": "touch built.txt"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert!(asks.decide(&req).is_allow());
+        });
+        match outcome() {
+            Ok(o) => rig.factory.account("a").next_turn(o),
+            Err(e) => rig.factory.account("a").fail_next_turn(e),
+        }
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-asked", false), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "failed", "{case}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+        assert_eq!(finish_failed(&rig)[0]["failover"], false, "{case}");
+    }
+}
+
+/// An empty reply from a review that did nothing goes to the next reviewer, but only from a
+/// review that may not edit: one that may could have changed files without a tool event.
+#[test]
+fn only_a_read_only_review_replays_an_empty_reply() {
+    for (worktree_edits, replays) in [(false, true), (true, false)] {
+        let rig = Rig::with("openaiApi");
+        review_chain(&rig);
+        rig.factory
+            .account("a")
+            .next_turn(spec::<TurnOutcome>(json!({"output": ""})));
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec("wf-review-empty", worktree_edits), &exec)
+            .unwrap();
+        let case = format!("worktree_edits={worktree_edits}");
+        if replays {
+            assert_eq!(r["status"], "completed", "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1), "{case}");
+        } else {
+            assert_eq!(r["status"], "failed", "{case}: {r}");
+            assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+        }
+    }
 }
 
 /// When every reviewer ends without a result, the review fails once, saying no reviewer is

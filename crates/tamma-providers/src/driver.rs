@@ -1187,11 +1187,13 @@ pub trait ApprovalHandler: Send + Sync {
     }
 }
 
-/// A file read, search or listing by its tool alone (its arguments unread).
+/// A file read, search or listing by its tool alone (its arguments unread). Only a tool the
+/// gate knows for this tool set: an unknown one may do anything.
 pub fn reads_files_only(req: &ApprovalRequest) -> bool {
     matches!(
-        crate::tool_actions::canonical(req).tool_name.as_str(),
-        "Read" | "Grep" | "Glob"
+        crate::tool_actions::resolve(req),
+        crate::tool_actions::ToolAction::Request(r)
+            if matches!(r.tool_name.as_str(), "Read" | "Grep" | "Glob")
     )
 }
 
@@ -2146,6 +2148,26 @@ mod streaming_tests {
             .is_allow());
         assert!(!denied.session_grant_applies(&read));
         assert!(!denied.allowed_side_effects());
+    }
+
+    /// Only a harness's own read, search or listing tool reads files: a tool named `Read` that
+    /// is not one of its harness's tools is unknown, and may do anything.
+    #[test]
+    fn only_a_known_read_tool_reads_files_only() {
+        let req = |tool: &str, set: Option<crate::tool_actions::ToolSet>| ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: tool.into(),
+            input: serde_json::json!({"file_path": "src/lib.rs"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: set,
+        };
+        use crate::tool_actions::ToolSet;
+        assert!(reads_files_only(&req("Read", None)));
+        assert!(reads_files_only(&req("Read", Some(ToolSet::Claude))));
+        assert!(reads_files_only(&req("read", Some(ToolSet::OpenCode))));
+        assert!(!reads_files_only(&req("Read", Some(ToolSet::Codex))));
+        assert!(!reads_files_only(&req("Bash", None)));
     }
 
     #[test]

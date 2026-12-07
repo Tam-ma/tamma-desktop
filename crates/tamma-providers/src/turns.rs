@@ -343,10 +343,15 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
         routing: None,
         parts: decision_req.action.parts.clone(),
+        // A command that runs the project's checks may write (build output, a cache).
         read_only: decision_req
             .abstract_view
             .traits
-            .contains(&ActionTrait::ReadOnly),
+            .contains(&ActionTrait::ReadOnly)
+            && !decision_req
+                .abstract_view
+                .traits
+                .contains(&ActionTrait::ConfiguredCommand),
     }
 }
 
