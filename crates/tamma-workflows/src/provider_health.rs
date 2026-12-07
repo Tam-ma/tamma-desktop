@@ -1,0 +1,300 @@
+//! The Orchestrator tells the person about its accounts in the chat, as a normal message: an
+//! account ran out, needs sign-in, stopped answering or can't run, which account takes its
+//! work meanwhile (or that none is ready), when one is back, and when it moved work to
+//! another account. The message goes to the project the person last wrote in (one place, not
+//! every project), is part of the Orchestrator's own mailbox, and is never repeated for the
+//! state it already reported for that account, across restarts too.
+//!
+//! The event (`ORC.MESSAGE.APPENDED`, `kind: provider.health`) carries the English `text`
+//! and a structured `providerHealth` the Desktop renders in the person's language.
+
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
+
+use crate::error::Result;
+use crate::events::ev;
+use crate::orc::{ensure_orc, record_message, OrcMessage};
+use crate::service::Workflows;
+
+/// The mailbox kind of these messages.
+pub const KIND: &str = "provider.health";
+
+/// What the Orchestrator tells the person about one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderNotice {
+    /// The account has an issue; `fallback` (if any) takes its work meanwhile.
+    Issue(AccountHealth),
+    /// The account is back. `switched_back`: Tamma moved work back to it.
+    Back {
+        account: NamedAccount,
+        switched_back: bool,
+    },
+    /// Tamma moved work from one account to another (`reason`: `preemptive` or `error`).
+    Switched {
+        from: NamedAccount,
+        to: NamedAccount,
+        reason: String,
+    },
+}
+
+impl ProviderNotice {
+    /// The account the notice is about.
+    pub fn account(&self) -> &NamedAccount {
+        match self {
+            ProviderNotice::Issue(h) => &h.account,
+            ProviderNotice::Back { account, .. } => account,
+            ProviderNotice::Switched { from, .. } => from,
+        }
+    }
+
+    /// The account state the notice reports; the same state is never reported twice in a
+    /// row for an account.
+    pub fn state(&self) -> String {
+        match self {
+            ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
+            ProviderNotice::Back { .. } => "back".to_owned(),
+            ProviderNotice::Switched { to, reason, .. } => {
+                format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
+            }
+        }
+    }
+
+    /// The message, in English (the Desktop shows `providerHealth` in the person's language).
+    pub fn text(&self) -> String {
+        match self {
+            ProviderNotice::Issue(h) => {
+                let name = h.account.display_name();
+                let what = match h.issue {
+                    Some(HealthIssue::Out) => match h.resets_at_ms {
+                        Some(at) => format!(
+                            "{name} is out until {}",
+                            tamma_providers::limits::local_time_label(at)
+                        ),
+                        None => format!("{name} is out of usage"),
+                    },
+                    Some(HealthIssue::SignIn) => format!("{name} needs sign-in"),
+                    Some(HealthIssue::Unreachable) => format!("{name} isn't responding"),
+                    Some(HealthIssue::CannotRun) => {
+                        format!("{name} can't run with the installed tool")
+                    }
+                    None => format!("{name} is ready"),
+                };
+                match (&h.fallback, h.issue) {
+                    (Some(fb), Some(HealthIssue::Out)) if h.resets_at_ms.is_none() => {
+                        format!("{what}; I'll use {} until it's back.", fb.display_name())
+                    }
+                    (Some(fb), _) => format!("{what}; I'll use {} meanwhile.", fb.display_name()),
+                    (None, Some(HealthIssue::SignIn)) => format!(
+                        "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → Providers)."
+                    ),
+                    (None, _) => format!(
+                        "{what}, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → Providers."
+                    ),
+                }
+            }
+            ProviderNotice::Back {
+                account,
+                switched_back: true,
+            } => format!("{} is back; switching back to it.", account.display_name()),
+            ProviderNotice::Back { account, .. } => {
+                format!("{} is back and ready again.", account.display_name())
+            }
+            ProviderNotice::Switched { from, to, reason } => {
+                let (from, to) = (from.display_name(), to.display_name());
+                if reason == "preemptive" {
+                    format!("{from} is nearly used up, so I moved work to {to}.")
+                } else {
+                    format!("{from} ran into errors, so I moved work to {to}.")
+                }
+            }
+        }
+    }
+
+    /// The structured notice the Desktop renders (`ORC.MESSAGE.APPENDED.providerHealth`).
+    pub fn payload(&self) -> Value {
+        match self {
+            ProviderNotice::Issue(h) => json!({
+                "event": h.issue.map_or("ok", HealthIssue::as_str),
+                "account": h.account,
+                "resetsAt": h.resets_at_ms,
+                "fallback": h.fallback,
+            }),
+            ProviderNotice::Back {
+                account,
+                switched_back,
+            } => json!({"event": "back", "account": account, "switchedBack": switched_back}),
+            ProviderNotice::Switched { from, to, reason } => {
+                json!({"event": "switched", "account": from, "to": to, "reason": reason})
+            }
+        }
+    }
+}
+
+impl Workflows {
+    /// The last state the Orchestrator reported for `account_id` ([`ProviderNotice::state`]),
+    /// if it reported any.
+    pub fn provider_notice_last(&self, account_id: &str) -> Result<Option<String>> {
+        self.read(|conn| last_state(conn, account_id))
+    }
+
+    /// Posts `notice` to the chat of the project the person last wrote in, unless the last
+    /// notice for that account reported the same state, or nobody has chatted yet. Returns
+    /// the message id when posted.
+    pub fn post_provider_notice(&self, notice: &ProviderNotice) -> Result<Option<String>> {
+        let now = self.now();
+        let state = notice.state();
+        let account_id = notice.account().account_id.to_ascii_lowercase();
+        self.tx(|tx| {
+            if last_state(tx, &account_id)?.as_deref() == Some(state.as_str()) {
+                return Ok(None);
+            }
+            let Some(project) = chat_project(tx)? else {
+                return Ok(None);
+            };
+            let text = notice.text();
+            let health = notice.payload();
+            let orc_id = ensure_orc(tx, &project, &now)?;
+            let id = record_message(
+                tx,
+                &OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: &project,
+                    kind: KIND,
+                    body: json!({"text": text, "state": state, "providerHealth": health}),
+                    correlation_id: Some(&account_id),
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
+                    "kind": KIND, "providerHealth": health}),
+            )
+            .tag("projectId", &project)
+            .tag("orcId", &orc_id)
+            .emit(tx)?;
+            Ok(Some(id))
+        })
+    }
+}
+
+fn last_state(conn: &rusqlite::Connection, account_id: &str) -> Result<Option<String>> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2
+             ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![KIND, account_id.to_ascii_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body
+        .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+        .and_then(|b| b["state"].as_str().map(str::to_owned)))
+}
+
+/// The project the person last wrote to Tamma in: the chat they are using.
+fn chat_project(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT project_id FROM orc_messages
+             WHERE channel = 'chat' AND direction = 'inbound' AND kind = 'user'
+             ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(id: &str, provider: &str, account: &str) -> NamedAccount {
+        NamedAccount {
+            account_id: id.into(),
+            provider: provider.into(),
+            account: account.into(),
+        }
+    }
+
+    fn issue(
+        issue: HealthIssue,
+        resets: Option<i64>,
+        fallback: Option<NamedAccount>,
+    ) -> ProviderNotice {
+        ProviderNotice::Issue(AccountHealth {
+            account: named("kimi", "kimi", "kimi-code"),
+            enabled: true,
+            issue: Some(issue),
+            resets_at_ms: resets,
+            fallback,
+        })
+    }
+
+    #[test]
+    fn every_notice_says_what_tamma_does_about_it() {
+        tamma_providers::limits::set_local_offset_secs(0);
+        let claude = Some(named("claude-msd", "claude", "claude-msd"));
+        // 2026-12-18 19:00 UTC.
+        let at = 1_797_620_400_000;
+        assert_eq!(
+            issue(HealthIssue::Out, Some(at), claude.clone()).text(),
+            "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile."
+        );
+        assert_eq!(
+            issue(HealthIssue::Out, None, claude.clone()).text(),
+            "kimi-code is out of usage; I'll use claude-msd until it's back."
+        );
+        assert_eq!(
+            issue(HealthIssue::SignIn, None, claude.clone()).text(),
+            "kimi-code needs sign-in; I'll use claude-msd meanwhile."
+        );
+        assert_eq!(
+            issue(HealthIssue::Unreachable, None, claude.clone()).text(),
+            "kimi-code isn't responding; I'll use claude-msd meanwhile."
+        );
+        assert!(issue(HealthIssue::Out, Some(at), None)
+            .text()
+            .contains("no other ranked account is ready, so work waits until it's back"));
+        assert!(issue(HealthIssue::SignIn, None, None)
+            .text()
+            .contains("work waits until you sign in again"));
+        let kimi = named("kimi", "kimi", "kimi-code");
+        assert_eq!(
+            ProviderNotice::Back {
+                account: kimi.clone(),
+                switched_back: true
+            }
+            .text(),
+            "kimi-code is back; switching back to it."
+        );
+        assert_eq!(
+            ProviderNotice::Switched {
+                from: kimi,
+                to: named("claude-msd", "claude", "claude-msd"),
+                reason: "preemptive".into()
+            }
+            .text(),
+            "kimi-code is nearly used up, so I moved work to claude-msd."
+        );
+    }
+
+    #[test]
+    fn the_payload_names_the_real_fallback() {
+        let n = issue(
+            HealthIssue::Out,
+            Some(5),
+            Some(named("claude-msd", "claude", "claude-msd")),
+        );
+        let p = n.payload();
+        assert_eq!(p["event"], "out");
+        assert_eq!(p["account"]["accountId"], "kimi");
+        assert_eq!(p["resetsAt"], 5);
+        assert_eq!(p["fallback"]["accountId"], "claude-msd");
+        assert_eq!(n.state(), "out");
+        assert!(issue(HealthIssue::Out, None, None).payload()["fallback"].is_null());
+    }
+}

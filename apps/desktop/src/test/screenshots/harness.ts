@@ -10,6 +10,8 @@ import { SETTINGS_SECTIONS } from "../../lib/settings/pages";
 import { daemon } from "../../lib/stores/daemon.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
+import { usage } from "../../lib/stores/usage.svelte";
+import type { LimitAccount } from "../../lib/usage/limits";
 import { DemoTransport } from "../fixtures/demo-transport";
 
 const query = new URLSearchParams(location.search);
@@ -39,10 +41,77 @@ function previewWindow(platform: ChromePlatform): WindowController {
 }
 
 const chrome = query.get("chrome") as ChromePlatform | null;
+const transport = new DemoTransport({ replyDelayMs: 0 });
 mount(App, {
   target,
-  props: { transport: new DemoTransport({ replyDelayMs: 0 }), ...(chrome ? { chrome: previewWindow(chrome) } : {}) },
+  props: { transport, ...(chrome ? { chrome: previewWindow(chrome) } : {}) },
 });
+
+/**
+ * Provider health scenes: `provider-health` (an account ran out; the Orchestrator says so in
+ * the chat, the status bar counts the accounts with an issue), `provider-health-open` (the
+ * same with the account list open) and `provider-health-ok` (every account ready).
+ */
+function providerHealthScene(variant: "issues" | "open" | "ok"): void {
+  const now = Date.now();
+  const resetsAt = new Date(2026, 11, 18, 19, 0).getTime();
+  const acct = (id: string, provider: string, label: string, extra: Partial<LimitAccount> = {}): LimitAccount => ({
+    id, provider, label, plan: "", authProfile: "", environment: "local", status: "standby",
+    windows: [], credits: [], stale: false, unavailable: false, checkedAt: now, ...extra,
+  });
+  const ok = [
+    acct("claude-msd", "claude", "claude-msd", { status: "active" }),
+    acct("codex", "codex", "Work"),
+    acct("gemini", "Gemini", "Ultra"),
+    acct("kimi", "kimi", "kimi-code"),
+    acct("glm", "GLM", "Work"),
+  ];
+  const issues = [
+    acct("claude-msd", "claude", "claude-msd", { status: "active" }),
+    acct("kimi", "kimi", "kimi-code", { status: "exhausted", limit: { state: "out", usedPct: 100, window: "weekly", resetsAt, source: "exact", checkedAt: now, stale: false } }),
+    acct("codex", "codex", "Work", { reason: "auth_required", checkEnabled: false }),
+    acct("gemini", "Gemini", "Ultra", { status: "cooldown" }),
+    acct("glm", "GLM", "Work", { limit: { state: "near", usedPct: 92, window: "5h", resetsAt: now + 2.5 * 3_600_000, source: "exact", checkedAt: now, stale: false } }),
+  ];
+  // The scene's accounts stay as drawn: no reading replaces them.
+  usage.refresh = async () => {};
+  usage.checkAll = async () => {};
+  usage.snapshot = variant === "ok" ? ok : issues;
+  daemon.state.failover = variant === "ok" ? [] : [
+    { id: "scene-f1", at: now - 42 * 60_000, from: "gemini", to: "claude-msd", reason: "error", task: "" },
+    { id: "scene-f2", at: now - 4 * 60_000, from: "kimi", to: "claude-msd", reason: "exhausted", task: "" },
+  ];
+  const projectId = daemon.state.activeProjectId;
+  if (variant !== "ok" && projectId) {
+    transport.inject({
+      kind: "tammad.events",
+      highWater: "900001",
+      reset: false,
+      events: [{
+        seq: "900001",
+        event_id: "provider-health-scene",
+        type: "ORC.MESSAGE.APPENDED",
+        schema_version: 1,
+        recorded_at: new Date(now).toISOString(),
+        correlation_id: "provider-health-scene",
+        payload: {
+          projectId, author: "orc", kind: "provider.health", messageId: "provider-health-scene",
+          text: "kimi-code is out until Dec 18 19:00; I'll use claude-msd meanwhile.",
+          providerHealth: {
+            event: "out",
+            account: { accountId: "kimi", provider: "kimi", account: "kimi-code" },
+            resetsAt,
+            fallback: { accountId: "claude-msd", provider: "claude", account: "claude-msd" },
+          },
+        },
+        tags: [{ key: "projectId", value: projectId }],
+      }],
+    });
+  }
+  if (variant === "open") {
+    setTimeout(() => document.querySelector<HTMLElement>('[data-testid="provider-health"]')?.click(), 50);
+  }
+}
 
 function applyScene(): void {
   if (scene.startsWith("settings-")) {
@@ -60,6 +129,9 @@ function applyScene(): void {
   else if (scene === "right") ui.openRight("lawh");
   else if (scene === "empty" && daemon.scratch) daemon.selectProject(daemon.scratch.id);
   else if (scene === "zen") ui.toggleZen();
+  else if (scene === "provider-health") providerHealthScene("issues");
+  else if (scene === "provider-health-open") providerHealthScene("open");
+  else if (scene === "provider-health-ok") providerHealthScene("ok");
 }
 
 // Let the fixture stream land before switching scene, then signal readiness.

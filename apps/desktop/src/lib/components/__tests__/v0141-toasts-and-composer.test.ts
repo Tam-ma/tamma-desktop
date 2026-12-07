@@ -135,8 +135,8 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     };
     ui.notice = {
       level: "error",
-      message: "claude-Hamza is out until Tue 23:39",
-      action: { label: "Open Limits", run: actionRun },
+      message: "Couldn't open that link.",
+      action: { label: "Try again", run: actionRun },
     };
 
     const stack = await screen.findByTestId("toast-stack");
@@ -167,45 +167,37 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(policyToast).toHaveAttribute("role", "status");
     expect(noticeToast).toHaveAttribute("role", "alert");
     const noticeAction = within(noticeToast).getByTestId("notice-action");
-    expect(noticeAction).toHaveTextContent("Open Limits");
+    expect(noticeAction).toHaveTextContent("Try again");
     await userEvent.click(noticeAction);
     expect(actionRun).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByTestId("notice-toast")).toBeNull());
   });
 
-  it("2: deduplicates doubled provider/account names in PROVIDER.LIMIT.NOTICE while keeping distinct names intact", () => {
+  it("2: provider events (out, back, switched back) never raise the notice bar; the account state still follows", () => {
     const state = initialDaemonState();
     applyStoredEvents(state, [], true, []);
     const fx: Effect[] = [];
     const resets = new Date(2026, 11, 1, 23, 39).getTime();
-
     applyStoredEvents(
       state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets })],
+      [
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a2", provider: "GLM", account: "Work", notice: "out" }),
+        storedEv("PROVIDER.QUOTA.EXHAUSTED", { accountId: "a3", provider: "kimi", account: "kimi-code", to: "a1" }),
+        storedEv("PROVIDER.FAILOVER.SWITCHED", { from: "a3", to: "a2", kind: "error" }),
+        storedEv("PROVIDER.QUOTA.RECOVERED", { accountId: "a3", switchedFrom: "a2", provider: "kimi", account: "kimi-code" }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", notice: "back" }),
+      ],
       false,
       fx,
     );
-    const first = fx.filter((e) => e.type === "notice").at(-1);
-    expect(first?.type === "notice" && first.message).toMatch(/^claude-Hamza is out until \w{3} 23:39$/);
-    expect(first?.type === "notice" && first.message).not.toContain("claude claude-Hamza");
-
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a2", provider: "GLM", account: "Work", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const second = fx.filter((e) => e.type === "notice").at(-1);
-    expect(second?.type === "notice" && second.message).toMatch(/^GLM Work is out until \w{3} 23:39$/);
-
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a3", provider: "claude", account: "Claude", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const third = fx.filter((e) => e.type === "notice").at(-1);
-    expect(third?.type === "notice" && third.message).toMatch(/^Claude is out until \w{3} 23:39$/);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    // a1 took kimi-code's work; kimi-code came back and took it again from GLM Work.
+    expect(state.accounts.find((a) => a.id === "a1")?.status).toBe("active");
+    expect(state.accounts.find((a) => a.id === "a2")?.status).toBe("standby");
+    expect(state.accounts.find((a) => a.id === "a3")?.status).toBe("active");
+    // The switches stay on record for the provider-health popover.
+    expect(state.failover.map((f) => f.reason)).toEqual(["exhausted", "error", "recovered"]);
   });
 
   it("3: OrcThread tracks composer height via ResizeObserver and updates VirtualStream bottomPadding dynamically", async () => {
@@ -388,7 +380,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(screen.getByText("Conversation message 30")).toBeInTheDocument();
   });
 
-  it("5 (Symptom B): suppresses replayed policy/limit toasts on reset and deduplicates live PROVIDER.LIMIT.NOTICE per account per limit window", () => {
+  it("5 (Symptom B): suppresses replayed policy toasts on reset; provider limit events never toast, replayed or live", () => {
     const state = initialDaemonState();
     const resets = new Date(2026, 11, 1, 14, 59).getTime();
 
@@ -408,50 +400,20 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("exhausted");
     expect(replayFx.filter((e) => e.type === "notice" || e.type === "policy")).toEqual([]);
 
-    // Live re-delivery of the SAME account + limit window right after replay is deduplicated.
-    const dupFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets })],
-      false,
-      dupFx,
-    );
-    expect(dupFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // A genuinely NEW limit window (different resetsAt) notifies once, and a second duplicate is suppressed.
-    const nextResets = resets + 5 * 3600 * 1000;
+    // Live: a new window, a re-delivery, and "back": the Orchestrator says it in the chat, never a toast.
     const liveFx: Effect[] = [];
     applyStoredEvents(
       state,
       [
-        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
-        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets + 5 * 3600 * 1000 }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets + 5 * 3600 * 1000 }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" }),
       ],
       false,
       liveFx,
     );
-    const liveNotices = liveFx.filter((e) => e.type === "notice");
-    expect(liveNotices).toHaveLength(1);
-    expect(liveNotices[0]!.type === "notice" && liveNotices[0]!.message).toMatch(/^claude-Hamza is out until /);
-
-    // Recovery ("back") clears the seen window so a future outage on that account notifies again.
-    const backFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" })],
-      false,
-      backFx,
-    );
-    expect(backFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    const againFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets })],
-      false,
-      againFx,
-    );
-    expect(againFx.filter((e) => e.type === "notice")).toHaveLength(1);
+    expect(liveFx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("standby");
   });
 
   it("6 (Finding 1): 150-row stream keeps following tail when last row grows +300px after initial pin, manual scroll to exact end, and Jump to latest", async () => {
@@ -959,83 +921,24 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(liveFx.filter((e) => e.type === "policy")).toHaveLength(1);
   });
 
-  it("11 (Finding 6): deduplicates limit notices across multiple windows (5h + weekly) and unnamed -> named transitions", () => {
+  it("11 (Finding 6): multiple windows (5h + weekly) and unnamed -> named limit events keep the account out without any toast", () => {
     const state = initialDaemonState();
     const resets5h = new Date(2026, 11, 1, 14, 59).getTime();
     const resetsWeekly = new Date(2026, 11, 6, 14, 59).getTime();
-
-    // Multi-window replay: 5h followed by weekly on the same account remembers BOTH windows.
-    const replayFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: true,
-        replay: true,
-        highWater: "2",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "weekly", resetsAt: resetsWeekly }),
-        ],
-      },
-    ]);
-    expect(replayFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // Live re-delivery of 5h (the earlier window) AND weekly are BOTH suppressed.
-    const dupMultiFx = applyBatch(state, [
+    const fx = applyBatch(state, [
       {
         kind: "tammad.events",
         reset: false,
         replay: false,
         highWater: "4",
         events: [
+          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
           storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
           storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "weekly", resetsAt: resetsWeekly }),
         ],
       },
     ]);
-    expect(dupMultiFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // Recovery ("back") clears all seen windows for that account.
-    const backFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "5",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" }),
-        ],
-      },
-    ]);
-    expect(backFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    // Unnamed ("any") -> named ("5h") transition is treated as the SAME outage (matches hub.rs:1836).
-    const unnamedThenNamedFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "8",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-        ],
-      },
-    ]);
-    expect(unnamedThenNamedFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    // Subsequent unnamed reading while "5h" is already recorded also stays suppressed.
-    const namedThenUnnamedFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "9",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
-        ],
-      },
-    ]);
-    expect(namedThenUnnamedFx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("exhausted");
   });
 });
