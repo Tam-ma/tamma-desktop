@@ -550,4 +550,40 @@ mod tests {
         }
         assert!(missed.is_empty(), "{missed:#?}");
     }
+
+    /// Only the grammar's own pieces are passed over: a bare block end, or a header with no
+    /// body in it, in a call with no backquote.
+    #[test]
+    fn a_grammar_piece_is_a_bare_block_end_or_a_header_without_its_body() {
+        for piece in [
+            "fi",
+            "done",
+            "esac",
+            "for y in a b",
+            "select y in a",
+            "case x in x",
+        ] {
+            assert!(grammar_piece(piece, false), "{piece}");
+            assert!(!grammar_piece(piece, true), "{piece} with a backquote");
+        }
+        for command in [
+            "fi > /etc/passwd",
+            "done < ~/.ssh/id_rsa",
+            "esac 2>&1",
+            "for y do ssh host ls",
+            "select y do ssh host ls",
+            "ssh host echo >",
+        ] {
+            assert!(!grammar_piece(command, false), "{command}");
+        }
+    }
+
+    /// A redirection's `&` stays with it, as written; every other `&` cuts.
+    #[test]
+    fn a_redirections_ampersand_does_not_cut_the_command() {
+        assert_eq!(split_commands("ls 2>&1; cat <&0"), ["ls 2>&1", " cat <&0"]);
+        assert_eq!(split_commands("ls &>/dev/null"), ["ls &>/dev/null"]);
+        assert_eq!(split_commands("a &&>out b"), ["a ", "&>out b"]);
+        assert_eq!(split_commands("a & b && c"), ["a ", " b ", "", " c"]);
+    }
 }
