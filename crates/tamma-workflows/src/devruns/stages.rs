@@ -551,11 +551,42 @@ fn reply_contract(kind: Kind, stage: &str) -> String {
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
+        (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
+        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::DESIGN | coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
     format!("{{{common}{extra}}}")
+}
+
+/// How the field rules a role prompt keeps after its reply example carry into this stage's
+/// reply object: what they ask of the work stands, and each member they name lands in a member
+/// of the contract.
+fn guidance_mapping(kind: Kind, stage: &str) -> String {
+    let mut m = String::from(
+        "\nThe guidance above may give field rules for a reply shape of its own. Do what they ask of the work, and carry what they ask you to report into this object: a member this object has keeps its name; anything else goes in `document`, and what the next attempt should know in `notes`.\n",
+    );
+    match (kind, stage) {
+        (Kind::Coding, coding::DESIGN) => m.push_str(
+            "Where the guidance says to return a single task with `\"id\": \"BLOCKED\"` because the inputs are not enough to plan from, reply with \"status\": \"blocked\" and say in `notes` what is missing.\n",
+        ),
+        (Kind::Coding, coding::RED) => m.push_str(
+            "Write the tests the guidance describes (`testCases`, `testCode`) into the project's test files, not into this object.\n",
+        ),
+        (Kind::Debug, debug::VERIFY) => m.push_str(
+            "Where the guidance describes its review verdict reply (one `issues` entry per criterion, `file` the criterion id, `severity` met, unmet or untested, `issue` the evidence, `summary.decision` and `summary.text`), write that judgement in `document` instead: one line per criterion id with its result (met, unmet or untested) and its evidence, then any criterion you think is missing. Its decision has no member here: `repro_passed` and `matches_root_cause` say whether the fix holds.\n",
+        ),
+        (Kind::Debug, debug::GATHER) => m.push_str(
+            "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
+        ),
+        (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW)
+        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => m.push_str(
+            "A review decision in the guidance sets `review_approved`: `approve` or `APPROVE` is true; `request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false. The issues it asks for go in `document`, one per line with its severity, file and line. When you find nothing, `review_approved` is true and `document` says what you checked (the guidance's `summary.text`); counts such as `filesReviewed` and `issuesBySeverity` are not given.\n",
+        ),
+        _ => {}
+    }
+    m
 }
 
 /// The whole prompt of a stage turn.
@@ -723,6 +754,9 @@ pub fn prompt(
         "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage)
     ));
+    if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
+        p.push_str(&guidance_mapping(kind, stage));
+    }
     crate::role_prompts::compose(role_prompt, p)
 }
 
@@ -886,6 +920,8 @@ pub struct Parsed {
     pub facts: Facts,
     /// Intake questions in this computer's wording (the driver fingerprints them).
     pub questions: Vec<WireQuestion>,
+    /// Each `n/a` the driver checks before it is accepted ([`coding::na_needs_check`]).
+    pub na_claims: Vec<coding::NaClaim>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -926,6 +962,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         documents: Vec::new(),
         facts: facts.clone(),
         questions: Vec::new(),
+        na_claims: Vec::new(),
     };
     let Some(v) = extract_json_object(raw) else {
         out.facts.notes =
@@ -1142,9 +1179,28 @@ fn read_debug(stage: &str, round: u32, v: &Value, r: &mut StepReceipt, out: &mut
     r.debug = Some(d);
 }
 
+/// The reason an `n/a` reply gives in its `na` object, when it is one Tamma can check.
+fn na_claim(id: &str, na: &Value) -> coding::NaClaim {
+    let cap = |t: String, n: usize| t.chars().take(n).collect::<String>();
+    let reason = match na["kind"].as_str().map(str::trim) {
+        Some(coding::NA_NO_WRITE_OR_FAIL_PATH) => Some(coding::NaReason::NoWriteOrFailPath),
+        Some(coding::NA_REPO_RULE) => match (s(na, "file"), s(na, "quote")) {
+            (Some(file), Some(quote)) => Some(coding::NaReason::RepoRule {
+                file: cap(file, 1_000),
+                quote: cap(quote, 1_000),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    coding::NaClaim {
+        id: id.to_owned(),
+        reason,
+    }
+}
+
 fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
     let mut c = CodingReceipt::default();
-    let f = &mut out.facts;
     if let Some(list) = v["checks"].as_array() {
         let mut checks = Vec::new();
         for x in list.iter().take(coding::MAX_CHECKS) {
@@ -1161,6 +1217,10 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
                 continue;
             };
             let evidence = x["evidence"].as_str().unwrap_or_default();
+            if status == "n/a" && coding::na_needs_check(id) {
+                out.na_claims.push(na_claim(id, &x["na"]));
+            }
+            let f = &mut out.facts;
             f.coding_checks
                 .retain(|(st, i, _)| !(st == stage && i == id));
             f.coding_checks
@@ -1174,6 +1234,7 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
         c.checks = Some(checks);
     }
     c.fail_reason = one_of(v, "fail_reason", &["assertion", "missing_code"]);
+    let f = &mut out.facts;
     if let Some(reason) = s(v, "red_change_reason") {
         let reason: String = reason.chars().take(2_000).collect();
         c.red_change_reason = Some(evidence_ref(&reason));
@@ -1708,6 +1769,63 @@ mod tests {
         assert_eq!(c.tests_written, None);
         let ev = &c.checks.unwrap_or_default()[0].evidence;
         assert!(ev.starts_with("sha256:") && !ev.contains("src/"));
+    }
+
+    /// An n/a on error handling, logging or data is passed on for the driver to check, with
+    /// the reason it gave; other items and other statuses are not.
+    #[test]
+    fn an_na_on_error_handling_logging_or_data_is_read_for_checking() {
+        let raw = json!({
+            "status": "succeeded",
+            "document": "Design notes.",
+            "checks": [
+                {"id": "conventions", "status": "n/a", "evidence": "nothing to follow here"},
+                {"id": "error_handling", "status": "done", "evidence": "the save path fails closed"},
+                {"id": "logging", "status": "n/a", "evidence": "lint forbids console",
+                    "na": {"kind": "repo_rule", "file": ".eslintrc.json", "quote": "no-console"}},
+                {"id": "data", "status": "n/a", "evidence": "the change writes no data",
+                    "na": {"kind": "no_write_or_fail_path"}},
+                {"id": "observability", "status": "n/a", "evidence": "no tracer in the project",
+                    "na": {"kind": "something_else"}}
+            ]
+        })
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::DESIGN, 0, &raw, &Facts::default());
+        assert_eq!(
+            p.na_claims,
+            [
+                coding::NaClaim {
+                    id: "logging".into(),
+                    reason: Some(coding::NaReason::RepoRule {
+                        file: ".eslintrc.json".into(),
+                        quote: "no-console".into()
+                    })
+                },
+                coding::NaClaim {
+                    id: "data".into(),
+                    reason: Some(coding::NaReason::NoWriteOrFailPath)
+                },
+            ]
+        );
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "logs", "status": "n/a", "evidence": "the change logs nothing"},
+            {"id": "data", "status": "n/a", "evidence": "a rule", "na": {"kind": "repo_rule", "file": "x"}}
+        ]})
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &Facts::default());
+        assert_eq!(
+            p.na_claims,
+            [
+                coding::NaClaim {
+                    id: "logs".into(),
+                    reason: None
+                },
+                coding::NaClaim {
+                    id: "data".into(),
+                    reason: None
+                },
+            ]
+        );
     }
 
     #[test]

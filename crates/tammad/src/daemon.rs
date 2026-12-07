@@ -1354,6 +1354,20 @@ async fn open_workflows(
                     }
                 });
             }));
+            // The Orchestrator's side tasks run on background threads of their own, so its
+            // turn never waits for one and a switch or the next message is never held.
+            let quest_handle = tokio::runtime::Handle::current();
+            let quest_weak = Arc::downgrade(&wf);
+            wf.set_side_quest_runner(Arc::new(move |project_id: String, quest_id: String| {
+                let weak = quest_weak.clone();
+                quest_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.run_side_quest(&project_id, &quest_id) {
+                            tracing::warn!(project_id, quest_id, error = %e, "background thread failed");
+                        }
+                    }
+                });
+            }));
             let wake_handle = tokio::runtime::Handle::current();
             let wake_weak = Arc::downgrade(&wf);
             wf.set_peer_waker(Arc::new(move |project_id: String, message_id: String| {

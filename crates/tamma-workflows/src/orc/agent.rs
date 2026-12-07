@@ -1299,11 +1299,14 @@ impl Workflows {
                 allowed_tools: Some(Vec::new()),
                 workflow_id: Some(help_turn_key(&project_id, &p.run_id, &inbound)),
                 run_id: None,
-                model: None,
+                // The Orchestrator the person has now answers, also after a switch.
+                model: self.orc_current_pin(&project_id)?,
                 options: None,
                 strict_pin: false,
             };
-            match self.cfg.ports.chat.reply(&req) {
+            let reply = self.cfg.ports.chat.reply(&req);
+            self.cfg.ports.chat.forget_turn(&req);
+            match reply {
                 Ok(r) if !r.text.trim().is_empty() => (
                     tamma_core::redact::sanitize_history_text(r.text.trim(), MAX_REPLY_CHARS),
                     "model",

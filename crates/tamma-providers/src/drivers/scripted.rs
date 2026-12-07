@@ -43,6 +43,8 @@ pub struct InteractiveTurn {
     pub fail: Option<ErrorKind>,
     /// Make `fail`'s error one whose outcome is unknown (the session ended without a result).
     pub fail_uncertain: bool,
+    /// The harness whose tool the approval names (`None`: a tool of Tamma's own shapes).
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 #[derive(Debug, Clone)]
@@ -687,7 +689,7 @@ impl ScriptedDriver {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
-                tool_set: None,
+                tool_set: script.tool_set,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
@@ -695,7 +697,7 @@ impl ScriptedDriver {
                 input,
                 tool_use_id: Some(call_id.clone()),
                 suggestions: None,
-                tool_set: None,
+                tool_set: script.tool_set,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
             let decision = if req.tool_permitted(tool) {
