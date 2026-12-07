@@ -257,10 +257,6 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
             let mut j = i + 1;
             let mut command = false;
             while let Some(&f) = words.get(j).filter(|f| f.starts_with(['-', '+'])) {
-                if f == "--" {
-                    j += 1;
-                    break;
-                }
                 if let Some(long) = f.strip_prefix("--") {
                     j += if matches!(long, "rcfile" | "init-file") {
                         2
