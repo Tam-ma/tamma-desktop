@@ -1,19 +1,25 @@
 <!--
   Provider instance card supporting master-list row (`mode="list"`) and detail
   editor (`mode="editor"`), modeled on T3 Code's ProviderInstanceCard.
-  CLI subscriptions only — no API-key fields or credential-vault controls.
+  Sign-in uses each tool's own login; the Environment section can give the account's agent its
+  own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
   import AccountSecrets from "./AccountSecrets.svelte";
+  import { plainText } from "../../../text-entry";
+  import { invoke } from "@tauri-apps/api/core";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
+  import { chosenHome, existingSignIns, sameHome, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { t, i18n } from "../../../i18n/i18n.svelte";
   import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
+  import ProviderEnvironmentSection from "./ProviderEnvironmentSection.svelte";
   import ProviderModelsSection from "./ProviderModelsSection.svelte";
+  import ToolNotFound from "./ToolNotFound.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
     getProviderStatusKey,
@@ -23,7 +29,34 @@
     type ProviderDetection,
     type ProviderInstance,
   } from "./providerStatus";
-  import type { InstanceModelPrefs } from "./providerStore.svelte";
+  import { providerSettingsStore, type InstanceModelPrefs } from "./providerStore.svelte";
+  import { accountFolderErrorMessage, normalFolderFor, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
+
+  type BaseProps = {
+    instance: ProviderInstance;
+    detection: ProviderDetection | undefined;
+    selected?: boolean;
+    daemonOffline?: boolean;
+    refreshingModels?: boolean;
+    onSelect?: (() => void) | undefined;
+    onToggleEnabled: (enabled: boolean) => Promise<void>;
+    onUpdateModel?: ((model: string) => Promise<void>) | undefined;
+    onUpdateFolder?: ((home: AccountHome) => Promise<void>) | undefined;
+    onSignedOut?: (() => Promise<void>) | undefined;
+  };
+  type EditorCallbacks = {
+    onUpdateDisplayName: (displayName: string) => Promise<void>;
+    onUpdateAccentColor: (accentColor: string) => Promise<void>;
+    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
+    /** Detects the tool again; `strict` (after Install) throws when the check itself fails. */
+    onRefreshDetection: (opts?: { strict?: boolean }) => Promise<void>;
+    onRefreshModels: () => Promise<void>;
+    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
+    onRemove: () => Promise<void>;
+  };
+  type Props =
+    | (BaseProps & { mode: "list"; modelPrefs?: undefined } & Partial<EditorCallbacks>)
+    | (BaseProps & { mode: "editor"; modelPrefs: InstanceModelPrefs } & EditorCallbacks);
 
   let {
     mode,
@@ -45,27 +78,7 @@
     onModelPrefsChange,
     onRemove,
     onSignedOut,
-  }: {
-    mode: "list" | "editor";
-    instance: ProviderInstance;
-    detection: ProviderDetection | undefined;
-    selected?: boolean;
-    daemonOffline?: boolean;
-    modelPrefs: InstanceModelPrefs;
-    refreshingModels?: boolean;
-    onSelect?: (() => void) | undefined;
-    onToggleEnabled: (enabled: boolean) => Promise<void>;
-    onUpdateDisplayName: (displayName: string) => Promise<void>;
-    onUpdateAccentColor: (accentColor: string) => Promise<void>;
-    onUpdateModel?: (model: string) => Promise<void>;
-    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
-    onUpdateFolder?: (home: AccountHome) => Promise<void>;
-    onRefreshDetection: () => Promise<void>;
-    onRefreshModels: () => Promise<void>;
-    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
-    onRemove: () => Promise<void>;
-    onSignedOut?: (() => Promise<void>) | undefined;
-  } = $props();
+  }: Props = $props();
 
   let addingDefault = $state(false);
   let newModel = $state("");
@@ -89,9 +102,15 @@
   let busy = $state<string | null>(null);
   let sectionError = $state<string | null>(null);
 
-  const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
+  // Only editor cards receive model preferences, and only the editor branch reads them.
+  const prefs = $derived(modelPrefs as InstanceModelPrefs);
+  const customModels = $derived(instance.customModels ?? prefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
+  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, instance.driver, providerSettingsStore.normalFolders));
+  const signIns = $derived(signInsFor(existingSignIns.list, instance.driver, folderVariable));
+  const folderToSave = $derived(chosenHome(folderDraft, normalFolder?.folder));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
@@ -113,9 +132,10 @@
     busy = "folder";
     sectionError = null;
     try {
-      await onUpdateFolder?.(typeof folderDraft === "object" ? {custom: folderDraft.custom.trim()} : folderDraft);
+      await onUpdateFolder?.(folderToSave);
     } catch (e) {
-      sectionError = toTransportError(e).message;
+      sectionError = accountFolderErrorMessage(toTransportError(e), meta?.shortLabel ?? instance.displayName,
+        providerSettingsStore.instances, "Something went wrong changing this account’s folder. Try again, or choose a different folder.");
     } finally {
       busy = null;
     }
@@ -131,7 +151,7 @@
     busy = "name";
     sectionError = null;
     try {
-      await onUpdateDisplayName(trimmed);
+      await onUpdateDisplayName!(trimmed);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
       displayNameDraft = instance.displayName;
@@ -140,19 +160,35 @@
     }
   }
 
-  async function commitBinaryPath(nextValue?: string): Promise<void> {
+  /** Saves the path; whether it was saved. */
+  async function commitBinaryPath(nextValue?: string): Promise<boolean> {
     const trimmed = (nextValue ?? binaryPathDraft).trim();
     const current = (instance.binaryPath ?? "").trim();
-    if (trimmed === current) return;
+    if (trimmed === current) return true;
     busy = "binary";
     sectionError = null;
     try {
-      await onUpdateBinaryPath(trimmed);
+      await onUpdateBinaryPath!(trimmed);
       binaryPathDraft = trimmed;
+      return true;
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
+      return false;
     } finally {
       busy = null;
+    }
+  }
+
+  /** "Choose the file…": the person picks the program; it is saved like a typed path. */
+  async function chooseBinaryFile(): Promise<void> {
+    sectionError = null;
+    try {
+      const path = await invoke<string | null>("pick_tool_binary");
+      if (!path) return;
+      // Saving checks the chosen program; a failed save keeps the saved path in the field.
+      if (!(await commitBinaryPath(path))) binaryPathDraft = instance.binaryPath ?? "";
+    } catch (e) {
+      sectionError = toTransportError(e).message;
     }
   }
 
@@ -172,7 +208,7 @@
     busy = "accent";
     sectionError = null;
     try {
-      await onUpdateAccentColor(color);
+      await onUpdateAccentColor!(color);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -184,7 +220,7 @@
     busy = "remove";
     sectionError = null;
     try {
-      await onRemove();
+      await onRemove!();
       confirmRemove = false;
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
@@ -194,11 +230,11 @@
   }
 
   function toggleFavorite(slug: string): void {
-    const has = modelPrefs.favoriteModels.includes(slug);
-    onModelPrefsChange({
+    const has = prefs.favoriteModels.includes(slug);
+    onModelPrefsChange!({
       favoriteModels: has
-        ? modelPrefs.favoriteModels.filter((s) => s !== slug)
-        : [...modelPrefs.favoriteModels, slug],
+        ? prefs.favoriteModels.filter((s) => s !== slug)
+        : [...prefs.favoriteModels, slug],
     });
   }
 
@@ -214,7 +250,7 @@
     data-testid="provider-list-item-{instance.instanceId}"
     data-selected={selected ? "true" : "false"}
   >
-    <button
+    <button data-testid="provider-select-{instance.instanceId}"
       type="button"
       class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       aria-current={selected ? "true" : undefined}
@@ -301,7 +337,7 @@
           >
             {busy === "remove" ? "Removing…" : "Confirm remove"}
           </button>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = false)}>
+          <button data-testid="provider-remove-cancel-{instance.instanceId}" type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = false)}>
             Cancel
           </button>
         {:else}
@@ -324,7 +360,7 @@
     </div>
 
     <div class="px-4 pb-3">
-      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || (detection?.authState === "required" && !detection.usesApiKey)} />
     </div>
 
     {#if sectionError}
@@ -341,7 +377,7 @@
 
     <div class="grid gap-1.5 px-4 py-2">
       <label class="text-xs font-medium" for={"model-" + instance.instanceId}>{i18n.t("accountModel.label")}</label>
-      <select class="field" id={"model-" + instance.instanceId} disabled={daemonOffline || busy === "model"} value={instance.defaultModel ?? ""}
+      <select data-testid="provider-default-model-{instance.instanceId}" class="field" id={"model-" + instance.instanceId} disabled={daemonOffline || busy === "model"} value={instance.defaultModel ?? ""}
         onchange={(e) => {
           const model = e.currentTarget.value;
           e.currentTarget.value = instance.defaultModel ?? "";
@@ -356,8 +392,8 @@
       </select>
       {#if addingDefault}
         <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); const model = newModel.trim(); if (model) void chooseModel(model); }}>
-          <input class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
-          <button class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
+          <input {...plainText} data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
+          <button data-testid="provider-add-model-save-{instance.instanceId}" class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
         </form>
       {/if}
       {#if instance.enabled && instance.discoveredAtMs === undefined && !daemonOffline}
@@ -383,7 +419,7 @@
 
       <label class="flex min-w-44 flex-1 flex-col gap-1 text-xs">
         <span class="text-2xs font-medium text-muted">Display name</span>
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 text-xs"
           disabled={daemonOffline || busy === "name"}
@@ -427,9 +463,14 @@
         <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
       {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} />
-          {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
-            <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
+          <!-- Started fresh whenever the saved sign-in changes (a typed path may turn out to be a detected one). -->
+          {#key JSON.stringify(instance.accountHome ?? "system")}
+            <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner}
+              {signIns} instanceId={instance.instanceId} />
+          {/key}
+          {#if !sameHome(folderToSave, instance.accountHome)}
+            {#if signIns.length > 0}<p class="mt-2 text-xs text-muted" data-testid="sign-in-switch-hint">{t("signIn.switchHint")}</p>{/if}
+            <button type="button" class="btn btn-sm mt-2" data-testid="save-sign-in" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{signIns.length > 0 ? t("signIn.save") : t("provider.saveFolder")}</button>
           {/if}
         </div>
       {/if}
@@ -438,7 +479,7 @@
         {instance}
         {detection}
         {daemonOffline}
-        {onRefreshDetection}
+        onRefreshDetection={onRefreshDetection!}
         {onSignedOut}
       />
       {/key}
@@ -452,8 +493,10 @@
           <p class="text-xs text-muted">
             {#if detection?.installed && detection.binaryPath}
               Detected at <code class="font-mono text-fg">{detection.binaryPath}</code>
+            {:else if detection && !detection.installed}
+              <span class="font-medium text-warn" data-testid="provider-binary-not-found">{t("provider.tool.notFound")}: <code class="font-mono">{detection.binaryName}</code></span>
             {:else}
-              Leave blank to auto-detect <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> on PATH.
+              Leave blank to find <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> automatically.
             {/if}
           </p>
         </div>
@@ -462,11 +505,23 @@
           class="btn btn-sm btn-ghost !h-7 text-xs"
           disabled={busy !== null}
           data-testid="provider-detect-btn"
-          onclick={() => void onRefreshDetection()}
+          onclick={() => void onRefreshDetection!()}
         >
           <Icon name="refresh" size={12} />Detect
         </button>
       </div>
+
+      {#if detection && !detection.installed}
+        <ToolNotFound
+          {detection}
+          toolLabel={meta?.shortLabel ?? instance.displayName}
+          disabled={daemonOffline || busy === "binary"}
+          onChooseFile={() => void chooseBinaryFile()}
+          onInstalled={() => onRefreshDetection!({ strict: true })}
+        />
+      {:else if detection?.otherAppCopy}
+        <p class="text-xs text-warn" data-testid="provider-other-app-copy">{t("provider.tool.otherAppCopy")}</p>
+      {/if}
 
       <form
         class="flex flex-wrap items-center gap-2"
@@ -475,19 +530,18 @@
           void commitBinaryPath();
         }}
       >
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 min-w-52 flex-1 font-mono text-xs"
           placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.displayName}
           aria-label="CLI binary path"
-          spellcheck="false"
           disabled={daemonOffline || busy === "binary"}
           bind:value={binaryPathDraft}
           data-testid="provider-binary-input"
           onblur={() => void commitBinaryPath()}
         />
         {#if instance.binaryPath}
-          <button
+          <button data-testid="provider-binary-reset-{instance.instanceId}"
             type="button"
             class="btn btn-sm btn-ghost !h-8 text-xs text-muted"
             disabled={daemonOffline || busy === "binary"}
@@ -509,13 +563,15 @@
 
     </div>
 
-    {:else}
-    <!-- Keys (keychain-only credential variables) -->
+    <ProviderEnvironmentSection {instance} {daemonOffline} />
+
+    <!-- Keys (credential variables from this computer's keychain or a secret provider such as 1Password) -->
     <div class="flex flex-col gap-2 border-b border-line p-4">
       <p class="text-xs font-medium text-fg">Keys</p>
       <AccountSecrets instanceId={instance.instanceId} />
     </div>
 
+    {:else}
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>
@@ -524,16 +580,16 @@
         driver={instance.driver}
         discoveredModels={instance.models.filter(model => !customModels.includes(model))}
         {customModels}
-        hiddenModels={modelPrefs.hiddenModels}
-        favoriteModels={modelPrefs.favoriteModels}
-        modelOrder={modelPrefs.modelOrder}
+        hiddenModels={prefs.hiddenModels}
+        favoriteModels={prefs.favoriteModels}
+        modelOrder={prefs.modelOrder}
         refreshing={refreshingModels}
         canRefresh={!daemonOffline}
-        {onRefreshModels}
-        onCustomModelsChange={(next) => onModelPrefsChange({ customModels: next })}
-        onHiddenModelsChange={(next) => onModelPrefsChange({ hiddenModels: next })}
+        onRefreshModels={onRefreshModels!}
+        onCustomModelsChange={(next) => onModelPrefsChange!({ customModels: next })}
+        onHiddenModelsChange={(next) => onModelPrefsChange!({ hiddenModels: next })}
         onToggleFavorite={toggleFavorite}
-        onModelOrderChange={(next) => onModelPrefsChange({ modelOrder: next })}
+        onModelOrderChange={(next) => onModelPrefsChange!({ modelOrder: next })}
       />
     </div>
     {/if}

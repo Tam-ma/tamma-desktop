@@ -5,8 +5,10 @@
   CLI's own login flow in an interactive terminal. Never asks for API keys.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
+  import { chosenHome, existingSignIns, firstUnused, sameHome, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { i18n } from "../../../i18n/i18n.svelte";
@@ -14,8 +16,17 @@
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import AddProviderInstanceWizardSteps from "./AddProviderInstanceWizardSteps.svelte";
+  import ToolNotFound from "./ToolNotFound.svelte";
+  import ToolInstallHelp from "../../tools/ToolInstallHelp.svelte";
+  import { SYSTEM_TOOL_INSTALLS, type SystemToolId } from "../../../tools/install-links";
+  import type { SystemToolDetection } from "../../../ipc/types";
+  import { invoke } from "@tauri-apps/api/core";
   import {
+    accountFolderErrorMessage,
     getProviderIdentityDraft,
+    normalFolderFor,
+    normalFolderOwner,
+    orderDriversBySetup,
     resolveWizardNavigation,
     updateProviderIdentityDraft,
     type ProviderIdentityDraft,
@@ -24,9 +35,7 @@
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
   import {
     ALL_CLI_DRIVERS,
-    FEATURED_DRIVERS,
     getDriverMeta,
-    MORE_DRIVERS,
     registryDrivers,
     type ProviderDriverMeta,
     type ProviderDriverKind,
@@ -50,12 +59,18 @@
   let {
     open = $bindable(false),
     initialDriver,
+    initialHome,
+    initialFolderVariable,
     existingIds,
     daemonOffline = false,
     onCreated,
   }: {
     open?: boolean;
     initialDriver?: ProviderDriverKind | undefined;
+    /** Folder to start with, e.g. an existing folder Tamma was opened with. */
+    initialHome?: AccountHome | undefined;
+    /** The folder variable of `initialDriver`, known before the agent list loads. */
+    initialFolderVariable?: string | undefined;
     existingIds: ReadonlySet<string>;
     daemonOffline?: boolean;
     onCreated: (instance: ProviderInstance, detection: ProviderDetection | null) => void;
@@ -74,19 +89,33 @@
     }
   }
 
-  let showMore = $state(false);
   let drafts = $state<Record<string, ProviderIdentityDraft>>({});
   let probingAll = $state(false);
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
+  let missingPrereq = $state<SystemToolDetection | null>(null);
   let accountHome = $state<AccountHome>("system");
+  // Set once the person picks a sign-in themselves; until then the first unused one is chosen.
+  let folderPicked = $state(false);
   let creating = $state(false);
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
 
-  const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
-  const folderVariable = $derived(selectedMeta.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar);
+  const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? ALL_CLI_DRIVERS[0]!);
+  const orderedDrivers = $derived(orderDriversBySetup(ALL_CLI_DRIVERS, providerSettingsStore.detectionsByDriver));
+  const folderVariable = $derived(
+    selectedMeta.profileEnvVar
+      ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar
+      ?? (selectedDriver === initialDriver ? initialFolderVariable : undefined),
+  );
   const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !folderVariable);
+  // Only one account per tool can use the tool's normal folder; the backend enforces this too.
+  const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver, undefined, "subscription"));
+  const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, providerSettingsStore.normalFolders));
+  const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
+  const signIns = $derived(signInsFor(existingSignIns.list, selectedDriver, folderVariable));
+  /** The chosen sign-in, when another account already uses it (the list can change while open). */
+  const takenChoice = $derived(signIns.find((s) => s.usedBy && sameHome(s.home, accountHome)) ?? null);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -120,15 +149,38 @@
       return instance.driver === driver || (!!folderVariable && (instance.profileEnvVar ?? tool?.profileEnvVar) === folderVariable);
     });
     accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
+    folderPicked = false;
   }
+
+  // Start with the first sign-in already on this computer that no other account uses.
+  $effect(() => {
+    const first = firstUnused(signIns);
+    if (first && !untrack(() => folderPicked) && !(selectedDriver === initialDriver && initialHome)) {
+      accountHome = typeof first.home === "object" ? { custom: first.home.custom } : first.home;
+    }
+  });
+
+  // A sign-in that became taken while the dialog was open: move to the first free one.
+  $effect(() => {
+    if (takenChoice) {
+      const next = firstUnused(signIns)?.home ?? "isolated";
+      accountHome = typeof next === "object" ? { custom: next.custom } : next;
+    }
+  });
+
+  // Accounts can finish loading after the wizard opens; never leave a taken normal folder selected.
+  $effect(() => {
+    if (normalOwner && !isolationUnavailable && untrack(() => accountHome) === "system") accountHome = "isolated";
+  });
 
   function resetWizard(): void {
     step = 0;
     selectedDriver = initialDriver ?? "claudeAgent";
     resetFolder(selectedDriver);
-    showMore = false;
+    if (initialHome) accountHome = typeof initialHome === "object" ? { custom: initialHome.custom } : initialHome;
     drafts = {};
     probeResult = null;
+    missingPrereq = null;
     creating = false;
     error = null;
     createdInstance = null;
@@ -149,7 +201,8 @@
     }
   }
 
-  async function probeSelected(binaryOverride?: string): Promise<void> {
+  /** Detects the selected tool; `strict` throws when the check itself fails (after Install). */
+  async function probeSelected(binaryOverride?: string, strict = false): Promise<void> {
     probingBinary = true;
     error = null;
     try {
@@ -158,6 +211,7 @@
         driver: selectedDriver,
         binary: binaryOverride ?? draft.binaryPath,
         daemonOnline: !daemonOffline,
+        strict,
       });
       if (det) {
         probeResult = det;
@@ -173,9 +227,53 @@
     }
   }
 
+  const requiredPrereq = $derived.by<SystemToolId | null>(() => {
+    const hint = (selectedMeta.installHint ?? "").trim().toLowerCase();
+    if (hint.startsWith("npm ") || hint.startsWith("npx ")) return "node";
+    if (hint.startsWith("uv ") || hint.startsWith("uvx ")) return "uv";
+    return null;
+  });
+
+  $effect(() => {
+    const prereq = requiredPrereq;
+    const missingCli = open && step === 1 && !!activeDetection && !activeDetection.installed;
+    if (!missingCli || !prereq) {
+      missingPrereq = null;
+      return;
+    }
+    let cancelled = false;
+    const tools = prereq === "node" ? ["node", "npm"] : [prereq];
+    void daemon
+      .request("detect_system_tools", { tools })
+      .then((results) => {
+        if (cancelled || !Array.isArray(results)) return;
+        missingPrereq = results.find((r) => !r.installed) ?? null;
+      })
+      .catch(() => {
+        if (!cancelled) missingPrereq = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  /** "Choose the file…": the person picks the program; it is checked like a typed path. */
+  async function chooseBinaryFile(): Promise<void> {
+    error = null;
+    try {
+      const path = await invoke<string | null>("pick_tool_binary");
+      if (!path) return;
+      patchDraft({ binaryPath: path });
+      await probeSelected(path);
+    } catch (e) {
+      error = toTransportError(e).message;
+    }
+  }
+
   $effect(() => {
     if (open) {
       untrack(resetWizard);
+      void existingSignIns.refresh();
       void probeAll();
       void loadAgents();
     }
@@ -208,6 +306,9 @@
   }
 
   async function createInstance(): Promise<void> {
+    // The step header can start this too; a tool whose only folder is taken can't add another.
+    if (onlyAccountTaken || takenChoice) return;
+    if (typeof accountHome === "object" && !accountHome.custom.trim()) return;
     if (daemonOffline) {
       error = "Reconnect Tamma before adding a provider.";
       return;
@@ -227,7 +328,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
-          account_home: typeof accountHome === "object" ? {custom: accountHome.custom.trim()} : accountHome,
+          account_home: chosenHome(accountHome, normalFolder?.folder),
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -265,10 +366,22 @@
       }
 
     } catch (e) {
-      error = toTransportError(e).message;
+      error = accountFolderErrorMessage(toTransportError(e), selectedMeta.shortLabel, providerSettingsStore.instances);
     } finally {
       creating = false;
     }
+  }
+
+  const createBlocked = $derived(
+    creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || !!takenChoice
+      || (typeof accountHome === "object" && !accountHome.custom.trim()),
+  );
+
+  /** After **Install**: detect the tool again and, once it's found, add the account and sign in. */
+  async function afterInstall(): Promise<void> {
+    // A check that fails is the Install panel's to show, apart from "not found".
+    await probeSelected(draft.binaryPath, true);
+    if (step === 1 && activeDetection?.installed && !createBlocked) await createInstance();
   }
 
   function finish(): void {
@@ -315,7 +428,7 @@
         {#if step === 0}
           <div class="flex flex-col gap-3" data-testid="wizard-panel-provider">
             <div class="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Choose a CLI provider">
-              {#each FEATURED_DRIVERS as item (item.driverKind)}
+              {#each orderedDrivers as item (item.driverKind)}
                 {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
                 {@const ver = getProviderVersionLabel(det?.version)}
                 {@const isSelected = selectedDriver === item.driverKind}
@@ -345,6 +458,9 @@
                       {#if det?.installed}
                         <span class="inline-block size-1.5 rounded-full bg-ok"></span>
                         <span class="font-mono text-ok">{ver ?? "Installed"}</span>
+                        {#if det.authState === "authenticated"}
+                          <span class="text-ok" data-testid="wizard-driver-signed-in">· {i18n.t("providerSetup.auth.authenticated")}</span>
+                        {/if}
                       {:else if det}
                         <span class="inline-block size-1.5 rounded-full bg-faint"></span>
                         <span class="text-faint">Not found</span>
@@ -358,65 +474,9 @@
               {/each}
             </div>
 
-            {#if MORE_DRIVERS.length > 0}
-              <div>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-ghost text-xs text-muted"
-                  data-testid="wizard-show-more"
-                  onclick={() => (showMore = !showMore)}
-                >
-                  <Icon name={showMore ? "chevronDown" : "chevronRight"} size={12} />
-                  {showMore ? "Hide additional providers" : `Show more (${MORE_DRIVERS.length})`}
-                </button>
-                {#if showMore}
-                  <div class="mt-2 grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Additional CLI providers">
-                    {#each MORE_DRIVERS as item (item.driverKind)}
-                      {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
-                      {@const ver = getProviderVersionLabel(det?.version)}
-                      {@const isSelected = selectedDriver === item.driverKind}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        data-testid="wizard-driver-{item.driverKind}"
-                        class="flex flex-col items-start gap-1.5 rounded-lg border p-3 text-left transition-colors {isSelected
-                          ? 'border-accent bg-surface-2 ring-1 ring-accent/40'
-                          : 'border-line bg-bg/40 hover:border-border hover:bg-hover'}"
-                        onclick={() => {
-                          selectedDriver = item.driverKind;
-                    resetFolder(item.driverKind);
-                          error = null;
-                        }}
-                      >
-                        <div class="flex w-full items-center gap-2">
-                          <span
-                            class="flex size-6 shrink-0 items-center justify-center rounded text-2xs font-semibold"
-                            style="background-color: {item.defaultAccent}22; color: {item.defaultAccent};"
-                          >
-                            {item.shortLabel.slice(0, 2).toUpperCase()}
-                          </span>
-                          <span class="text-xs font-semibold text-fg">{item.label}</span>
-                          <span class="ms-auto flex items-center gap-1 text-2xs">
-                            {#if det?.installed}
-                              <span class="inline-block size-1.5 rounded-full bg-ok"></span>
-                              <span class="font-mono text-ok">{ver ?? "Installed"}</span>
-                            {:else if det}
-                              <span class="text-faint">Not found</span>
-                            {/if}
-                          </span>
-                        </div>
-                        <p class="text-xs leading-snug text-muted">{item.summary}</p>
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-            {/if}
-
             <label class="flex flex-col gap-1 text-xs font-medium">
               {i18n.t("providers.acpAgents")}
-              <select class="field" value={selectedDriver.startsWith("acpRegistry:") ? selectedDriver : ""}
+              <select data-testid="add-provider-registry-select" class="field" value={selectedDriver.startsWith("acpRegistry:") ? selectedDriver : ""}
                 onchange={(event) => { selectedDriver = event.currentTarget.value as ProviderDriverKind; resetFolder(selectedDriver); }}>
                 <option value="" disabled>{i18n.t("providers.chooseAgent")}</option>
                 {#each agents as agent (agent.driverKind)}
@@ -440,8 +500,10 @@
                       Checking {selectedMeta.defaultBinary}…
                     {:else if activeDetection?.installed}
                       {selectedMeta.label} detected{activeDetection.version ? ` (v${activeDetection.version})` : ""}
+                    {:else if activeDetection?.appInstalled}
+                      {i18n.t("provider.tool.cliMissing", { tool: activeDetection.binaryName })}
                     {:else if activeDetection}
-                      {selectedMeta.defaultBinary} not found on PATH
+                      {i18n.t("provider.tool.notFoundNamed", { tool: activeDetection.binaryName })}
                     {:else}
                       {selectedMeta.label} CLI
                     {/if}
@@ -459,7 +521,17 @@
               </div>
               {#if activeDetection?.binaryPath}
                 <p class="truncate font-mono text-2xs text-muted">{activeDetection.binaryPath}</p>
+                {#if activeDetection.otherAppCopy}
+                  <p class="text-xs text-warn" data-testid="wizard-other-app-copy">{i18n.t("provider.tool.otherAppCopy")}</p>
+                {/if}
               {:else if activeDetection && !activeDetection.installed}
+                <ToolNotFound
+                  detection={activeDetection}
+                  toolLabel={selectedMeta.shortLabel}
+                  disabled={daemonOffline || probingBinary}
+                  onChooseFile={() => void chooseBinaryFile()}
+                  onInstalled={afterInstall}
+                />
                 <p class="text-xs text-muted">
                   {#if selectedMeta.installHint}
                     {i18n.t("providers.installAgent")}<code class="mt-1 block break-all select-all">{selectedMeta.installHint}</code>
@@ -467,15 +539,21 @@
                   Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
                   {/if}
                 </p>
+                {#if missingPrereq && Object.hasOwn(SYSTEM_TOOL_INSTALLS, missingPrereq.id)}
+                  {@const prereqId = missingPrereq.id as SystemToolId}
+                  <p class="text-xs text-warn" data-testid="wizard-missing-prereq">
+                    {i18n.t("tool.install.nodeNeededForHint", { tool: SYSTEM_TOOL_INSTALLS[prereqId].label })}
+                  </p>
+                  <ToolInstallHelp tool={prereqId} compact />
+                {/if}
               {/if}
 
               <label class="mt-1 flex flex-col gap-1 text-xs">
                 <span class="text-2xs font-medium text-muted">CLI binary path (optional override)</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-8 font-mono text-xs"
                   placeholder={activeDetection?.binaryPath ?? selectedMeta.defaultBinary}
-                  spellcheck="false"
                   value={draft.binaryPath}
                   data-testid="wizard-binary-input"
                   oninput={(e) => patchDraft({ binaryPath: e.currentTarget.value })}
@@ -483,10 +561,15 @@
               </label>
             </div>
 
-            {#if isolationUnavailable}
+            {#if onlyAccountTaken && normalOwner}
+              <p class="text-xs text-muted" data-testid="normal-folder-in-use">
+                {i18n.t("provider.systemOnlyInUse", { tool: selectedMeta.shortLabel, name: normalOwner.displayName })}
+              </p>
+            {:else if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!folderVariable} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner}
+                {signIns} onPick={() => (folderPicked = true)} />
             {/if}
 
             <!-- Identity -->
@@ -502,7 +585,7 @@
 
               <label class="flex min-w-48 flex-1 flex-col gap-1 text-xs">
                 <span class="text-2xs font-medium text-muted">Display name</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-8 text-xs"
                   placeholder={selectedMeta.label}
@@ -515,10 +598,9 @@
 
             <label class="flex flex-col gap-1 text-xs">
               <span class="text-2xs font-medium text-muted">Instance ID</span>
-              <input
+              <input {...plainText}
                 type="text"
                 class="field !h-8 font-mono text-xs"
-                spellcheck="false"
                 value={resolvedInstanceId}
                 data-testid="wizard-instance-id"
                 oninput={(e) => patchDraft({ instanceIdOverride: e.currentTarget.value })}
@@ -551,7 +633,7 @@
 
       <div class="flex items-center justify-between gap-2 border-t border-line px-5 py-3">
         {#if step === 0}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
+          <button data-testid="add-provider-close" type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
@@ -561,11 +643,11 @@
             Continue
           </button>
         {:else if step === 1}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
+          <button data-testid="add-provider-start-over" type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null || (typeof accountHome === "object" && !accountHome.custom.trim())}
+            disabled={createBlocked}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

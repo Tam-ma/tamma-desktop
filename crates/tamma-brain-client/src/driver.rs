@@ -2,16 +2,28 @@
 //! `Complete` / `Escalate` / `Halt` / cancellation / error, recursing into child
 //! sub-workflows.
 //!
+//! **Human waits (protocol v2).** An `await_human` decision pauses the run: its question or
+//! approval goes into [`HumanWaits`] (memory only) where the Desktop, the daemon IPC or the
+//! CLI read it and answer it. The answer is sent with `POST /v1/workflows/respond` and the run
+//! carries on with the decision that comes back. While it waits, the driver reads the run's
+//! events (`POST /v1/workflows/events`) so a wait the cell closed on its own (its timer
+//! expired, or the run finished) stops the local wait too. The answer text is sent to
+//! `respond` only: it is never stored, logged or put in a receipt.
+//!
 //! **Volatile-only directives.** A `StepDirective` lives in exactly one place: it is *moved*
 //! into the blocking task that executes its `ExactCall`s, and dropped there as soon as the
 //! compact [`StepReceipt`] is built — before the next `next-step` request is even sent. Only
 //! opaque metadata (`run_id`, stage, step sequence, the AEAD `run_token`, status codes) is
 //! written to [`BrainStore`]. Nothing here logs directive content.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::oneshot;
 
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -20,11 +32,16 @@ use crate::client::RemoteWorkflowBrain;
 use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    limits, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode,
-    ExactCall, NextStepRequest, OrcDecideRequest, ProviderOffer, ProviderSelection, ReceiptStatus,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
+    event_kind, is_delivery_action, limits, ActionOutcome, AnsweredBy, AwaitHumanDirective,
+    ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall,
+    HaltCode, HaltReason, HumanWaitKind, NextStepRequest, NextStepResponse, ReceiptStatus,
+    RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
+    StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
+use crate::triage::{
+    build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
+};
 
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
@@ -33,8 +50,6 @@ pub struct StepContext<'a> {
     pub run_id: &'a str,
     pub depth: u8,
     pub directive: &'a StepDirective,
-    /// Brain-steered provider choice for this step (`orc/decide`), when available.
-    pub selection: Option<&'a ProviderSelection>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -76,10 +91,16 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
-    /// Provider that served a `provider_turn` (feeds `previous_provider`).
-    pub provider: Option<String>,
+    /// Sync stage: `Some(true)` when syncing moved the branch head, `Some(false)` otherwise.
+    pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
+    /// Closed-vocabulary triage report for `desktop-triage` steps.
+    pub triage: Option<TriageReceipt>,
+    /// Delivery actions (`push`, `open_pull_request`, `merge`): what happened to the action.
+    /// When unset, the driver derives it from `status` and `note` (see
+    /// [`derive_action_outcome`]).
+    pub action_outcome: Option<ActionOutcome>,
 }
 
 impl CallOutcome {
@@ -104,12 +125,33 @@ impl CallOutcome {
 /// blocking thread; they must honour `ctx.cancel` cooperatively and must never persist or
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
-    /// Healthy local providers offered to `orc/decide` (empty skips steering).
-    fn provider_offers(&self) -> Vec<ProviderOffer> {
-        Vec::new()
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+
+    /// Whether this executor drives a whole child run of `workflow_id` itself
+    /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
+    fn takes_child(&self, _workflow_id: &str) -> bool {
+        false
     }
 
-    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+    /// Drives a child run it takes to its end (blocking) and returns how it ended with its
+    /// final token as the completion proof. The directive is moved in and dropped there.
+    fn run_child(
+        &self,
+        _parent_run_id: &str,
+        _child: SubWorkflowSpawn,
+        _cancel: &CancellationToken,
+    ) -> BrainResult<ChildRun> {
+        Err(BrainClientError::Protocol(
+            "child runs are driven here".into(),
+        ))
+    }
+}
+
+/// How a child run an executor drove ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRun {
+    pub outcome: ChildOutcome,
+    pub completion_proof: String,
 }
 
 /// The call executed when a directive carries no `exact_calls`: one role turn.
@@ -134,6 +176,34 @@ fn and_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
     }
 }
 
+fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (acc, next) {
+        (None, n) => n,
+        (a, None) => a,
+        (Some(a), Some(b)) => Some(a || b),
+    }
+}
+
+/// The outcome a delivery action reports when its executor did not set one: ran → `done`,
+/// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
+/// reports none (the receipt status says it failed).
+pub fn derive_action_outcome(o: &CallOutcome) -> Option<ActionOutcome> {
+    if let Some(a) = o.action_outcome {
+        return Some(a);
+    }
+    match o.status {
+        CallStatus::Succeeded => Some(ActionOutcome::Done),
+        CallStatus::Blocked
+            if o.note.as_deref().and_then(crate::protocol::receipt_reason)
+                == Some("git_action.requires_approval") =>
+        {
+            Some(ActionOutcome::NeedsApproval)
+        }
+        CallStatus::Blocked => Some(ActionOutcome::Denied),
+        CallStatus::NeedsRevision | CallStatus::Failed => None,
+    }
+}
+
 /// Builds the compact receipt: digests + lengths + pass/fail flags, never artifact bytes.
 pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     let mut status = ReceiptStatus::Succeeded;
@@ -144,7 +214,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         ReceiptStatus::Blocked => 3,
     };
     let mut documents = Vec::new();
-    let (mut tests, mut lint, mut review) = (None, None, None);
+    let (mut tests, mut lint, mut review, mut changed) = (None, None, None, None);
     let mut notes: Vec<String> = Vec::new();
     for o in outcomes {
         let s = match o.status {
@@ -159,6 +229,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         tests = and_flag(tests, o.tests_passed);
         lint = and_flag(lint, o.lint_passed);
         review = and_flag(review, o.review_approved);
+        changed = or_flag(changed, o.changed);
         if let Some(n) = o.note {
             let reason = crate::protocol::receipt_reason(&n).unwrap_or("step.failed");
             notes.push(reason.to_owned());
@@ -189,8 +260,15 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         tests_passed: tests,
         lint_passed: lint,
         review_approved: review,
+        changed,
         notes,
         child_summaries: Vec::new(),
+        triage: None,
+        action_outcome: None,
+        action_key: None,
+        requirements: None,
+        debug: None,
+        coding: None,
     }
 }
 
@@ -258,6 +336,229 @@ pub fn status_for_error(e: &BrainClientError) -> &'static str {
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How often a paused run reads its events by default.
+pub const DEFAULT_EVENT_POLL: Duration = Duration::from_secs(15);
+
+/// Wire ids (`wait_id`, option ids, stage ids, codes): 1-128 of `A-Z a-z 0-9 - _ . :`.
+pub(crate) fn is_wire_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= limits::MAX_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn clip_text(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(max)
+        .collect()
+}
+
+/// A question or approval a paused run waits on, as shown to the person. Held in memory only.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct PendingHuman {
+    pub run_id: String,
+    pub wait_id: String,
+    pub step_seq: u32,
+    pub stage_id: String,
+    pub kind: HumanWaitKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub question: String,
+    pub options: Vec<WaitOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for PendingHuman {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHuman")
+            .field("run_id", &self.run_id)
+            .field("wait_id", &self.wait_id)
+            .field("stage_id", &self.stage_id)
+            .field("kind", &self.kind)
+            .field("options", &self.options.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingHuman {
+    /// Bounds every field: ids must look like ids, text is clipped, only delivery action keys
+    /// are kept.
+    pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
+        PendingHuman {
+            run_id: run_id.to_owned(),
+            wait_id: d.wait_id,
+            step_seq: d.step_seq,
+            stage_id: clip(&d.stage_id, limits::MAX_ID_CHARS),
+            kind: d.kind,
+            reason_code: d.reason_code.filter(|r| is_wire_id(r)),
+            question: clip_text(&d.question, limits::MAX_QUESTION_CHARS),
+            options: d
+                .options
+                .into_iter()
+                .filter(|o| is_wire_id(&o.id))
+                .take(limits::MAX_WAIT_OPTIONS)
+                .map(|o| WaitOption {
+                    label: clip(&o.label, limits::MAX_WAIT_OPTION_LABEL_CHARS),
+                    id: o.id,
+                })
+                .collect(),
+            action_key: d.action_key.filter(|k| is_delivery_action(k)),
+            expires_at_ms: d.expires_at_ms,
+        }
+    }
+}
+
+/// The person's (or the benchmark kit's) answer to one wait. `Debug` never prints the text.
+pub struct HumanAnswer {
+    pub wait_id: String,
+    pub choice: String,
+    pub answer: Option<Zeroizing<String>>,
+    pub answered_by: AnsweredBy,
+}
+
+impl std::fmt::Debug for HumanAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanAnswer")
+            .field("wait_id", &self.wait_id)
+            .field("choice", &self.choice)
+            .field("has_answer", &self.answer.is_some())
+            .field("answered_by", &self.answered_by)
+            .finish()
+    }
+}
+
+type Delivered = oneshot::Sender<BrainResult<()>>;
+
+struct WaitSlot {
+    pending: PendingHuman,
+    tx: oneshot::Sender<(HumanAnswer, Delivered)>,
+}
+
+/// Every wait paused runs hold right now, keyed by run id (memory only; a restart marks the
+/// run `interrupted`).
+#[derive(Clone, Default)]
+pub struct HumanWaits(Arc<Mutex<HashMap<String, WaitSlot>>>);
+
+impl std::fmt::Debug for HumanWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("HumanWaits").field("pending", &n).finish()
+    }
+}
+
+impl HumanWaits {
+    /// The waits of the given runs.
+    pub fn pending(&self, run_ids: &[&str]) -> Vec<PendingHuman> {
+        let Ok(g) = self.0.lock() else {
+            return Vec::new();
+        };
+        run_ids
+            .iter()
+            .filter_map(|id| g.get(*id).map(|s| s.pending.clone()))
+            .collect()
+    }
+
+    /// Every open wait, oldest deadline first.
+    pub fn all(&self) -> Vec<PendingHuman> {
+        let Ok(g) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut v: Vec<PendingHuman> = g.values().map(|s| s.pending.clone()).collect();
+        v.sort_by(|a, b| {
+            (a.expires_at_ms == 0, a.expires_at_ms, &a.run_id).cmp(&(
+                b.expires_at_ms == 0,
+                b.expires_at_ms,
+                &b.run_id,
+            ))
+        });
+        v
+    }
+
+    /// Hands the answer to the paused run and waits until `respond` was sent (or failed).
+    pub async fn answer(&self, run_id: &str, answer: HumanAnswer) -> BrainResult<()> {
+        if answer
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+        {
+            return Err(BrainClientError::Invalid(format!(
+                "the answer must be at most {} characters",
+                limits::MAX_ANSWER_CHARS
+            )));
+        }
+        let slot = {
+            let mut g = self
+                .0
+                .lock()
+                .map_err(|_| BrainClientError::Local("human waits lock poisoned".into()))?;
+            let Some(slot) = g.get(run_id) else {
+                return Err(BrainClientError::NotFound(format!(
+                    "no question is waiting on run `{run_id}`"
+                )));
+            };
+            if slot.pending.wait_id != answer.wait_id {
+                return Err(BrainClientError::NotFound(format!(
+                    "wait `{}` is not open on run `{run_id}`",
+                    answer.wait_id
+                )));
+            }
+            if !slot.pending.options.is_empty()
+                && !slot.pending.options.iter().any(|o| o.id == answer.choice)
+            {
+                return Err(BrainClientError::Invalid(format!(
+                    "`{}` is not one of this wait's options",
+                    answer.choice
+                )));
+            }
+            g.remove(run_id)
+        };
+        let Some(slot) = slot else {
+            return Err(BrainClientError::NotFound(format!(
+                "no question is waiting on run `{run_id}`"
+            )));
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        slot.tx
+            .send((answer, done_tx))
+            .map_err(|_| BrainClientError::Local("the run stopped waiting".into()))?;
+        done_rx
+            .await
+            .unwrap_or_else(|_| Err(BrainClientError::Local("the run stopped waiting".into())))
+    }
+
+    fn register(&self, pending: PendingHuman) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(pending.run_id.clone(), WaitSlot { pending, tx });
+        }
+        rx
+    }
+
+    fn close(&self, run_id: &str, wait_id: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            if g.get(run_id).is_some_and(|s| s.pending.wait_id == wait_id) {
+                g.remove(run_id);
+            }
+        }
+    }
+}
+
+/// Removes a run's wait when the driver stops waiting, however it stops.
+struct WaitGuard<'a> {
+    waits: &'a HumanWaits,
+    run_id: &'a str,
+    wait_id: String,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.waits.close(self.run_id, &self.wait_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteRunDriver {
     brain: RemoteWorkflowBrain,
@@ -265,6 +566,8 @@ pub struct RemoteRunDriver {
     exec: Arc<dyn ExactCallExecutor>,
     cancel: CancellationToken,
     retry: RetryPolicy,
+    waits: HumanWaits,
+    event_poll: Duration,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -288,7 +591,21 @@ impl RemoteRunDriver {
             exec,
             cancel,
             retry: RetryPolicy::default(),
+            waits: HumanWaits::default(),
+            event_poll: DEFAULT_EVENT_POLL,
         }
+    }
+
+    /// Shares the registry the daemon reads pending questions from and answers them through.
+    pub fn with_human_waits(mut self, waits: HumanWaits) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    /// How often a paused run reads its events.
+    pub fn with_event_poll(mut self, every: Duration) -> Self {
+        self.event_poll = every.max(Duration::from_millis(1));
+        self
     }
 
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -299,7 +616,33 @@ impl RemoteRunDriver {
     /// `POST /v1/workflows/start` and the root metadata row. The returned directive is the
     /// caller's to hand straight to [`RemoteRunDriver::drive`].
     pub async fn start(&self, req: &StartRunRequest) -> BrainResult<(StartRunResponse, bool)> {
-        let resp = self.with_retries(|| self.brain.start_run(req)).await?;
+        self.start_routed(req)
+            .await
+            .map(|(resp, inserted, _)| (resp, inserted))
+    }
+
+    /// [`Self::start`], also naming the route the start took (decided once, so every retry
+    /// goes to the same path and carries the same signed choice).
+    pub async fn start_routed(
+        &self,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+        let route = self.brain.route().await?;
+        self.start_on(route, req)
+            .await
+            .map(|(resp, inserted)| (resp, inserted, route))
+    }
+
+    /// [`Self::start`] on `route` whatever the seat's choice (a hand-off from a full-Brain
+    /// run stays on the full Brain).
+    pub async fn start_on(
+        &self,
+        route: crate::engine::Route,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, bool)> {
+        let resp = self
+            .with_retries(|| self.brain.start_run_on(route, req))
+            .await?;
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
             parent_run_id: None,
@@ -355,8 +698,11 @@ impl RemoteRunDriver {
         first: StepDirective,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
+        let is_triage = self
+            .store
+            .run(run_id)?
+            .is_some_and(|r| r.workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID);
         let mut decision = Decision::Execute(first);
-        let mut previous_provider: Option<String> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(BrainClientError::Cancelled);
@@ -375,26 +721,9 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, provider) = self
-                        .execute_step(
-                            run_id,
-                            depth,
-                            directive,
-                            &run_token,
-                            previous_provider.take(),
-                        )
+                    let (receipt, unsupported, no_workspace) = self
+                        .execute_step(run_id, depth, is_triage, directive)
                         .await?;
-                    let has_note = |code: &str| {
-                        receipt
-                            .notes
-                            .as_deref()
-                            .is_some_and(|n| n.split("; ").any(|r| r == code))
-                    };
-                    let unsupported = has_note("provider_turn.restrictions_unenforced");
-                    let no_workspace = has_note("provider_turn.no_workspace")
-                        || has_note("verify_gate.no_workspace")
-                        || has_note("git_action.no_workspace");
-                    previous_provider = provider;
                     let resp = self
                         .next(NextStepRequest {
                             run_token: run_token.clone(),
@@ -435,6 +764,31 @@ impl RemoteRunDriver {
                         .await?;
                     run_token = resp.run_token;
                     resp.decision
+                }
+                Decision::AwaitHuman(wait) => {
+                    self.store.update_run(
+                        run_id,
+                        &RunUpdate {
+                            status: Some(status::AWAITING_HUMAN),
+                            stage_id: Some(&wait.stage_id),
+                            step_seq: Some(wait.step_seq),
+                            run_token: Some(&run_token),
+                            ..Default::default()
+                        },
+                    )?;
+                    match self.await_human(run_id, &run_token, wait).await? {
+                        Some(resp) => {
+                            run_token = resp.run_token;
+                            resp.decision
+                        }
+                        // A child needs a server-signed final token as its completion proof;
+                        // the paused token is not one, so the child fails instead.
+                        None if depth > 0 => return Err(BrainClientError::WaitExpired),
+                        None => Decision::Halt(HaltReason {
+                            code: HaltCode::WaitExpired,
+                            message: "Nobody answered before the wait expired.".into(),
+                        }),
+                    }
                 }
                 Decision::Complete(summary) => {
                     self.store.update_run(
@@ -521,7 +875,37 @@ impl RemoteRunDriver {
                 step_seq: child.directive.step_seq,
                 run_token: &child.child_run_token,
             })?;
-            let child_id = child.child_run_id;
+            let child_id = child.child_run_id.clone();
+            if self.exec.takes_child(&child.workflow_id) {
+                let exec = self.exec.clone();
+                let cancel = self.cancel.clone();
+                let parent = parent_id.to_owned();
+                let ran =
+                    tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
+                        .await
+                        .map_err(|_| {
+                            BrainClientError::Protocol("the child run stopped".into())
+                        })??;
+                let st = match ran.outcome {
+                    ChildOutcome::Completed => status::COMPLETED,
+                    ChildOutcome::Escalated => status::ESCALATED,
+                    ChildOutcome::Halted => status::HALTED,
+                };
+                self.store.update_run(
+                    &child_id,
+                    &RunUpdate {
+                        status: Some(st),
+                        run_token: Some(&ran.completion_proof),
+                        ..Default::default()
+                    },
+                )?;
+                summaries.push(ChildRunSummary {
+                    child_run_id: child_id,
+                    outcome: ran.outcome,
+                    completion_proof: ran.completion_proof,
+                });
+                continue;
+            }
             let outcome = self
                 .drive(
                     child_id.clone(),
@@ -541,6 +925,9 @@ impl RemoteRunDriver {
                     }
                     if code == BrainClientError::NoWorkspace.stable_code() {
                         return Err(BrainClientError::NoWorkspace);
+                    }
+                    if code == BrainClientError::WaitExpired.stable_code() {
+                        return Err(BrainClientError::WaitExpired);
                     }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"
@@ -567,36 +954,34 @@ impl RemoteRunDriver {
             tests_passed: None,
             lint_passed: None,
             review_approved: None,
+            changed: None,
             notes: None,
             child_summaries: summaries,
+            triage: None,
+            action_outcome: None,
+            action_key: None,
+            requirements: None,
+            debug: None,
+            coding: None,
         })
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
-    /// task and dropped there; the returned receipt carries digests only.
+    /// task and dropped there; the returned receipt carries digests only (and for
+    /// `desktop-triage`, only closed stage/label fields).
     async fn execute_step(
         &self,
         run_id: &str,
         depth: u8,
+        is_triage: bool,
         directive: StepDirective,
-        run_token: &str,
-        previous_provider: Option<String>,
-    ) -> BrainResult<(StepReceipt, Option<String>)> {
-        let wants_turn = directive.exact_calls.is_empty()
-            || directive
-                .exact_calls
-                .iter()
-                .any(|c| matches!(c, ExactCall::ProviderTurn { .. }));
-        let selection = if wants_turn {
-            self.steer(run_token, previous_provider).await?
-        } else {
-            None
-        };
+    ) -> BrainResult<(StepReceipt, bool, bool)> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
         let task = tokio::task::spawn_blocking(move || {
             let directive = directive;
+            let stage_id = directive.stage_id.clone();
             let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
@@ -611,18 +996,30 @@ impl RemoteRunDriver {
                 run_id: &run_id,
                 depth,
                 directive: &directive,
-                selection: selection.as_ref(),
                 cancel: &cancel,
             };
             let mut outcomes = Vec::with_capacity(calls.len());
-            let mut provider = None;
+            let mut action: Option<(String, ActionOutcome)> = None;
             for call in &calls {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
-                if o.provider.is_some() {
-                    provider.clone_from(&o.provider);
+                // One delivery action per stage: a `git_action` naming it, or an executor that
+                // reported an outcome on a stage named after it.
+                let key = match call {
+                    ExactCall::GitAction { action_key } if is_delivery_action(action_key) => {
+                        Some(action_key.as_str())
+                    }
+                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
+                        Some(stage_id.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    if let Some(out) = derive_action_outcome(&o) {
+                        action = Some((key.to_owned(), out));
+                    }
                 }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
@@ -630,66 +1027,148 @@ impl RemoteRunDriver {
                     break;
                 }
             }
+            let is_sync = directive.stage_id == "sync";
             drop(calls);
             drop(directive);
-            (build_receipt(outcomes), provider, cancel.is_cancelled())
+            let has_outcome_note = |code: &str| {
+                outcomes.iter().any(|o| {
+                    o.note.as_deref().and_then(crate::protocol::receipt_reason) == Some(code)
+                })
+            };
+            let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
+            let no_workspace = has_outcome_note("provider_turn.no_workspace")
+                || has_outcome_note("verify_gate.no_workspace")
+                || has_outcome_note("git_action.no_workspace");
+            let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
+                build_desktop_triage_receipt(&stage_id, outcomes)
+            } else {
+                let mut r = build_receipt(outcomes);
+                if let Some((key, out)) = action {
+                    r.action_key = Some(key);
+                    r.action_outcome = Some(out);
+                }
+                r
+            };
+            if is_sync && receipt.changed.is_none() {
+                receipt.changed = Some(false);
+            }
+            (receipt, unsupported, no_workspace, cancel.is_cancelled())
         });
-        let (receipt, provider, cancelled) = task
+        let (receipt, unsupported, no_workspace, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok((receipt, provider))
+        Ok((receipt, unsupported, no_workspace))
     }
 
-    /// Optional `orc/decide` steering. Steering is advisory: a failure other than an
-    /// entitlement / auth loss falls back to local routing.
-    async fn steer(
+    async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {
+        self.with_retries(|| self.brain.next_step(&req)).await
+    }
+
+    /// Holds the run on its wait until it is answered (`Some(next decision)`), expires or is
+    /// closed by the cell (`None`), or the run is cancelled.
+    async fn await_human(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        wait: AwaitHumanDirective,
+    ) -> BrainResult<Option<NextStepResponse>> {
+        if !is_wire_id(&wait.wait_id) {
+            return Err(BrainClientError::Protocol(
+                "await_human carries an invalid wait_id".into(),
+            ));
+        }
+        let pending = PendingHuman::from_directive(run_id, wait);
+        let wait_id = pending.wait_id.clone();
+        // `expires_at_ms == 0` means no deadline; human waits never expire locally.
+        let _has_deadline = pending.expires_at_ms > 0;
+        let mut rx = self.waits.register(pending);
+        let _guard = WaitGuard {
+            waits: &self.waits,
+            run_id,
+            wait_id: wait_id.clone(),
+        };
+        tracing::debug!(run_id = %run_id, wait_id = %wait_id, "brain run waiting for an answer");
+        let mut after_seq = 0u32;
+        loop {
+            let tick = self.event_poll;
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(BrainClientError::Cancelled),
+                got = &mut rx => {
+                    let Ok((answer, delivered)) = got else {
+                        return Err(BrainClientError::Local("the wait was closed".into()));
+                    };
+                    let res = self.send_answer(run_id, run_token, answer).await;
+                    let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
+                    return res.map(Some);
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if self.wait_closed_by_cell(run_token, &wait_id, &mut after_seq).await? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    async fn send_answer(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        answer: HumanAnswer,
+    ) -> BrainResult<NextStepResponse> {
+        // Retries of the same answer replay instead of answering twice.
+        let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
+        let mut req = RespondRequest {
+            run_token: run_token.to_owned(),
+            wait_id: Some(answer.wait_id.clone()),
+            choice: Some(answer.choice.clone()),
+            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answered_by: Some(answer.answered_by),
+            resume_state: None,
+            client_request_id: Some(format!("respond-{}", &cid[..32])),
+        };
+        drop(answer);
+        let res = self.with_retries(|| self.brain.respond(&req)).await;
+        if let Some(a) = req.answer.as_mut() {
+            zeroize::Zeroize::zeroize(a);
+        }
+        res
+    }
+
+    /// Reads the run's new events; `Ok(true)` once the cell closed this wait itself (its timer
+    /// expired it, or the run finished). Propagates `unknown_instance` (HTTP 404 retention
+    /// pruning) so callers can restart cleanly from local state; transient read failures wait
+    /// for the next tick.
+    async fn wait_closed_by_cell(
         &self,
         run_token: &str,
-        previous_provider: Option<String>,
-    ) -> BrainResult<Option<ProviderSelection>> {
-        let exec = self.exec.clone();
-        let offers = tokio::task::spawn_blocking(move || exec.provider_offers())
-            .await
-            .unwrap_or_default();
-        if offers.is_empty() {
-            return Ok(None);
-        }
-        let mut offers = offers;
-        offers.truncate(limits::MAX_PROVIDERS);
-        for o in &mut offers {
-            o.models.truncate(limits::MAX_MODELS_PER_PROVIDER);
-        }
-        // The executor reports which offer it used. A free-form value must never be
-        // forwarded as provider history.
-        let previous_provider =
-            previous_provider.filter(|id| offers.iter().any(|o| &o.provider == id));
-        let req = OrcDecideRequest {
+        wait_id: &str,
+        after_seq: &mut u32,
+    ) -> BrainResult<bool> {
+        let req = RunEventsRequest {
             run_token: run_token.to_owned(),
-            providers: offers,
-            budget: None,
-            previous_provider,
+            after_seq: *after_seq,
         };
-        match self.cancellable(self.brain.orc_decide(&req)).await {
-            Ok(resp) => Ok(resp.selection),
-            Err(e)
-                if matches!(e, BrainClientError::Cancelled)
-                    || e.is_unauthorized()
-                    || e.code() == Some(ErrorCode::EntitlementTammaAiRequired) =>
+        let resp = match self.cancellable(self.brain.run_events(&req)).await {
+            Ok(resp) => resp,
+            Err(err) if err.code() == Some(ErrorCode::UnknownInstance) => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let mut closed = false;
+        for e in resp.events.iter().take(limits::MAX_RUN_EVENTS) {
+            *after_seq = (*after_seq).max(e.seq);
+            let this_wait = e.wait_id.as_deref().is_none_or(|w| w == wait_id);
+            if (e.kind == event_kind::RUN_HUMAN_WAIT_EXPIRED && this_wait)
+                || e.kind == event_kind::RUN_FINISHED
             {
-                Err(e)
-            }
-            Err(e) => {
-                tracing::debug!(error_code = %e.stable_code(), "orc/decide unavailable; routing locally");
-                Ok(None)
+                closed = true;
             }
         }
-    }
-
-    async fn next(&self, req: NextStepRequest) -> BrainResult<crate::protocol::NextStepResponse> {
-        self.with_retries(|| self.brain.next_step(&req)).await
+        Ok(closed)
     }
 
     async fn cancellable<T, F>(&self, fut: F) -> BrainResult<T>
@@ -735,6 +1214,10 @@ impl RemoteRunDriver {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/driver_recovery.rs"]
+mod driver_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -778,6 +1261,154 @@ mod tests {
     }
 
     #[test]
+    fn sync_receipt_carries_changed_bool_and_strips_paths() {
+        let moved = build_receipt(vec![CallOutcome {
+            status: CallStatus::Succeeded,
+            changed: Some(true),
+            ..Default::default()
+        }]);
+        let moved_json = serde_json::to_value(&moved).unwrap();
+        assert_eq!(moved_json["status"], "succeeded");
+        assert_eq!(moved_json["changed"], true);
+
+        let same = build_receipt(vec![CallOutcome {
+            status: CallStatus::Succeeded,
+            changed: Some(false),
+            ..Default::default()
+        }]);
+        let same_json = serde_json::to_value(&same).unwrap();
+        assert_eq!(same_json["status"], "succeeded");
+        assert_eq!(same_json["changed"], false);
+
+        let conflict = build_receipt(vec![CallOutcome {
+            status: CallStatus::Blocked,
+            changed: Some(false),
+            note: Some("git_action.sync_conflict".into()),
+            ..Default::default()
+        }]);
+        let conflict_json = serde_json::to_value(&conflict).unwrap();
+        assert_eq!(conflict_json["status"], "blocked");
+        assert_eq!(conflict_json["changed"], false);
+        assert_eq!(conflict_json["notes"], "git_action.sync_conflict");
+
+        let noisy = build_receipt(vec![CallOutcome {
+            status: CallStatus::Failed,
+            changed: Some(false),
+            note: Some("/home/alice/repo refs/heads/main src/lib.rs".into()),
+            ..Default::default()
+        }]);
+        let noisy_json = serde_json::to_value(&noisy).unwrap();
+        assert_eq!(noisy_json["changed"], false);
+        assert_eq!(noisy_json["notes"], "step.failed");
+        assert!(!noisy_json.to_string().contains("/home/alice"));
+
+        let non_sync = build_receipt(vec![CallOutcome::default()]);
+        let non_sync_json = serde_json::to_value(&non_sync).unwrap();
+        assert!(non_sync_json.get("changed").is_none());
+    }
+
+    #[test]
+    fn delivery_outcomes_derive_from_status_and_reason() {
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::default()),
+            Some(ActionOutcome::Done)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("git_action.requires_approval")),
+            Some(ActionOutcome::NeedsApproval)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("governance.denied")),
+            Some(ActionOutcome::Denied)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::failed("git_action.failed")),
+            None
+        );
+        let explicit = CallOutcome {
+            action_outcome: Some(ActionOutcome::Denied),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_action_outcome(&explicit),
+            Some(ActionOutcome::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_are_checked_against_the_open_wait() {
+        let waits = HumanWaits::default();
+        let pending = PendingHuman::from_directive(
+            "run-1",
+            AwaitHumanDirective {
+                wait_id: "w1".into(),
+                step_seq: 2,
+                stage_id: "merge".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: Some("/home/alice".into()),
+                question: "Merge?\u{7}".into(),
+                options: vec![
+                    WaitOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                    },
+                    WaitOption {
+                        id: "not an id".into(),
+                        label: "x".into(),
+                    },
+                ],
+                action_key: Some("merge".into()),
+                expires_at_ms: 1,
+                questions: Vec::new(),
+            },
+        );
+        assert_eq!(pending.question, "Merge?");
+        assert!(pending.reason_code.is_none());
+        assert_eq!(pending.options.len(), 1);
+        let rx = waits.register(pending);
+        let answer = |wait: &str, choice: &str, text: Option<&str>| HumanAnswer {
+            wait_id: wait.into(),
+            choice: choice.into(),
+            answer: text.map(|t| Zeroizing::new(t.to_owned())),
+            answered_by: AnsweredBy::User,
+        };
+        assert!(matches!(
+            waits.answer("run-2", answer("w1", "approve", None)).await,
+            Err(BrainClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            waits.answer("run-1", answer("w2", "approve", None)).await,
+            Err(BrainClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            waits.answer("run-1", answer("w1", "nope", None)).await,
+            Err(BrainClientError::Invalid(_))
+        ));
+        let long = "x".repeat(limits::MAX_ANSWER_CHARS + 1);
+        assert!(matches!(
+            waits
+                .answer("run-1", answer("w1", "approve", Some(&long)))
+                .await,
+            Err(BrainClientError::Invalid(_))
+        ));
+        assert_eq!(waits.all().len(), 1);
+        let shown = format!("{:?}", answer("w1", "approve", Some("SECRET-NOTE")));
+        assert!(!shown.contains("SECRET-NOTE"));
+        // The run side answers once it sent `respond`.
+        let run = tokio::spawn(async move {
+            let (got, delivered) = rx.await.unwrap();
+            assert_eq!(got.answer.as_deref().map(|a| a.as_str()), Some("ok"));
+            delivered.send(Ok(())).unwrap();
+        });
+        waits
+            .answer("run-1", answer("w1", "approve", Some("ok")))
+            .await
+            .unwrap();
+        run.await.unwrap();
+        assert!(waits.all().is_empty());
+    }
+
+    #[test]
     fn errors_map_to_graceful_states() {
         let api = |code| BrainClientError::Api {
             status: 400,
@@ -805,5 +1436,64 @@ mod tests {
             status_for_error(&BrainClientError::Transport("x".into())),
             status::FAILED
         );
+    }
+
+    #[test]
+    fn zero_expires_at_ms_means_no_deadline_and_sorts_after_timed_waits() {
+        let waits = HumanWaits::default();
+        let no_deadline = PendingHuman::from_directive(
+            "run-no-deadline",
+            AwaitHumanDirective {
+                wait_id: "w-zero".into(),
+                step_seq: 1,
+                stage_id: "implement".into(),
+                kind: HumanWaitKind::Escalation,
+                reason_code: Some("retries_exhausted".into()),
+                question: "How should we proceed?".into(),
+                options: vec![
+                    WaitOption {
+                        id: "retry".into(),
+                        label: "Continue with my answer".into(),
+                    },
+                    WaitOption {
+                        id: "abort".into(),
+                        label: "Stop this work".into(),
+                    },
+                ],
+                action_key: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+            },
+        );
+        let timed = PendingHuman::from_directive(
+            "run-timed",
+            AwaitHumanDirective {
+                wait_id: "w-timed".into(),
+                step_seq: 1,
+                stage_id: "merge".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: None,
+                question: "Merge?".into(),
+                options: vec![WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                }],
+                action_key: Some("merge".into()),
+                expires_at_ms: 1_900_000_000_000,
+                questions: Vec::new(),
+            },
+        );
+        assert_eq!(no_deadline.expires_at_ms, 0);
+        assert_eq!(
+            no_deadline.reason_code.as_deref(),
+            Some("retries_exhausted")
+        );
+        let _rx1 = waits.register(no_deadline);
+        let _rx2 = waits.register(timed);
+        let ordered = waits.all();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].wait_id, "w-timed");
+        assert_eq!(ordered[1].wait_id, "w-zero");
+        assert_eq!(ordered[1].expires_at_ms, 0);
     }
 }

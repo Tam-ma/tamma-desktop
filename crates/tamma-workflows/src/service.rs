@@ -13,6 +13,9 @@ use tamma_core::{ErrorCode, RequestDigest};
 use tamma_providers::clock::{Clock, SystemClock};
 
 use crate::error::{Result, WorkflowError};
+
+/// One per Tamma AI run: the engine it started on (see [`Workflows::record_tamma_ai_engine`]).
+pub const TAMMA_AI_RUN_ENGINE: &str = "TAMMA_AI.RUN.ENGINE";
 use crate::events::{self, EventSink};
 use crate::ports::{
     Agent, ChatModel, CommandRunner, Forge, Implementer, LocalChat, NoForge, ProcessRunner,
@@ -21,6 +24,37 @@ use crate::ports::{
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Read-only link between a managed worktree and its owning workflow run (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeWorkflowLink {
+    pub run_id: String,
+    pub project_id: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_url: Option<String>,
+}
+
+fn extract_recorded_pr(outputs: &Value) -> (Option<u64>, Option<String>) {
+    let candidates = [
+        outputs.get("merge").and_then(|m| m.get("pr")),
+        outputs.get("pr").and_then(|r| r.get("pr")),
+        outputs.get("pr"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if !candidate.is_object() {
+            continue;
+        }
+        let number = candidate["number"].as_u64().filter(|&n| n > 0);
+        let url = candidate["url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned);
+        if number.is_some() || url.is_some() {
+            return (number, url);
+        }
+    }
+    (None, None)
 }
 
 /// Bounded retry/round budgets (structural policy, recorded per lifecycle run).
@@ -71,6 +105,10 @@ pub struct Ports {
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
     /// Per-daemon registry where spawned workflow commands and preview servers register their PIDs.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// Runs the requirements stages' model turns (`product_owner` cells).
+    pub requirements: Arc<dyn crate::requirements::stages::RequirementsModel>,
+    /// Runs debug and coding stage turns. `None`: implement stages keep their own loop.
+    pub dev_agent: Option<Arc<dyn crate::devruns::stages::DevAgent>>,
 }
 
 impl Ports {
@@ -86,6 +124,8 @@ impl Ports {
             hub: None,
             native: None,
             agent_pids,
+            requirements: Arc::new(crate::requirements::stages::UnavailableRequirementsModel),
+            dev_agent: None,
         }
     }
 }
@@ -107,6 +147,9 @@ pub const FAULT_POINTS: &[&str] = &[
     "effect.after_dispatch",
     "schedule.after_claim",
     "cancel.remote_check",
+    "workflow.auto_continue.before_resume",
+    "workflow.auto_continue.resume",
+    "workflow.failed.remove",
 ];
 
 impl Faults {
@@ -149,23 +192,36 @@ impl Faults {
 pub struct WorkflowsConfig {
     /// `TAMMA_HOME/workflows`.
     pub dir: PathBuf,
+    /// `TAMMA_HOME` when opened from a daemon state root.
+    pub state_root: Option<PathBuf>,
     pub ports: Ports,
     pub clock: Arc<dyn Clock>,
     pub faults: Arc<Faults>,
     pub limits: Limits,
     /// Drive recovered workflows during [`Workflows::recover`].
     pub resume_on_recover: bool,
+    /// The requirements stage in front of work requests.
+    pub requirements: crate::requirements::RequirementsConfig,
+    /// Debug and coding runs behind implement stages.
+    pub devruns: crate::devruns::DevRunsConfig,
+    /// This computer's secret and identity HMACs for the curl/wget secret scan (set by
+    /// `tammad` from the keychain; `None` in tests and without a keychain).
+    pub net_digests: Option<Arc<tamma_decide::netscan::Digests>>,
 }
 
 impl WorkflowsConfig {
     pub fn new(dir: PathBuf, agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         WorkflowsConfig {
             dir,
+            state_root: None,
             ports: Ports::with_agent_pids(agent_pids),
             clock: Arc::new(SystemClock),
             faults: Faults::new(),
             limits: Limits::default(),
             resume_on_recover: true,
+            requirements: crate::requirements::RequirementsConfig::default(),
+            devruns: crate::devruns::DevRunsConfig::default(),
+            net_digests: None,
         }
     }
 
@@ -173,17 +229,34 @@ impl WorkflowsConfig {
         root: &tamma_core::StateRoot,
         agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
-        Self::new(root.path().join("workflows"), agent_pids)
+        let mut cfg = Self::new(root.path().join("workflows"), agent_pids);
+        cfg.state_root = Some(root.path().to_path_buf());
+        cfg
     }
 }
 
 /// Asks the host to drive a workflow in the background (the daemon spawns a blocking task).
 pub type ProjectFolder = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
+/// Every repository folder a project tracks.
+pub type ProjectRepos = Arc<dyn Fn(&str) -> Result<Vec<PathBuf>> + Send + Sync>;
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+/// Asks the host to wake a workflow or devrun after `delay_ms` milliseconds.
+pub type DelayedKicker = Arc<dyn Fn(String, u64) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
 pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
+
+/// Whether a remote cell run still exists on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRunPresence {
+    /// The cell still has this run (active, waiting, or completed normally).
+    Exists,
+    /// The cell explicitly reported the run is gone (expired after retention or unknown).
+    Missing,
+    /// Could not determine presence (offline or transient outage); leave local markers alone.
+    Unknown,
+}
 
 /// Remote playbook execution through the host. Only the explicitly submitted request
 /// crosses the service boundary. The repository path stays with the local executor.
@@ -193,7 +266,14 @@ pub trait CloudPlanner: Send + Sync {
     fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
     fn status(&self, run_id: &str) -> Result<String>;
     fn cancel(&self, run_id: &str) -> Result<()>;
+    /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.
+    fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
+        Ok(CellRunPresence::Unknown)
+    }
 }
+
+/// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
+pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
 /// The workflow runtime.
 pub struct Workflows {
@@ -205,16 +285,81 @@ pub struct Workflows {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
+    /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
+    pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
+    /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
+    /// directive's brief is never stored); after a restart the local policy's brief stands in.
+    pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
+    /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
+    pub(crate) live_evidence: crate::evidence::LiveEvidence,
+    /// Issue-cycle coding children this process is driving, by `work id \n work stage` → a
+    /// stop was asked. A child row that is not here after a restart is an orphan (its parent
+    /// on Tamma AI was interrupted) and `devruns.resume` ends it.
+    pub(crate) live_children: Mutex<HashMap<String, bool>>,
+    /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
+    /// own on an engine with no test command card. Never set in the daemon or Desktop.
+    caller_test_command_confirmed: std::sync::atomic::AtomicBool,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
+    /// The folder of a project that is still registered (no fallback to past runs).
+    pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
+    pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
+    /// Projects and threads for the hand-off tools (installed by the host).
+    pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
+    /// Records the person's answer to the test command question (installed by the host).
+    pub(crate) test_command_store: Mutex<Option<crate::test_command::TestCommandStore>>,
+    /// Resolves a stage's SaaS role+action prompt (installed by the host).
+    pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
     kicker: Mutex<Option<Kicker>>,
+    delayed_kicker: Mutex<Option<DelayedKicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
-    /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
-    pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
+    /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
+    /// runs inside the turn that asked for it).
+    pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
+    /// The issue sources behind `issue.*` and alert watchers (installed by the host).
+    pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
+    pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
+    thread_switch: Mutex<Option<Arc<dyn crate::tools::ThreadSwitchSource>>>,
+    /// The Juice connector behind the designer's tools (installed by the host).
+    pub(crate) design: Mutex<Option<Arc<tamma_connectors::juice::Juice>>>,
+    /// Workflow id → the question its design step must ask before it goes on: one of its
+    /// Juice calls ended in something only the person can clear.
+    pub(crate) design_stops: Mutex<HashMap<String, crate::design_tools::DesignStop>>,
+    /// Held across a design's budget check, the Juice call and its spend record, so two
+    /// designs at once cannot both fit in the last of a budget.
+    pub(crate) design_spend: Mutex<()>,
+    /// Spend ids of the creates live in this process, from the reserve to their own settle:
+    /// start-up recovery leaves these rows to the create that owns them.
+    pub(crate) design_in_flight: Mutex<std::collections::HashSet<String>>,
+    models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
+    pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
+    /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
+    pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
+    /// Requirements runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile". An overlapping resume or a newer token marks the run instead of sending the
+    /// same cancel twice; the sender goes round again with the token stored then.
+    pub(crate) requirements_cancels_in_flight: Mutex<HashMap<String, bool>>,
+    /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
+    pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
+    /// This computer's device id, for answers given here (installed by the host).
+    local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
+    /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile" (see `requirements_cancels_in_flight`).
+    pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
+    /// Workflows currently executing `workflow.cancel` teardown (stopping local turns, cancelling
+    /// cloud runs, and removing temp/worktree state). Replayed cancels check this so they never
+    /// delete a run's temp dir while the first cancel is still stopping local turns.
+    pub(crate) workflow_cancels_in_flight: Mutex<std::collections::HashSet<String>>,
+    /// Deferred run cleanups keyed by an active driver id (`driving` key): `(workflow_id, full_cancel)`.
+    /// When a cancel cannot clean up yet because a local driver/turn is still exiting, that driver
+    /// runs the full `cancel_cleanup` (design snapshot, temp, and worktree removal) — or temp-only
+    /// cleanup when `full_cancel == false` — immediately upon releasing its slot.
+    pub(crate) deferred_cleanups: Mutex<HashMap<String, Vec<(String, bool)>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -233,24 +378,64 @@ impl Workflows {
         let now = rfc3339_ms(cfg.clock.now_ms());
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
-        Ok(Workflows {
+        let svc = Workflows {
             conn: Mutex::new(conn),
             sink,
             flush_lock: Mutex::new(()),
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            devrun_wake_on_exit: Mutex::new(HashMap::new()),
+            dev_briefs: Mutex::new(HashMap::new()),
+            live_evidence: Mutex::new(Vec::new()),
+            live_children: Mutex::new(HashMap::new()),
+            caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             project_config: Mutex::new(None),
+            test_command_store: Mutex::new(None),
+            role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
+            registered_project: Mutex::new(None),
+            project_repos: Mutex::new(None),
+            project_host: Mutex::new(None),
             kicker: Mutex::new(None),
+            delayed_kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
             waker: Mutex::new(None),
+            side_quest_runner: Mutex::new(None),
             issues: Mutex::new(None),
+            limits: Mutex::new(None),
+            thread_switch: Mutex::new(None),
+            design: Mutex::new(None),
+            design_stops: Mutex::new(HashMap::new()),
+            design_spend: Mutex::new(()),
+            design_in_flight: Mutex::new(std::collections::HashSet::new()),
+            models: Mutex::new(None),
+            thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
-        })
+            requirements_brain: Mutex::new(None),
+            requirements_cancels_in_flight: Mutex::new(HashMap::new()),
+            dev_brain: Mutex::new(Vec::new()),
+            local_device: Mutex::new(None),
+            devrun_cancels_in_flight: Mutex::new(HashMap::new()),
+            workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
+            deferred_cleanups: Mutex::new(HashMap::new()),
+        };
+        svc.reconcile_terminal_temp_dirs();
+        Ok(svc)
+    }
+
+    /// Installs how to read this computer's device id, recorded with answers given here.
+    pub fn set_local_device(&self, local: tamma_core::origin::LocalDeviceId) {
+        *lock(&self.local_device) = Some(local);
+    }
+
+    /// The device an action by `principal` came from (see [`tamma_core::origin::device_of`]).
+    pub(crate) fn device_of(&self, principal: &str) -> Option<String> {
+        let local = lock(&self.local_device).clone();
+        tamma_core::origin::device_of(principal, local.as_ref())
     }
 
     pub fn set_peer_transport(&self, transport: Arc<dyn crate::orc::peer::PeerTransport>) {
@@ -285,25 +470,163 @@ impl Workflows {
         *lock(&self.project_folder) = Some(resolve);
     }
 
+    /// Resolves only projects the person still has; a removed project answers `None`. Used by
+    /// the repository check so a removed project is never scanned again.
+    pub fn set_registered_project_folder(&self, resolve: ProjectFolder) {
+        *lock(&self.registered_project) = Some(resolve);
+    }
+
+    /// Every repository a project tracks: its Tamma may change these and nothing else.
+    pub fn set_project_repos(&self, resolve: ProjectRepos) {
+        *lock(&self.project_repos) = Some(resolve);
+    }
+
+    /// The repositories `project` tracks (its folder when no lookup is installed).
+    pub(crate) fn project_repos(&self, project: &str) -> Result<Vec<PathBuf>> {
+        let lookup = lock(&self.project_repos).clone();
+        let mut repos = match lookup {
+            Some(lookup) => lookup(project)?,
+            None => Vec::new(),
+        };
+        if repos.is_empty() {
+            repos.extend(self.known_project_folder(project)?);
+        }
+        Ok(repos)
+    }
+
     pub fn set_project_config(&self, resolve: ProjectConfig) {
         *lock(&self.project_config) = Some(resolve);
     }
 
-    /// Installs the issue tracker behind `issue.read` / `issue.update` and alert watchers.
-    pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
-        *lock(&self.issues) = Some(tracker);
+    /// Where stages read their SaaS role+action prompts (the config catalog's layers).
+    pub fn set_role_prompts(&self, source: crate::role_prompts::RolePromptSource) {
+        *lock(&self.role_prompts) = Some(source);
     }
 
-    /// The installed issue tracker, or one that explains how to connect a tracker.
-    pub(crate) fn issue_tracker(&self) -> Arc<dyn crate::issues::IssueTracker> {
-        lock(&self.issues)
+    /// The rendered role+action prompt for a stage, or `None` when the stage has no entry in
+    /// the stage map or no source is installed. A source that cannot resolve the entry fails
+    /// the step loudly.
+    pub(crate) fn stage_role_prompt(
+        &self,
+        repo: Option<&std::path::Path>,
+        stage_id: &str,
+        bug: bool,
+    ) -> Result<Option<String>> {
+        let Some(entry) = crate::role_prompts::stage_prompt(stage_id, bug) else {
+            return Ok(None);
+        };
+        let Some(source) = lock(&self.role_prompts).clone() else {
+            return Ok(None);
+        };
+        source(repo, entry.role, entry.action).map(Some)
+    }
+
+    /// Installs the project-scoped sub-agent switch port.
+    pub fn set_thread_switch_source(&self, source: Arc<dyn crate::tools::ThreadSwitchSource>) {
+        *lock(&self.thread_switch) = Some(source);
+    }
+
+    pub(crate) fn thread_switch_source(&self) -> Result<Arc<dyn crate::tools::ThreadSwitchSource>> {
+        lock(&self.thread_switch)
             .clone()
-            .unwrap_or_else(|| Arc::new(crate::issues::NoIssueTracker))
+            .ok_or_else(|| WorkflowError::invalid("No thread switch source is available."))
+    }
+
+    /// Where Tamma's `providers.limits` tool reads account limits.
+    pub fn set_limits_source(&self, source: Arc<dyn crate::tools::LimitsSource>) {
+        *lock(&self.limits) = Some(source);
+    }
+
+    pub(crate) fn limits_source(&self) -> Arc<dyn crate::tools::LimitsSource> {
+        if let Some(source) = lock(&self.limits).clone() {
+            return source;
+        }
+        match self.cfg.ports.hub.clone() {
+            Some(hub) => hub,
+            None => Arc::new(crate::tools::NoLimits),
+        }
+    }
+
+    /// Overrides the provider hub as the source of account model catalogs.
+    pub fn set_models_source(&self, source: Arc<dyn crate::tools::ModelsSource>) {
+        *lock(&self.models) = Some(source);
+    }
+
+    pub(crate) fn models_source(&self) -> Option<Arc<dyn crate::tools::ModelsSource>> {
+        lock(&self.models).clone().or_else(|| {
+            self.cfg
+                .ports
+                .hub
+                .clone()
+                .map(|hub| hub as Arc<dyn crate::tools::ModelsSource>)
+        })
+    }
+
+    /// Installs the thread-history port used by `thread.history` (the daemon wires `Threads`).
+    pub fn set_thread_history_source(&self, source: Arc<dyn crate::tools::ThreadHistorySource>) {
+        *lock(&self.thread_history) = Some(source);
+    }
+
+    pub(crate) fn thread_history_source(
+        &self,
+    ) -> Option<Arc<dyn crate::tools::ThreadHistorySource>> {
+        lock(&self.thread_history).clone()
+    }
+
+    /// Installs the issue sources behind the `issue.*` tools and alert watchers.
+    pub fn set_issue_sources(&self, sources: crate::issue_sources::IssueSources) {
+        *lock(&self.issues) = Some(Arc::new(sources));
+    }
+
+    /// Installs one backend for GitHub and Linear (see
+    /// [`crate::issue_sources::IssueSources::single`]).
+    pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
+        self.set_issue_sources(crate::issue_sources::IssueSources::single(tracker));
+    }
+
+    /// The installed issue sources; with none, every call explains how to connect a tracker.
+    pub(crate) fn issue_sources(&self) -> Arc<crate::issue_sources::IssueSources> {
+        lock(&self.issues).clone().unwrap_or_default()
     }
 
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Installs a delayed wake scheduler used by cloud and devrun exponential backoff waits.
+    pub fn set_delayed_kicker(&self, kicker: DelayedKicker) {
+        *lock(&self.delayed_kicker) = Some(kicker);
+    }
+
+    /// Requests a delayed background wake after `delay_ms` milliseconds (no-op without a host
+    /// scheduler; periodic `backoff_tick` still sweeps due waits).
+    pub(crate) fn kick_after(&self, id: &str, delay_ms: u64) {
+        let kicker = lock(&self.delayed_kicker).clone();
+        if let Some(k) = kicker {
+            k(id.to_owned(), delay_ms);
+        }
+    }
+
+    /// Test harnesses only: on this engine (which has no test command card to ask the person
+    /// on), a test command passed to `workflow.start` counts as the person's confirmed one.
+    #[cfg(feature = "test-fixtures")]
+    pub fn confirm_caller_test_commands_for_tests(&self) {
+        self.caller_test_command_confirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a test command passed to `workflow.start` is confirmed by being passed: only on
+    /// a test harness that said so, and never where a test command card can ask the person.
+    pub(crate) fn caller_test_command_confirmed(&self) -> bool {
+        !self.has_test_command_store()
+            && self
+                .caller_test_command_confirmed
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_kicker(&self) -> bool {
+        lock(&self.kicker).is_some()
     }
 
     /// Requests a background drive (no-op without a kicker: callers then drive inline).
@@ -344,16 +667,135 @@ impl Workflows {
         Ok(out)
     }
 
-    /// Runs a read-only closure against the connection.
     /// Number of active executions for the desktop quit decision.
+    ///
+    /// Counts distinct active work items across `workflows` (`status = 'running'`),
+    /// `dev_runs` (coding/debug runs with `status = 'active'` that are actively working,
+    /// not paused waiting for a person or stalled after a failed call), and
+    /// `requirements_runs` (`status = 'active'` and actively working).
+    ///
+    /// Runs linked to a workflow (`work_workflow_id`) deduplicate against that workflow
+    /// and against sibling/child runs (such as a coding run and its debug hand-off) so one
+    /// active task is never double-counted.
     pub fn running_workflow_count(&self) -> Result<u64> {
         self.read(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM workflows WHERE status = 'running'",
-                [],
-                |row| row.get(0),
-            )?)
+            // Lock order: `conn -> driving` (no caller acquires `conn` while holding `driving`).
+            // Snapshotting `driving` under `conn` prevents any concurrent SQLite commit between
+            // reading the rows and sampling `driving`, giving one consistent point-in-time view.
+            let driving: std::collections::HashSet<String> =
+                lock(&self.driving).keys().cloned().collect();
+            let mut active: std::collections::HashSet<(&'static str, String)> =
+                std::collections::HashSet::new();
+
+            let mut wf_stmt =
+                c.prepare("SELECT workflow_id FROM workflows WHERE status = 'running'")?;
+            for id in wf_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                active.insert(("workflow", id?));
+            }
+
+            let mut dev_stmt = c.prepare(
+                "SELECT run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error
+                 FROM dev_runs
+                 WHERE status = 'active'",
+            )?;
+            let dev_rows = dev_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in dev_rows {
+                let (run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error) =
+                    row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    let key = parent_run_id.filter(|s| !s.is_empty()).unwrap_or(run_id);
+                    active.insert(("devrun", key));
+                }
+            }
+
+            let mut req_stmt = c.prepare(
+                "SELECT run_id, work_workflow_id, phase, waiting_for, last_error
+                 FROM requirements_runs
+                 WHERE status = 'active'",
+            )?;
+            let req_rows = req_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in req_rows {
+                let (run_id, work_workflow_id, phase, waiting_for, last_error) = row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    active.insert(("requirements", run_id));
+                }
+            }
+
+            Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
         })
+    }
+
+    /// Read-only link between a worktree's `workflow_id` and its workflow run, project, and any
+    /// already-recorded pull request (no network calls).
+    pub fn worktree_link(&self, workflow_id: &str) -> Result<Option<WorktreeWorkflowLink>> {
+        self.read(|c| {
+            let row: Option<(String, String, String)> = c
+                .query_row(
+                    "SELECT workflow_id, project_id, outputs FROM workflows WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(run_id, project_id, outputs_raw)| {
+                let outputs: Value = serde_json::from_str(&outputs_raw).unwrap_or(Value::Null);
+                let (pr_number, pr_url) = extract_recorded_pr(&outputs);
+                WorktreeWorkflowLink {
+                    run_id,
+                    project_id: (!project_id.is_empty()).then_some(project_id),
+                    pr_number,
+                    pr_url,
+                }
+            }))
+        })
+    }
+
+    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
+    /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
+    /// back into this service from it.
+    pub fn with_finished_runs<T>(
+        &self,
+        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
+    ) -> T {
+        let conn = lock(&self.conn);
+        f(&crate::evidence::finished_ids(&conn))
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -403,19 +845,118 @@ impl Workflows {
         })
     }
 
-    /// Restart recovery: re-delivers the outbox, boots the resident orchestrator, marks
-    /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
-    /// workflows that were mid-stage when the daemon stopped.
+    /// Records `TAMMA_AI.RUN.ENGINE` once for a Tamma AI run: `{runId, workflowId, engine,
+    /// requested}`, where `engine` (`lite` or `full`) is the engine the run started on and
+    /// `requested` the one the seat's tier and choice asked for. Ids and engine names only: no
+    /// paths, emails or tokens. A second call for the same run (a replayed start) records
+    /// nothing.
+    pub fn record_tamma_ai_engine(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        engine: &str,
+        requested: &str,
+    ) -> Result<bool> {
+        let id_like = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        };
+        let engine_like = |v: &str| matches!(v, "lite" | "full");
+        if !id_like(run_id)
+            || !id_like(workflow_id)
+            || !engine_like(engine)
+            || !engine_like(requested)
+        {
+            return Err(WorkflowError::invalid("not a Tamma AI run engine record"));
+        }
+        self.tx(|tx| {
+            let seen: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE event_type = ?1
+                    AND json_extract(payload, '$.runId') = ?2)",
+                params![TAMMA_AI_RUN_ENGINE, run_id],
+                |r| r.get(0),
+            )?;
+            if seen {
+                return Ok(false);
+            }
+            events::ev(
+                TAMMA_AI_RUN_ENGINE,
+                serde_json::json!({
+                    "runId": run_id,
+                    "workflowId": workflow_id,
+                    "engine": engine,
+                    "requested": requested,
+                }),
+            )
+            .tag("runId", run_id)
+            .emit(tx)?;
+            Ok(true)
+        })
+    }
+
+    /// Restart recovery: re-delivers the outbox, settles Juice spends left pending, boots the
+    /// resident orchestrator, marks interrupted schedule claims `unknown`, redelivers pending
+    /// acceptance requests and drives workflows that were mid-stage when the daemon stopped.
     pub fn recover(&self) -> Result<Value> {
         crate::design_snapshot::sweep(&self.cfg.dir);
         self.flush();
+        // Juice creates whose spend was never settled may have been charged: settle each now.
+        let design_spends = match self.settle_pending_design_spends() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "settling pending Juice spends failed");
+                0
+            }
+        };
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
         let help_answered = self.recover_help_answers()?;
+        let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
+        let requirements = if self.cfg.resume_on_recover {
+            match self.requirements_resume(serde_json::json!({})) {
+                Ok(v) => v["runs"].as_array().map_or(0, Vec::len),
+                Err(e) => {
+                    tracing::warn!(error = %e, "requirements resume failed");
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let devruns = if self.cfg.resume_on_recover {
+            match self.devruns_resume(serde_json::json!({})) {
+                Ok(v) => v["runs"].as_array().map_or(0, Vec::len),
+                Err(e) => {
+                    tracing::warn!(error = %e, "devruns resume failed");
+                    0
+                }
+            }
+        } else {
+            0
+        };
         if self.cfg.resume_on_recover {
+            if let Err(e) = self.backoff_tick() {
+                tracing::warn!(error = %e, "backoff recovery tick failed");
+            }
+            if let Err(e) = self.rearm_pending_backoffs() {
+                tracing::warn!(error = %e, "re-arming pending backoff wakes failed");
+            }
+            // A failed run Tamma was about to continue by itself when the daemon stopped.
+            match self.auto_continues_pending() {
+                Ok(pending) => {
+                    for wf in pending {
+                        if let Err(e) = self.auto_continue(&wf) {
+                            tracing::warn!(workflow_id = %wf, error = %e, "auto-continue failed");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "listing runs to continue failed"),
+            }
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
                     Ok(status) => {
@@ -430,13 +971,38 @@ impl Workflows {
         }
         Ok(serde_json::json!({
             "orc": orc,
+            "design_spends_settled": design_spends,
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,
+            "side_quests_interrupted": side_quests_interrupted,
             "wakes_redelivered": wakes,
             "resumed": resumed,
+            "requirements_open": requirements,
+            "devruns_open": devruns,
         }))
     }
+}
+
+/// Whether an active (`status = 'active'`) dev or requirements run is currently working
+/// (as opposed to paused waiting for a person, waiting passively on a hand-off, or stalled
+/// after a failed call with no live driver).
+fn is_run_working(
+    phase: &str,
+    waiting_for: &str,
+    last_error: Option<&str>,
+    is_driving: bool,
+) -> bool {
+    let waiting_for_person =
+        phase == crate::requirements::store::phase::HUMAN && waiting_for == "human";
+    let stalled = last_error.is_some() && !is_driving;
+    let active_phase = matches!(
+        phase,
+        crate::requirements::store::phase::START
+            | crate::requirements::store::phase::STEP
+            | crate::requirements::store::phase::RESPOND
+    );
+    !waiting_for_person && !stalled && (active_phase || is_driving)
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
@@ -533,5 +1099,348 @@ mod tests {
         assert!(f.hit("x").is_err());
         assert!(f.hit("x").is_ok());
         assert!(f.hit("y").is_ok());
+    }
+
+    fn open_test_workflows() -> (tempfile::TempDir, Workflows) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        (dir, wf)
+    }
+
+    fn insert_workflow(wf: &Workflows, workflow_id: &str, status: &str) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj', 'corr', ?2, 0, 1, 0, '{}',
+                    '[]', '{}', '{}', '2026-12-04T00:00:00.000Z', '2026-12-04T00:00:00.000Z')",
+                params![workflow_id, status],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn finished_runs_are_read_with_the_database_held() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-done", "completed");
+        insert_workflow(&wf, "wf-failed", "failed");
+        insert_workflow(&wf, "wf-live", "waiting");
+        let seen = wf.with_finished_runs(|runs| {
+            // No run can start, resume or finish while the caller looks.
+            assert!(wf.conn.try_lock().is_err());
+            runs.clone()
+        });
+        let want: std::collections::HashSet<String> =
+            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        assert_eq!(seen, want);
+        assert_eq!(wf.finished_run_ids(), want);
+        // Released afterwards.
+        assert!(wf.conn.try_lock().is_ok());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_dev_run(
+        wf: &Workflows,
+        run_id: &str,
+        kind: &str,
+        parent_run_id: Option<&str>,
+        work_workflow_id: Option<&str>,
+        status: &str,
+        phase: &str,
+        waiting_for: &str,
+        last_error: Option<&str>,
+    ) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO dev_runs (run_id, kind, workflow_id, engine, parent_run_id,
+                    work_workflow_id, work_stage, project_id, thread_id, wire_thread_id, origin,
+                    status, phase, stage, waiting_for, last_error, started_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'adl.coding', 'local', ?3, ?4, 'implement/devrun', 'proj',
+                    'orc:proj', 't-wire', 'issue', ?5, ?6, 'red', ?7, ?8, 1000, 1000)",
+                params![
+                    run_id,
+                    kind,
+                    parent_run_id,
+                    work_workflow_id,
+                    status,
+                    phase,
+                    waiting_for,
+                    last_error
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn insert_requirements_run(
+        wf: &Workflows,
+        run_id: &str,
+        work_workflow_id: Option<&str>,
+        status: &str,
+        phase: &str,
+        waiting_for: &str,
+        last_error: Option<&str>,
+    ) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO requirements_runs (run_id, workflow_id, engine, work_workflow_id,
+                    project_id, thread_id, wire_thread_id, origin, status, phase, stage,
+                    waiting_for, max_rounds, last_error, started_at_ms, updated_at_ms)
+                 VALUES (?1, 'adl.requirements', 'local', ?2, 'proj', 'orc:proj', 't-wire',
+                    'chat', ?3, ?4, 'assess', ?5, 3, ?6, 1000, 1000)",
+                params![
+                    run_id,
+                    work_workflow_id,
+                    status,
+                    phase,
+                    waiting_for,
+                    last_error
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn running_workflow_count_includes_active_devrun_on_waiting_workflow() {
+        let (_dir, wf) = open_test_workflows();
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        // Workflow waiting on its devrun gate: previously returned 0!
+        insert_workflow(&wf, "wf-1", "waiting");
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        insert_dev_run(
+            &wf,
+            "cod-1",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn running_workflow_count_includes_active_requirements_runs() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-1", "waiting");
+        insert_requirements_run(&wf, "req-1", Some("wf-1"), "active", "step", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+
+        // Standalone requirements run (no parent workflow) counts separately.
+        insert_requirements_run(&wf, "req-2", None, "active", "start", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 2);
+
+        // Answering a human wait puts phase='respond' while waiting_for stays 'human'.
+        insert_requirements_run(&wf, "req-3", None, "active", "respond", "human", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn running_workflow_count_ignores_terminal_waiting_for_person_and_stalled_runs() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-1", "waiting");
+
+        for (i, status) in ["completed", "halted", "escalated", "cancelled"]
+            .iter()
+            .enumerate()
+        {
+            insert_dev_run(
+                &wf,
+                &format!("cod-end-{i}"),
+                "coding",
+                None,
+                Some("wf-1"),
+                status,
+                "done",
+                "none",
+                None,
+            );
+            insert_requirements_run(
+                &wf,
+                &format!("req-end-{i}"),
+                Some("wf-1"),
+                status,
+                "done",
+                "none",
+                None,
+            );
+        }
+        // Paused waiting for the person to answer questions or approve: no agent working.
+        insert_dev_run(
+            &wf,
+            "dbg-human",
+            "debug",
+            None,
+            Some("wf-1"),
+            "active",
+            "human",
+            "human",
+            None,
+        );
+        insert_requirements_run(
+            &wf,
+            "req-human",
+            Some("wf-1"),
+            "active",
+            "human",
+            "human",
+            None,
+        );
+        // Stalled after a failed call with no live driver.
+        insert_dev_run(
+            &wf,
+            "cod-stalled",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            Some("network timeout"),
+        );
+        insert_requirements_run(
+            &wf,
+            "req-stalled",
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            Some("network timeout"),
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        // While a driver actively retries a previously failed run, it counts as active.
+        lock(&wf.driving).insert("cod-stalled".into(), false);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+        lock(&wf.driving).remove("cod-stalled");
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn running_workflow_count_snapshots_driving_under_conn_lock_for_concurrent_retries() {
+        let (_dir, wf) = open_test_workflows();
+        let wf = Arc::new(wf);
+        insert_workflow(&wf, "wf-dev", "waiting");
+        insert_dev_run(
+            &wf,
+            "cod-retry",
+            "coding",
+            None,
+            Some("wf-dev"),
+            "active",
+            "step",
+            "step",
+            Some("transient error"),
+        );
+        insert_workflow(&wf, "wf-req", "waiting");
+        insert_requirements_run(
+            &wf,
+            "req-retry",
+            Some("wf-req"),
+            "active",
+            "step",
+            "step",
+            Some("transient error"),
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        for run_id in ["cod-retry", "req-retry"] {
+            // Hold `conn` while another thread enters `running_workflow_count()`, then claim
+            // `driving` before releasing `conn` (while `last_error` is still set in SQLite).
+            // Because `driving` is sampled inside `self.read()`, the live retry is seen as 1.
+            let conn_guard = lock(&wf.conn);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let wf_reader = Arc::clone(&wf);
+            let reader = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                wf_reader.running_workflow_count().unwrap()
+            });
+            started_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            lock(&wf.driving).insert(run_id.into(), false);
+            drop(conn_guard);
+
+            assert_eq!(reader.join().unwrap(), 1);
+            lock(&wf.driving).remove(run_id);
+        }
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn running_workflow_count_avoids_double_counting_parent_and_child_runs() {
+        let (_dir, wf) = open_test_workflows();
+
+        // Running workflow + linked active dev_run + linked active requirements_run => 1.
+        insert_workflow(&wf, "wf-1", "running");
+        insert_dev_run(
+            &wf,
+            "cod-1",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        insert_requirements_run(&wf, "req-1", Some("wf-1"), "active", "step", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+
+        // Coding run handed off to a debug child on a waiting workflow => 1 (not 2).
+        insert_workflow(&wf, "wf-2", "waiting");
+        insert_dev_run(
+            &wf,
+            "cod-2",
+            "coding",
+            None,
+            Some("wf-2"),
+            "active",
+            "human",
+            "debug",
+            None,
+        );
+        insert_dev_run(
+            &wf,
+            "dbg-2",
+            "debug",
+            Some("cod-2"),
+            Some("wf-2"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 2);
+
+        // Standalone coding run + debug hand-off child (no work_workflow_id) => 1 (not 2).
+        insert_dev_run(
+            &wf, "cod-3", "coding", None, None, "active", "step", "step", None,
+        );
+        insert_dev_run(
+            &wf,
+            "dbg-3",
+            "debug",
+            Some("cod-3"),
+            None,
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 3);
     }
 }

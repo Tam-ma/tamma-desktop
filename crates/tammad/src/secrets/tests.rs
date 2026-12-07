@@ -14,6 +14,7 @@ struct FakeRunner {
 impl targets::Runner for FakeRunner {
     fn run(
         &self,
+        _action: &'static str,
         program: &str,
         args: &[String],
         _cwd: Option<&Path>,
@@ -207,7 +208,7 @@ async fn deliver_file(f: &Fx, who: Caller, value: &str) -> PathBuf {
     PathBuf::from(out["file"].as_str().unwrap())
 }
 
-async fn gone(path: &Path) -> bool {
+async fn deleted_soon(path: &Path) -> bool {
     for _ in 0..200 {
         if std::fs::symlink_metadata(path).is_err() {
             return true;
@@ -249,7 +250,7 @@ async fn file_is_owner_only_read_once_and_gone_right_after() {
         .unwrap();
     assert_eq!(read.unwrap(), "file-marker-value-0001");
     // ... and it is gone at once: a second command gets nothing.
-    assert!(gone(&path).await);
+    assert!(deleted_soon(&path).await);
     assert!(std::fs::read_to_string(&path).is_err());
     assert!(!all_events(&f.store).contains("file-marker"));
 }
@@ -268,7 +269,7 @@ async fn an_unread_file_is_deleted_when_its_one_command_finishes_even_if_it_fail
     // The consuming command failed before reading: still deleted the moment it finishes.
     f.svc.started("t1", "c1", &input);
     f.svc.completed("t1", "c1");
-    assert!(gone(&path).await);
+    assert!(deleted_soon(&path).await);
 }
 
 #[cfg(unix)]
@@ -285,7 +286,10 @@ async fn without_a_turn_the_file_is_gone_right_after_its_one_read() {
         .await
         .unwrap();
     assert_eq!(read.unwrap(), "no-turn-marker-value-03");
-    assert!(gone(&path).await, "deleted right after the one read");
+    assert!(
+        deleted_soon(&path).await,
+        "deleted right after the one read"
+    );
 }
 
 #[tokio::test]
@@ -294,11 +298,11 @@ async fn files_are_removed_at_turn_end_by_the_hour_limit_and_at_start() {
     let a = deliver_file(&f, agent("t1"), "sweep-marker-value-0001").await;
     let b = deliver_file(&f, agent("t2"), "sweep-marker-value-0001").await;
     f.svc.turn_finished("t1");
-    assert!(gone(&a).await);
+    assert!(deleted_soon(&a).await);
     assert!(std::fs::symlink_metadata(&b).is_ok());
     f.svc.age(MAX_LIFETIME);
     f.svc.sweep();
-    assert!(gone(&b).await);
+    assert!(deleted_soon(&b).await);
     // Anything left behind by a previous run is removed at start-up.
     let leftover = f.dir.path().join("secrets/delivery/leftover");
     std::fs::write(&leftover, "x").unwrap();
@@ -353,7 +357,7 @@ async fn store_to_asks_saves_through_stdin_and_records_only_metadata() {
     assert_eq!(card["requests"][0]["kind"], "approve_save");
     assert_eq!(
         card["requests"][0]["destination"]["action"],
-        "effect:secret.store.github_secret"
+        "secret.store.github_secret"
     );
     assert!(
         f.runner.calls.lock().unwrap().is_empty(),
@@ -491,9 +495,9 @@ fn every_store_target_is_an_always_ask_action() {
         );
     }
     for k in [
-        "effect:secret.request",
+        "secret.request",
         targets::GITIGNORE_ADD_KEY,
-        "effect:secret.file.read",
+        "fs.read.secrets",
     ] {
         let d = catalog.iter().find(|d| d.key == k).unwrap();
         assert_eq!(

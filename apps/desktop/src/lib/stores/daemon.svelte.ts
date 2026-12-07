@@ -7,7 +7,7 @@
  * 33 ms during bursts) and applied in one pass, so a burst of N events costs
  * one reactive update.
  */
-import { normalizeTurnPage, type PendingApproval } from "../usage/provider-setup";
+import { normalizeTurnPage, type CallerInfoNotice, type PendingApproval, type TurnStreamEvent } from "../usage/provider-setup";
 import { keyStoreReady, parseSecretEnv, parseSecretRequests, type SecretEnvVar, type SecretRequestItem } from "../secrets/secrets";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
@@ -30,6 +30,7 @@ import {
 import {
   extractFastDecisionSettings,
   toPointPolicyWire,
+  type DecisionContextMode,
   type DecisionKeyStatus,
   type DecisionKeyVerifyResult,
   type DecisionKeyVerifyStatus,
@@ -38,12 +39,14 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
+import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
+import { readEscalation } from "../lawh/escalation";
+import { readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
+import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
@@ -51,6 +54,7 @@ import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
   DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type ActionClassThreshold,
   type AgentMessagingSettings,
   type CommandArgs,
   type CommandName,
@@ -62,7 +66,11 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
-import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
+import { parseSecretHookStatus, type SecretHookStatus } from "./secret-hook";
+import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
+import { clarificationQuestions } from "../lawh/clarification";
+import { commandCandidates } from "../lawh/test-command";
+import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
@@ -75,7 +83,28 @@ export interface ConnectionState {
   daemonVersion: string | null;
   capabilities: string[];
   error: string | null;
+  /** The transport's error code when `connect()` itself failed. */
+  errorCode?: string | null;
+  /**
+   * For `START.FOLDER_ACCESS` only: the folder the OS refused, for the Start
+   * step's message. Kept out of the projected state, events and announcements.
+   */
+  errorFolder?: string | null;
 }
+
+/**
+ * The last Retry or Reconnect the person asked for (#241): progress while it
+ * runs, then its result, so every surface can show what happened.
+ */
+export interface RetryState {
+  phase: "running" | "connected" | "failed";
+  /** The new failure's code when `phase` is `failed`. */
+  code: StartErrorCode | null;
+  at: number;
+}
+
+/** What a Retry / Reconnect press came to; `busy` means one was already running and nothing was done. */
+export type RetryOutcome = "connected" | "failed" | "busy";
 
 export type EffectListener = (effect: Effect) => void;
 
@@ -97,6 +126,11 @@ export const REVIEWER_OPTIONS = [
   { id: "reject", label: "Cancel", votes: 0, recommended: false },
 ] as const;
 
+type TaskRefresh = { state?: "pending" | "resolved" | "cancelled" | "all"; workflowId?: string };
+
+/** Waits before each try to load a test command card's commands (three tries). */
+const TEST_COMMAND_RETRY_MS = [0, 1_000, 3_000];
+
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
   /** Private "Needs you" secret cards (metadata only; values never come back). */
@@ -116,14 +150,19 @@ export class DaemonStore {
     daemonVersion: null,
     capabilities: [],
     error: null,
+    errorCode: null,
+    errorFolder: null,
   });
+  retry = $state<RetryState | null>(null);
 
   activeProject = $derived(this.state.projects.find((p) => p.id === this.state.activeProjectId) ?? null);
   activeThread = $derived(this.state.activeProjectId ? (this.state.threads[this.state.activeProjectId] ?? []) : []);
   liveChildren = $state<string[]>([]);
   lastSteerIds = $state<Record<string, string>>({});
   projectSubThreads = $derived(this.state.subThreads.filter(s => s.projectId === this.state.activeProjectId).map(sub => {
-    if (this.approvals.some(a => a.subThreadId === sub.id && a.projectId === sub.projectId)) return { ...sub, status: "waiting" as const };
+    // A tool approval of the sub-thread's own turn, or of a turn its run's current stage waits
+    // on (its coding or debug run's, under `{workflow}:coding` / `{workflow}:debug`), waits on you.
+    if (subThreadWaitsOnApproval(sub, this.state.workflowRuns, this.approvals)) return { ...sub, status: "waiting" as const };
     if (this.liveChildren.includes(sub.id)) return { ...sub, status: "running" as const };
     return sub;
   }));
@@ -161,6 +200,18 @@ export class DaemonStore {
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
   private starting: Promise<void> | null = null;
+  /**
+   * Bumped by every `start()` and `stop()`. A start that finds the epoch moved
+   * after an await was superseded: it drops what it got (closing its
+   * transport, undoing its subscription) and writes nothing, so the newer
+   * transport wins and there is never a second subscription.
+   */
+  private epoch = 0;
+  /** Set while `retryConnection` tears down and restarts, so its own `stop()` keeps the running state. */
+  private retryingNow = false;
+  private retrySeq = 0;
+  /** Latest loadChatProvider request; an older reply (e.g. for the previous project) is dropped. */
+  private chatProviderSeq = 0;
   private fastDecisionWriteQueue: Promise<unknown> = Promise.resolve();
   private batcher: EventBatcher<DaemonEvent>;
   private listeners = new Set<EffectListener>();
@@ -178,42 +229,59 @@ export class DaemonStore {
   /** Idempotent: repeated calls share one connection and one subscription. */
   start(transport: Transport): Promise<void> {
     if (this.starting) return this.starting;
+    const epoch = ++this.epoch;
+    const stale = () => epoch !== this.epoch;
+    /** Close a superseded transport unless the newer start reuses the same one. */
+    const drop = () => {
+      if (this.transport !== transport) transport.close();
+    };
     this.transport = transport;
     this.connection.phase = "connecting";
     this.starting = (async () => {
       try {
         const info = await transport.connect();
+        if (stale()) return drop();
         if (info.experimental) i18n.setExperimental(info.experimental);
         this.connection.source = info.source;
         this.connection.native = info.native;
         this.connection.platform = info.platform ?? null;
         this.connection.note = info.note;
+        this.connection.errorFolder = info.daemonStatus?.connected ? null : (info.daemonStatus?.errorFolder ?? null);
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
         this.state.live = info.daemonStatus?.connected
           ? { state: "connected", daemon: info.daemonStatus.daemon, reason: null }
           : info.daemonStatus || info.handshake.outcome === "rejected"
-            ? { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note }
+            ? { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note, code: info.daemonStatus?.errorCode ?? null }
             : null;
         if (info.handshake.outcome === "accepted") {
           this.connection.daemonVersion = info.handshake.daemon.version;
           this.connection.capabilities = info.handshake.capabilities;
         }
-        this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
+        const unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
+        if (stale()) {
+          unsubscribe();
+          return drop();
+        }
+        this.unsubscribe = unsubscribe;
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
         const features = info.daemonStatus?.connected ? (info.daemonStatus.daemon?.features ?? []) : [];
         if (features.includes("workflows")) {
           await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
+          if (stale()) return;
           void this.refreshTasks().catch(() => {});
         }
         if (info.daemonStatus?.connected) void this.refreshSecretRequests().catch(() => {});
         if (features.includes("providers")) {
-          void this.loadChatProvider().catch(() => {});
+          void this.loadChatProvider();
         }
       } catch (e) {
+        if (stale()) return drop();
+        const err = toTransportError(e);
         this.connection.phase = "error";
-        this.connection.error = toTransportError(e).message;
+        this.connection.error = err.message;
+        this.connection.errorCode = err.code;
       }
     })();
     return this.starting;
@@ -223,7 +291,42 @@ export class DaemonStore {
   async reconnect(transport: Transport): Promise<void> {
     this.stop();
     this.connection.error = null;
+    this.connection.errorCode = null;
+    this.connection.errorFolder = null;
     await this.start(transport);
+  }
+
+  /**
+   * Retry / Reconnect as the person sees it, for every surface at once
+   * (`retry` is the one result the Start step and the title bar both show):
+   * records progress, reconnects, then records the result (connected, or the
+   * new failure's code). A press while one is running does nothing and
+   * resolves `busy`, so the caller announces nothing. A result that was
+   * cleared meanwhile (stop, restart) is not written back.
+   */
+  async retryConnection(transport: Transport): Promise<RetryOutcome> {
+    if (this.retry?.phase === "running") return "busy";
+    // `retry` is reactive state (a proxy), so the press is told apart by number, not identity.
+    const seq = ++this.retrySeq;
+    this.retry = { phase: "running", code: null, at: Date.now() };
+    // Only the synchronous `stop()` at the head of `reconnect` keeps the running
+    // state; a `stop()` from elsewhere while connecting still clears it.
+    this.retryingNow = true;
+    let pending: Promise<void>;
+    try {
+      pending = this.reconnect(transport);
+    } finally {
+      this.retryingNow = false;
+    }
+    try {
+      await pending;
+    } catch {
+      // `start` records its own failure; the result below reads it.
+    }
+    const ok = this.isLive;
+    const code = ok ? null : (startErrorCode(this.connection, this.state.live) ?? "START.UNKNOWN");
+    if (this.retrySeq === seq && this.retry?.phase === "running") this.retry = { phase: ok ? "connected" : "failed", code, at: Date.now() };
+    return ok ? "connected" : "failed";
   }
 
   /**
@@ -234,6 +337,7 @@ export class DaemonStore {
     if (this.restartingDaemon) return false;
     this.restartingDaemon = true;
     this.restartError = null;
+    this.retry = null;
     try {
       const res = await this.request("daemon_restart", { confirmed });
       if (res.outcome === "needs_confirm") {
@@ -262,14 +366,22 @@ export class DaemonStore {
   }
 
   stop(): void {
-    this.batcher.drain();
+    this.epoch += 1;
+    if (!this.retryingNow) this.retry = null;
+    // Events still buffered are applied without a transport: nothing they ask for is read
+    // into a session that has ended.
     if (this.unsubscribe) {
       this.unsubscribe();
       this.subscriptionCount -= 1;
     }
     this.unsubscribe = null;
-    this.transport?.close();
+    const transport = this.transport;
     this.transport = null;
+    this.batcher.drain();
+    transport?.close();
+    for (const load of this.testCommandLoads.values()) load.cancel();
+    this.testCommandLoads.clear();
+    this.taskRefreshes.clear();
     this.starting = null;
     this.liveChildren = [];
     this.approvals = [];
@@ -277,6 +389,23 @@ export class DaemonStore {
     this.restartConfirmCount = null;
     this.restartError = null;
     this.connection.phase = "idle";
+  }
+
+  /**
+   * A connection change after a Retry finished makes its result stale: a
+   * failure once the connection is back, a success once it is lost again.
+   * A running retry is left alone; it writes its own result.
+   */
+  private settleRetry(batch: DaemonEvent[]): void {
+    const retry = this.retry;
+    if (!retry || retry.phase === "running") return;
+    for (const item of batch) {
+      if (item.kind !== "tammad.connection") continue;
+      if (retry.phase === "failed" ? item.state === "connected" : item.state !== "connected") {
+        this.retry = null;
+        return;
+      }
+    }
   }
 
   /** Apply everything queued immediately (tests, teardown). */
@@ -292,6 +421,7 @@ export class DaemonStore {
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
     let secretsChanged = false;
+    this.settleRetry(batch);
     for (const item of batch) {
       if (item.kind !== "tammad.events") continue;
       for (const ev of item.events) {
@@ -322,10 +452,14 @@ export class DaemonStore {
     }
     let hydratePending = false;
     let refreshLawh = false;
+    const testCommandWorkflows = new Set<string>();
+    const escalationWorkflows = new Set<string>();
     const hydratePeerProjects = new Set<string>();
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
       if (effect.type === "lawh.refresh") refreshLawh = true;
+      if (effect.type === "tasks.refresh") for (const id of effect.workflowIds) testCommandWorkflows.add(id);
+      if (effect.type === "tasks.refreshEscalations") for (const id of effect.workflowIds) escalationWorkflows.add(id);
       if (effect.type === "peer.hydrate") hydratePeerProjects.add(effect.projectId);
       for (const l of this.listeners) l(effect);
     }
@@ -336,6 +470,10 @@ export class DaemonStore {
       });
     }
     if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
+    if (this.transport) for (const id of testCommandWorkflows) void this.loadTestCommandCandidates(id);
+    if (this.transport) for (const workflowId of escalationWorkflows) {
+      if (!testCommandWorkflows.has(workflowId)) void this.refreshTasks({ state: "pending", workflowId }).catch(() => {});
+    }
     if (hydratePeerProjects.size > 0 && this.transport) {
       for (const projectId of hydratePeerProjects) {
         void this.hydratePeerMessages(projectId).catch(() => {});
@@ -351,14 +489,35 @@ export class DaemonStore {
     return this.transport.request(command, args);
   }
 
+  projectSelectSeq = $state(0);
+
   selectProject(projectId: string): void {
     if (this.state.projects.some((p) => p.id === projectId)) {
       const changed = this.state.activeProjectId !== projectId;
       this.state.activeProjectId = projectId;
+      this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
-      if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
+      if (changed && this.isLive) void this.loadChatProvider();
+      if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
     }
+  }
+
+  /** Runs the repository check (`project-opened` is skipped after a recent run). */
+  async checkRepository(projectId: string, trigger: "project-opened" | "chat-request"): Promise<void> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project?.registered || project.scratch) return;
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_run", project_id: projectId, trigger })));
+  }
+
+  /** The person replaced the secrets that were in git; checks again. */
+  async markSecretsReplaced(projectId: string): Promise<void> {
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_replaced", project_id: projectId })));
+  }
+
+  /** Loads the latest repository check for a project. */
+  async loadRepoHygiene(projectId: string): Promise<void> {
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_status", project_id: projectId })));
   }
 
   /** Hydrates non-secret peer message text and replies omitted from metadata-only DCB events. */
@@ -392,6 +551,54 @@ export class DaemonStore {
     return id ? { instance_id: id, model: s(first["model"]) } : null;
   }
 
+  /** Whether the project's folder has Git now (read from the folder, not remembered). */
+  async projectGitStatus(projectId: string): Promise<boolean> {
+    const git = b(obj(await this.call({ op: "project_git_status", project_id: projectId }))["git"]);
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (project) project.git = git;
+    return git;
+  }
+
+  /**
+   * "Make this a Git repo": `git init` in the project's own folder (`git.init`). The person's
+   * own click, so it runs without asking. Returns Git's identity warning, if any.
+   */
+  async makeProjectGitRepo(projectId: string): Promise<string | null> {
+    const raw = obj(await this.call({ op: "project_git_init", project_id: projectId }));
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (project) {
+      project.git = true;
+      const branch = sOrNull(raw["branch"]);
+      if (branch) project.branch = branch;
+    }
+    return sOrNull(raw["git_identity_warning"]);
+  }
+
+  /** Whether the project's Tamma may ask Jev while it reasons (`project.jev_reasoning`). */
+  async projectJevReasoning(projectId: string): Promise<boolean> {
+    return b(obj(await this.call({ op: "project_jev_reasoning_get", project_id: projectId }))["enabled"]);
+  }
+
+  /** Turns it on or off; returns the value now in effect. Consent and a key are still needed. */
+  async setProjectJevReasoning(projectId: string, enabled: boolean): Promise<boolean> {
+    return b(obj(await this.call({ op: "project_jev_reasoning_set", project_id: projectId, enabled }))["enabled"]);
+  }
+
+  /** The pre-commit secret check: the global switch and each project's state (codes only). */
+  async secretHookStatus(): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_status" }));
+  }
+
+  /** "Block secret files in my own commits" for every project; returns what is now in effect. */
+  async setSecretHook(enabled: boolean): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_set", enabled }));
+  }
+
+  /** One project's own switch (null follows the global one again). */
+  async setProjectSecretHook(projectId: string, enabled: boolean | null): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "project_secret_hook_set", project_id: projectId, enabled }));
+  }
+
   /**
    * Choose the project's own Tamma model (null = follow the global order). The chosen
    * model goes first; the global order follows it so running out still falls back.
@@ -406,7 +613,7 @@ export class DaemonStore {
         .filter((e) => e.instance_id && !(e.instance_id === choice.instance_id && e.model === choice.model));
       await this.call({ op: "project_tamma_model_set", project_id: projectId, entries: [choice, ...rest].slice(0, 64) });
     }
-    if (projectId === this.chatProjectId) void this.loadChatProvider().catch(() => {});
+    if (projectId === this.chatProjectId) void this.loadChatProvider();
   }
 
   markAgentMessagesRead(threadId: string): void {
@@ -417,10 +624,6 @@ export class DaemonStore {
 
   hasUnreadAgentMessages(threadId: string): boolean {
     return (this.state.unreadAgentMessages[threadId]?.length ?? 0) > 0;
-  }
-
-  unreadAgentMessageCount(threadId: string): number {
-    return this.state.unreadAgentMessages[threadId]?.length ?? 0;
   }
 
   threadTitle(threadId: string | null | undefined, explicit?: string | null): string {
@@ -604,6 +807,25 @@ export class DaemonStore {
       const next: FastDecisionSettings = {
         ...this.state.fastDecisions,
         consent,
+        // The daemon records the current consent text version with the consent.
+        consentOutdated: false,
+        generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
+      };
+      this.state.fastDecisions = next;
+      return next;
+    });
+  }
+
+  /** `abstract` is the opt-in privacy mode; `full` (the default) sends real code and text. */
+  async setFastDecisionContextMode(contextMode: DecisionContextMode): Promise<FastDecisionSettings> {
+    return this.enqueueFastDecisionWrite(async () => {
+      const result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path: "decisions.context_mode", value: contextMode },
+      });
+      const gen = obj(result)["generation"];
+      const next: FastDecisionSettings = {
+        ...this.state.fastDecisions,
+        contextMode,
         generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
       };
       this.state.fastDecisions = next;
@@ -872,6 +1094,21 @@ export class DaemonStore {
   }
 
   approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
+  callerInfo = $state<CallerInfoNotice[]>([]);
+
+  private noteCallerInfo(projectId: string, turn: string, events: readonly TurnStreamEvent[]): void {
+    for (const e of events) {
+      if (!e.netCallerInfo) continue;
+      const id = `${turn}/${e.seq}`;
+      if (this.callerInfo.some((n) => n.id === id)) continue;
+      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo }];
+    }
+  }
+
+  dismissCallerInfo(id: string): void {
+    this.callerInfo = this.callerInfo.filter((n) => n.id !== id);
+  }
   chatSessions = $state<Record<string, string>>({});
   approvalTime = $state(Date.now());
 
@@ -925,6 +1162,7 @@ export class DaemonStore {
             try {
               const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: 256, after_seq: after } }));
               if (!stopped && this.chatStreams[project]?.turn === turn && page.events.length) {
+                this.noteCallerInfo(project, turn, page.events);
                 this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
               }
             } catch {
@@ -941,6 +1179,7 @@ export class DaemonStore {
           const after_seq = prev && prev.turn === turn ? prev.after : undefined;
           const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
+            this.noteCallerInfo(project, turn, page.events);
             this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
@@ -991,8 +1230,23 @@ export class DaemonStore {
   }
 
   async readAutonomy(): Promise<number> {
-    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    const raw = obj(await this.call({op: "governance_dial_get"}));
+    const value = raw["value"];
     if (typeof value !== "number" || !Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) throw new Error("Invalid autonomy value from daemon.");
+    const summaryRaw = arr(raw["dial_summary"]);
+    if (summaryRaw.length > 0) {
+      const parsed: ActionClassThreshold[] = [];
+      for (const item of summaryRaw) {
+        const entry = obj(item);
+        const actionClass = s(entry["actionClass"]);
+        const label = s(entry["label"]);
+        const at = nOrNull(entry["at"]);
+        if (actionClass && label && (at === null || (Number.isInteger(at) && at >= AUTONOMY_MIN && at <= AUTONOMY_MAX))) {
+          parsed.push({ actionClass, label, at });
+        }
+      }
+      if (parsed.length > 0) this.state.actionCatalog = parsed;
+    }
     this.policyReadError = null;
     this.state.autonomy = value;
     return value;
@@ -1045,11 +1299,14 @@ export class DaemonStore {
    */
   async loadChatProvider(): Promise<string | null> {
     const project_id = this.chatProjectId;
+    const seq = ++this.chatProviderSeq;
     const [accountsRaw, orderRaw, simulated] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
       this.call({ op: "routing_order_get", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
       this.call({ op: "routing_simulate", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
     ]);
+    // A newer request (another project, or a fresher read) has started: its reply owns the composer.
+    if (seq !== this.chatProviderSeq) return this.chatProvider;
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
     // The message box picks from the same discovered accounts: one group per account and model.
@@ -1092,16 +1349,23 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command" || kind === "asked_drop"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
+    // The person's own words with the answer. A note Tamma wrote for an answer with no text
+    // (one given in Lawh) is marked `system_note` and is not theirs to show as a reply.
+    const answerNote =
+      state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
-    const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
+    const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
+    const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
+    const questions = taskKind === "clarification" ? clarificationQuestions(subject) : [];
     const helpOptions =
       taskKind === "help" && Array.isArray(subject["options"])
         ? [
@@ -1114,31 +1378,88 @@ export class DaemonStore {
             { id: "reject", label: "Tell it to stop", votes: 0, recommended: false },
           ]
         : null;
+    const isPeerMessage = taskKind === "peer_message" || subject["kind"] === "peer_message";
+    // A step that ran out of repairs can be approved only with the well-formed draft it kept
+    // (`can_accept`); without one, "Approve and continue" would only run the step again.
+    const canAcceptEvidence = obj(subject["evidence"])["can_accept"];
+    const validationExhausted =
+      taskKind === "escalation" && (o["reason"] === "ValidationExhausted" || typeof canAcceptEvidence === "boolean");
+    const offersApproval = !validationExhausted || canAcceptEvidence === true;
     const options =
-      existing?.options.length
+      notDone && Array.isArray(o["options"])
+        ? decisionOptions(o["options"])
+        : existing?.options.length
         ? existing.options
         : helpOptions
           ? helpOptions
         : taskKind === "reviewer"
           ? REVIEWER_OPTIONS.map((o) => ({ ...o }))
-        : taskKind === "governance_change"
+        : taskKind === "asked_drop"
+          ? [
+              { id: "accept", label: "Keep it", votes: 0, recommended: true },
+              { id: "reject", label: "Drop it", votes: 0, recommended: false },
+            ]
+        : taskKind === "test_command"
+          ? [
+              { id: "accept", label: "Confirm", votes: 0, recommended: true },
+              { id: "request_revision", label: "Edit", votes: 0, recommended: false },
+              { id: "reject", label: "Decline", votes: 0, recommended: false },
+            ]
+        : taskKind === "governance_change" || isPeerMessage
           ? [
               { id: "accept", label: "Allow", votes: 0, recommended: false },
               { id: "reject", label: "Deny", votes: 0, recommended: false },
             ]
           : [
-              ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
+              ...(offersApproval
+                ? [
+                    {
+                      id: "accept",
+                      label: taskKind === "escalation" ? "Approve and continue" : "Accept",
+                      votes: 0,
+                      recommended: taskKind !== "escalation",
+                    },
+                  ]
+                : []),
               { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
             ];
+    // The inbox always names a waiting test command card's commands (`[]` when none were found);
+    // a task without the field (an answer's reply) keeps the ones already loaded.
+    const testCommandCandidates =
+      taskKind === "test_command" && "candidates" in subject ? commandCandidates(subject["candidates"]) : undefined;
+    const lintCommandCandidates =
+      taskKind === "test_command" && "lint_candidates" in subject ? commandCandidates(subject["lint_candidates"]) : undefined;
+    const lintOnly = (taskKind === "test_command" && subject["lint_only"] === true) || existing?.lintOnly === true;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
+    const commitPush = subject["kind"] === "git-commit-push";
+    const hookFiles =
+      commitPush && Array.isArray(subject["hook_files"])
+        ? (subject["hook_files"] as unknown[]).filter((f): f is string => typeof f === "string")
+        : undefined;
+    const hookFound =
+      commitPush && subject["hook_commands"] && typeof subject["hook_commands"] === "object"
+        ? (subject["hook_commands"] as Record<string, unknown>)
+        : undefined;
+    const hookCommands = hookFound && Array.isArray(hookFound["commands"])
+      ? (hookFound["commands"] as unknown[]).flatMap((c) => {
+          if (!c || typeof c !== "object") return [];
+          const r = c as Record<string, unknown>;
+          return typeof r["command"] === "string" && typeof r["level"] === "number"
+            ? [{ hook: typeof r["hook"] === "string" ? r["hook"] : "", command: r["command"], level: r["level"] }]
+            : [];
+        })
+      : undefined;
+    const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
+    const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
+    const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
       title: plainDecisionTitle(rawTitle, existing),
-      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? ""),
+      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? "", existing),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,
@@ -1146,20 +1467,146 @@ export class DaemonStore {
       options,
       myVote: existing?.myVote ?? null,
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      ...(answerNote ? { answerNote } : {}),
+      ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
+      ...(subjectKind ? { subjectKind } : {}),
+      ...(notDone ? { notDone } : {}),
+      ...(subject["kind"] === "not_done" ? { notDoneOpen: readNotDoneOpenWork(subject) } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
+      ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),
       ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
       ...(existing?.documentType ? { documentType: existing.documentType } : {}),
       ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
       ...(existing?.stepTitles ? { stepTitles: existing.stepTitles } : {}),
+      ...(questions.length ? { questions } : existing?.questions ? { questions: existing.questions } : {}),
+      ...(testCommandCandidates
+        ? { testCommandCandidates }
+        : existing?.testCommandCandidates
+          ? { testCommandCandidates: existing.testCommandCandidates }
+          : {}),
+      ...(lintCommandCandidates
+        ? { lintCommandCandidates }
+        : existing?.lintCommandCandidates
+          ? { lintCommandCandidates: existing.lintCommandCandidates }
+          : {}),
+      ...(lintOnly ? { lintOnly: true } : {}),
+      ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
+      ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
+      ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
+      ...((commitPush && subject["id"] === "hooks") || existing?.commitPushHooks ? { commitPushHooks: true } : {}),
+      ...((commitPush && subject["commit"] === false) || existing?.commitPushOnly ? { commitPushOnly: true } : {}),
+      ...(hookFiles ? { hookFiles } : existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
+      ...(hookCommands ? { hookCommands } : existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
+      ...(hookOpaque !== undefined ? { hookOpaque } : existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
+      ...(hookLevel !== undefined ? { hookLevel } : existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
     };
   }
 
-  /** Loads confirmed workflow task items (`task.inbox`). */
-  async refreshTasks(opts: { state?: "pending" | "resolved" | "cancelled" | "all"; workflowId?: string } = {}): Promise<LawhDecision[]> {
+  /**
+   * Loads confirmed workflow task items (`task.inbox`). One read per filter at a time: a call
+   * while one runs joins it, and it reads once more after, so every caller sees a read that
+   * started after its call.
+   */
+  refreshTasks(opts: TaskRefresh = {}): Promise<LawhDecision[]> {
+    const key = `${opts.state ?? "all"}|${opts.workflowId ?? ""}`;
+    const live = this.state.live;
+    const running = this.taskRefreshes.get(key);
+    if (running && running.live === live) {
+      running.again = true;
+      return running.done;
+    }
+    const epoch = this.epoch;
+    const entry = { again: false, live, done: Promise.resolve<LawhDecision[]>([]) };
+    entry.done = (async () => {
+      try {
+        let out: LawhDecision[];
+        for (;;) {
+          entry.again = false;
+          try {
+            out = await this.readTasks(opts, live);
+          } catch (err) {
+            if (entry.again && epoch === this.epoch && live === this.state.live) continue;
+            throw err;
+          }
+          if (!entry.again || epoch !== this.epoch || live !== this.state.live) return out;
+        }
+      } finally {
+        if (this.taskRefreshes.get(key) === entry) this.taskRefreshes.delete(key);
+      }
+    })();
+    this.taskRefreshes.set(key, entry);
+    return entry.done;
+  }
+
+  private readonly taskRefreshes = new Map<string, { again: boolean; live: DaemonState["live"]; done: Promise<LawhDecision[]> }>();
+  /** Test command loads running, by workflow; `stop()` cancels them (and their waits). */
+  private readonly testCommandLoads = new Map<string, { token: symbol; cancel: () => void }>();
+
+  /** The test command cards of a workflow still waiting for their commands. */
+  private testCommandCardsWaiting(workflowId: string): LawhDecision[] {
+    return this.state.decisions.filter(
+      (d) =>
+        d.workflowId === workflowId &&
+        d.taskKind === "test_command" &&
+        d.status === "pending" &&
+        d.lawhStatus !== "withdrawn" &&
+        d.testCommandCandidates === undefined,
+    );
+  }
+
+  /**
+   * Loads a test command card's commands (`task.inbox` for its workflow; events never carry
+   * them), retrying twice. When that fails the card says so: the person may try again, or type
+   * a command.
+   */
+  async loadTestCommandCandidates(workflowId: string): Promise<void> {
+    if (this.testCommandLoads.has(workflowId) || !this.transport) return;
+    const epoch = this.epoch;
+    const token = Symbol(workflowId);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let wake: (() => void) | null = null;
+    this.testCommandLoads.set(workflowId, {
+      token,
+      cancel: () => {
+        cancelled = true;
+        if (timer !== null) clearTimeout(timer);
+        wake?.();
+      },
+    });
+    const live = () => !cancelled && epoch === this.epoch && this.transport !== null;
+    try {
+      for (const d of this.testCommandCardsWaiting(workflowId)) if (d.testCommandLoadFailed) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: false });
+      for (const delay of TEST_COMMAND_RETRY_MS) {
+        if (delay) {
+          await new Promise<void>((r) => {
+            wake = r;
+            timer = setTimeout(r, delay);
+          });
+          timer = null;
+          wake = null;
+        }
+        if (!live()) return;
+        try {
+          await this.refreshTasks({ state: "pending", workflowId });
+        } catch {
+          continue;
+        }
+        if (!live() || !this.testCommandCardsWaiting(workflowId).length) return;
+      }
+      if (!live()) return;
+      for (const d of this.testCommandCardsWaiting(workflowId)) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: true });
+    } finally {
+      if (this.testCommandLoads.get(workflowId)?.token === token) this.testCommandLoads.delete(workflowId);
+    }
+  }
+
+  private async readTasks(opts: TaskRefresh, live: DaemonState["live"]): Promise<LawhDecision[]> {
+    const epoch = this.epoch;
     const raw = await this.request("daemon_call", {
       op: {
         op: "task_inbox",
@@ -1168,15 +1615,26 @@ export class DaemonStore {
         limit: 200,
       },
     });
+    // A read from before a stop, restart, or live reconnect describes another session.
+    if (epoch !== this.epoch || live !== this.state.live) return [];
     const out: LawhDecision[] = [];
     for (const row of arr(obj(raw)["tasks"])) {
       const id = sOrNull(obj(row)["task_id"]);
       const existing = id ? this.state.decisions.find((d) => d.id === id) : undefined;
       const normalized = this.normalizeTaskItem(row, existing);
-      if (normalized) {
-        this.upsertConfirmedDecision(normalized);
-        out.push(normalized);
+      if (!normalized) continue;
+      // A read that saw the task before it was answered, withdrawn or revised never brings
+      // the older card back.
+      const older =
+        existing &&
+        ((existing.taskRevision ?? 0) > (normalized.taskRevision ?? 0) ||
+          (existing.status === "decided" && normalized.status === "pending"));
+      if (older) {
+        out.push(existing);
+        continue;
       }
+      this.upsertConfirmedDecision(normalized);
+      out.push(normalized);
     }
     return out;
   }
@@ -1191,7 +1649,14 @@ export class DaemonStore {
     }
     const docId = current?.documentId;
     if (!current || !docId) return null;
+    const epoch = this.epoch;
+    const live = this.state.live;
     const raw = await this.request("daemon_call", { op: { op: "document_get", document_id: docId } });
+    if (epoch !== this.epoch || live !== this.state.live) return null;
+    // The decision may have been answered or revised while the document was loading.
+    current = this.state.decisions.find((d) => d.id === decisionId);
+    if (!current || current.documentId !== docId) return null;
+    if (current.documentBody) return current.documentBody;
     const env = obj(obj(raw)["envelope"]);
     const body = env["body"];
     if (!body || typeof body !== "object" || Array.isArray(body)) return null;
@@ -1208,7 +1673,7 @@ export class DaemonStore {
   private async answerTaskDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string },
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string },
   ): Promise<DecisionAnswerResult> {
     // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
     const agentChoice = /^option_\d{1,2}$/.test(optionId) ? optionId : null;
@@ -1242,18 +1707,15 @@ export class DaemonStore {
           expected_revision: current.taskRevision,
           response,
           ...(agentChoice ? { choice: agentChoice } : {}),
+          ...(response === "accept" && opts.answers?.length ? { answers: opts.answers } : {}),
+          // Sent whenever the card offered lint: empty, the person cleared it (declined).
+          ...(opts.lintCommand !== undefined ? { lint_command: opts.lintCommand.trim() } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
       });
-      const confirmedTask = obj(raw)["task"];
-      const confirmed =
-        (confirmedTask ? this.normalizeTaskItem(confirmedTask, current) : null) ?? {
-          ...current,
-          status: "decided",
-          lockedOption: optionId,
-          taskRevision: current.taskRevision + 1,
-        };
+      // Every `task.respond` reply carries the answered task (`tasks.rs` `task_respond_from`).
+      const confirmed = this.normalizeTaskItem(obj(raw)["task"], current)!;
       this.upsertConfirmedDecision(confirmed);
       const escalationTask = obj(raw)["escalation_task"];
       if (escalationTask) {
@@ -1290,7 +1752,7 @@ export class DaemonStore {
   async answerDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string } = {},
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);
     if (this.isTaskDecision(decisionId, current)) {
@@ -1378,7 +1840,7 @@ export class DaemonStore {
     this.choices = choices;
     this.configGeneration = Number(obj(resolved)["generation"]);
     this.state.config = config;
-    void this.loadChatProvider().catch(() => {});
+    void this.loadChatProvider();
   }
 
   async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {
@@ -1435,11 +1897,12 @@ export class DaemonStore {
   }
 }
 
-/** False for an account that is signed out, being removed, out of quota or cooling down. */
+/** False for an account that is signed out, being removed, out of quota, cooling down, or
+ * can't run with its tool as installed. */
 function canRunNow(account: Record<string, unknown>): boolean {
   const state = s(account["state"]);
   const status = s(account["status"]);
-  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown";
+  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown" && status !== "cannot_run";
 }
 
 /** The turn's options as the daemon takes them; undefined (not `{}`) when none is set. */

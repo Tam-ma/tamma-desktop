@@ -5,6 +5,7 @@
   multi-provider review panel matrix (siblings sharing a panel_id).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { providerLabel } from "../../usage/model";
   import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
@@ -12,9 +13,13 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { usage } from "../../stores/usage.svelte";
+  import { onlyTryAgain } from "../../usage/limits";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
   import { dockStatusLabel, formatStatusLabel, isCompletionAllDone, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
+  import MergeCommand from "../canvas/MergeCommand.svelte";
 
   let roots = $state<{ id: string; title: string; projectId: string }[]>([]);
   let rootId = $state<string | null>(null);
@@ -22,11 +27,18 @@
   let collapsed = $state<Set<string>>(new Set());
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  /** A merge-back into the person's own checkout waits on the child's branch. */
+  let readyToMerge = $state<{ message: string; command: string } | null>(null);
   let forkFor = $state<string | null>(null);
   let forkTask = $state("");
   let forkRole = $state("coder");
 
   const rows = $derived(flatten(root, collapsed));
+  /** A thread parked only because the accounts it can use are out of usage. */
+  const waitingOnLimits = (n: ThreadNode) => n.workState === "idle" && (n.waitingOn?.length ?? 0) > 0;
+  /** This thread's own waited-on accounts that still exist and can run. */
+  const waitAccounts = (n: ThreadNode) =>
+    usage.accounts.filter((a) => (n.waitingOn ?? []).includes(a.id) && a.checkEnabled !== false && a.status !== "removed");
   const matrix = $derived(panels(root));
   const selected = $derived(rows.find((r) => r.node.id === ui.treeSelection)?.node ?? null);
 
@@ -74,13 +86,23 @@
 
   async function act(label: string, op: Parameters<typeof daemon.request<"daemon_call">>[1]["op"]): Promise<void> {
     notice = null;
+    readyToMerge = null;
     error = null;
     try {
       const result = await daemon.request("daemon_call", { op });
       const diff = obj(obj(result)["diff"]);
-      notice = op.op === "thread_merge_back" && Array.isArray(diff["files"])
-        ? `${label} · ${diff["files_changed"]} files · ${diff["files"].join(", ")}`
-        : label;
+      const branch = typeof diff["branch"] === "string" ? diff["branch"].replace(/^refs\/heads\//, "") : "";
+      if (op.op === "thread_merge_back" && diff["landing"] === "ready_to_merge" && branch) {
+        readyToMerge = {
+          message: typeof diff["message"] === "string" ? diff["message"] : "",
+          command: `git merge ${branch}`,
+        };
+      }
+      notice = readyToMerge
+        ? null
+        : op.op === "thread_merge_back" && Array.isArray(diff["files"])
+          ? `${label} · ${diff["files_changed"]} files · ${diff["files"].join(", ")}`
+          : label;
       await loadTree();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -102,26 +124,27 @@
   <div class="flex min-w-0 flex-1 flex-col">
     <div class="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2 text-xs">
       <Icon name="threads" size={14} class="text-faint" />
-      <select class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
+      <select data-testid="tree-root-select" class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
         {#each roots as r (r.id)}
           <option value={r.id}>{r.title}</option>
         {/each}
       </select>
-      <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadRoots()}><Icon name="refresh" size={14} /></button>
+      <button data-testid="tree-refresh" type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadRoots()}><Icon name="refresh" size={14} /></button>
     </div>
     {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
     {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
+    {#if readyToMerge}<div class="px-3 py-1 text-xs"><MergeCommand message={readyToMerge.message} command={readyToMerge.command} /></div>{/if}
     <ul class="min-h-0 flex-1 overflow-y-auto py-1" role="tree" aria-label="Thread tree">
       {#each rows as r (r.node.id)}
         {@const a = actionsFor(r.node, r.depth === 0)}
         <li role="treeitem" aria-selected={ui.treeSelection === r.node.id} aria-expanded={r.hasChildren ? !collapsed.has(r.node.id) : undefined} data-testid="tree-node" data-thread={r.node.id}>
           <div class="group flex items-center gap-1.5 py-1 pr-2 text-xs {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-left="{8 + r.depth * 16}px">
             {#if r.hasChildren}
-              <button type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
+              <button data-testid="tree-toggle-{r.node.id}" type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
             {:else}
               <span class="w-3"></span>
             {/if}
-            <button
+            <button data-testid="tree-select-{r.node.id}"
               type="button"
               class="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
               onclick={() => {
@@ -155,25 +178,25 @@
               {/if}
             </span>
             <span class="flex gap-0.5">
-              <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label="Cancel {r.node.title}" title="Cancel" onclick={() => void act(`Cancelled ${r.node.title}`, { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
+              <button data-testid="tree-fork-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
+              <button data-testid="tree-merge-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
+              <button data-testid="tree-cancel-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label="Cancel {r.node.title}" title="Cancel" onclick={() => void act(`Cancelled ${r.node.title}`, { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
             </span>
           </div>
           {#if forkFor === r.node.id}
             <form class="flex items-center gap-1.5 py-1 pr-2" style:padding-left="{28 + r.depth * 16}px" onsubmit={(e) => void fork(e, r.node.id)} aria-label="Fork {r.node.title}">
-              <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
+              <select data-testid="tree-fork-role" class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
                 <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="tester">tester</option><option value="researcher">researcher</option>
               </select>
-              <input class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
-              <button type="submit" class="btn btn-sm">Fork</button>
+              <input {...plainText} data-testid="tree-fork-task" class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
+              <button data-testid="tree-fork-submit" type="submit" class="btn btn-sm">Fork</button>
             </form>
           {/if}
         </li>
       {/each}
       {#each daemon.projectSubThreads.filter(s => s.workflowStage) as sub (sub.id)}
         <li class="px-3 py-1 text-xs">
-          <button type="button" class="inline-flex items-center gap-1.5" onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>
+          <button data-testid="tree-open-subthread-{sub.id}" type="button" class="inline-flex items-center gap-1.5" onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>
             <span>{sub.title}</span>
             <span aria-hidden="true">·</span>
             {#if sub.status === "done"}
@@ -218,7 +241,17 @@
     {#if selected}
       <h4 class="eyebrow mt-3 mb-1">Selected</h4>
       <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
-        {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
+        {#if waitingOnLimits(selected)}
+          {@const mine = waitAccounts(selected)}
+          {@const silent = onlyTryAgain(mine)}
+          <dt class="text-faint">Waiting</dt>
+          <dd role="status" data-testid="thread-waiting-limits">
+            {silent.length ? i18n.t("limits.cantTellNamed", { account: silent.map((a) => a.label).join(", ") }) : i18n.t("limits.workResumesUnknown")}
+            {#each mine as a (a.id)}
+              <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
+            {/each}
+          </dd>
+        {:else if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
         <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
         <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>
         <dt class="text-faint">Workspace</dt><dd>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</dd>

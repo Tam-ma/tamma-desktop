@@ -5,16 +5,17 @@
 //! `WORKTREE.*` / `CHECKPOINT.*` events (refs, OIDs and attribution status — never file
 //! contents).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
 use tamma_git::{
     CheckoutMode, CreateRequest, DiffRequest, GitError, IntegrationMode, RemoveOptions,
-    RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
 
@@ -55,8 +56,33 @@ where
 /// Appends one bounded lifecycle event; failures are logged, never surfaced to the caller
 /// (the Git effect already happened and the registry is authoritative for it).
 pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&str, &str)]) {
+    if let Err(e) = try_record(store, event_type, payload, tags) {
+        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
+    }
+}
+
+/// [`record`], saying whether the store took the event. An event type the store does not know
+/// is skipped (`Ok`), as `record` skips it.
+pub(crate) fn try_record(
+    store: &Store,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
+    try_record_as(store, None, event_type, payload, tags)
+}
+
+/// [`try_record`] as `command`: the store keeps the command's receipt, and the same command
+/// appended again is not stored twice.
+pub(crate) fn try_record_as(
+    store: &Store,
+    command: Option<tamma_store::CommandIdentity>,
+    event_type: &str,
+    payload: Value,
+    tags: &[(&str, &str)],
+) -> Result<(), String> {
     let Ok(ty) = EventType::parse(event_type) else {
-        return;
+        return Ok(());
     };
     let mut event = NewEvent::new(ty, payload);
     for (k, v) in tags {
@@ -68,9 +94,9 @@ pub(crate) fn record(store: &Store, event_type: &str, payload: Value, tags: &[(&
             Err(e) => tracing::debug!(error = %e, "skipping invalid tag"),
         }
     }
-    if let Err(e) = store.append(AppendRequest::events(vec![event])) {
-        tracing::warn!(error = %e, event_type, "failed to record lifecycle event");
-    }
+    let mut request = AppendRequest::events(vec![event]);
+    request.command = command;
+    store.append(request).map(|_| ()).map_err(|e| e.to_string())
 }
 
 async fn record_async(
@@ -120,6 +146,8 @@ struct CreateParams {
     base_ref: String,
     #[serde(default)]
     mode: CheckoutMode,
+    #[serde(default)]
+    start_from_origin: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +155,10 @@ struct CreateParams {
 struct ListParams {
     #[serde(default)]
     repo_path: Option<PathBuf>,
+    /// Also report dirty, ahead/behind and disk size. These cost a `git status`, a `rev-list`
+    /// and a folder walk per worktree, so only the Settings list asks for them.
+    #[serde(default)]
+    include_status: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,11 +235,7 @@ pub(crate) async fn dispatch(
 ) -> Result<Value, RpcError> {
     match method {
         "worktree.create" => create(state, params(raw)?).await,
-        "worktree.list" => {
-            let p: ListParams = params(raw)?;
-            let list = on_workspace(state, move |ws| ws.list(p.repo_path.as_deref())).await?;
-            Ok(json!({"worktrees": list}))
-        }
+        "worktree.list" => list(state, params(raw)?).await,
         "worktree.remove" => remove(state, params(raw)?).await,
         "worktree.reconcile" => {
             let result = on_workspace(state, |ws| ws.reconcile()).await;
@@ -264,12 +292,122 @@ pub(crate) async fn dispatch(
     }
 }
 
+#[derive(Debug, Serialize)]
+struct WorktreeListItem {
+    #[serde(flatten)]
+    record: WorktreeRecord,
+    dirty: Option<bool>,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    size_bytes: Option<u64>,
+    size_approximate: Option<bool>,
+    project_id: Option<String>,
+    thread_id: Option<String>,
+    run_id: Option<String>,
+    pr_number: Option<u64>,
+    pr_url: Option<String>,
+}
+
+async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError> {
+    let threads = state.threads.clone();
+    let workflows = state.workflows.clone();
+    let connectors = state.connectors.clone();
+    let items = on_workspace(state, move |ws| {
+        let records = ws.list(p.repo_path.as_deref())?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut repo_to_project: HashMap<String, String> = HashMap::new();
+        if let Some(t) = &threads {
+            if let Ok(folders) = t.project_folders() {
+                for (id, _name, path) in folders {
+                    if let Ok(identity) = RepoIdentity::discover(ws.git(), Path::new(&path)) {
+                        repo_to_project.entry(identity.repo_id).or_insert(id);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(records.len());
+        for record in records {
+            let status = if p.include_status {
+                ws.status(&record)
+            } else {
+                tamma_git::WorktreeStatus::default()
+            };
+            let thread_link = threads.as_ref().and_then(|t| {
+                t.worktree_link(&record.worktree_id, &record.workflow_id)
+                    .ok()
+                    .flatten()
+            });
+            let mut workflow_link = workflows
+                .as_ref()
+                .and_then(|w| w.worktree_link(&record.workflow_id).ok().flatten());
+            if workflow_link.is_none() {
+                if let Some(root_wf) = thread_link
+                    .as_ref()
+                    .and_then(|t| t.root_workflow_id.as_deref())
+                {
+                    workflow_link = workflows
+                        .as_ref()
+                        .and_then(|w| w.worktree_link(root_wf).ok().flatten());
+                }
+            }
+
+            let thread_id = thread_link.as_ref().map(|t| t.thread_id.clone());
+            let run_id = workflow_link
+                .as_ref()
+                .map(|w| w.run_id.clone())
+                .or_else(|| {
+                    thread_link
+                        .as_ref()
+                        .and_then(|t| t.root_workflow_id.clone())
+                });
+            let project_id = thread_link
+                .as_ref()
+                .and_then(|t| t.project_id.clone())
+                .or_else(|| workflow_link.as_ref().and_then(|w| w.project_id.clone()))
+                .or_else(|| repo_to_project.get(&record.repo_id).cloned());
+
+            let (mut pr_number, mut pr_url) = workflow_link
+                .as_ref()
+                .map(|w| (w.pr_number, w.pr_url.clone()))
+                .unwrap_or((None, None));
+            if pr_number.is_none() && pr_url.is_none() {
+                if let (Some(c), Some(branch)) = (&connectors, record.branch.as_deref()) {
+                    if let Ok(Some(pr)) = c.cached_pr_for_branch(branch) {
+                        pr_number = Some(pr.number);
+                        pr_url = (!pr.url.is_empty()).then_some(pr.url);
+                    }
+                }
+            }
+
+            out.push(WorktreeListItem {
+                record,
+                dirty: status.dirty,
+                ahead: status.ahead,
+                behind: status.behind,
+                size_bytes: status.size_bytes,
+                size_approximate: status.size_approximate,
+                project_id,
+                thread_id,
+                run_id,
+                pr_number,
+                pr_url,
+            });
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(json!({"worktrees": items}))
+}
+
 async fn create(state: &Arc<ServerState>, p: CreateParams) -> Result<Value, RpcError> {
     let req = CreateRequest {
         repo_path: p.repo_path,
         workflow_id: p.workflow_id,
         base_ref: p.base_ref,
         mode: p.mode,
+        start_from_origin: p.start_from_origin,
     };
     record_async(
         state,
@@ -413,4 +551,20 @@ async fn restore(state: &Arc<ServerState>, p: RestoreParams) -> Result<Value, Rp
     )
     .await;
     Ok(json!({"restored": result?}))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_unrepresentable_native_reconciliation_path_returns_an_rpc_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut report = tamma_git::ReconcileReport::default();
+    report
+        .foreign_paths
+        .push(std::ffi::OsString::from_vec(vec![0xff]).into());
+    assert_eq!(
+        to_value(&report).unwrap_err().kind(),
+        Some(ErrorCode::Internal)
+    );
+    report.foreign_paths.clear();
+    assert_eq!(to_value(&report).unwrap()["foreign_paths"], json!([]));
 }

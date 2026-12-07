@@ -16,6 +16,8 @@ type ProviderOp = Extract<
       | "provider_account_register"
       | "provider_account_remove"
       | "provider_account_credential_set"
+      | "provider_account_env_set"
+      | "provider_account_env_remove"
       | "provider_account_signout"
       | "provider_setup_check"
       | "provider_login_start"
@@ -43,6 +45,9 @@ interface DemoInstance {
   credential_env_var: string | null;
   generation: number;
   removed: boolean;
+  /** Plain variables. Secret ones are kept only as names: the demo never holds a value. */
+  env?: Record<string, string>;
+  secret_env?: string[];
 }
 
 interface DemoLogin {
@@ -136,6 +141,22 @@ export class DemoProviders {
         this.signedIn.add(inst.instance_id);
         return this.instanceView(inst);
       }
+      case "provider_account_env_set":
+      case "provider_account_env_remove": {
+        const inst = this.instances.get(op.instance_id);
+        if (!inst || inst.removed) throw new TransportError("DAEMON.NOT_FOUND", `unknown instance \`${op.instance_id}\``);
+        const env = { ...(inst.env ?? {}) };
+        delete env[op.name];
+        const secrets = (inst.secret_env ?? []).filter((n) => n !== op.name);
+        if (op.op === "provider_account_env_set") {
+          if (op.secret) secrets.push(op.name);
+          else env[op.name] = op.value;
+        }
+        inst.env = env;
+        inst.secret_env = secrets;
+        inst.generation += 1;
+        return this.instanceView(inst);
+      }
       case "provider_account_signout": {
         const inst = this.instances.get(op.instance_id);
         if (!inst || inst.removed) throw new TransportError("DAEMON.NOT_FOUND", `unknown instance \`${op.instance_id}\``);
@@ -181,10 +202,11 @@ export class DemoProviders {
         const i = t.pending.findIndex((p) => p.request["request_id"] === op.request_id);
         if (i < 0) throw new TransportError("DAEMON.NOT_FOUND", "no pending approval with that request_id (it may have timed out)");
         t.pending.splice(i, 1);
-        const decision = op.decision === "deny" ? { decision: "deny", reason: op.reason ?? "denied by the operator" } : { decision: op.decision };
+        const denied = op.decision === "deny" || op.decision === "deny_always";
+        const decision = denied ? { decision: op.decision, reason: op.reason ?? "denied by the operator" } : { decision: op.decision };
         this.push(t, { type: "approval_resolved", request_id: op.request_id, decision, cause: "operator" });
-        this.push(t, { type: "tool_call_completed", call_id: "demo-call", output: op.decision === "deny" ? "denied" : "ok", is_error: op.decision === "deny" });
-        this.push(t, { type: "text_delta", text: op.decision === "deny" ? " Skipped the tool." : " Ran the tool." });
+        this.push(t, { type: "tool_call_completed", call_id: "demo-call", output: denied ? "denied" : "ok", is_error: denied });
+        this.push(t, { type: "text_delta", text: denied ? " Skipped the tool." : " Ran the tool." });
         this.finish(t, "completed");
         return { turn_id: t.turn_id, request_id: op.request_id, decision };
       }
@@ -227,6 +249,10 @@ export class DemoProviders {
       credential_source: i.credential_source,
       credential_env_var: i.credential_env_var,
       generation: i.generation,
+      environment: [
+        ...Object.entries(i.env ?? {}).map(([name, value]) => ({ name, secret: false, value })),
+        ...(i.secret_env ?? []).map((name) => ({ name, secret: true, set: true })),
+      ],
     };
   }
 

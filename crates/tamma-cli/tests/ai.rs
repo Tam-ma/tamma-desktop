@@ -3,7 +3,7 @@
 //! against a mock identity portal without any secret reaching the terminal, `login
 //! --token-stdin` never needs the value on the command line, and a paid run with
 //! sub-workflows completes end to end.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -229,7 +229,7 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_ne!(code(&unranked), 0);
     let said = String::from_utf8_lossy(&unranked.stderr);
     assert!(
-        said.contains("Settings → Providers → Roles") && said.contains("missing: chat"),
+        said.contains("Settings → Agents → Roles") && said.contains("missing: chat"),
         "{said}"
     );
     assert_eq!(mock.request_count(), before_ranking);
@@ -296,6 +296,61 @@ async fn tamma_ai_free_and_paid_flows() {
         assert!(out.status.success(), "{:?}", out);
     }
     c.call("project.add", json!({"path": repo})).await.unwrap();
+    // Unattended, with no confirmed test command: nobody can answer the card, so the run
+    // ends not done (exit 8) before anything is sent.
+    let before_unattended = mock.request_count();
+    let unattended = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--wait",
+            "--no-person",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        code(&unattended),
+        8,
+        "{}",
+        String::from_utf8_lossy(&unattended.stdout)
+    );
+    let v = stdout_json(&unattended);
+    assert_eq!(v["status"], "not_done", "{v}");
+    assert_eq!(v["failed_checks"], json!(["test_command"]), "{v}");
+    assert_eq!(mock.request_count(), before_unattended);
+    let human = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--no-person",
+        ],
+    )
+    .await;
+    assert_eq!(code(&human), 8);
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("no confirmed test command"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+    // The run is done only when Tamma's own check passes on its work: the project's confirmed
+    // test command, run in the folder the run worked in.
+    c.call(
+        "config.set_local",
+        json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["git", "diff", "--check"]}),
+    )
+    .await
+    .unwrap();
 
     let v = ok(&tamma_async(
         p,
@@ -329,6 +384,149 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_eq!(v["count"], 4);
     let v = ok(&tamma_async(p, &["ai", "run", "cancel", &run_id, "--json"]).await);
     assert_eq!(v["cancelled"], false);
+
+    // ── a run paused on a question, answered unattended (benchmark kit) ──────────────────
+    let v = ok(&tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "await-human.v1",
+            "--title",
+            "Pick a plan",
+            "--json",
+        ],
+    )
+    .await);
+    let paused_id = v["run_id"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let pending = loop {
+        let v = ok(&tamma_async(p, &["ai", "run", "pending", &paused_id, "--json"]).await);
+        if v["count"] == 1 {
+            break v;
+        }
+        assert!(std::time::Instant::now() < deadline, "never paused: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(pending["command"], "ai.run.pending");
+    assert_eq!(pending["status"], "awaiting_human");
+    assert_eq!(pending["pending"][0]["wait_id"], "wait-1");
+    let human = tamma_async(p, &["ai", "run", "pending"]).await;
+    let shown = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        shown.contains("wait-1") && shown.contains("approve"),
+        "{shown}"
+    );
+    // Only Tamma Desktop answers: the CLI is refused (and an agent session even before the
+    // daemon is asked), and the run keeps waiting.
+    const ANSWER: &str = "CLI-ANSWER-CANARY smaller plan please";
+    let refused = tamma_async(
+        p,
+        &[
+            "ai", "run", "respond", &paused_id, "wait-1", "approve", "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code(&refused), 9);
+    assert_eq!(
+        stdout_json(&refused)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
+    let home_path = p.to_path_buf();
+    let id = paused_id.clone();
+    let agent = tokio::task::spawn_blocking(move || {
+        tamma_cmd(
+            &home_path,
+            &["ai", "run", "respond", &id, "wait-1", "approve", "--json"],
+        )
+        .env(tamma_core::AGENT_SESSION_ENV, "1")
+        .output()
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(code(&agent), 9);
+    assert_eq!(
+        stdout_json(&agent)["error"]["daemonCode"],
+        "GOVERNANCE.AGENT_FORBIDDEN"
+    );
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    // A choice that was not offered is refused and the run keeps waiting.
+    c.call(
+        "brain.run.respond",
+        json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "maybe"}),
+    )
+    .await
+    .unwrap_err();
+    let v = c
+        .call(
+            "brain.run.respond",
+            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "approve",
+                   "answer": ANSWER, "answered_by": "auto"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v["responded"], true);
+    assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let v = ok(&tamma_async(p, &["ai", "run", "status", &paused_id, "--json"]).await);
+        if v["status"] == "completed" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never resumed: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let responds: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|(path, _)| path == "/v1/workflows/respond")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(responds.len(), 1);
+    assert_eq!(responds[0]["answer"], ANSWER);
+    assert_eq!(responds[0]["answered_by"], "auto");
+    let v = ok(&tamma_async(p, &["ai", "run", "events", &paused_id, "--json"]).await);
+    assert_eq!(v["command"], "ai.run.events");
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"run.resumed"), "{kinds:?}");
+    assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
+
+    let calls = ok(&tamma_async(p, &["ai", "run", "jev-calls", &paused_id, "--json"]).await);
+    let expected = c
+        .call("decision.jev_calls", json!({"run_id":paused_id}))
+        .await
+        .unwrap();
+    assert!(expected["calls"].is_array());
+    assert!(expected["totals"].is_object());
+    assert_eq!(calls["calls"], expected["calls"]);
+    assert_eq!(calls["totals"], expected["totals"]);
+    let revoke = tamma_async(
+        p,
+        &[
+            "ai",
+            "device",
+            "revoke",
+            "--device-id",
+            "unused-device",
+            "--json",
+        ],
+    )
+    .await;
+    let revoked = ok(&revoke);
+    assert_eq!(revoked["device_id"], "unused-device");
+    assert_eq!(revoked["revoked"], false);
+    assert_eq!(revoked["this_device"], false);
+    assert!(mock
+        .requests()
+        .iter()
+        .any(|(path, body)| path == "/v1/devices/revoke" && body["device_id"] == "unused-device"));
 
     let cli_disable = tamma_async(p, &["ai", "disable", "--json"]).await;
     assert_eq!(code(&cli_disable), 9);

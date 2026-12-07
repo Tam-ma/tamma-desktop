@@ -198,6 +198,20 @@ fn decomposition() -> Shape {
 fn plan() -> Shape {
     obj(vec![
         opt(
+            "acceptanceTests",
+            arr(
+                obj(vec![
+                    // A criterion that holds before the change as well (files left unchanged,
+                    // a lint that passes): its test is a guard, not a test red makes fail.
+                    opt("constraint", Shape::Lit(Lit::Bool(true))),
+                    req("criterion", stable_id()),
+                    req("test", title()),
+                ]),
+                0,
+                256,
+            ),
+        ),
+        opt(
             "addressedComments",
             arr(
                 obj(vec![
@@ -284,6 +298,7 @@ fn review() -> Shape {
                         Shape::Enum(&[
                             "correctness",
                             "security",
+                            "safety",
                             "performance",
                             "maintainability",
                             "style",

@@ -1,8 +1,9 @@
 //! P5–P7 through the local RPC boundary, with a real workflow database and no vendor key.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
-use common::{client, Home};
+use common::{client, confirm_test_command, Home};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tamma_decide::{
@@ -63,6 +64,7 @@ fn failure(code: &str, unknown: bool) -> Scripted {
         retryable: true,
         outcome_unknown: unknown,
         message: "The original reason.".into(),
+        data: None,
     })
 }
 
@@ -70,7 +72,9 @@ fn failure(code: &str, unknown: bool) -> Scripted {
 async fn reviews_keep_the_reviewers_vote() {
     for (verdict, action, mode, rounds) in [
         ("approve", "accept_nits", DecisionMode::Act, 1),
-        ("request_changes", "accept_nits", DecisionMode::Act, 2),
+        // A review whose only issues are minor or nits approves, whatever its verdict: the
+        // nits are follow-ups, never another round.
+        ("request_changes", "accept_nits", DecisionMode::Act, 1),
         ("approve", "review_again", DecisionMode::Act, 2),
         ("approve", "review_again", DecisionMode::Observe, 1),
     ] {
@@ -84,7 +88,7 @@ async fn reviews_keep_the_reviewers_vote() {
         let mut c = client(&daemon).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-        assert_eq!(wf["status"], "completed", "{wf}");
+        common::assert_ended(&wf);
         assert_eq!(
             agent
                 .calls()
@@ -118,7 +122,11 @@ async fn retries_once_only_for_a_known_transient_outcome() {
         let mut c = client(&daemon).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let wf = call(&mut c, "workflow.start", request("adl.triage")).await;
-        assert_eq!(wf["status"], status, "{wf}");
+        if status == "completed" {
+            common::assert_ended(&wf);
+        } else {
+            assert_eq!(wf["status"], status, "{wf}");
+        }
         if status == "failed" {
             assert_eq!(wf["escalation"]["code"], code);
             assert!(wf["escalation"]["message"]
@@ -198,7 +206,7 @@ async fn user_can_resume_a_failed_operation_from_its_task() {
         .contains("The original reason."));
     let response = call(&mut c,"task.respond",json!({"command_id":tamma_core::CommandId::generate(),
         "task_id":task["task_id"],"expected_revision":task["revision"],"response":"request_revision","feedback":"Signed in again."})).await;
-    assert_eq!(response["workflow"]["status"], "completed");
+    common::assert_run_ended(&mut c, &response["workflow"]["workflow_id"]).await;
     assert_eq!(agent.calls().len(), 2);
     d.script.assert_exhausted();
     daemon.shutdown().await;
@@ -268,7 +276,7 @@ async fn mixed_run_retries_a_turn_but_only_observes_the_review() {
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-    assert_eq!(wf["status"], "completed");
+    common::assert_ended(&wf);
     assert_eq!(
         agent
             .calls()
@@ -342,9 +350,9 @@ async fn exhausted_diff_review_retry_archives_the_worktree_once() {
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let mut params = request("adl.issue-to-pr");
     params["repo_path"] = json!(repo);
-    params["test_command"] = json!(["make", "test"]);
     let wf = call(&mut c, "workflow.start", params).await;
     assert_eq!(wf["status"], "failed", "{wf}");
     assert_eq!(wf["escalation"]["stage_id"], "diff_review");

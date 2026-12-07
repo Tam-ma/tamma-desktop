@@ -271,19 +271,6 @@ impl SecretRegistry {
         }
     }
 
-    /// The built-in providers: this computer's credential store (writable) and 1Password.
-    ///
-    /// `scope` separates Tamma's own entries per state folder (two `TAMMA_HOME`s on one machine
-    /// never share an entry).
-    pub fn system(scope: &str) -> Self {
-        Self {
-            providers: vec![
-                Arc::new(keychain::KeychainProvider::system(scope)),
-                Arc::new(onepassword::OnePasswordProvider::system()),
-            ],
-        }
-    }
-
     pub fn find(&self, id: &str) -> Option<&Arc<dyn SecretProvider>> {
         self.providers.iter().find(|p| p.id() == id)
     }

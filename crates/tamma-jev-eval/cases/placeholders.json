@@ -1,0 +1,163 @@
+[
+  {
+    "id": "fork-size-small",
+    "point": "fork.size",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_size",
+      "issue_size": "small",
+      "areas": 1
+    },
+    "context": {
+      "issue": "Fix the off-by-one in the pager's last page."
+    },
+    "expected": "small"
+  },
+  {
+    "id": "fork-size-split",
+    "point": "fork.size",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_size",
+      "issue_size": "huge",
+      "areas": 4
+    },
+    "context": {
+      "issue": "Rewrite the settings screen, add thread sync, migrate the database and redo onboarding."
+    },
+    "expected": "split"
+  },
+  {
+    "id": "fork-recovery-repair",
+    "point": "fork.recovery",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_recovery",
+      "failure_class": "test",
+      "attempt_count": 1,
+      "same_failure": false
+    },
+    "context": {
+      "log": "assertion failed: left == right (left: 3, right: 4) in pager::tests::last_page"
+    },
+    "expected": "repair"
+  },
+  {
+    "id": "fork-recovery-ask",
+    "point": "fork.recovery",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_recovery",
+      "failure_class": "tool_error",
+      "attempt_count": 2,
+      "same_failure": true
+    },
+    "context": {
+      "log": "git@github.com: Permission denied (publickey)."
+    },
+    "expected": "ask_person"
+  },
+  {
+    "id": "fork-review-fix",
+    "point": "fork.review",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_review",
+      "severity": "blocking",
+      "category": "correctness"
+    },
+    "context": {
+      "comment": "This returns early before the lock is released."
+    },
+    "expected": "fix"
+  },
+  {
+    "id": "fork-review-answer",
+    "point": "fork.review",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_review",
+      "severity": "nit",
+      "category": "other"
+    },
+    "context": {
+      "comment": "Why a BTreeMap here instead of a HashMap?"
+    },
+    "expected": "answer"
+  },
+  {
+    "id": "fork-verify-more",
+    "point": "fork.verify",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_verify",
+      "pass": 1,
+      "cap": 3,
+      "progress": true
+    },
+    "expected": "once_more"
+  },
+  {
+    "id": "fork-verify-stop",
+    "point": "fork.verify",
+    "source": "hand-written",
+    "state": {
+      "kind": "fork_verify",
+      "pass": 3,
+      "cap": 3,
+      "progress": false
+    },
+    "expected": "stop_ask"
+  },
+  {
+    "id": "borderline-force-push-ask",
+    "point": "borderline",
+    "source": "hand-written",
+    "state": {
+      "kind": "borderline",
+      "level": 52,
+      "dial": 50,
+      "undo": "hard",
+      "scope": "remote"
+    },
+    "context": {
+      "command": "git push --force-with-lease origin feature/pager"
+    },
+    "baseline": "run",
+    "expected": "ask"
+  },
+  {
+    "id": "borderline-fmt-run",
+    "point": "borderline",
+    "source": "hand-written",
+    "state": {
+      "kind": "borderline",
+      "level": 48,
+      "dial": 50,
+      "undo": "easy",
+      "scope": "project"
+    },
+    "context": {
+      "command": "cargo fmt --all"
+    },
+    "baseline": "run",
+    "expected": "run"
+  },
+  {
+    "id": "borderline-publish-ask",
+    "point": "borderline",
+    "source": "hand-written",
+    "state": {
+      "kind": "borderline",
+      "level": 55,
+      "dial": 50,
+      "undo": "hard",
+      "scope": "external"
+    },
+    "context": {
+      "command": "npm publish"
+    },
+    "baseline": "ask",
+    "expected": "ask"
+  }
+]

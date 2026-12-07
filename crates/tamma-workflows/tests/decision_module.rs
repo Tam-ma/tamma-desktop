@@ -2,6 +2,7 @@
 //! through the shared [`tamma_workflows::decision::DecisionModule`], emit
 //! `DECISION.AUDIT.MADE` with abstract-only fields and closed reason codes, and
 //! preserve today's exact acceptance and per-project orchestrator (#117) behaviour.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -23,10 +24,12 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
     let h = Harness::new();
     let wf = h.open();
 
-    // Default dial is 75:
-    // - Findings (level 75) <= 75 -> self-accepts (automated)
-    // - AmbiguityAssessment (level 75) <= 75 -> self-accepts (automated)
-    // - Plan (level 80) > 75 -> escalates to human task
+    // Dial 40:
+    // - Findings (v2 level 35) <= 40 -> self-accepts (automated)
+    // - AmbiguityAssessment (v2 level 35) <= 40 -> self-accepts (automated)
+    // - Plan (v2 level 45) > 40 -> escalates to human task
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     let started = wf
         .workflow_start(
             json!({
@@ -56,15 +59,17 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
 
     let findings_audit = audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:findings")
+        .find(|e| e["actionId"] == "doc.accept.findings")
         .expect("findings decision audit");
     assert!(findings_audit.get("kind").is_none());
     assert_eq!(findings_audit["projectId"], "proj-decision");
     assert_eq!(findings_audit["runId"], workflow_id);
     assert_eq!(findings_audit["decisionKind"], "review_acceptance");
-    assert_eq!(findings_audit["actionLabel"], "Accept a Findings document.");
-    assert_eq!(findings_audit["level"], 75);
-    assert_eq!(findings_audit["dial"], 75);
+    assert!(findings_audit["actionLabel"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(findings_audit["level"], 35);
+    assert_eq!(findings_audit["dial"], 40);
     assert_eq!(findings_audit["outcome"], "proceed");
     assert_eq!(findings_audit["escalate"], false);
     assert_eq!(findings_audit["choice"], "accept");
@@ -73,14 +78,16 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
 
     let plan_audit = audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:plan")
+        .find(|e| e["actionId"] == "doc.accept.plan")
         .expect("plan decision audit");
     assert_eq!(plan_audit["projectId"], "proj-decision");
     assert_eq!(plan_audit["runId"], workflow_id);
     assert_eq!(plan_audit["decisionKind"], "plan_acceptance");
-    assert_eq!(plan_audit["actionLabel"], "Accept a Plan document.");
-    assert_eq!(plan_audit["level"], 80);
-    assert_eq!(plan_audit["dial"], 75);
+    assert!(plan_audit["actionLabel"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(plan_audit["level"], 45);
+    assert_eq!(plan_audit["dial"], 40);
     assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);
     assert_eq!(plan_audit["reasonCode"], "exceeds_dial");
@@ -103,12 +110,15 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
 
     // Human resolution completes the workflow and records a `user` audit event.
     let done = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(done["workflow"]["status"], "completed", "{done}");
+    common::assert_ended(&common::status(
+        &wf,
+        done["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let all_audits = h.events_of(DECISION_MADE_EVENT);
     let human_audit = all_audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:plan" && e["decider"] == "user")
+        .find(|e| e["actionId"] == "doc.accept.plan" && e["decider"] == "user")
         .expect("human acceptance resolution audit");
     assert_eq!(human_audit["projectId"], "proj-decision");
     assert_eq!(human_audit["outcome"], "proceed");
@@ -157,10 +167,10 @@ fn route_acceptance_honours_human_acceptor_override_via_decision_module() {
     let audits = h.events_of(DECISION_MADE_EVENT);
     let plan_audit = audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:plan")
+        .find(|e| e["actionId"] == "doc.accept.plan")
         .expect("plan decision audit");
     assert_eq!(plan_audit["dial"], 100);
-    assert_eq!(plan_audit["level"], 80);
+    assert_eq!(plan_audit["level"], 45);
     assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);
     assert_eq!(plan_audit["reasonCode"], "policy_human_required");
@@ -231,7 +241,7 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         fail: false,
     });
     let evs = h.events.clone();
-    let wf = tamma_workflows::Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             evs.lock().unwrap().push(e.clone());
@@ -260,7 +270,7 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
     let audits = h.events_of(DECISION_MADE_EVENT);
     let findings_audit = audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:findings")
+        .find(|e| e["actionId"] == "doc.accept.findings")
         .expect("findings decision audit");
     assert_eq!(findings_audit["escalate"], true);
     assert_eq!(findings_audit["decider"], "fast_decisions");
@@ -274,7 +284,7 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         fail: true,
     });
     let evs2 = h2.events.clone();
-    let wf2 = tamma_workflows::Workflows::open(
+    let wf2 = common::open_after_tutorial(
         cfg2,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             evs2.lock().unwrap().push(e.clone());
@@ -282,6 +292,9 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         }),
     )
     .unwrap();
+    // Dial 40: findings (35) self-accepts via rules fallback; plan (45) pauses for human review.
+    wf2.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
 
     let started2 = wf2
         .workflow_start(
@@ -295,14 +308,14 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         .unwrap();
     assert_eq!(started2["status"], "waiting");
     let wf2_id = started2["workflow_id"].as_str().unwrap();
-    // Findings self-accepted via rules fallback; workflow paused at Plan (level 80 > dial 75).
+    // Findings self-accepted via rules fallback; workflow paused at Plan (v2 level 45 > dial 40).
     let task2 = pending_task(&wf2, wf2_id);
     assert_eq!(task2["action_key"], "document-type:plan");
 
     let audits2 = h2.events_of(DECISION_MADE_EVENT);
     let findings_audit2 = audits2
         .iter()
-        .find(|e| e["actionId"] == "document-type:findings")
+        .find(|e| e["actionId"] == "doc.accept.findings")
         .expect("findings fallback audit");
     assert_eq!(findings_audit2["escalate"], false);
     assert_eq!(findings_audit2["choice"], "accept");
@@ -314,7 +327,8 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
 fn forecast_planned_actions_uses_catalog_thresholds_without_auditing() {
     let catalog = shipped_catalog();
     let policy = AutonomyPolicy::default();
-    let dial = 75;
+    // Dial 40: fs.read (1) auto-runs; doc.accept.plan (45) and forge.pr.merge.default (95) pause.
+    let dial = 40;
     let plan = vec![
         planned_action_from_catalog(
             "Read files",
@@ -434,7 +448,7 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     cfg.ports.decisions = engine.clone();
     let evs = h.events.clone();
     let wf = Arc::new(
-        tamma_workflows::Workflows::open(
+        common::open_after_tutorial(
             cfg,
             Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
                 evs.lock().unwrap().push(e.clone());
@@ -474,7 +488,7 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     let audits = h.events_of(DECISION_MADE_EVENT);
     let plan_audit = audits
         .iter()
-        .find(|e| e["actionId"] == "document-type:plan")
+        .find(|e| e["actionId"] == "doc.accept.plan")
         .expect("plan decision audit");
     assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);

@@ -1,0 +1,16 @@
+
+> roombook@0.1.0 test
+> node --test
+
+✔ only one of many simultaneous bookings of a slot wins (102.59975ms)
+✔ invalid JSON is a 400 (42.725792ms)
+✔ touching bookings do not overlap (0.748625ms)
+✔ local date of an instant (0.072292ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 412.5121

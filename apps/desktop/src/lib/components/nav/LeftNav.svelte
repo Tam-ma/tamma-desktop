@@ -6,7 +6,7 @@
   Completed section and the app-level destinations pinned at the bottom.
 -->
 <script lang="ts">
-  import { addProjectFromWindow } from "../../shell/add-project";
+  import { openAddProject } from "../../shell/new-project.svelte";
   import { Collapsible } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -14,6 +14,7 @@
   import { windowChrome } from "../../shell/window-chrome.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import OngoingWorkflows from "./OngoingWorkflows.svelte";
   import ProjectRow from "./ProjectRow.svelte";
 
   interface Utility {
@@ -51,7 +52,7 @@
       label: "Reading",
       title: "Decisions waiting for you",
       icon: "book",
-      badge: daemon.pendingDecisions.length,
+      badge: daemon.pendingDecisions.length + daemon.approvals.length,
       active: ui.view === "inbox",
       onClick: () => ui.openView("inbox"),
     },
@@ -79,7 +80,7 @@
       <span class="text-[13px] font-semibold tracking-tight" data-tauri-drag-region>Tamma</span>
     {/if}
     <span class="flex-1 self-stretch" data-tauri-drag-region></span>
-    <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Hide sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
+    <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Hide sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()} data-testid="sidebar-hide"><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
   </div>
 
   <div class="shrink-0 px-2 pb-1">
@@ -88,6 +89,7 @@
       class="nav-row !text-faint hover:!text-fg"
       onclick={() => (ui.paletteOpen = true)}
       aria-label="Jump to project, thread or command ({SHORTCUT_LABELS.openPalette})"
+      data-testid="nav-search"
     >
       <Icon name="search" size={15} />
       <span class="flex-1 text-start">Search</span>
@@ -102,6 +104,7 @@
         class="nav-row"
         data-active={scratchActive}
         aria-current={scratchActive ? "page" : undefined}
+        data-testid="nav-scratch"
         onclick={() => {
           if (daemon.scratch) daemon.selectProject(daemon.scratch.id);
           ui.closeView();
@@ -113,24 +116,32 @@
       </button>
     {/if}
 
+    <OngoingWorkflows />
+
     <div class="mt-4 flex items-center justify-between">
       <h2 class="eyebrow flex h-7 items-center gap-1.5 px-2">
         Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
       </h2>
-      <button class="icon-btn" aria-label={i18n.t("project.add")} title={i18n.t("project.add")} disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()}><Icon name="plus" size={14}/></button>
+      <div class="flex items-center">
+        <button class="icon-btn" aria-label={i18n.t("palette.newProject")} title={i18n.t("palette.newProject")} disabled={!daemon.isLive} onclick={() => openAddProject("new")} data-testid="nav-new-project"><Icon name="sparkles" size={14}/></button>
+        <button class="icon-btn" aria-label={i18n.t("project.add")} title={i18n.t("project.add")} disabled={!daemon.isLive} onclick={() => openAddProject()} data-testid="nav-add-project"><Icon name="plus" size={14}/></button>
+      </div>
     </div>
     <ul class="space-y-px">
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
         <li class="px-2 py-1.5 text-xs text-dim">
-          <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()}>{i18n.t("project.cta")}</button>
+          <div class="flex flex-wrap gap-1.5">
+            <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => openAddProject()} data-testid="nav-add-first-project">{i18n.t("project.cta")}</button>
+            <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => openAddProject("new")} data-testid="nav-new-first-project">{i18n.t("project.option.new")}</button>
+          </div>
         </li>
       {/each}
     </ul>
 
     <Collapsible.Root open={ui.completedOpen} onOpenChange={(o) => ui.setCompletedOpen(o)} class="mt-4">
-      <Collapsible.Trigger class="eyebrow flex h-7 w-full items-center gap-1.5 rounded-control px-2 transition-colors hover:text-fg">
+      <Collapsible.Trigger data-testid="nav-completed-toggle" class="eyebrow flex h-7 w-full items-center gap-1.5 rounded-control px-2 transition-colors hover:text-fg">
         <Icon name="chevronRight" size={12} class="transition-transform duration-200 {ui.completedOpen ? 'rotate-90' : ''}" />
         Completed ({daemon.completedProjects.length})
       </Collapsible.Trigger>
@@ -155,6 +166,7 @@
         aria-pressed={u.active}
         title={u.title}
         aria-label="{u.label}{u.badge > 0 ? ` (${u.badge} pending)` : ''}"
+        data-testid="nav-view-{u.id}"
         onclick={u.onClick}
       >
         <Icon name={u.icon} size={15} stroke={1.75} />

@@ -1,4 +1,5 @@
 //! The socket-level contract used by Composer and Task View.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "../../../../crates/tammad/tests/common/mod.rs"]
 mod common;
@@ -14,6 +15,11 @@ use tamma_desktop_lib::{
     daemon_ops::execute_with_client,
 };
 use tammad::Client;
+
+/// How long one whole golden path may take. It only stops a hung test: the tests in this file
+/// run in parallel, each with its own daemon and fake providers, and on a loaded Windows runner
+/// a healthy run has taken close to a minute (#237).
+const RUN_LIMIT: Duration = Duration::from_secs(240);
 
 async fn host(client: &DaemonClient, op: Value) -> Value {
     execute_with_client(client, &serde_json::from_value(op).unwrap())
@@ -50,40 +56,57 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_request_to_reviewed_local_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(true, false, None))
         .await
         .expect("chat-to-merge timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_decisions_for_a_local_change() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, None))
         .await
         .expect("local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_account_publishes_the_reviewed_commit() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, true, None))
         .await
         .expect("publish timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_autonomy_merges_without_a_human_decision() {
-    tokio::time::timeout(
-        Duration::from_secs(59),
-        golden_path(false, false, Some(100)),
-    )
-    .await
-    .expect("autonomous local workflow timed out");
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(100)))
+        .await
+        .expect("autonomous local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_94_asks_only_for_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, Some(94)))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(94)))
         .await
         .expect("merge approval timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
+    tokio::time::timeout(
+        RUN_LIMIT,
+        verify_completion(false, false, Some(75), None, false),
+    )
+    .await
+    .expect("approved merge timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_75_an_approved_merge_into_a_dirty_root_waits() {
+    tokio::time::timeout(
+        RUN_LIMIT,
+        verify_completion(false, false, Some(75), None, true),
+    )
+    .await
+    .expect("approved merge into a dirty root timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -269,14 +292,14 @@ impl tamma_connectors::http::HttpTransport for TestForge {
 }
 
 async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
-    verify_completion(revise, remote, dial, None).await;
+    verify_completion(revise, remote, dial, None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn green_worktree_with_failing_base_test_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
-        verify_completion(false, false, Some(100), Some("tests_on_base")),
+        RUN_LIMIT,
+        verify_completion(false, false, Some(100), Some("tests_on_base"), false),
     )
     .await
     .expect("base test failure check timed out");
@@ -285,28 +308,48 @@ async fn green_worktree_with_failing_base_test_is_unfinished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partially_fulfilled_request_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
-        verify_completion(false, false, Some(100), Some("ask_completed")),
+        RUN_LIMIT,
+        verify_completion(false, false, Some(100), Some("ask_completed"), false),
     )
     .await
     .expect("partial request check timed out");
 }
 
-async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure: Option<&str>) {
+/// `dirty_root` leaves an uncommitted edit to a tracked file the work does not touch in the
+/// person's checkout, so the root cannot be fast-forwarded (#217).
+async fn verify_completion(
+    revise: bool,
+    remote: bool,
+    dial: Option<u8>,
+    failure: Option<&str>,
+    dirty_root: bool,
+) {
     let start = std::time::Instant::now();
     let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // This helper skips the system config, but Tamma's git reads it (on Windows it sets
+    // `core.autocrlf=true`). The repo's own setting keeps both sides reading files the same
+    // way, so a racily clean file Tamma checked out does not look modified here.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(
         repo.join("page.js"),
         "module.exports = (n,s) => Math.floor(n/s);",
     )
     .unwrap();
     std::fs::write(repo.join("lint.js"), "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');").unwrap();
-    let mut regression_test =
-        String::from("require('node:assert/strict').equal(require('./page')(25,10),3);");
+    // The project's test command runs every `*.test.js` file, as a real project's runner does:
+    // the change adds a test file, never edits the command Tamma's own check runs.
+    std::fs::write(
+        repo.join("test.js"),
+        "global.test = (name, fn) => fn();\nfor (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.test.js'))) require('./' + f);\n",
+    )
+    .unwrap();
+    let mut regression_test = String::from(
+        "test('pageCount(25,10) returns three pages', () => {\n  require('node:assert/strict').equal(require('./page')(25,10),3);\n});\n",
+    );
     if failure == Some("tests_on_base") {
         regression_test.push_str("if(require('child_process').execSync('git rev-parse --abbrev-ref HEAD').toString().trim()==='HEAD') process.exit(1);");
     }
@@ -317,6 +360,10 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     );
     git(&repo, &["config", "user.name", "Local Developer"]);
     git(&repo, &["config", "user.email", "local@example.invalid"]);
+    let dirty_lint = "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');\n";
+    if dirty_root {
+        std::fs::write(repo.join("lint.js"), dirty_lint).unwrap();
+    }
     progress("starting daemon");
     let forge = std::sync::Arc::new(TestForge {
         repo: repo.clone(),
@@ -364,10 +411,20 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         call(&mut c,"connector.account.bind",json!({"account_id":"fixture","kind":"github","credential":{"secret":"fixture-token"},"scopes":["repo"],"bindings":[{"project_id":project_id,"purpose":"forge"}]})).await;
     }
     if let Some(value) = dial {
-        call(&mut c, "governance.dial.set", json!({"value": value})).await;
+        // Below 94 the chat's `workflow.start` would ask first: start at 94, then lower the
+        // dial once the run has started.
+        call(
+            &mut c,
+            "governance.dial.set",
+            json!({"value": value.max(94)}),
+        )
+        .await;
+    } else {
+        // Dial 24 < workflow.start (25) so the initial chat proposes start approval.
+        call(&mut c, "governance.dial.set", json!({"value": 24})).await;
     }
     for (path, file) in [
-        ("project.test_command", "regression.test.js"),
+        ("project.test_command", "test.js"),
         ("project.lint_command", "lint.js"),
     ] {
         call(
@@ -379,11 +436,17 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     }
     progress("registering provider fixtures");
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"missing_request": failure == Some("ask_completed"), "diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+        // The Orchestrator, woken because a run is being fixed or is not done, tells the person.
+        {"match":"Tell the person in one","reply":{"message":"Tamma's own checks failed; the run waits for you."}},
+        // The one automatic fix round before merge: this fixture's failure is the checkout's.
+        {"match":"Fix only these checks.","reply":{"changed_files":[],"summary":"check-tests_on_head - Nothing in the change causes it."}},
         {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
-        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
+        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
-        {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        {"match":"Implement the plan and make","approval":"Bash","command":"node test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
+        // The review fix, matched on the implementer's own instruction: the re-review also
+        // carries the comment (its earlier issue), and must not take this rule.
+        {"match":"Address the review comments","approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
@@ -401,6 +464,10 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     } else {
         assert_eq!(proposal["flow_title"], "Fix and merge");
         assert_eq!(proposal["status"], "approval_required", "{chat}");
+        // Raise to dial 44 before starting: findings/ambiguity (35), test_spec (40),
+        // implement (25), and project file writes (25) auto-run, while plan (45),
+        // diff review (45), push (60), PR (65), and merge (95) pause for approval.
+        call(&mut c, "governance.dial.set", json!({"value": 44})).await;
         progress("approving start proposal");
         host(
             &desktop,
@@ -412,6 +479,9 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         )
         .await
     };
+    if let Some(value) = dial.filter(|d| *d < 94) {
+        call(&mut c, "governance.dial.set", json!({"value": value})).await;
+    }
     let id = &started["workflow_id"];
     let steer_id = if dial.is_none() {
         progress("waiting for plan acceptance");
@@ -419,8 +489,56 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         assert_eq!(task["action_key"], "document-type:plan", "{task}");
         assert_eq!(task["title"], "Accept the plan");
         let mut operator = client(&daemon).await;
+        let mut approver = client(&daemon).await;
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let approve_shell = async {
+            loop {
+                tokio::select! {
+                    _ = &mut done_rx => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                        let turns = call(&mut approver, "provider.turn.list", json!({})).await;
+                        if let Some(list) = turns["turns"].as_array() {
+                            for t in list {
+                                if t["workflow_id"] == *id
+                                    && t["pending_approvals"].as_u64().unwrap_or(0) > 0
+                                {
+                                    let turn_id = t["turn_id"].as_str().unwrap();
+                                    let page = call(
+                                        &mut approver,
+                                        "provider.turn.events",
+                                        json!({"turn_id": turn_id, "after_seq": 0}),
+                                    )
+                                    .await;
+                                    if let Some(pending) = page["pending_approvals"].as_array() {
+                                        for p in pending {
+                                            // While v2 shell classification is shadow-only, legacy
+                                            // `tool:shell_execute` requires dial >= 75 and pauses at dial 44.
+                                            assert_eq!(
+                                                p["request"]["tool_name"], "Bash",
+                                                "unexpected non-Bash tool approval at dial 44: {p}"
+                                            );
+                                            let req_id = p["request"]["request_id"].as_str().unwrap();
+                                            host(
+                                                &desktop,
+                                                json!({
+                                                    "op": "provider_approval_respond",
+                                                    "turn_id": turn_id,
+                                                    "request_id": req_id,
+                                                    "decision": "allow_once"
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
         progress("accepting plan and steering implementation");
-        let (steer_id, _) = tokio::join!(
+        let (steer_id, _, _) = tokio::join!(
             async {
                 if revise {
                     steer_implementation(&mut operator, &desktop, id, home.dir.path()).await
@@ -428,11 +546,17 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
                     Value::Null
                 }
             },
-            call(
-                &mut c,
-                "task.respond",
-                json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
-            )
+            async {
+                let res = call(
+                    &mut c,
+                    "task.respond",
+                    json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
+                )
+                .await;
+                let _ = done_tx.send(());
+                res
+            },
+            approve_shell,
         );
         steer_id
     } else {
@@ -440,23 +564,16 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     };
     progress("waiting for independent reviews");
 
-    let review_decisions = if dial.is_some() {
-        0
-    } else if revise {
-        2
-    } else {
-        1
-    };
-    for round in 0..review_decisions {
-        progress(&format!("waiting for review round {}", round + 1));
+    if dial.is_none() {
+        let approved_round = usize::from(revise);
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         assert_eq!(
             task["title"],
-            if round == 0 {
-                "Review 1 of the change"
-            } else {
+            if revise {
                 "Review 2 of the change"
+            } else {
+                "Review 1 of the change"
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
@@ -466,26 +583,30 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
             .iter()
             .filter(|r| r["kind"] == "diff")
             .collect();
-        assert_eq!(reviews.len(), round + 1);
+        assert_eq!(reviews.len(), approved_round + 1);
         assert_eq!(
-            reviews[round]["reviewers"][0]["account"],
+            reviews[approved_round]["reviewers"][0]["account"],
             "fixture-reviewer"
         );
-        assert_eq!(
-            reviews[round]["verdict"],
-            if revise && round == 0 {
-                "request_changes"
-            } else {
-                "approve"
-            }
-        );
-        if round > 0 {
+        assert_eq!(reviews[approved_round]["verdict"], "approve");
+        if revise {
+            // The first pending review card belongs to the second round. The engine
+            // sent the first round's findings to implementation without asking us.
+            assert_eq!(reviews[0]["verdict"], "request_changes");
+            assert_eq!(reviews[0]["revision_requested"], true);
             assert_eq!(reviews[0]["issues"][0]["description"], comment);
             assert_eq!(reviews[0]["responses"][0]["issueId"], "rounding");
             assert_eq!(
                 reviews[0]["responses"][0]["response"],
                 "Documented how partial pages round up."
             );
+            assert!(status["outputs"]["implement"]["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fix| {
+                    fix["review_id"] == reviews[0]["document_id"] && fix["passed"] == true
+                }));
         }
         let state = &status["outputs"]["implement"];
         let mut cursor = 0;
@@ -508,16 +629,13 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         )
         .await;
         assert!(diff.to_string().contains("regression.test.js"), "{diff}");
-        assert_eq!(
-            diff.to_string().contains("Round up partial pages"),
-            round == 1
-        );
+        assert_eq!(diff.to_string().contains("Round up partial pages"), revise);
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
-        progress(&format!("accepting review round {}", round + 1));
+        progress(&format!("accepting review round {}", approved_round + 1));
         let accept = call(
             &mut c,
             "task.respond",
-            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"}),
+            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{approved_round}"),"response":"accept"}),
         );
         accept.await;
     }
@@ -545,16 +663,108 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-merge","response":"accept"})).await;
         expected_cards.push(task["task_id"].clone());
     }
-    let result = loop {
+    let mut result = loop {
         let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
         if s["status"] != "running" {
             break s;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    if failure == Some("tests_on_base") {
+        // The test passes in the run's worktree but fails in Tamma's clean checkout of the
+        // change: Tamma's own check before merge catches it, one automatic fix round cannot
+        // fix it, and nothing is merged (checked below).
+        assert!(result["outputs"]["merge"].is_null(), "{result}");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        assert_eq!(result["outputs"]["fix_rounds"], 1, "{result}");
+    } else if !remote && !dirty_root {
+        // The merge is allowed (by the dial, or by the person's approval) and the person's
+        // checkout is clean and on `main`: Tamma fast-forwards it with `git merge --ff-only`
+        // (#217). A run whose own checks then fail is held as not done (checked below).
+        if failure.is_none() {
+            assert_eq!(result["status"], "completed", "{result}");
+        }
+        assert_eq!(
+            result["outputs"]["merge"]["root_fast_forward"],
+            json!({"fast_forwarded": true}),
+            "{result}"
+        );
+        assert_eq!(result["outputs"]["merge"]["merged"], true, "{result}");
+        assert_eq!(
+            git(&repo, &["rev-parse", "HEAD"]),
+            result["outputs"]["implement"]["head"].as_str().unwrap()
+        );
+        assert_eq!(git(&repo, &["status", "--porcelain=v1", "-uno"]), "");
+    } else if !remote {
+        // The person's checkout has uncommitted changes, so Tamma does not write it: the run is
+        // ready to merge, says why, and the checkout is untouched. Its work has not landed, so
+        // it is held as not done (never `completed`) until the person merges it.
+        assert_eq!(result["status"], "escalated", "{result}");
+        assert_eq!(result["escalation"]["code"], "not_done", "{result}");
+        // Its not-done question is the person's second card, after the merge approval.
+        expected_cards.push(result["escalation"]["task_id"].clone());
+        let check = &result["completion_check"];
+        assert_eq!(check["verdict"], "ready_to_merge", "{check}");
+        assert_eq!(
+            result["outputs"]["merge"]["root_fast_forward"]["blocked_by"], "uncommitted_changes",
+            "{result}"
+        );
+        assert!(
+            check["ready_to_merge"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(
+                    "(Not merged automatically: the project folder has uncommitted changes.)"
+                ),
+            "{check}"
+        );
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lint.js")).unwrap(),
+            dirty_lint
+        );
+        let branch = check["ready_to_merge"]["branch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            check["ready_to_merge"]["command"],
+            format!("git merge {branch}")
+        );
+        progress("merging the branch as the person, then checking again");
+        git(&repo, &["merge", "-q", "--ff-only", &branch]);
+        call(&mut c, "workflow.resume", json!({"workflow_id":id})).await;
+        result = loop {
+            let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
+            if s["status"] != "running" {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+    }
     let check = &result["completion_check"];
-    assert_eq!(result["status"], "completed", "{result}");
     if let Some(failed) = failure {
+        // A test failing outside the run's worktree fails Tamma's check before merge.
+        let failed = if failed == "tests_on_base" {
+            assert_eq!(check["stage"], "before_merge", "{check}");
+            "tests_on_head"
+        } else {
+            failed
+        };
+        // Not done: held for the person with the failed checks, never `completed`.
+        assert_eq!(result["status"], "escalated", "{result}");
+        assert_eq!(result["escalation"]["code"], "not_done", "{result}");
+        assert_eq!(
+            result["escalation"]["message"],
+            format!("Not done: {failed}"),
+            "{result}"
+        );
         assert_eq!(check["verdict"], "not_finished", "{check}");
         let failures: Vec<_> = check["checks"]
             .as_array()
@@ -580,7 +790,9 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     }
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(check["verdict"], "all_done", "{check}");
-    assert_eq!(check["checks"].as_array().unwrap().len(), 7);
+    // The seven landing checks and the five done gates (tests kept, test count, acceptance
+    // criteria, exact strings, named run commands).
+    assert_eq!(check["checks"].as_array().unwrap().len(), 12);
     assert!(result["escalation"].is_null());
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
@@ -599,8 +811,21 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         assert_eq!(fix["verification"]["test"]["exit_code"], 0);
         assert_eq!(fix["verification"]["lint"]["exit_code"], 0);
     }
+    // No run checkout is left once the run lands. Only the project's reusable orch worktree
+    // (`orc-…`, detached, where the project thread works too) stays.
     let trees = call(&mut c, "worktree.list", json!({})).await;
-    assert!(trees["worktrees"].as_array().unwrap().is_empty());
+    let left: Vec<_> = trees["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            !(w["workflow_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("orc-"))
+                && w["mode"] == "detached")
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
     let wt = Path::new(
         result["outputs"]["merge"]["worktree_path"]
             .as_str()
@@ -608,7 +833,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     )
     .to_path_buf();
     assert!(!wt.exists());
-    assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
     if remote {
         let pr = forge.github.gh_pr("example/repo", 1).unwrap();
         assert_eq!(pr.head_sha, state["head"]);
@@ -644,7 +869,6 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         }
     }
     let calls = fake_provider::calls(home.dir.path());
-    let mut in_worktree = false;
     let mut exchange = Vec::new();
     for t in calls {
         let prompt = t["prompt"].as_str().unwrap();
@@ -666,16 +890,23 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
             assert_eq!(evidence["base_commit"], expected_base);
             assert_eq!(evidence["test_results"].as_array().unwrap().len(), 2);
         }
-        in_worktree |= prompt.contains("Write a failing regression test");
         let cwd = Path::new(t["cwd"].as_str().unwrap()).to_path_buf();
-        assert_eq!(
-            cwd,
-            if in_worktree && !prompt.contains("Completion check. Treat the supplied evidence") {
-                wt.clone()
-            } else {
-                tamma_core::paths::canonicalize(&repo).unwrap()
-            }
-        );
+        let root = tamma_core::paths::canonicalize(&repo).unwrap();
+        if prompt.contains("Completion check. Treat the supplied evidence") {
+            assert_eq!(cwd, root);
+        } else if prompt.contains("You are Tamma.") {
+            // The orch's chat turn runs in the project's own orch worktree.
+            assert_ne!(cwd, root);
+            assert!(
+                cwd.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+                "{}",
+                cwd.display()
+            );
+        } else {
+            // Every stage, before implementation too, runs in the run's own worktree.
+            assert_eq!(cwd, wt, "{}", prompt.lines().next().unwrap_or_default());
+        }
         let review = prompt.contains("Produce a `review`");
         assert_eq!(
             t["account"],
@@ -703,7 +934,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     if !remote {
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
         assert!(Command::new("node")
-            .arg("regression.test.js")
+            .arg("test.js")
             .current_dir(&repo)
             .status()
             .unwrap()

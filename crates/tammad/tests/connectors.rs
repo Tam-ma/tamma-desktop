@@ -10,6 +10,7 @@
 //! Hermetic: deterministic in-process fake providers (no sockets beyond the daemon's own
 //! local IPC), a real store, real SQLite connector state, the real D4 Action Catalog and real
 //! system Git.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -186,7 +187,8 @@ async fn release_demo_forges_and_stacks() {
             .gh_set_branch("acme/app", b, &git(&repo, &["rev-parse", b]));
     }
 
-    // PR creation is governed: dial 75 < 85 → human confirmation required.
+    // PR creation is governed: v2 forge.pr.create is 65 → dial 60 requires human confirmation.
+    call(&mut c, "governance.dial.set", json!({"value": 60})).await;
     let e = call_err(
         &mut c,
         "forge.pr.create",
@@ -197,6 +199,28 @@ async fn release_demo_forges_and_stacks() {
     let linked = call(&mut c, "forge.pr.create", json!({"stack_id": stack_id, "account_id": "gh-work", "confirmed": true, "command_id": "link-1"})).await;
     assert_eq!(linked["created"].as_array().unwrap().len(), 2);
     assert_eq!(fx.fake.gh_pr("acme/app", 2).unwrap().base_ref, "feat-a");
+
+    let read = call(
+        &mut c,
+        "forge.pr.read",
+        json!({"account_id":"gh-work","repo":"acme/app","number":2}),
+    )
+    .await;
+    assert_eq!(read["pr"]["base_ref"], "feat-a");
+    let answer = "Reviewed the second invoice change";
+    let params = json!({"account_id":"gh-work","repo":"acme/app","number":2,"thread_id":"27","body":answer,
+        "confirmed":true,"command_id":"invoice-review-reply"});
+    let posted = call(&mut c, "forge.pr.respond", params.clone()).await;
+    let replay = call(&mut c, "forge.pr.respond", params).await;
+    assert_eq!(posted["reply"]["id"], replay["reply"]["id"]);
+    let deliveries: Vec<_> = fx
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.url.ends_with("/pulls/2/comments/27/replies"))
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].json_body()["body"], answer);
 
     // Check update + selective rerun (ci.run.trigger is automated at dial 75).
     let head_a = git(&repo, &["rev-parse", "feat-a"]);
@@ -325,7 +349,24 @@ async fn release_demo_trackers_and_publication() {
 
     // Linear: sync, then navigate the cached graph offline.
     let demo = fx.fake.linear_seed_demo();
-    let run = call(&mut c, "connector.sync.run", json!({"resource": "linear"})).await;
+    let discovery = call(
+        &mut c,
+        "connector.account.resources",
+        json!({"account_id": "linear"}),
+    )
+    .await;
+    let resource = discovery["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "linear")
+        .unwrap();
+    let run = call(
+        &mut c,
+        "connector.sync.run",
+        json!({"resource": resource["id"]}),
+    )
+    .await;
     assert_eq!(run["partial"], false);
     fx.fake.set_offline(true);
     let init = call(
@@ -364,7 +405,8 @@ async fn release_demo_trackers_and_publication() {
     assert_eq!(issues["issues"].as_array().unwrap().len(), 2);
     fx.fake.set_offline(false);
 
-    // Approved publication (tracker.issue.update is human at dial 75 → confirmed).
+    // Approved publication (tracker.issue.update is v2 level 60 → dial 55 requires confirmation).
+    call(&mut c, "governance.dial.set", json!({"value": 55})).await;
     let repo = stacked_repo(fx.home.dir.path());
     let src = json!({"repo_path": repo.to_string_lossy(), "path": "docs/design.md", "accepted_ref": "main"});
     let e = call_err(
@@ -497,5 +539,53 @@ async fn release_demo_trackers_and_publication() {
     assert!(!db
         .windows(TOKEN_LINEAR.len())
         .any(|w| w == TOKEN_LINEAR.as_bytes()));
+    daemon.shutdown().await;
+}
+
+#[path = "connectors/issue_tools.rs"]
+mod issue_tools;
+
+#[tokio::test]
+async fn connector_labels_join_discovered_accounts_without_duplicate_rows_or_logins() {
+    use tamma_decide::env_floor::{load_labels, Environment, TargetKind, LABELS_FILE};
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    for (id, token, label) in [
+        ("zzz", TOKEN_WORK, "Work"),
+        ("aaa", TOKEN_OSS, "fixture@example.invalid"),
+    ] {
+        call(
+            &mut c,
+            "connector.account.bind",
+            json!({"account_id":id,"kind":"github","label":label,
+            "credential":{"secret":token},"scopes":["repo"]}),
+        )
+        .await;
+    }
+    let target = json!({"kind":"connector","name":"ZZZ","environment":"dev","read_only_role":true,"redacting":true});
+    call(
+        &mut c,
+        "governance.environments.set",
+        json!({"targets":[target]}),
+    )
+    .await;
+    let view = call(&mut c, "governance.environments.list", json!({})).await;
+    let rows: Vec<_> = view["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "connector")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "aaa");
+    assert_eq!(rows[0]["environment"], "prod");
+    assert_eq!(rows[0]["detail"], "github · github.com");
+    assert_eq!(rows[1]["name"], "zzz");
+    assert_eq!(rows[1]["detail"], "github · github.com · Work");
+    let labels = load_labels(&fx.home.root.path().join(LABELS_FILE));
+    let (env, flags) = labels.resolve(TargetKind::Connector, Some("zzz"));
+    assert_eq!(env, Environment::Dev);
+    assert!(flags.read_only_role && flags.redacting);
     daemon.shutdown().await;
 }

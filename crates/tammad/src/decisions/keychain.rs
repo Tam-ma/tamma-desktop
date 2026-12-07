@@ -1,24 +1,111 @@
-//! The Fast decisions key as a secret reference.
+//! The OS credential store behind the daemon's own keys, scoped to one daemon state root.
 //!
-//! A small file (`<state>/secrets/decision-key.json`, no secret in it) records the
-//! [`SecretReference`] the key is read from: an entry Tamma stored in this computer's keychain,
-//! or a reference the user points at (1Password). Before this file existed the key lived in the
-//! keychain entry `app.tamma.desktop.jev/<scope>`; that entry is already a valid keychain
-//! reference, so the first load just records it — nothing is copied and nothing is deleted.
+//! * [`Keychain`]: a dedicated single-slot vault in the OS credential store
+//!   ([`crate::os_store`]): the Saqr root key.
+//! * [`DecisionKeyStore`]: the Fast-decisions (Jev) key as a secret reference. A small file
+//!   (`<state>/secrets/decision-key.json`, no secret in it) records the [`SecretReference`] the
+//!   key is read from: an entry Tamma stored in this computer's keychain (through the daemon's
+//!   [`SecretRegistry`], whose keychain is [`crate::os_store`] too), or a reference the user
+//!   points at (1Password). Before this file existed the key lived in the keychain item
+//!   [`SERVICE`]`/<scope>`; that item is already a valid keychain reference, so the first load
+//!   just records it — nothing is copied and nothing is deleted.
 //!
 //! Replacing the key stores the new value under a different entry, verifies it reads back,
 //! switches the reference, and only then deletes the previous Tamma-owned entry.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
 use tamma_connectors::{
     vault::{Secret, SecretRef, SecretVault},
     ConnectorError, Result,
 };
+use tamma_core::ErrorCode;
 use tamma_secrets::{SecretErrorKind, SecretReference, SecretRegistry, SecretValue};
+/// The keychain service of the Fast-decisions (Jev) key; the account is the state-root scope.
+pub(crate) const SERVICE: &str = "app.tamma.desktop.jev";
+/// The keychain service of the Saqr root key; the account is the state-root scope.
+pub(crate) const SAQR_SERVICE: &str = "app.tamma.desktop.saqr";
+
+/// The keychain account of a state root: a digest of its path, so no path is stored.
+pub(crate) fn scope(state_root: &Path) -> String {
+    hex::encode(Sha256::digest(state_root.as_os_str().as_encoded_bytes()))
+}
+
+/// One keychain item (`service`, account = state-root scope) seen as a vault slot `slot`,
+/// generation 1.
+#[derive(Debug)]
+pub(crate) struct Keychain {
+    service: &'static str,
+    slot: &'static str,
+    scope: String,
+}
+impl Keychain {
+    /// The Fast-decisions (Jev) key's older single slot ([`SERVICE`]) of the state root
+    /// `scope`. The key itself is now read through [`DecisionKeyStore`], which adopts this item.
+    #[cfg(test)]
+    pub(crate) fn jev(scope: String) -> Self {
+        Keychain {
+            service: SERVICE,
+            slot: "jev",
+            scope,
+        }
+    }
+    /// The Saqr root key of the state root `scope`.
+    pub(crate) fn saqr(scope: String) -> Self {
+        Keychain {
+            service: SAQR_SERVICE,
+            slot: crate::saqr_key::SLOT,
+            scope,
+        }
+    }
+    fn check(&self, account: &str, generation: u64) -> Result<()> {
+        if account != self.slot || generation != 1 {
+            return Err(ConnectorError::invalid(
+                "invalid keychain credential reference",
+            ));
+        }
+        Ok(())
+    }
+}
+fn unavailable(_: crate::os_store::StoreError) -> ConnectorError {
+    ConnectorError::new(ErrorCode::Internal, "OS credential store unavailable")
+}
+impl SecretVault for Keychain {
+    fn backend(&self) -> &'static str {
+        "os-keychain"
+    }
+    fn stage(&self, account: &str, generation: u64, secret: &Secret) -> Result<SecretRef> {
+        self.check(account, generation)?;
+        crate::os_store::set(self.service, &self.scope, secret.expose()).map_err(unavailable)?;
+        Ok(SecretRef::local(self.backend(), account, generation))
+    }
+    fn resolve(&self, account: &str, r: &SecretRef) -> Result<Secret> {
+        if r.backend != self.backend() || r.account_id != account {
+            return Err(ConnectorError::invalid(
+                "keychain credential scope mismatch",
+            ));
+        }
+        self.check(account, r.generation)?;
+        match crate::os_store::get(self.service, &self.scope).map_err(unavailable)? {
+            Some(value) => Secret::new(value.as_str()),
+            None => Err(ConnectorError::new(
+                ErrorCode::NotFound,
+                "keychain item is absent",
+            )),
+        }
+    }
+    fn prune(&self, account: &str, keep: Option<u64>) -> Result<()> {
+        self.check(account, 1)?;
+        if keep != Some(1) {
+            crate::os_store::delete(self.service, &self.scope).map_err(unavailable)?;
+        }
+        Ok(())
+    }
+}
 
 /// Keychain service the key used before secret references.
-pub(crate) const LEGACY_SERVICE: &str = "app.tamma.desktop.jev";
+pub(crate) const LEGACY_SERVICE: &str = SERVICE;
 const BACKEND: &str = "secrets";
 /// Two alternating entries, so a replacement never overwrites the key it replaces.
 const KEYS: [&str; 2] = ["decisions.jev.a", "decisions.jev.b"];
@@ -53,7 +140,7 @@ impl DecisionKeyStore {
         Ok(())
     }
 
-    fn recorded(&self) -> Result<Option<SecretReference>> {
+    fn saved_reference(&self) -> Result<Option<SecretReference>> {
         match std::fs::read(&self.path) {
             Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| {
                 ConnectorError::internal("the saved decision key reference is damaged")
@@ -87,7 +174,7 @@ impl DecisionKeyStore {
     /// The reference the key is read from: the recorded one, else the older keychain entry
     /// (recorded on first sight), else `None`.
     pub fn current(&self) -> Result<Option<SecretReference>> {
-        if let Some(r) = self.recorded()? {
+        if let Some(r) = self.saved_reference()? {
             return Ok(Some(r));
         }
         match self.registry.resolve(&self.legacy) {
@@ -172,9 +259,9 @@ impl SecretVault for DecisionKeyStore {
 
     fn resolve(&self, account: &str, r: &SecretRef) -> Result<Secret> {
         Self::check(account, r.generation)?;
-        let current = self.current()?.ok_or_else(|| {
-            ConnectorError::new(tamma_core::ErrorCode::NotFound, "decision key is absent")
-        })?;
+        let current = self
+            .current()?
+            .ok_or_else(|| ConnectorError::new(ErrorCode::NotFound, "decision key is absent"))?;
         Secret::new(self.registry.resolve(&current)?.expose())
     }
 
@@ -191,6 +278,10 @@ impl SecretVault for DecisionKeyStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "keychain/tests/slot.rs"]
+mod slot_tests;
 
 #[cfg(test)]
 mod tests {
@@ -232,7 +323,7 @@ mod tests {
             store.resolve("jev", &any()).unwrap().expose(),
             "ts_legacy_fake_key_1111"
         );
-        assert_eq!(store.recorded().unwrap().unwrap(), store.legacy);
+        assert_eq!(store.saved_reference().unwrap().unwrap(), store.legacy);
         assert_eq!(mem.len(), 1, "nothing copied");
         // Idempotent: a second load reads the same entry.
         assert_eq!(

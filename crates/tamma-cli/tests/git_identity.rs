@@ -1,4 +1,5 @@
 //! Check identity resolution in a daemon process with isolated Git settings.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 #[allow(dead_code)]
@@ -28,19 +29,27 @@ impl Drop for Daemon {
 #[tokio::test]
 async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     let home = Home::new();
-    let repo = home.path().join("project");
-    let global = home.path().join("gitconfig");
+    // Git for Windows can't read a config file by its `\\?\C:\…` spelling, which is how the
+    // state root spells itself there; the person's project and config never live in it.
+    let plain = tamma_core::paths::simplified(home.path()).to_path_buf();
+    let repo = plain.join("project");
+    let global = plain.join("gitconfig");
     std::fs::create_dir(&repo).unwrap();
     std::fs::write(&global, "").unwrap();
     let git = |args: &[&str]| {
-        assert!(Command::new("git")
+        let out = Command::new("git")
             .current_dir(&repo)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap()
-            .success());
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-qb", "main"]);
     std::fs::write(
@@ -65,8 +74,8 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     let secret = "identitytestsessionsecret0123456789abcdef";
     let mut daemon = Daemon(
         tamma_cmd(home.path(), &["daemon", "run", "--user-session-stdin"])
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
+            .env("HOME", &plain)
+            .env("XDG_CONFIG_HOME", &plain)
             .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::piped())
@@ -142,6 +151,11 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     assert!(added["git_identity_warning"].is_null());
     client.call("orc.chat", chat).await.unwrap();
     assert_eq!(fake_provider::calls(home.path()).len(), 1);
+    // Dial 40 < doc.accept.plan (45) so adl.issue-to-pr pauses at plan acceptance.
+    client
+        .call("governance.dial.set", json!({"value": 40}))
+        .await
+        .unwrap();
     assert_eq!(
         client.call("workflow.start", start).await.unwrap()["status"],
         "waiting"

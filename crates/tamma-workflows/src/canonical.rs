@@ -66,7 +66,8 @@ fn write_value(value: &Value, out: &mut String) {
 /// `JSON.stringify` escaping (identical to serde_json's: `\"`, `\\`, short escapes for
 /// `\b \f \n \r \t`, lowercase `\u00xx` for other C0 controls, everything else literal).
 fn write_string(s: &str, out: &mut String) {
-    out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
+    // Serializing a `str` into memory cannot fail.
+    out.push_str(&serde_json::to_string(s).expect("a string serializes"));
 }
 
 /// ECMAScript `Number::toString(10)` for a finite double.

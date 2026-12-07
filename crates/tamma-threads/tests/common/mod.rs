@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tamma_providers::clock::SystemClock;
+use tamma_providers::clock::{Clock, SystemClock};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tamma_store::{Store, StoreConfig};
@@ -76,13 +76,26 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
 
 impl Fx {
     pub fn new() -> Fx {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Fx {
+        Self::with_servers(clock, Vec::new())
+    }
+
+    pub fn with_servers(
+        clock: Arc<dyn Clock>,
+        servers: Vec<tamma_providers::driver::McpServerSpec>,
+    ) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);
@@ -103,10 +116,14 @@ impl Fx {
                 HubConfig {
                     providers_dir: home.join("providers"),
                     factory: factory.clone(),
-                    clock: Arc::new(SystemClock),
+                    clock,
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-                    default_mcp_servers: Vec::new(),
+                    default_mcp_servers: servers,
                     secrets: None,
+                    env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                    sign_in_keychain: std::sync::Arc::new(
+                        tamma_providers::sign_ins::NoKeychainItems,
+                    ),
                 },
                 Arc::new(|_| {}),
                 tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -224,6 +241,17 @@ impl Fx {
             .iter()
             .filter(|e| e.event_type == ty)
             .count()
+    }
+
+    pub fn events_of(&self, ty: &str) -> Vec<Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.event_type == ty)
+            .map(|e| e.payload.clone())
+            .collect()
     }
 
     pub fn rejected(&self) -> Vec<String> {

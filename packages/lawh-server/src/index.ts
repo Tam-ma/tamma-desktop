@@ -1,4 +1,4 @@
-export { handleApp, provisionTenant, LiveDO, TenantDO } from "./app-worker.js";
+export { drainPendingBlobDeletes, handleApp, provisionTenant, LiveDO, TenantDO } from "./app-worker.js";
 export { handleContent } from "./content-worker.js";
 export { blobKey, isTenantBlobKey, R2PathError, ScopedBucket } from "./r2-paths.js";
 export { humanWriteAllowed } from "./origin.js";

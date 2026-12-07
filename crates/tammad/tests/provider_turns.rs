@@ -1,6 +1,7 @@
 //! Wave 13D end-to-end daemon tests: streaming `provider.turn.*` RPCs (start → events →
 //! approval → steer → completed, cancel, fail-closed approval timeout), guided setup, official
 //! login tracking and explicit model refresh — all against deterministic scripted drivers.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -12,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
-use tamma_providers::driver::{ErrorKind, ProviderError};
+use tamma_providers::driver::{ErrorKind, ProviderError, TokenUsage};
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::setup::{AuthState, AuthStatus, LoginOutcome, LoginProgress};
 use tamma_providers::{AmbientEnv, HubConfig};
@@ -36,6 +37,8 @@ async fn start_with(
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: mcp,
         secrets: None,
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
     tammad::start(config).await.unwrap()
 }
@@ -115,6 +118,7 @@ async fn streaming_turn_with_approval_and_steering_completes() {
             approval_tool: Some("Bash".into()),
             wait_for_steer: true,
             text_after: " done".into(),
+            ..Default::default()
         });
 
     let started = c
@@ -234,9 +238,39 @@ async fn streaming_turn_with_approval_and_steering_completes() {
         .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
         .collect();
     assert!(!streamed.is_empty());
-    assert!(streamed
-        .iter()
-        .all(|e| e["payload"]["event"]["type"] != "text_delta"));
+    // Deltas, and every chunk with its own durable record, stay in the live buffer only (the
+    // follower above still saw `tool_call_completed`): the tool call is ACT.TOOL.*, the
+    // session's start ACT.SESSION.STARTED.
+    for kind in tamma_providers::turns::LIVE_ONLY {
+        assert!(
+            streamed
+                .iter()
+                .all(|e| e["payload"]["event"]["type"] != kind),
+            "{kind} was stored"
+        );
+    }
+    let recorded = |ty: &str| {
+        replay["events"].as_array().unwrap().iter().any(|e| {
+            // A slimmed act event leaves out a `workflowId` its thread tag already names.
+            let thread = e["tags"]
+                .as_array()
+                .and_then(|tags| {
+                    tags.iter()
+                        .find(|t| t["key"] == tamma_core::act_events::TAG_THREAD)
+                })
+                .and_then(|t| t["value"].as_str());
+            e["type"] == ty
+                && tamma_core::act_events::envelope(ty, &e["payload"], thread).workflow_id
+                    == Some("wf-live")
+        })
+    };
+    for ty in [
+        "ACT.TOOL.STARTED",
+        "ACT.TOOL.COMPLETED",
+        "ACT.SESSION.STARTED",
+    ] {
+        assert!(recorded(ty), "{ty}");
+    }
 
     // `provider.turn.run` is unchanged.
     let r = c
@@ -248,6 +282,168 @@ async fn streaming_turn_with_approval_and_steering_completes() {
         .unwrap();
     assert_eq!(r["status"], "completed", "{r}");
     daemon.shutdown().await;
+}
+
+/// Runs one scripted turn to its end (it reports a session start, a rate limit on the
+/// `session` window at 25% and its usage) and returns the store's events.
+async fn finished_turn(daemon: &RunningDaemon, factory: &Arc<ScriptedFactory>) -> Vec<Value> {
+    let mut c = client(daemon).await;
+    register_claude(&mut c, "work").await;
+    factory
+        .account("work")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "done".into(),
+            ..Default::default()
+        });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-read", "run_id": "wf-read", "project_id": "work", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let replay = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 512}))
+        .await
+        .unwrap();
+    let events = replay["events"].as_array().unwrap().clone();
+    let stored_kinds: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
+        .map(|e| &e["payload"]["event"]["type"])
+        .collect();
+    for kind in ["session_started", "usage_updated"] {
+        assert!(!stored_kinds.contains(&&json!(kind)), "{kind} was stored");
+    }
+    // Every status a turn reports is kept, in order: the account's limits keep only a window's
+    // latest reading.
+    assert!(stored_kinds.contains(&&json!("rate_limit_observed")));
+    events
+}
+
+/// The desktop usage display (`provider.usage.totals`) reads a turn's tokens from its
+/// COST.TURN.RECORDED, not from the streamed usage chunk, which is no longer stored.
+#[tokio::test]
+async fn the_usage_display_reads_a_turns_tokens_from_its_cost_record() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let events = finished_turn(&daemon, &factory).await;
+    assert!(events.iter().any(|e| e["type"] == "COST.TURN.RECORDED"));
+    let mut c = client(&daemon).await;
+    let totals = c
+        .call("provider.usage.totals", json!({"run_id": "wf-read"}))
+        .await
+        .unwrap();
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert!(
+        totals["total"]["tokens"]["output"].as_u64().unwrap() > 0,
+        "{totals}"
+    );
+    daemon.shutdown().await;
+}
+
+/// The quota view (`provider.quota.snapshot`, behind the desktop's limits UI) reads a turn's
+/// rate-limit report from the account's limits, filled by the driver's tap before the report
+/// reaches the turn registry, not from the streamed chunk, which is no longer stored.
+#[tokio::test]
+async fn the_quota_view_reads_a_turns_rate_limit_from_the_account() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    finished_turn(&daemon, &factory).await;
+    let mut c = client(&daemon).await;
+    let snapshot = c
+        .call("provider.quota.snapshot", json!({"instance_id": "work"}))
+        .await
+        .unwrap();
+    let windows = snapshot["accounts"][0]["windows"].as_array().unwrap();
+    assert!(
+        windows
+            .iter()
+            .any(|w| w["id"] == "session" && w["used_percent"] == 25.0),
+        "{snapshot}"
+    );
+    daemon.shutdown().await;
+}
+
+/// A turn that ends without finishing, after its tool streamed usage as running totals (as
+/// Codex's `thread/tokenUsage/updated` does): failed, or cancelled while it waits. Returns the
+/// run's usage totals.
+async fn unfinished_turn_totals(cancel: bool) -> Value {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register_claude(&mut c, "work").await;
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    factory
+        .account("work")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            wait_for_steer: cancel,
+            fail: (!cancel).then_some(ErrorKind::Unknown),
+            ..Default::default()
+        });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-spent", "run_id": "wf-spent", "project_id": "work", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    if cancel {
+        events_until(&mut c, &turn_id, &mut after, |e| {
+            e["type"] == "usage_updated"
+        })
+        .await;
+        c.call("provider.turn.cancel", json!({"turn_id": turn_id}))
+            .await
+            .unwrap();
+    }
+    let (_, page) = events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let want = if cancel { "cancelled" } else { "failed" };
+    assert_eq!(page["status"], want, "{page}");
+    let totals = c
+        .call("provider.usage.totals", json!({"run_id": "wf-spent"}))
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+    totals
+}
+
+/// A failed turn's spent tokens are recorded (its last running total, not the totals summed),
+/// so the usage display counts them.
+#[tokio::test]
+async fn a_failed_turn_records_the_tokens_it_spent() {
+    let totals = unfinished_turn_totals(false).await;
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["input"], 9, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["output"], 3, "{totals}");
+}
+
+/// A cancelled turn's spent tokens are recorded too.
+#[tokio::test]
+async fn a_cancelled_turn_records_the_tokens_it_spent() {
+    let totals = unfinished_turn_totals(true).await;
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["input"], 9, "{totals}");
+    assert_eq!(totals["total"]["tokens"]["output"], 3, "{totals}");
 }
 
 #[tokio::test]
@@ -265,6 +461,7 @@ async fn cancel_and_approval_timeout_fail_closed() {
         approval_tool: Some("Write".into()),
         wait_for_steer: false,
         text_after: "".into(),
+        ..Default::default()
     });
     let started = c
         .call(
@@ -295,6 +492,7 @@ async fn cancel_and_approval_timeout_fail_closed() {
         approval_tool: Some("Bash".into()),
         wait_for_steer: true,
         text_after: "".into(),
+        ..Default::default()
     });
     let started = c
         .call(
@@ -392,6 +590,7 @@ async fn setup_check_login_and_models_refresh() {
             verification_uri: Some("https://example.com/device".into()),
             user_code: Some("ABCD-EFGH".into()),
             message: None,
+            awaiting_code: None,
         },
         Ok(LoginOutcome {
             verified: true,
@@ -596,12 +795,29 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
                 serde_json::from_value(json!({"output":valid_example(kind).to_string()})).unwrap(),
             );
         }
+        if with_codex {
+            // The reviewer that takes over approves the plan the review names.
+            factory.account("a").next_turn_from(|req| {
+                let subject = req
+                    .input
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Review subject: "))
+                    .expect("the review names its subject");
+                let (kind, rest) = subject.split_once(':').unwrap();
+                let (id, revision) = rest.rsplit_once('@').unwrap();
+                let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
+                    "subject":{"kind":kind,"id":id,"revision":revision}});
+                serde_json::from_value(json!({"output":answer.to_string()})).unwrap()
+            });
+        }
         if !with_codex {
-            factory
-                .account("a")
-                .fail_next_turn(ProviderError::unsupported(
-                    "Review fixture stopped after dispatch",
-                ));
+            for _ in 0..2 {
+                factory
+                    .account("a")
+                    .fail_next_turn(ProviderError::unsupported(
+                        "Review fixture stopped after dispatch",
+                    ));
+            }
         }
         client
             .call("governance.dial.set", json!({"value":100}))
@@ -663,65 +879,62 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
             daemon.shutdown().await;
             continue;
         }
-        let authored = factory.account("a").requests();
-        assert_eq!(authored.len(), 3, "{run}");
-        assert!(authored[2]
-            .input
-            .contains("Role: planner / action: plan-work"));
+        // The other provider reviews first. It cannot take the review, so the review gives way
+        // to the next reviewer, another model of the author's account in a fresh session; the
+        // run never stops on one failing reviewer.
         let reviewed = factory.account("b").requests();
-        assert_eq!(reviewed.len(), 1, "{run}");
         assert!(reviewed[0]
             .input
             .contains("Role: reviewer / action: review"));
-        let reason = "Review fixture stopped after dispatch";
+        let authored = factory.account("a").requests();
+        assert!(authored[2]
+            .input
+            .contains("Role: planner / action: plan-work"));
+        let review = &authored[3];
+        assert!(review.input.contains("Role: reviewer / action: review"));
+        assert_ne!(
+            review.model, "sonnet",
+            "not the model the plan was written with"
+        );
+        assert!(review.native_thread_id.is_none(), "fresh session");
+        assert!(review.handoff.is_none(), "no handoff of the author's turns");
+        assert_ne!(run["status"], "failed", "{run}");
+        // The review the next reviewer took completed: the plan was approved and the run ended.
+        common::assert_run_ended(&mut client, &run["workflow_id"]).await;
         assert!(
-            run["escalation"]["message"]
-                .as_str()
+            run["review_history"]
+                .as_array()
                 .unwrap()
-                .contains(reason),
+                .iter()
+                .any(|r| r["stage"] == "plan" && r["verdict"] == "approve"),
             "{run}"
         );
+        // The failed reviewer is on record, handing the turn on rather than ending it.
         let replay = client
             .call("events.replay", json!({"after_seq":"0","limit":512}))
             .await
             .unwrap();
-        for kind in [
-            "WORKFLOW.RUN.FAILED",
-            "WORKFLOW.STAGE.FAILED",
-            "SUBTHREAD.STATUS.CHANGED",
-        ] {
-            assert!(
-                replay["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|event| event["type"] == kind
-                        && event["payload"]["failure"]["message"]
-                            .as_str()
-                            .is_some_and(|s| s.contains(reason))),
-                "{kind}"
-            );
-        }
-        let docs = client
-            .call(
-                "document.list",
-                json!({"workflow_id":run["workflow_id"], "document_type":"plan"}),
-            )
-            .await
-            .unwrap();
-        let plan = &docs["documents"][0]["envelope"];
-        let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
-            "subject":{"kind":"document","id":plan["documentId"],"revision":plan["revision"].to_string()}});
-        factory
-            .account("b")
-            .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
-        let resumed = client
-            .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
-            .await
-            .unwrap();
-        assert_eq!(resumed["status"], "completed", "{resumed}");
-        assert_eq!(factory.account("a").requests().len(), 3);
-        assert_eq!(factory.account("b").requests().len(), 2);
+        let failed: Vec<&Value> = replay["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["type"] == tamma_providers::events::TURN_FAILED
+                    && e["payload"]["accountId"] == "b"
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["payload"]["failover"], true, "{failed:?}");
+        assert_eq!(
+            failed[0]["payload"]["error"]["message"],
+            "Review fixture stopped after dispatch"
+        );
         daemon.shutdown().await;
     }
 }
+
+#[path = "provider_turns/approval_choices.rs"]
+mod approval_choices;
+
+#[path = "provider_turns/account_settings.rs"]
+mod account_settings;

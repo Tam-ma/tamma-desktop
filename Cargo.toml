@@ -1,13 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/tamma-agy-usage",
     "crates/tamma-brain-client",
     "crates/tamma-cli",
     "crates/tamma-computer-use",
     "crates/tamma-connectors",
+    "crates/tamma-context",
     "crates/tamma-core",
     "crates/tamma-decide",
     "crates/tamma-git",
+    "crates/tamma-jev-eval",
     "crates/tamma-lawh",
     "crates/tamma-mcp",
     "crates/tamma-providers",
@@ -15,6 +18,9 @@ members = [
     "crates/tamma-saqr",
     "crates/tamma-saqr-ffi",
     "crates/tamma-secrets",
+    "crates/tamma-sandbox",
+    "crates/tamma-sensitive-paths",
+    "crates/tamma-shell-reader",
     "crates/tamma-store",
     "crates/tamma-threads",
     "crates/tamma-workflows",
@@ -22,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.55"
 edition = "2021"
 rust-version = "1.89"
 license = "UNLICENSED"
@@ -33,6 +39,8 @@ publish = false
 tamma-brain-client = { path = "crates/tamma-brain-client" }
 tamma-computer-use = { path = "crates/tamma-computer-use" }
 tamma-connectors = { path = "crates/tamma-connectors" }
+tamma-context = { path = "crates/tamma-context" }
+tamma-agy-usage = { path = "crates/tamma-agy-usage" }
 tamma-core = { path = "crates/tamma-core" }
 tamma-decide = { path = "crates/tamma-decide" }
 tamma-git = { path = "crates/tamma-git" }
@@ -43,6 +51,8 @@ tamma-pty = { path = "crates/tamma-pty" }
 tamma-saqr = { path = "crates/tamma-saqr" }
 tamma-saqr-ffi = { path = "crates/tamma-saqr-ffi" }
 tamma-secrets = { path = "crates/tamma-secrets" }
+tamma-sandbox = { path = "crates/tamma-sandbox" }
+tamma-sensitive-paths = { path = "crates/tamma-sensitive-paths" }
 tamma-store = { path = "crates/tamma-store" }
 tamma-threads = { path = "crates/tamma-threads" }
 tamma-workflows = { path = "crates/tamma-workflows" }
@@ -52,8 +62,10 @@ argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "ze
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 bytes = "1"
+crc32fast = "1.5"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
+embed-resource = "3.0"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 flate2 = "1"
 getrandom = "0.2"
@@ -78,6 +90,7 @@ tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 toml = "0.9"
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal", "time", "fs"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 tracing = "0.1"
@@ -87,6 +100,7 @@ uniffi = "0.29"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
 zeroize = "1"
+zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -109,6 +123,16 @@ debug = false
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Store B's tests redact and compress values up to its 32 MiB blob cap.
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.release]

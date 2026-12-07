@@ -8,7 +8,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { guidanceFor, normalizeBrainRun, normalizeBrainStatus, normalizeRunList, shortThumb } from "../../brain/tamma-ai";
+import { guidanceFor, normalizeBrainStatus, shortThumb } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
@@ -29,16 +29,18 @@ describe("Wave 14C Tamma AI normalizers", () => {
     expect(normalizeBrainStatus(null).deviceId).toBe("");
   });
 
-  it("normalizes runs one level deep and maps guidance codes", () => {
-    const run = normalizeBrainRun({
-      run_id: "r1",
-      status: "retired",
-      last_error_code: "WORKFLOW.VERSION_RETIRED",
-      children: [{ run_id: "c1", depth: 1, parent_run_id: "r1", children: [{ run_id: "deep" }] }],
-    });
-    expect(run.errorCode).toBe("WORKFLOW.VERSION_RETIRED");
-    expect(run.children[0]?.children).toEqual([]);
-    expect(normalizeRunList({ runs: [{ run_id: "a" }, 5] })).toHaveLength(2);
+  it("reads the engine defensively: full by default, choosable only for a signed-in paid seat", () => {
+    const odd = normalizeBrainStatus({ engine: "fast", engine_choice: 3, engine_choosable: true, signed_in: false });
+    expect(odd.engine).toBe("full");
+    expect(odd.engineChoice).toBe("full");
+    expect(odd.engineChoosable).toBe(false);
+    const lite = normalizeBrainStatus({ engine: "lite", engine_choice: "lite", engine_choosable: true, signed_in: true });
+    expect(lite.engine).toBe("lite");
+    expect(lite.engineChoice).toBe("lite");
+    expect(lite.engineChoosable).toBe(true);
+  });
+
+  it("maps guidance codes", () => {
     expect(guidanceFor("ENTITLEMENT.TAMMA_AI_REQUIRED")).toBe("entitlement");
     expect(guidanceFor("WORKFLOW.VERSION_RETIRED")).toBe("retired");
     expect(guidanceFor("CELL.UNAVAILABLE")).toBe("cell");
@@ -60,26 +62,28 @@ describe("Wave 14C Tamma AI panel", () => {
     vi.restoreAllMocks();
   });
 
-  it("starts Free, switches to Tamma AI, registers and revokes the device", async () => {
+  it("starts Free, switches to Tamma AI, links and unlinks the device", async () => {
     const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
     expect(screen.getByRole("radio", { name: "On this computer" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("Your coding tools plan the steps themselves. Free.");
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not in use. Planning on this computer.");
+    // The demo account is signed in: the page says so, and that this computer isn't linked.
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. This computer isn't linked yet.");
+    expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Not linked");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
-    expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
+    expect(screen.getByTestId("tamma-ai-link-why")).toHaveTextContent("Linking turns Tamma AI on.");
 
     await userEvent.click(screen.getByRole("radio", { name: "Tamma AI" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. Connect this computer to use Tamma AI.");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. This computer isn't linked yet.");
 
-    await userEvent.click(screen.getByRole("button", { name: "Accept and connect this computer" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
+    await userEvent.click(screen.getByRole("button", { name: "Accept and link this computer" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Linked"));
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
 
-    await userEvent.click(screen.getByRole("button", { name: "Disconnect this computer" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
+    await userEvent.click(screen.getByRole("button", { name: "Unlink this computer" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Not linked"));
 
     expect(opsSent(spy).map((op)=>op["op"]).indexOf("brain_workflow_consent")).toBeLessThan(opsSent(spy).map((op)=>op["op"]).indexOf("brain_device_register"));
     const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);
@@ -88,23 +92,38 @@ describe("Wave 14C Tamma AI panel", () => {
     for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
   });
 
-  it("shows entitlement guidance in Free mode and retirement guidance for a retired playbook", async () => {
+  it("lets a paid seat choose the engine and shows why a signed-out one cannot", async () => {
+    const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toBeInTheDocument());
-    await tammaAi.startRun("feature.v1", "Fix retry loop");
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "ENTITLEMENT.TAMMA_AI_REQUIRED"));
-    expect(screen.getByRole("alert")).toHaveTextContent("This needs Tamma AI");
-
+    // Only shown with Tamma AI on.
+    expect(screen.queryByTestId("tamma-ai-engine")).toBeNull();
     await tammaAi.setEnabled(true);
-    await tammaAi.register();
-    await tammaAi.startRun("legacy.v0", "Old flow");
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "WORKFLOW.VERSION_RETIRED"));
-    expect(screen.getByRole("alert")).toHaveTextContent("workflow version was retired");
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine")).toHaveAttribute("data-engine", "full"));
+    const full = screen.getByTestId("tamma-ai-engine-full");
+    const lite = screen.getByTestId("tamma-ai-engine-lite");
+    expect(full).toHaveAttribute("aria-checked", "true");
+    expect(lite).toBeEnabled();
+    expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Lite runs a smaller set of workflows");
 
-    await tammaAi.startRun("feature.v1", "Fix retry loop");
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    expect(tammaAi.lastRun?.status).toBe("completed");
-    expect(tammaAi.lastRun?.children).toHaveLength(2);
+    // Signed in and connected, the account names the engine in use.
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
+    await tammaAi.link(true);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI (full)"));
+
+    await userEvent.click(lite);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine")).toHaveAttribute("data-engine", "lite"));
+    expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI Lite");
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
+    expect(opsSent(spy)).toContainEqual({ op: "brain_configure", engine: "lite" });
+
+    // Signed out, the seat counts as free: Lite, and the choice is disabled with the reason.
+    await tammaAi.signOut();
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-full")).toBeDisabled());
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toBeDisabled();
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Sign in with a paid plan to choose the engine.");
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
   });
 
   it("renders in Arabic (RTL) with translated mode labels", async () => {

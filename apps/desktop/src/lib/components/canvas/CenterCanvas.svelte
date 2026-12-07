@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
+  import { i18n } from "../../i18n/i18n.svelte";
   import { LOCKED_SIZES, ui } from "../../stores/ui.svelte";
   import DockStrip from "../dock/DockStrip.svelte";
   import SubThreadDock from "../dock/SubThreadDock.svelte";
@@ -25,7 +26,7 @@
           {#if ui.view === "orc"}<OrcThread />{:else}<GlobalView />{/if}
         </Pane>
         {#if showDock}
-          <PaneResizer />
+          <PaneResizer aria-label={i18n.t("pane.resize.dock")} data-testid="resize-dock" />
           <Pane order={2} defaultSize={dockPct} minSize={12} maxSize={75}>
             <SubThreadDock />
           </Pane>

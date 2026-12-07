@@ -6,17 +6,26 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
+import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
+import { formatStatusLabel } from "../workflows/completion";
+import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
+import { clarificationQuestions } from "../lawh/clarification";
+import { isOpaqueId } from "../lawh/document-view";
+import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type ChatQuotaOffer,
   type CompletionAskedItem,
   type CompletionCheck,
   type CompletionNextAction,
   type CompletionNextStep,
   type CompletionVerdict,
+  type ReadyToMerge,
   type DecisionOption,
   type FailoverReason,
   type LawhDecision,
@@ -28,17 +37,20 @@ import {
   type RunCompletionItem,
   type SenderKind,
   type StoredEvent,
+  type SubThreadMeta,
   type SubThreadStatus,
   type TaskItem,
   type TaskPriority,
   type TaskStatus,
   type UsageMeter,
+  type RunOrigin,
   type WorkflowRunState,
   type WorkflowRunStatus,
 } from "../ipc/types";
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
 import { isDifferentCompanySwitch } from "../usage/handoff";
+import { formatResetTime, normalizeLimit } from "../usage/limits";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
   type DeviceStatus,
@@ -66,6 +78,8 @@ import {
   recordDevicePairingRequested,
   recordDeviceSessionStarted,
   recordPolicyChange,
+  recordRepoHygiene,
+  recordCommitPush,
   recordRemoteRouteSelected,
   type DaemonState,
   type Effect,
@@ -78,6 +92,9 @@ export const PROJECTED_TYPES = [
   "PROJECT.REGISTRATION.RECORDED",
   "PROJECT.REGISTRATION.REMOVED",
   "PROJECT.COMPLETION.FLAGGED",
+  "PROJECT.JEV_REASONING.CHANGED",
+  "REPO.HYGIENE.RECORDED",
+  "REPO.COMMIT_PUSH.RECORDED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
   "ORC.PEER.APPROVAL_REQUIRED",
@@ -88,6 +105,7 @@ export const PROJECTED_TYPES = [
   "ORC.PEER.TIMED_OUT",
   "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
+  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
@@ -106,6 +124,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER.QUOTA.RECOVERED",
+  "PROVIDER.LIMIT.NOTICE",
   "LAWH.DECISION.PUBLISHED",
   "LAWH.DECISION.LOCKED",
   "TASK.GATE.CANCELLED",
@@ -119,6 +138,27 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "REQUIREMENTS.RUN.STARTED",
+  "REQUIREMENTS.RUN.STEPPED",
+  "REQUIREMENTS.RUN.WAITING",
+  "REQUIREMENTS.RUN.ANSWERED",
+  "REQUIREMENTS.RUN.COMPLETED",
+  "REQUIREMENTS.RUN.ESCALATED",
+  "REQUIREMENTS.RUN.HALTED",
+  "REQUIREMENTS.RUN.CANCELLED",
+  "REQUIREMENTS.ROUTE.ASKED",
+  "REQUIREMENTS.ROUTE.RESOLVED",
+  "DEVRUN.RUN.STARTED",
+  "DEVRUN.RUN.STEPPED",
+  "DEVRUN.RUN.WAITING",
+  "DEVRUN.RUN.ANSWERED",
+  "DEVRUN.RUN.COMPLETED",
+  "DEVRUN.RUN.ESCALATED",
+  "DEVRUN.RUN.HALTED",
+  "DEVRUN.RUN.CANCELLED",
+  "DEVRUN.RUN.STALLED",
+  "DEVRUN.RUN.RETRIED",
+  "DEVRUN.HANDOFF.STARTED",
   "WORKFLOW.RUN.STARTED",
   "WORKFLOW.RUN.WAITING",
   "WORKFLOW.RUN.ESCALATED",
@@ -159,6 +199,20 @@ export function seqGreater(a: string, b: string): boolean {
   return x.length !== y.length ? x.length > y.length : x > y;
 }
 
+/** The cards of a failed start by the daemon's closed code (`ORC.START.*`). */
+const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }>([
+  ["ORC.START.BAD_ARGUMENTS", { label: "chat.startRefused.label", detail: "chat.startRefused.detail" }],
+  ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
+]);
+
+/** Why a turn that meant to start work ended with none started and none waiting on you. */
+const NOT_STARTED_DETAILS = new Map<string, MessageKey>([
+  ["refused", "chat.notStarted.refused"],
+  ["failed", "chat.notStarted.failed"],
+  ["denied", "chat.notStarted.denied"],
+  ["not_called", "chat.notStarted.notCalled"],
+]);
+
 const TOOL_ACTIVITY: Record<string, string> = {
   "workflow.list": "Tamma looked up available flows",
   "workflow.start": "Tamma started work",
@@ -168,20 +222,26 @@ const TOOL_ACTIVITY: Record<string, string> = {
   "schedule.list": "Tamma checked schedules",
   "governance.dial.get": "Tamma checked your autonomy settings",
   "provider.accounts": "Tamma checked your AI accounts",
-  "workflow.cancel": "Tamma stopped a run",
-  "schedule.run_now": "Tamma started a scheduled run",
+  "workflow.cancel": "Tamma stopped a request",
+  "schedule.run_now": "Tamma started a scheduled request",
 };
 
 /** Tamma's built-in tools, as "<who> <did what>". */
 const BUILTIN_ACTIVITY: Record<string, string> = {
   "issue.read": "read an issue",
   "issue.update": "updated an issue",
+  "issue.create": "created an issue",
+  "issue.find": "looked for issues to work on",
   "issue.work": "started work on an issue",
   "watch.file": "started watching project files",
   "watch.alert": "started watching issues or alerts",
   "wake.schedule": "scheduled a wake-up",
   "watch.list": "checked its watchers",
   "watch.cancel": "cancelled a watcher",
+  "providers.limits": "checked account limits",
+  "providers.models": "checked available models",
+  "chat.history": "read project chat history",
+  "thread.history": "read thread history",
 };
 for (const [tool, did] of Object.entries(BUILTIN_ACTIVITY)) TOOL_ACTIVITY[tool] = `Tamma ${did}`;
 
@@ -189,6 +249,7 @@ const WAKE_REASON: Record<string, string> = {
   wake: "Scheduled wake-up",
   file: "Watched files changed",
   alert: "Watched issues or alerts changed",
+  "run.failed": "Work hit an issue, so Tamma is picking the next step",
 };
 
 type Payload = Record<string, unknown>;
@@ -199,6 +260,28 @@ const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
 
+/** The quota notice an out-of-usage chat reply carries (`ORC.MESSAGE.APPENDED.quota`). */
+export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const q = v as Payload;
+  const workflowId = str(q, "workflow_id");
+  const accountId = str(q, "account_id");
+  if (!workflowId || !accountId) return null;
+  const to = q["switch_to"] && typeof q["switch_to"] === "object" ? (q["switch_to"] as Payload) : null;
+  const instanceId = to ? str(to, "instance_id") : null;
+  const offerId = to ? str(to, "offer_id") : null;
+  return {
+    workflowId,
+    accountId,
+    window: str(q, "window"),
+    resetsAt: num(q, "resets_at_ms"),
+    switchTo:
+      instanceId && offerId
+        ? { offerId, instanceId, model: (to && typeof to["model"] === "string" ? to["model"] : "") as string }
+        : null,
+  };
+}
+
 /** Formats a command argv array (e.g. `["npm","run","test"]`) into a plain command string. */
 export function formatCommandArgv(v: unknown): string | null {
   if (!Array.isArray(v)) return null;
@@ -206,6 +289,43 @@ export function formatCommandArgv(v: unknown): string | null {
     .filter((x): x is string => typeof x === "string" && x.length > 0)
     .map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg));
   return parts.length > 0 ? parts.join(" ") : null;
+}
+
+const FLOW_KIND_TITLES: Record<string, string> = {
+  "adl.issue-to-pr": "Fix and merge",
+  "adl.plan": "Research and plan",
+  "adl.triage": "Triage an issue",
+  "adl.repo-hygiene": "Repository check",
+  "tamma-ai.issue-to-pr": "issue-to-pr",
+  "tamma-ai.bugfix-fast": "bugfix-fast",
+  "tamma-ai.parallel-feature": "parallel-feature",
+};
+
+/** Maps a closed workflow definition id to a plain label. */
+export function plainFlowKind(kind: string | null): string | null {
+  if (!kind) return null;
+  return plainFlowTitle(FLOW_KIND_TITLES[kind] ?? null);
+}
+
+/** Formats a local `orc_start_proposal` IPC payload into lines for the start proposal card. */
+export function formatStartProposalDetails(raw: unknown): string[] {
+  if (typeof raw !== "object" || raw === null) return [];
+  const p = raw as Payload;
+  const flowLabel = plainFlowKind(str(p, "flow_kind")) ?? plainFlowTitle(str(p, "flow_title"));
+  return [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
+}
+
+/** A command's arguments as typed text (see `commandText`), or null when it isn't one. */
+function argvText(v: unknown): string | null {
+  if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string")) return null;
+  return commandText(v as string[]);
+}
+
+/** The test and lint commands a start proposal shows, as the person would type them. */
+export function startProposalCommands(raw: unknown): { test: string | null; lint: string | null } {
+  if (typeof raw !== "object" || raw === null) return { test: null, lint: null };
+  const p = raw as Payload;
+  return { test: argvText(p["test_command"]), lint: argvText(p["lint_command"]) };
 }
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
@@ -286,6 +406,227 @@ function upsertWorkflowStageSubThread(
   });
 }
 
+/**
+ * A limits wait as it stands now: the waited-on accounts' live limits (after a re-check or a
+ * Try again) win over the time the wait event carried. Disabled or removed accounts drop.
+ */
+export function limitsWaitNow(
+  w: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean },
+  accounts: { id: string; checkEnabled?: boolean; status: string; limit?: { resetsAt: number | null; canAutoCheck?: boolean } | null }[],
+): { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean } {
+  const live = (w.accountIds ?? [])
+    .map((id) => accounts.find((a) => a.id === id && a.checkEnabled !== false && a.status !== "removed")?.limit)
+    .filter((l): l is { resetsAt: number | null; canAutoCheck?: boolean } => l != null);
+  if (!live.length) return w;
+  const times = live.map((l) => l.resetsAt).filter((t): t is number => t !== null);
+  return {
+    ...w,
+    resumesAt: times.length ? Math.min(...times) : null,
+    canAutoCheck: live.some((l) => l.canAutoCheck !== false || l.resetsAt !== null),
+  };
+}
+
+const ACCOUNT_PREFIX_SEPARATORS = new Set(["-", "_", " ", ":", "/", "("]);
+
+/**
+ * Formats a provider + account display name without repeating the provider
+ * prefix when `account` already equals `provider` (case-insensitive) or starts
+ * with `provider` followed by a separator (`-`, `_`, ` `, `:`, `/`, `(`).
+ */
+export function formatAccountDisplayName(
+  provider: string | null | undefined,
+  account: string | null | undefined,
+): string {
+  const p = provider?.trim() ?? "";
+  const a = account?.trim() ?? "";
+  if (!p) return a;
+  if (!a) return p;
+  const pLower = p.toLowerCase();
+  const aLower = a.toLowerCase();
+  if (aLower === pLower) return a;
+  if (aLower.startsWith(pLower)) {
+    const nextChar = aLower[pLower.length];
+    if (nextChar !== undefined && ACCOUNT_PREFIX_SEPARATORS.has(nextChar)) {
+      return a;
+    }
+  }
+  return `${p} ${a}`;
+}
+
+/** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
+export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
+  const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
+  if (w.resumesAt !== null) return i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) });
+  // Nothing can tell Tamma when it is back: say so, and point at Try again.
+  if (w.canAutoCheck === false) return i18n.t("limits.cantTellNamed", { account });
+  return i18n.t("limits.runWaitingUnknown", { account });
+}
+
+/** A coding (or debug) run's step in words; `null` for a step the catalog does not know. */
+export function codingStepLabel(kind: string, step: string | null): string | null {
+  const key = `devruns.stage.${kind === "debug" ? "debug" : "coding"}.${step ?? ""}`;
+  return key in en ? i18n.t(key as MessageKey) : null;
+}
+
+/** The run chip of a run that waits only on its own coding run: "coding · writing failing tests". */
+export function codingWaitText(wait: { kind: string; step: string | null }): string {
+  const debug = wait.kind === "debug";
+  const step = codingStepLabel(wait.kind, wait.step);
+  if (step) return i18n.t(debug ? "devruns.work.debug" : "devruns.work.coding", { step });
+  return i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
+}
+
+/** The pending tool approvals a run's turns (its stages', its coding and debug runs') wait on you for. */
+export function runApprovalCount(
+  run: Pick<WorkflowRunState, "workflowId" | "projectId">,
+  approvals: readonly { projectId: string; subThreadId: string | null }[],
+): number {
+  return approvals.filter((a) => a.projectId === run.projectId && (a.subThreadId ?? "").startsWith(`${run.workflowId}:`)).length;
+}
+
+/**
+ * A run's state chip: a pending tool approval or an escalation waits on you, whatever else it
+ * does; a run waiting only on its own coding run is coding; otherwise its status.
+ */
+export function runChipText(run: WorkflowRunState, approvals: number): string {
+  if (approvals > 0 && (run.status === "running" || run.status === "waiting")) {
+    return approvals === 1 ? i18n.t("devruns.work.approvalOne") : i18n.t("devruns.work.approvals", { count: approvals });
+  }
+  if (run.status === "waiting" && run.codingWait) return codingWaitText(run.codingWait);
+  if (run.status === "waiting" && run.codingStalled) {
+    return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
+  }
+  if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
+  return formatStatusLabel(run.status);
+}
+
+/** Forgets what the run's coding run was doing (the run went on, or ended). */
+function clearCodingRun(run: WorkflowRunState): void {
+  delete run.codingWait;
+  delete run.codingAsks;
+  delete run.codingStalled;
+}
+
+/**
+ * A waiting run's stage sub-thread waits on you only while something is asked of you: a run
+ * that waits only on its own coding run (busy on its own) works. Tool approvals are not in the
+ * stored events: the store adds them from the live turns (`subThreadWaitsOnApproval`).
+ */
+function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
+  return run.status === "waiting" && run.codingWait !== undefined ? "running" : "waiting";
+}
+
+/**
+ * Whether a live tool approval makes sub-thread `sub` wait on you: one of its own turn, or, for
+ * its run's current stage, one of any turn of that run. A coding or debug run's turns run under
+ * `{workflow}:coding` / `{workflow}:debug`, which no sub-thread has, so they count for the stage
+ * that waits on them (as `runApprovalCount` counts them for the run).
+ */
+export function subThreadWaitsOnApproval(
+  sub: Pick<SubThreadMeta, "id" | "projectId" | "status" | "workflowId">,
+  runs: Readonly<Record<string, WorkflowRunState>>,
+  approvals: readonly { projectId: string; subThreadId: string | null }[],
+): boolean {
+  if (approvals.some((a) => a.subThreadId === sub.id && a.projectId === sub.projectId)) return true;
+  if (sub.status === "done" || sub.status === "error" || !sub.workflowId) return false;
+  const run = runs[sub.workflowId];
+  if (!run || run.projectId !== sub.projectId || !run.currentStageId) return false;
+  if (sub.id !== `${run.workflowId}:${run.currentStageId}`) return false;
+  return (run.status === "running" || run.status === "waiting") && runApprovalCount(run, approvals) > 0;
+}
+
+/** Whether sub-thread `id` is the current stage of a run busy on its own coding run. */
+function busyCodingStage(state: DaemonState, id: string, workflowId: string | null): boolean {
+  const run = workflowId ? state.workflowRuns[workflowId] : undefined;
+  return !!run && run.currentStageId !== null && id === `${run.workflowId}:${run.currentStageId}` && waitingStageStatus(run) === "running";
+}
+
+/** Says the coding run's state on its stage's sub-thread: asking you, or busy on its own. */
+function syncCodingStageSubThread(state: DaemonState, run: WorkflowRunState): void {
+  if (run.status !== "waiting" || !run.currentStageId) return;
+  if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
+  const id = `${run.workflowId}:${run.currentStageId}`;
+  const sub = state.subThreads.find((s) => s.id === id);
+  if (sub && sub.status !== "done" && sub.status !== "error") sub.status = waitingStageStatus(run);
+}
+
+/**
+ * The `workflow.status` lines about the run's coding run: busy (not waiting for you), stalled,
+ * or waiting for you on a question or tool approvals. Nothing when it has no active coding run.
+ */
+export function codingStatusLines(status: { waiting_on?: unknown; coding?: unknown }): string[] {
+  const c = status.coding && typeof status.coding === "object" ? (status.coding as Payload) : null;
+  if (!c) return [];
+  const debug = c["kind"] === "debug";
+  const lines: string[] = [];
+  const approvals = typeof c["pending_approvals"] === "number" ? c["pending_approvals"] : 0;
+  if (c["waiting_for_person"] === true) lines.push(i18n.t(debug ? "devruns.workView.question.debug" : "devruns.workView.question.coding"));
+  if (approvals === 1) lines.push(i18n.t("devruns.workView.approvalOne"));
+  else if (approvals > 1) lines.push(i18n.t("devruns.workView.approvals", { count: approvals }));
+  if (!lines.length && c["stalled"] === true) lines.push(i18n.t("devruns.workView.stalled"));
+  if (!lines.length && status.waiting_on === "coding") {
+    const step = codingStepLabel(str(c, "kind") ?? "coding", str(c, "step")) ?? i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
+    lines.push(i18n.t(debug ? "devruns.workView.debug" : "devruns.workView.coding", { step }));
+  }
+  return lines;
+}
+
+/**
+ * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
+ * you while it asks you something, and nothing of it once the coding run ends.
+ */
+function followCodingRun(state: DaemonState, type: string, p: Payload): void {
+  const workId = str(p, "workId");
+  const run = workId ? state.workflowRuns[workId] : undefined;
+  if (!run || run.status !== "waiting") return;
+  // Only a run that waits on its coding run follows it.
+  if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
+  const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
+  const root = !str(p, "parentRunId");
+  switch (type) {
+    case "DEVRUN.RUN.WAITING":
+      // A coding run waiting on its own debug hand-off still works; anything else asks you.
+      if (str(p, "reasonCode") === "needs_debug") {
+        if (!run.codingAsks) run.codingWait = current;
+        delete run.codingStalled;
+      } else {
+        run.codingAsks = current;
+        delete run.codingWait;
+        delete run.codingStalled;
+      }
+      break;
+    case "DEVRUN.RUN.STALLED":
+      // A call failed and nothing runs it: stopped until the run is resumed.
+      run.codingStalled = current;
+      delete run.codingWait;
+      delete run.codingAsks;
+      break;
+    case "DEVRUN.HANDOFF.STARTED":
+      // The coding run's own note that its debug hand-off started; the hand-off's events
+      // (which come first) say what runs.
+      break;
+    case "DEVRUN.RUN.COMPLETED":
+    case "DEVRUN.RUN.ESCALATED":
+    case "DEVRUN.RUN.HALTED":
+    case "DEVRUN.RUN.CANCELLED":
+      // A debug hand-off's end hands back to its coding run (whose answer follows). Its own
+      // question goes with it (a cancelled hand-off gets no answer): the coding run works on.
+      if (root) clearCodingRun(run);
+      else if (run.codingAsks?.kind === current.kind) {
+        delete run.codingAsks;
+        run.codingWait = { kind: "coding", step: null };
+      }
+      break;
+    default:
+      // Started, stepped, answered or run again by the person: working on its own again.
+      run.codingWait = current;
+      delete run.codingAsks;
+      delete run.codingStalled;
+  }
+  syncCodingStageSubThread(state, run);
+  syncProjectWorkflowStatus(state, run.projectId);
+}
+
 function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
   const proj = ensureProject(state, projectId);
   const subs = state.subThreads.filter((s) => s.projectId === projectId);
@@ -293,10 +634,14 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   proj.activeSubThreads = activeSubs.length;
 
   const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
-  const waitingRun = runs.find((r) => r.status === "waiting" || r.status === "escalated");
-  const runningRun = runs.find((r) => r.status === "running");
+  // A run that waits only on its own coding run is busy, not waiting on you (its stage's
+  // sub-thread says "running" for the same reason).
+  const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && r.codingWait !== undefined;
+  const waitingRun = runs.find((r) => (r.status === "waiting" && !coding(r)) || r.status === "escalated");
+  const runningRun = runs.find((r) => r.status === "running" || coding(r));
+  const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
-  if (waitingRun || proj.pendingDecisions > 0 || activeSubs.some((s) => s.status === "waiting")) {
+  if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
   } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
     proj.status = "running";
@@ -307,10 +652,21 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const activeRun = waitingRun ?? runningRun;
   if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
-    proj.currentTask = activeRun.status === "escalated" ? `Needs you · ${stageTitle}` : stageTitle;
+    proj.currentTask = activeRun.status === "escalated"
+      ? `Needs you · ${stageTitle}`
+      : activeRun.status === "waiting" && activeRun.waitingForLimits
+        ? limitsWaitText(activeRun.waitingForLimits)
+        : stageTitle;
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
+}
+
+const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
+
+/** A run event's `origin`, when it is one Tamma sends. */
+function runOrigin(v: unknown): RunOrigin | undefined {
+  return RUN_ORIGINS.find((o) => o === v);
 }
 
 function ensureWorkflowRun(
@@ -335,11 +691,13 @@ function ensureWorkflowRun(
     p["source"] === "tamma_ai" || definitionId?.startsWith("tamma-ai.") || existing?.source === "tamma_ai"
       ? "tamma_ai"
       : "local";
+  const origin = runOrigin(p["origin"]) ?? existing?.origin;
   if (existing) {
     existing.updatedAt = at(ev);
     existing.definitionId = definitionId;
     existing.issueId = str(p, "issue_id") ?? existing.issueId;
     existing.source = source;
+    if (origin) existing.origin = origin;
     return existing;
   }
   const created: WorkflowRunState = {
@@ -348,6 +706,7 @@ function ensureWorkflowRun(
     definitionId,
     issueId: str(p, "issue_id"),
     source,
+    ...(origin ? { origin } : {}),
     status: fallbackStatus,
     currentStageId: null,
     stages: {},
@@ -357,8 +716,22 @@ function ensureWorkflowRun(
   return created;
 }
 
-export function plainDecisionSummary(summary: string): string {
-  return summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+export function plainDecisionSummary(
+  summary: string,
+  context?: { documentBody?: Record<string, unknown> | null } | null,
+): string {
+  const rewritten = plainNotDoneSummary(summary).replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const verdict =
+    typeof context?.documentBody?.["verdict"] === "string"
+      ? context.documentBody["verdict"].trim().toLowerCase()
+      : "";
+  if (
+    verdict === "request_changes" &&
+    /^Check the reviewer's verdict and decide whether work should continue\.?$/i.test(rewritten.trim())
+  ) {
+    return i18n.t("decision.reviewRequestChangesSummary");
+  }
+  return rewritten;
 }
 
 const ORDINAL_ROUND: Record<string, number> = {
@@ -421,6 +794,15 @@ export function plainDecisionTitle(
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
+  const notDone = plainNotDoneTitle(trimmed);
+  if (notDone !== trimmed) return notDone;
+  const escalation = escalationTitle(trimmed);
+  if (escalation !== trimmed) return escalation;
+
+  const clarifyIssue = /^Clarify\s+issue\s+(.+)$/i.exec(trimmed);
+  if (clarifyIssue && isOpaqueId(clarifyIssue[1]!)) {
+    return i18n.t("decision.title.clarifyRequirements");
+  }
 
   const alreadyReview = /^Review\s+(\d+)\s+of\s+the\s+(change|plan)$/i.exec(trimmed);
   if (alreadyReview) {
@@ -500,6 +882,20 @@ export function ensureProject(state: DaemonState, id: string, name?: string | nu
   return p;
 }
 
+/**
+ * The run moved on (it resumed, started again or ended), so its last completion card stops
+ * waiting on the person. The card may be filed under another project than the run's, and a
+ * snapshot keeps the record and the thread row as separate copies: close both.
+ */
+function markCompletionClosed(state: DaemonState, workflowId: string): void {
+  const record = state.completions[workflowId];
+  if (record) record.closed = true;
+  for (const thread of Object.values(state.threads)) {
+    const row = thread.find((item) => item.id === `completion-${workflowId}`);
+    if (row?.kind === "completion") row.closed = true;
+  }
+}
+
 export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
   ensureProject(state, projectId);
   if (!state.threads[projectId]) state.threads[projectId] = [];
@@ -548,6 +944,7 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
   }
   a.account = str(p, "account") ?? a.account;
   a.plan = str(p, "plan") ?? a.plan;
+  if ("limits" in p) a.limit = normalizeLimit(p["limits"]);
   a.status = oneOf(p["status"], ACCOUNT_STATUSES) ?? a.status;
   a.live = meter(p["live"]) ?? a.live;
   a.passive = meter(p["passive"]) ?? a.passive;
@@ -565,7 +962,12 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
 /** The quota pill mirrors the active account (honest "unknown" when none). */
 export function syncQuotaPill(state: DaemonState): void {
   const a = state.accounts.find((x) => x.status === "active");
-  if (!a) return;
+  if (!a) {
+    // No active account (e.g. the only one is exhausted): the earlier healthy
+    // reading no longer describes anything the agent can use.
+    state.quota = { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" };
+    return;
+  }
   const pct = a.live.pct ?? a.passive.pct;
   state.quota = {
     provider: a.provider,
@@ -576,8 +978,8 @@ export function syncQuotaPill(state: DaemonState): void {
   };
 }
 
-function setStatus(state: DaemonState, id: string | null, status: AccountStatus): void {
-  const a = id ? state.accounts.find((x) => x.id === id) : undefined;
+function setStatus(state: DaemonState, id: string, status: AccountStatus): void {
+  const a = state.accounts.find((x) => x.id === id);
   if (a) a.status = status;
 }
 
@@ -591,7 +993,7 @@ function decision(state: DaemonState, id: string): LawhDecision | undefined {
   return state.decisions.find((d) => d.id === id);
 }
 
-function options(v: unknown): DecisionOption[] {
+export function decisionOptions(v: unknown): DecisionOption[] {
   if (!Array.isArray(v)) return [];
   return v.flatMap((o): DecisionOption[] => {
     if (typeof o !== "object" || o === null) return [];
@@ -682,12 +1084,31 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const repoPath = str(p, "repoPath") ?? str(p, "repo_path") ?? str(p, "path");
       if (repoPath) proj.repoPath = repoPath;
       proj.branch = str(p, "branch") ?? proj.branch;
+      const git = bool(p, "git");
+      if (git !== null) proj.git = git;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
       proj.scratch = bool(p, "scratch") ?? proj.scratch;
       return;
     }
-    case "PROJECT.COMPLETION.FLAGGED": {
+    case "PROJECT.JEV_REASONING.CHANGED": {
+      // The switch in Settings → Projects reads the value again from the daemon.
       const id = str(p, "projectId");
+      if (id) state.jevReasoningRevision[id] = (state.jevReasoningRevision[id] ?? 0) + 1;
+      return;
+    }
+    case "REPO.HYGIENE.RECORDED": {
+      const id = str(p, "projectId");
+      if (id) recordRepoHygiene(state, id, p);
+      return;
+    }
+    case "REPO.COMMIT_PUSH.RECORDED": {
+      const id = str(p, "projectId");
+      if (id) recordCommitPush(state, id, p);
+      return;
+    }
+    case "PROJECT.COMPLETION.FLAGGED": {
+      // Desktop sends both; the daemon's projects table is keyed by `project_id`.
+      const id = str(p, "projectId") ?? str(p, "project_id");
       const completed = bool(p, "completed");
       if (!id || completed === null) return;
       ensureProject(state, id).completed = completed;
@@ -701,27 +1122,71 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
-      const proposal = (p["proposal"] ?? {}) as Payload;
-      const repoPath = str(proposal, "repo_path");
-      if (repoPath) ensureProject(state, projectId).repoPath = repoPath;
-      const lint = proposal["lint_command"] ?? (proposal["input"] as Payload | undefined)?.["lint_command"];
-      const details = [plainFlowTitle(str(p, "flowTitle")), str(proposal, "title"), str(proposal, "brief")].filter(
-        (v): v is string => v !== null,
-      );
-      const testCmd = formatCommandArgv(proposal["test_command"]);
-      if (testCmd) details.push(`Test: ${testCmd}`);
-      const lintCmd = formatCommandArgv(lint);
-      if (lintCmd) details.push(`Lint: ${lintCmd}`);
+      // A dry run plans and lands nothing: it is never "started work", and leaves cards alone.
+      const dryRun = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && p["dryRun"] === true;
+      // A start that ran without a card replaces any card still waiting in that project.
+      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId && !dryRun;
+      if (((pending && proposalId) || startRan) && state.threads[projectId]) {
+        for (const existing of state.threads[projectId]) {
+          if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
+            existing.proposalId = null;
+            existing.label = i18n.t("chat.start.superseded");
+          }
+        }
+      }
+      // Events carry ids and closed codes only (never paths, commands, or free text);
+      // OrcRow fetches proposal details through the local-only `orc_start_proposal` IPC.
+      const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
+      // A start refused for its argument shape, or for a missing project folder, says what it
+      // means by its closed code; every other failure keeps the general card.
+      const startCard = ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start"
+        ? START_FAILURES.get(String(p["code"])) : undefined;
+      if (startCard) {
+        pushThread(state, projectId, {
+          kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t(startCard.label), projectId,
+          proposalId: null, details: [i18n.t(startCard.detail)], runId: null,
+        });
+        return;
+      }
+      const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
-        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? "Ready to start" : "Needs your OK",
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : i18n.t("chat.tool.needsOk"),
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };
-      const label = labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
+      const label = dryRun
+        ? i18n.t("chat.start.dryRun")
+        : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
       pushThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
+      });
+      // A start waiting on you is a decision: the Decisions pane lists it too.
+      if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "ORC.START.DISMISSED": {
+      // You turned the start down: it no longer waits, here or under Decisions.
+      const projectId = str(p, "projectId");
+      const proposalId = str(p, "proposalId");
+      const row = projectId && proposalId
+        ? state.threads[projectId]?.find((x) => x.kind === "activity" && x.id === proposalId)
+        : undefined;
+      if (row?.kind === "activity") {
+        row.proposalId = null;
+        row.label = i18n.t("chat.start.dismissed");
+      }
+      return;
+    }
+    case "ORC.WORK.NOT_STARTED": {
+      // Tamma meant to start work, and nothing started or waits on you: say so plainly.
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      const detail = NOT_STARTED_DETAILS.get(String(p["code"]));
+      pushThread(state, projectId, {
+        kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t("chat.notStarted.label"), projectId,
+        proposalId: null, details: detail ? [i18n.t(detail)] : [], runId: null,
       });
       return;
     }
@@ -752,16 +1217,62 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       });
       return;
     }
+    case "REQUIREMENTS.RUN.STARTED":
+    case "REQUIREMENTS.RUN.STEPPED":
+    case "REQUIREMENTS.RUN.WAITING":
+    case "REQUIREMENTS.RUN.ANSWERED":
+    case "REQUIREMENTS.RUN.COMPLETED":
+    case "REQUIREMENTS.RUN.ESCALATED":
+    case "REQUIREMENTS.RUN.HALTED":
+    case "REQUIREMENTS.RUN.CANCELLED":
+    case "REQUIREMENTS.ROUTE.ASKED":
+    case "REQUIREMENTS.ROUTE.RESOLVED": {
+      // Events carry ids, stages and counts only: the run itself is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      return;
+    }
+    case "DEVRUN.RUN.STARTED":
+    case "DEVRUN.RUN.STEPPED":
+    case "DEVRUN.RUN.WAITING":
+    case "DEVRUN.RUN.ANSWERED":
+    case "DEVRUN.RUN.COMPLETED":
+    case "DEVRUN.RUN.ESCALATED":
+    case "DEVRUN.RUN.HALTED":
+    case "DEVRUN.RUN.CANCELLED":
+    case "DEVRUN.RUN.STALLED":
+    case "DEVRUN.RUN.RETRIED":
+    case "DEVRUN.HANDOFF.STARTED": {
+      // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "devruns.refresh", projectId });
+      followCodingRun(state, ev.type, p);
+      return;
+    }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
-      const text = str(p, "text");
-      if (!projectId || !text) return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
+      const id = (!orc && str(p, "commandId")) || ev.event_id;
+      // A message to a thread gathering requirements may omit its text in events; when present
+      // render the typed text, otherwise preserve any local echo for the same commandId before
+      // falling back to the placeholder.
+      const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
+      const submittedText = str(p, "text");
+      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const text = submittedText?.trim()
+        ? submittedText
+        : answered
+          ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
+          : null;
+      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
+      if (!projectId || !text) return;
       pushThread(state, projectId, {
         kind: "message",
-        id: (!orc && str(p, "commandId")) || ev.event_id,
+        id,
         failure: str(p, "failure"),
+        ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text,
@@ -865,7 +1376,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
       if (existing) {
-        if (status) existing.status = status;
+        // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
+        // nothing is asked of you, so it stays working. A status that says what it waits on
+        // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
+        const said = str(p, "waitingOn") !== null;
+        if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -873,6 +1388,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         if (failure) existing.failure = failure;
         else if (status && status !== "error") delete existing.failure;
         existing.title = stageTitle ?? existing.title;
+        // A stage that starts or stops waiting on you (a tool approval) moves its project too.
+        if (said) syncProjectWorkflowStatus(state, existing.projectId);
         return;
       }
       const projectId = str(p, "projectId");
@@ -888,7 +1405,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(isLead !== null ? { isLead } : {}),
         workflowStage: !!str(p, "workflowId") && !parentThreadId,
         title: stageTitle ?? "",
-        status: status ?? "running",
+        status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
       return;
@@ -1054,10 +1571,56 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
         if (isDifferentCompanySwitch(from, id, state.accounts)) {
-          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+          const target = formatAccountDisplayName(acct.provider, acct.account);
+          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${target}` });
         }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
+      }
+      syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER.LIMIT.NOTICE": {
+      // The hub posts each "out" / "back" once per account and window; deduplicate
+      // in the UI projection too so re-delivered or replayed events never re-pop.
+      // Matches hub.rs: remember every seen window key until "back", and treat
+      // unnamed ("any") <-> named transitions as the same outage.
+      const acct = upsertAccount(state, p);
+      if (!acct) return;
+      const acctKey = acct.id.toLowerCase();
+      const name = formatAccountDisplayName(acct.provider, acct.account);
+      const resetsAt = num(p, "resetsAt");
+      const windowName = str(p, "windowId") ?? str(p, "window") ?? "any";
+      const windowKey = `${windowName}:${resetsAt ?? ""}`;
+      if (p["notice"] === "out") {
+        acct.status = "exhausted";
+        const seen = (state.seenLimitNotices[acctKey] ??= []);
+        const unnamedIdx = seen.findIndex((k) => k.startsWith("any:"));
+        const alreadySeen =
+          seen.includes(windowKey) ||
+          unnamedIdx >= 0 ||
+          (windowName === "any" && seen.length > 0);
+        if (unnamedIdx >= 0 && windowName !== "any") {
+          seen[unnamedIdx] = windowKey;
+        } else if (!seen.includes(windowKey) && (windowName !== "any" || seen.length === 0)) {
+          seen.push(windowKey);
+        }
+        if (!alreadySeen) {
+          effects.push({
+            type: "notice",
+            level: "error",
+            message: resetsAt !== null
+              ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
+                (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
+              : obj(p["limits"])["can_auto_check"] === false
+                ? i18n.t("limits.noticeCantTell", { account: name })
+                : i18n.t("limits.noticeOutUnknown", { account: name }),
+          });
+        }
+      } else if (p["notice"] === "back") {
+        if (acct.status === "exhausted") acct.status = "standby";
+        delete state.seenLimitNotices[acctKey];
+        effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
       }
       syncQuotaPill(state);
       return;
@@ -1069,13 +1632,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id || !projectId || !title) return;
       const existing = decision(state, id);
       const isTask = p["source"] === "task" || id.startsWith("task-");
-      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "reviewer", "help"] as const);
+      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "peer_message", "reviewer", "help", "test_command"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
+      const subjectKind = subject ? str(subject, "kind") : null;
+      const notDone = subjectKind === "not_done";
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
-        (subject && str(subject, "kind") === "document" ? str(subject, "id") : null) ??
+        (subject ? str(subject, str(subject, "kind") === "document" ? "id" : "document_id") : null) ??
         existing?.documentId ??
         null;
       const docType = (doc ? str(doc, "type") : null) ?? existing?.documentType ?? null;
@@ -1091,25 +1656,51 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         title: normalizedTitle,
-        summary: plainDecisionSummary(str(p, "summary") ?? ""),
+        summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
         severity: oneOf(p["severity"], ["normal", "always_escalate"] as const) ?? "normal",
         // A reviewer question saved by an earlier version may still offer "Add an account";
         // reviews never need a second account now, so that choice is dropped.
-        options: options(p["options"]).filter((o) => !(taskKind === "reviewer" && o.id === "add_account")),
+        options: decisionOptions(p["options"])
+          .filter((o) => !(taskKind === "reviewer" && o.id === "add_account"))
+          .filter((o) => !notDone || o.id !== "accept" || subject?.["needs_confirmation"] === true),
         myVote: existing?.myVote ?? null,
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),
         ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
+        ...(subjectKind ? { subjectKind } : existing?.subjectKind ? { subjectKind: existing.subjectKind } : {}),
+        ...(notDone ? { notDone } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),
         ...(docId ? { documentId: docId } : {}),
         ...(docType ? { documentType: docType } : {}),
         ...(docBody ? { documentBody: docBody } : {}),
         ...(stepTitles ? { stepTitles } : {}),
+        ...(subject && str(subject, "kind") === "repo-hygiene" ? { repoHygiene: true } : existing?.repoHygiene ? { repoHygiene: true } : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" ? { commitPush: true } : existing?.commitPush ? { commitPush: true } : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && str(subject, "id") === "hooks"
+          ? { commitPushHooks: true }
+          : existing?.commitPushHooks
+            ? { commitPushHooks: true }
+            : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && subject["commit"] === false
+          ? { commitPushOnly: true }
+          : existing?.commitPushOnly
+            ? { commitPushOnly: true }
+            : {}),
+        ...(existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
+        ...(existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
+        ...(existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
+        ...(existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
+        ...(taskKind === "escalation" ? { escalation: readEscalation(title, subject, p["reason"], existing?.escalation) } : {}),
+        ...(taskKind === "clarification" && clarificationQuestions(subject).length
+          ? { questions: clarificationQuestions(subject) }
+          : existing?.questions
+            ? { questions: existing.questions }
+            : {}),
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
@@ -1273,8 +1864,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model that actually ran (CLI-reported or the resolved account default).
-      const model = str(p, "actualModel") ?? str(p, "model") ?? "Default model";
+      // The model a usage row is priced and grouped by: the model the tool reported, else the
+      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
+      // `modelSource` carried the priced model as `actualModel` whatever its kind.
+      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
+      // The model that ran: only what the tool reported, never the requested or resolved
+      // model. An event without `modelSource` predates that rule, so the model that ran is
+      // unknown however its `actualModel` reads.
+      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({
@@ -1301,7 +1898,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         if (match) {
           match.outcome = {
             ...match.outcome,
-            actualModel: match.outcome?.actualModel ?? model,
+            ...(actualModel ? { actualModel } : {}),
             ...(str(p, "why_this_model") ? { whyThisModel: str(p, "why_this_model") } : {}),
           };
         }
@@ -1312,6 +1909,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
+      markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
       syncProjectWorkflowStatus(state, run.projectId);
@@ -1326,6 +1924,25 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
+      if (p["gate"] === "limits") {
+        const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
+        const accountIds = Array.isArray(p["accountIds"]) ? p["accountIds"].filter((a): a is string => typeof a === "string") : [];
+        run.waitingForLimits = { accounts, accountIds, resumesAt: num(p, "resumesAtMs"), canAutoCheck: p["canAutoCheck"] !== false };
+      } else {
+        delete run.waitingForLimits;
+      }
+      // Waiting on its own coding run is not waiting on you (older events carry no `waiting_on`).
+      // Asking you or stalled, it is still followed: its next step says it works again.
+      const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
+      const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
+      clearCodingRun(run);
+      if (!isEscalated && p["waiting_on"] === "coding") {
+        run.codingWait = codingRun;
+      } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "person") {
+        run.codingAsks = codingRun;
+      } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
+        run.codingStalled = codingRun;
+      }
       if (stageId) {
         run.currentStageId = stageId;
         const meta = workflowStageMeta(stageId);
@@ -1339,7 +1956,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           workflowId: run.workflowId,
           projectId: run.projectId,
           stageId,
-          status: "waiting",
+          status: isEscalated ? "waiting" : waitingStageStatus(run),
         });
       }
       syncProjectWorkflowStatus(state, run.projectId);
@@ -1350,8 +1967,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
+      markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
+      delete run.waitingForLimits;
+      clearCodingRun(run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {
         run.currentStageId = stageId;
@@ -1383,6 +2003,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "WORKFLOW.STAGE.COMPLETED": {
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
+      // A stage that completes leaves whatever it waited on: the run goes on.
+      if (run.status === "waiting") run.status = "running";
+      clearCodingRun(run);
       const stageId = str(p, "stage_id");
       if (stageId) {
         const meta = workflowStageMeta(stageId);
@@ -1400,6 +2023,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           stageId,
           status: "done",
         });
+        // A settle proposal can precede the final acceptance gate. Read the history again
+        // when the review stage actually advances.
+        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" ? "diff" : null;
+        if (reviewKind) {
+          const row = state.threads[run.projectId]?.find((item) =>
+            item.kind === "review" && item.workflowId === run.workflowId && item.reviewKind === reviewKind,
+          );
+          if (row?.kind === "review") row.version = ev.event_id;
+        }
       }
       syncProjectWorkflowStatus(state, run.projectId);
       return;
@@ -1408,6 +2040,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
+      clearCodingRun(run);
       const failure = parseFailure(p["failure"]) ?? (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
       if (failure) run.failure = failure;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
@@ -1435,6 +2068,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
+      clearCodingRun(run);
       const failure =
         parseFailure(p["failure"]) ??
         (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
@@ -1472,7 +2106,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, targetStatus);
       if (!run) return;
       run.status = targetStatus;
+      markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
+      clearCodingRun(run);
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
       for (const st of Object.values(run.stages)) {
@@ -1561,7 +2197,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "WORKFLOW.COMPLETION.CHECKED": {
       const workflowId = str(p, "workflow_id");
-      const verdict = oneOf<CompletionVerdict>(p["verdict"], ["all_done", "not_finished"] as const);
+      const verdict = oneOf<CompletionVerdict>(p["verdict"], [
+        "all_done",
+        "not_finished",
+        "ready_to_merge",
+      ] as const);
       if (!workflowId || !verdict) return;
       const checks: CompletionCheck[] = Array.isArray(p["checks"])
         ? (p["checks"] as unknown[]).flatMap((raw): CompletionCheck[] => {
@@ -1570,7 +2210,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const id = str(c, "id");
             const ok = bool(c, "ok");
             if (!id || ok === null) return [];
-            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "" }];
+            const open = Array.isArray(c["open"])
+              ? (c["open"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+              : [];
+            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "", ...(open.length ? { open } : {}) }];
           })
         : [];
       const askedItems: CompletionAskedItem[] = Array.isArray(p["asked_items"])
@@ -1598,8 +2241,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           "address_review",
           "continue",
           "answer_decision",
+          "merge_branch",
         ] as const);
-        if (label && action) nextStep = { label, action };
+        const command = str(ns, "command");
+        if (label && action) nextStep = command ? { label, action, command } : { label, action };
+      }
+      let readyToMerge: ReadyToMerge | null = null;
+      if (p["ready_to_merge"] && typeof p["ready_to_merge"] === "object" && !Array.isArray(p["ready_to_merge"])) {
+        const r = p["ready_to_merge"] as Payload;
+        const branch = str(r, "branch");
+        const command = str(r, "command");
+        if (branch && command) readyToMerge = { branch, command, message: str(r, "message") ?? "" };
       }
       const projectId =
         str(p, "projectId") ??
@@ -1628,10 +2280,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         missingItems,
         summary,
         nextStep,
+        readyToMerge,
         at: at(ev),
       };
       state.completions[workflowId] = item;
-      if (projectId) pushThread(state, projectId, item);
+      if (projectId) {
+        // A later check of the same run is news: it goes to the end, not back where the first one was.
+        const thread = state.threads[projectId];
+        if (thread) state.threads[projectId] = thread.filter((row) => row.id !== item.id);
+        pushThread(state, projectId, item);
+      }
       return;
     }
     case "THREAD.MESSAGE.DELIVERED": {
@@ -1810,7 +2468,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (match) {
         match.outcome = {
           ...match.outcome,
-          ...(model ? { actualModel: model } : {}),
+          // The selection, not the model that ran: that is only what FINISH reports.
+          ...(model ? { selectedModel: model } : {}),
           ...(why ? { whyThisModel: why } : {}),
         };
       }
@@ -1824,20 +2483,83 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 }
 
 /** Apply a `tammad.events` batch: dedupe by seq, keep a bounded raw log. */
-export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
+export function applyStoredEvents(
+  state: DaemonState,
+  events: readonly StoredEvent[],
+  reset: boolean,
+  effects: Effect[],
+  replay = reset,
+): void {
   if (reset) resetLiveProjection(state);
+  const suppressTransients = reset || replay;
+  const testCommandCards = new Set<string>();
+  const clarificationCards = new Set<string>();
+  const hookCards = new Set<string>();
+  const escalationCards = new Set<string>();
+  const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
-    projectStoredEvent(state, ev, effects);
-    if (!reset && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
+    projectStoredEvent(state, ev, eventEffects);
+    if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
+      const id = str(ev.payload as Payload, "decisionId");
+      if (id) testCommandCards.add(id);
+    }
+    // Hook file names, clarification questions, and detailed escalation evidence can come from the local task inbox.
+    if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object") {
+      const p = ev.payload as Payload;
+      const id = str(p, "decisionId");
+      if (id && p["taskKind"] === "clarification") clarificationCards.add(id);
+      if (id && p["taskKind"] === "escalation") escalationCards.add(id);
+      const sub = (ev.payload as Payload)["subject"];
+      if (sub && typeof sub === "object" && (sub as Payload)["kind"] === "git-commit-push" && (sub as Payload)["id"] === "hooks") {
+        if (id) hookCards.add(id);
+      }
+    }
+    if (!suppressTransients && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
+      effects.push({ type: "roles.appended" });
+    }
+    if (!suppressTransients && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
       const id = str(ev.payload as Payload, "accountId");
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
-    if (!reset && ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED") effects.push({type: "limits.read"});
+    // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
+    const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
+    if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
+  if (suppressTransients) {
+    // Replayed history hydrates state and background fetches, never transient toast notifications.
+    for (const effect of eventEffects) {
+      if (effect.type !== "notice" && effect.type !== "policy" && effect.type !== "announce") {
+        effects.push(effect);
+      }
+    }
+  }
+  // A test command card's commands never ride in events (they stay on this computer): a card
+  // still waiting after this batch reads them from the task inbox, once per batch. A replayed
+  // card that was already answered or withdrawn asks for nothing.
+  const waiting = new Set<string>();
+  for (const id of testCommandCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && d.testCommandCandidates === undefined && d.workflowId) waiting.add(d.workflowId);
+  }
+  for (const id of clarificationCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && (!d.questions || d.questions.length === 0) && d.workflowId) waiting.add(d.workflowId);
+  }
+  for (const id of hookCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.hookFiles === undefined && d.workflowId) waiting.add(d.workflowId);
+  }
+  if (waiting.size) effects.push({ type: "tasks.refresh", workflowIds: [...waiting] });
+  const escalated = new Set<string>();
+  for (const id of escalationCards) {
+    const d = decision(state, id);
+    if (d?.status === "pending" && d.workflowId) escalated.add(d.workflowId);
+  }
+  if (escalated.size) effects.push({ type: "tasks.refreshEscalations", workflowIds: [...escalated] });
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }
 
@@ -1861,6 +2583,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];
+  state.seenLimitNotices = {};
   state.completions = {};
   state.actionCatalog = [];
   state.unreadAgentMessages = {};

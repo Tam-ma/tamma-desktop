@@ -1,0 +1,113 @@
+name: Provider parity (Windows)
+# Each provider program installed the official Windows way, then found, version-checked and
+# asked for its models by the built tammad started with a Start-menu environment (a cleared
+# environment whose PATH holds only the system folders). No prompts are sent.
+#
+# What each leg proves: the program is found through an install folder Tamma knows
+# (windows_tool_dirs) and nothing else. Its folder is taken out of the user Path in the
+# registry first (Kimi Code's installer adds it there), and the test checks that neither the
+# registry's Path nor tammad's environment names it. That the registry's Path is read is proven
+# by the Claude Code legs in windows-provider-detection.yml whose folder only the registry names.
+# Nothing runs the program before Tamma does, so its version is read on its first start, while
+# the antivirus scan of the fresh download runs (a person who opens Tamma right after installing).
+#
+# The Codex and OpenCode legs differ from windows-provider-detection.yml's: those find the npm
+# shims through the job's own PATH and npm prefix and start a sign-in; these find them in npm's
+# default folder (%APPDATA%\npm) from a Start-menu environment and list their models live.
+#
+# agy and Kimi Code are fetched live from their publishers, and can change without a change
+# here: the job also runs weekly and by hand.
+on:
+  pull_request:
+    paths:
+      - 'crates/tamma-providers/**'
+      - 'crates/tamma-core/**'
+      - 'crates/tammad/**'
+      - '.github/workflows/windows-provider-parity.yml'
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  parity:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Signed out, agy and Kimi Code can't list their models: they must say so.
+          - driver: antigravity
+            install: agy
+            models: signed-out
+          - driver: acpRegistry:kimi-code
+            install: kimi
+            models: signed-out
+          - driver: codex
+            install: npm
+            package: '@openai/codex'
+            models: listed
+          - driver: opencode
+            install: npm
+            package: opencode-ai
+            models: listed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: matrix.install == 'npm'
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tammad and the parity test
+        run: cargo test --locked -p tammad --test windows_provider_parity --no-run
+      - name: Install Antigravity CLI (official PowerShell installer)
+        if: matrix.install == 'agy'
+        shell: pwsh
+        run: |
+          irm https://antigravity.google/cli/install.ps1 | iex
+          "PARITY_INSTALL_DIR=$(Join-Path $env:LOCALAPPDATA 'agy\bin')" >> $env:GITHUB_ENV
+      - name: Install Kimi Code (official PowerShell installer)
+        if: matrix.install == 'kimi'
+        shell: pwsh
+        run: |
+          irm https://code.kimi.com/kimi-code/install.ps1 | iex
+          "PARITY_INSTALL_DIR=$(Join-Path $env:USERPROFILE '.kimi-code\bin')" >> $env:GITHUB_ENV
+      - name: Install with npm into the per-user prefix (as Node's installer sets it)
+        if: matrix.install == 'npm'
+        shell: pwsh
+        env:
+          CLI_PACKAGE: ${{ matrix.package }}
+        run: |
+          # npm shims run `node` from PATH. setup-node's is only on this job's PATH, never
+          # tammad's; a per-user copy in %LOCALAPPDATA%\Programs\nodejs (a folder Tamma knows)
+          # stands in for a person's Node install. The test checks tammad's PATH lacks the job's.
+          $jobNode = Split-Path (Get-Command node).Source
+          $node = Join-Path $env:LOCALAPPDATA 'Programs\nodejs'
+          Copy-Item $jobNode $node -Recurse
+          $prefix = Join-Path $env:APPDATA 'npm'
+          & (Join-Path $node 'npm.cmd') install --global --prefix "$prefix" $env:CLI_PACKAGE
+          "PARITY_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+          "PARITY_JOB_NODE_DIR=$jobNode" >> $env:GITHUB_ENV
+      - name: Leave only the install folders Tamma knows to find it
+        shell: pwsh
+        run: |
+          # Without running the program: Tamma's check is its first start.
+          Get-ChildItem $env:PARITY_INSTALL_DIR | Select-Object Name, Length
+          $key = { param($p) $p.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+          $dir = & $key $env:PARITY_INSTALL_DIR
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          "User Path before: $user"
+          $kept = $user -split ';' | Where-Object {
+            $_ -and (& $key ([Environment]::ExpandEnvironmentVariables($_))) -ne $dir
+          }
+          [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+          "User Path now: " + [Environment]::GetEnvironmentVariable('Path', 'User')
+      - name: Find it, read its version and list its models
+        env:
+          PARITY_DRIVER: ${{ matrix.driver }}
+          PARITY_MODELS: ${{ matrix.models }}
+        run: cargo test --locked -p tammad --test windows_provider_parity -- --ignored --nocapture

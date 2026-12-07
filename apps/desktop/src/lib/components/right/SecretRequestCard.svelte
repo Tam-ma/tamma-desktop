@@ -7,6 +7,7 @@
 <script lang="ts">
   import { describeDestination, looksLikeOnePasswordReference, type SecretRequestItem } from "../../secrets/secrets";
   import { daemon } from "../../stores/daemon.svelte";
+  import { plainText } from "../../text-entry";
   import Icon from "../primitives/Icon.svelte";
 
   let { request }: { request: SecretRequestItem } = $props();
@@ -82,24 +83,23 @@
     <p class="text-muted">The agent gets a one-time handle, never the value.</p>
   {/if}
   {#if request.url}
-    <a class="btn btn-sm btn-ghost self-start" href={request.url} target="_blank" rel="noreferrer noopener"><Icon name="external" size={12} />Where to get it</a>
+    <a data-testid="secret-request-source-{request.id}" class="btn btn-sm btn-ghost self-start" href={request.url} target="_blank" rel="noreferrer noopener"><Icon name="external" size={12} />Where to get it</a>
   {/if}
 
   {#if !approving}
     {#if useOnePassword}
       <label class="flex flex-col gap-1">
         <span class="text-muted">1Password item</span>
-        <input class="field h-8 font-mono text-xs" placeholder="op://vault/item/field" autocomplete="off" spellcheck="false" bind:value={reference} />
+        <input data-testid="secret-request-reference-{request.id}" {...plainText} class="field h-8 font-mono text-xs" placeholder="op://vault/item/field" autocomplete="off" bind:value={reference} />
       </label>
     {:else}
       <label class="flex flex-col gap-1">
         <span class="text-muted">Secret</span>
-        <input
+        <input data-testid="secret-request-value-{request.id}" {...plainText}
           type="password"
           class="field h-8 font-mono text-xs"
           placeholder={request.placeholder ?? "Paste it here"}
           autocomplete="off"
-          spellcheck="false"
           aria-label={request.label}
           bind:value
           onkeydown={(e) => {
@@ -108,14 +108,14 @@
         />
       </label>
     {/if}
-    <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => { useOnePassword = !useOnePassword; clear(); }}>
+    <button type="button" data-testid="secret-request-provider-{request.id}" class="btn btn-sm btn-ghost self-start" onclick={() => { useOnePassword = !useOnePassword; clear(); }}>
       {useOnePassword ? "Type it instead" : "Use a 1Password item instead"}
     </button>
   {/if}
 
   {#if needsGitignore}
     <label class="flex items-start gap-2 text-fg">
-      <input type="checkbox" bind:checked={addToGitignore} />
+      <input type="checkbox" data-testid="secret-request-gitignore-{request.id}" bind:checked={addToGitignore} />
       <span>Also add {request.destination?.path} to .gitignore so it is never committed. It isn't ignored yet, so Tamma won't write it otherwise.</span>
     </label>
   {/if}
@@ -123,9 +123,9 @@
   {#if error}<p class="text-danger" role="alert">{error}</p>{/if}
 
   <div class="flex gap-2">
-    <button type="button" class="btn btn-sm btn-primary" disabled={!canSubmit} onclick={() => void submit()}>
+    <button type="button" data-testid="secret-request-submit-{request.id}" class="btn btn-sm btn-primary" disabled={!canSubmit} onclick={() => void submit()}>
       {approving ? "Save it" : where ? "Save" : "Send to the agent"}
     </button>
-    <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void decline()}>Not now</button>
+    <button type="button" data-testid="secret-request-decline-{request.id}" class="btn btn-sm" disabled={busy} onclick={() => void decline()}>Not now</button>
   </div>
 </section>

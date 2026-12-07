@@ -11,7 +11,9 @@
 //! * [`stream`] — `logs` / `daemon logs`, optionally following.
 //! * [`handoff`] — bidirectional CLI ↔ Desktop live handoff (D1-5).
 //! * [`tui`] — interactive ratatui TUI and the headless service client.
+//! * [`unattended`] — setting up a marked data folder without Tamma Desktop.
 //! * [`exit`] — exit codes and structured errors.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod cli;
 pub mod commands;
@@ -21,14 +23,16 @@ pub mod exit;
 pub mod format;
 pub mod governance;
 pub mod handoff;
+pub mod hooks;
 pub mod model;
 pub mod ops;
 mod secrets_guard;
 pub mod session;
 pub mod stream;
+pub mod timing;
 pub mod tui;
-
-use std::time::Duration;
+pub mod unattended;
+mod watch_commands;
 
 use serde_json::json;
 use tamma_core::StateRoot;
@@ -38,11 +42,19 @@ use crate::cli::{Cli, Command, DaemonAction, HandoffTarget, StartMode, ThreadsAc
 use crate::commands::{Ctx, Outcome};
 use crate::exit::CliError;
 
+fn runtime_error(error: std::io::Error) -> CliError {
+    CliError::internal(format!("cannot start runtime: {error}"))
+}
+
+fn worker_error(error: tokio::task::JoinError) -> CliError {
+    CliError::internal(error.to_string())
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| CliError::internal(format!("cannot start runtime: {e}")))
+        .map_err(runtime_error)
 }
 
 /// Executes a parsed invocation. `Ok(None)` means the command already handled its own output
@@ -52,6 +64,37 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
     // Pure-local commands never resolve the state root or start a runtime.
     if let Some(Command::Desktop(args)) = &cli.command {
         return commands::desktop(args).map(Some);
+    }
+    // Git's pre-commit hook and the uninstaller's cleanup: no daemon, no state root made.
+    if let Some(Command::Hook {
+        action: cli::HookAction::PreCommit,
+    }) = &cli.command
+    {
+        return hooks::pre_commit().map(Some);
+    }
+    if let Some(Command::Hooks {
+        action: cli::HooksAction::Remove { all },
+    }) = &cli.command
+    {
+        return hooks::remove_all(session::explicit_home(cli.home.clone()), *all).map(Some);
+    }
+    // Checked before the state root is resolved: resolving creates files in it.
+    if let Some(Command::Unattended { action }) = &cli.command {
+        unattended::refuse_argv_secret(action)?;
+        unattended::refuse_agent_session()?;
+        let explicit = session::explicit_home(cli.home.clone());
+        if matches!(action, cli::UnattendedAction::Init) {
+            return unattended::init(explicit.as_deref()).map(Some);
+        }
+        if matches!(
+            action,
+            cli::UnattendedAction::Approvals { .. } | cli::UnattendedAction::ApproveStart { .. }
+        ) {
+            // Answering stays open once runs have started (the folder is sealed).
+            unattended::check_origin(explicit.as_deref())?;
+        } else {
+            unattended::check(explicit.as_deref())?;
+        }
     }
     let root = session::resolve_root(cli.home.clone())?;
     if let Some(Command::Mcp(args)) = &cli.command {
@@ -107,7 +150,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 DaemonAction::Logs { lines, follow } => {
                     return stream::daemon_logs(&ctx, lines, follow).await;
                 }
-                DaemonAction::Run { .. } => unreachable_run(),
+                DaemonAction::Run { .. } => unreachable!("`daemon run` returned above"),
             },
             Some(Command::Inbox(args)) => commands::inbox(&ctx, &args).await,
             Some(Command::Dial(args)) => commands::dial(&ctx, &args).await,
@@ -117,6 +160,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             },
             Some(Command::Quotas(args)) => ops::quotas(&ctx, &args).await,
             Some(Command::Cost(args)) => ops::cost(&ctx, &args).await,
+            Some(Command::Storage(args)) => ops::storage(&ctx, &args, json_mode).await,
             Some(Command::Threads(args)) => match args.action {
                 None | Some(ThreadsAction::List) => commands::threads(&ctx).await,
                 Some(action) => ops::threads_action(&ctx, &action).await,
@@ -124,7 +168,9 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::ExportDecisions { index, consent }) => {
                 decision_export::export(&ctx, &index, consent).await
             }
+            Some(Command::WatchCommands { from }) => watch_commands::run(&ctx, &from).await,
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
+            Some(Command::Timing(args)) => timing::timing(&ctx, &args).await,
             Some(Command::Run(args)) => ops::run(&ctx, &args).await,
             Some(Command::Stop(args)) => ops::stop(&ctx, &args, json_mode).await,
             Some(Command::Logs(args)) => return stream::logs(&ctx, &args, json_mode).await,
@@ -154,17 +200,14 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 .await;
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
-            Some(Command::Mcp(_)) => unreachable_run(),
             Some(Command::Secrets { action }) => secrets_guard::run(&ctx, &action).await,
+            Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
+            Some(Command::Mcp(_) | Command::Hook { .. } | Command::Hooks { .. }) => {
+                unreachable!("`mcp`, `hook` and `hooks` returned above")
+            }
         }?;
         Ok(Some(outcome))
     })
-}
-
-fn unreachable_run() -> Result<Outcome, CliError> {
-    Err(CliError::internal(
-        "`daemon run` and `mcp` are dispatched before the runtime starts",
-    ))
 }
 
 /// `tamma mcp`: the control-plane MCP stdio server. Stdout carries only JSON-RPC; it owns its
@@ -202,11 +245,13 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
     } else {
         None
     };
+    // Local time zone for zone-less reset times, read before any worker thread starts.
+    tammad::capture_local_offset();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|e| CliError::internal(format!("cannot start runtime: {e}")))?;
+        .map_err(runtime_error)?;
     // Desktop's consent surface may be named through the environment (same as `tammad`).
     let consent =
         tammad::resolve_consent_executable(None, std::env::var_os(tammad::CONSENT_EXECUTABLE_ENV));
@@ -218,7 +263,7 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
             Ok(d) => d,
             Err(StartError::AlreadyRunning { .. }) => {
                 // Lost a concurrent cold-start race: confirm the winner answers, then exit.
-                let s = session::wait_for_daemon(&root, Duration::from_secs(10)).await?;
+                let s = session::wait_for_daemon(&root, session::bootstrap_timeout()).await?;
                 println!(
                     "{}",
                     json!({"status": "already_running", "pid": s.info.pid, "endpoint": s.info.endpoint})
@@ -245,3 +290,7 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
         Ok(())
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/process_errors.rs"]
+mod process_error_tests;

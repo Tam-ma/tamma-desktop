@@ -1,0 +1,473 @@
+//! Debugging and test-first coding runs: `desktop-debug` and `desktop-coding`.
+//!
+//! **Debug** investigates a bug whose cause is not known the way a senior engineer does:
+//! gather the evidence, reproduce it where it happens, test one hypothesis at a time until one
+//! cause is confirmed with evidence, write the cause down, have it reviewed, fix it at the cause
+//! and verify the fix in the target runtime (a fix that masks the symptom is rejected).
+//! Requirements and triage route a bug with an unknown cause here.
+//!
+//! **Coding** turns one code task into one tested change: design notes, failing tests (counted
+//! from the real run), the smallest change that passes them, a refactor, running the change for
+//! real, and a self-review. After the third failure at green it pauses with `needs_debug`;
+//! Desktop runs a debug hunt for the failing task and answers with the confirmed root cause.
+//!
+//! **One policy, two places.** With a Tamma AI seat the server holds the policy
+//! (`desktop-debug`, `desktop-coding`); without one the same policies run here
+//! ([`debug`], [`coding`]) as `adl.debug` and `adl.coding`. Either way every stage runs on this
+//! computer ([`stages`]), the run is recorded in the same local store and shown by the same UI.
+//!
+//! **What stays here.** The bug report, the task, the evidence, the hypotheses and every
+//! document stay on this computer; the server and the events see closed values, opaque ids,
+//! counts and document hashes. The counts and hashes the coding flow trusts (tests written and
+//! failed, the red tests' hash, tests passing) come from the real test run and the files on
+//! disk ([`trusted`]), never from the model's reply.
+
+pub mod coding;
+pub mod debug;
+pub(crate) mod driver;
+pub mod missing_tool;
+pub mod receipt;
+pub mod shell;
+pub mod stages;
+pub(crate) mod store;
+pub mod test_report;
+pub mod trusted;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use driver::{
+    labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, CAUSE_UNKNOWN_LABEL,
+    MAX_INTERRUPTED_TURNS,
+};
+pub use receipt::{DocKind, DocSummary, StepReceipt};
+
+/// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
+/// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
+pub const RESPOND_CHOICES: &[&str] = &[
+    debug::CHOICE_ANSWER,
+    debug::CHOICE_PROCEED,
+    debug::CHOICE_MORE_INFO,
+    debug::CHOICE_NO_REPRO,
+    debug::CHOICE_ESCALATE,
+    coding::CHOICE_RETRY,
+    coding::CHOICE_ABORT,
+];
+pub use store::DevRunRow;
+
+use crate::error::Result;
+use crate::requirements::{ActiveRun, ReqWait, RunContext};
+
+/// Which flow a run follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Debug,
+    Coding,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Debug => "debug",
+            Kind::Coding => "coding",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "debug" => Some(Kind::Debug),
+            "coding" => Some(Kind::Coding),
+            _ => None,
+        }
+    }
+
+    /// The local engine's workflow (no seat).
+    pub fn local_workflow_id(self) -> &'static str {
+        match self {
+            Kind::Debug => debug::LOCAL_WORKFLOW_ID,
+            Kind::Coding => coding::LOCAL_WORKFLOW_ID,
+        }
+    }
+
+    /// The server workflow (signed in, Desktop pool).
+    pub fn brain_workflow_id(self) -> &'static str {
+        match self {
+            Kind::Debug => debug::WORKFLOW_ID,
+            Kind::Coding => coding::WORKFLOW_ID,
+        }
+    }
+
+    /// Run ids start with this (the host's kicker drives them like workflows).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Kind::Debug => "dbg-",
+            Kind::Coding => "cod-",
+        }
+    }
+
+    pub fn stage_label(self, stage: &str, waiting_for_human: bool) -> &'static str {
+        match self {
+            Kind::Debug => debug::stage_label(stage, waiting_for_human),
+            Kind::Coding => coding::stage_label(stage, waiting_for_human),
+        }
+    }
+
+    /// The name shown for the flow.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Debug => "Debugging",
+            Kind::Coding => "Test-first coding",
+        }
+    }
+}
+
+/// Who wrote a run's turns and its debug hand-offs' turns. An author stored before the kinds
+/// of model were named keeps its account, with its models unknown.
+pub(crate) fn authors(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<Vec<crate::ports::TurnAuthor>> {
+    let mut out: Vec<crate::ports::TurnAuthor> = Vec::new();
+    let runs = std::iter::once(run_id.to_owned())
+        .chain(store::children(conn, run_id)?.into_iter().map(|c| c.run_id));
+    for run in runs {
+        for a in facts_authors(store::data(conn, &run)?.facts) {
+            if !out.iter().any(|o| o.same(&a)) {
+                out.push(a);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One run's authors: those stored before the kinds of model were named (their models
+/// unknown), then the rest.
+fn facts_authors(facts: store::Facts) -> impl Iterator<Item = crate::ports::TurnAuthor> {
+    let legacy = facts
+        .authors
+        .into_iter()
+        .map(|(id, _)| crate::ports::TurnAuthor {
+            provider_instance_id: id,
+            models: Default::default(),
+        });
+    legacy.chain(facts.turn_authors)
+}
+
+/// Whether a run id belongs to a debug or coding run.
+pub(crate) fn is_run_id(id: &str) -> bool {
+    id.starts_with(Kind::Debug.prefix()) || id.starts_with(Kind::Coding.prefix())
+}
+
+/// What the client does next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DevDecision {
+    /// Run `stage_id` here and send its receipt. `brief` is the step's instructions (it names
+    /// the prompt cell); `round` is the hypothesis round (debug) or debug round (coding).
+    Execute {
+        stage_id: String,
+        step_seq: u32,
+        brief: String,
+        #[serde(default)]
+        round: u32,
+    },
+    Await(ReqWait),
+    /// `body` is the server's `complete` body (document hashes, the coding result).
+    Complete {
+        body: Value,
+    },
+    Escalate {
+        stage_id: String,
+        reason_code: String,
+        message: String,
+    },
+    Halt {
+        code: String,
+        message: String,
+    },
+}
+
+impl DevDecision {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            DevDecision::Complete { .. } | DevDecision::Escalate { .. } | DevDecision::Halt { .. }
+        )
+    }
+}
+
+/// A backend's answer: the run token to send next time and what to do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevAdvance {
+    pub token: String,
+    pub decision: DevDecision,
+    /// The server's run id (`start` only).
+    pub remote_run_id: Option<String>,
+    /// The receipt or answer reached a run that had already moved on: the decision is the
+    /// run's current one, and the delivery was not accepted.
+    pub stale: bool,
+}
+
+/// What a run starts with (closed values only; the task's text stays here).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartSpec {
+    /// The task's labels (`tamma:<kind>` and the like).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// What the person already answered about missing programs (a debug hand-off starts with
+    /// its coding run's). Local only: the server's policy keeps its own.
+    #[serde(default, skip_serializing)]
+    pub answered_tools: missing_tool::Answered,
+}
+
+/// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
+/// backend). Every call is idempotent for the same arguments (retries replay).
+pub trait DevBackend: Send + Sync + std::fmt::Debug {
+    fn kind(&self) -> Kind;
+    /// `adl.debug` / `adl.coding` or `desktop-debug` / `desktop-coding`.
+    fn workflow_id(&self) -> &'static str;
+    /// `local` or `brain`.
+    fn engine(&self) -> &'static str;
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &RunContext,
+        spec: &StartSpec,
+        now_ms: i64,
+    ) -> Result<DevAdvance>;
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
+        now_ms: i64,
+    ) -> Result<DevAdvance>;
+    /// The person's (or Desktop's debug hand-off) choice at a wait. `answer` is the
+    /// `needs_debug` retry's root cause as the server may see it (a reference, never its text).
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        now_ms: i64,
+    ) -> Result<DevAdvance>;
+    fn cancel(&self, token: &str) -> Result<DevAdvance>;
+    /// What the person answered about missing programs in the run `token` holds. The server's
+    /// policy keeps its own and hands none over.
+    fn answered_tools(&self, _token: &str) -> missing_tool::Answered {
+        missing_tool::Answered::default()
+    }
+    /// `token` with `tools` added to what its run was answered (a debug hand-off's answers back
+    /// in its coding run). The server's run is left as it is.
+    fn add_answered_tools(&self, token: &str, _tools: &missing_tool::Answered) -> Result<String> {
+        Ok(token.to_owned())
+    }
+    /// `token` with work counted against its run's budget: a step's measured `work_ms`, or a
+    /// finished debug hand-off's `steps` and `work_ms` (its coding run's). The server's run
+    /// keeps its own count.
+    fn charge_work(&self, token: &str, _steps: u32, _work_ms: i64) -> Result<String> {
+        Ok(token.to_owned())
+    }
+    /// Whether new runs can start here now (the Brain backend: signed in with a seat).
+    fn available(&self) -> bool {
+        true
+    }
+    /// Unfinished runs the server holds for this device and thread (`None`: not supported).
+    fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        Ok(None)
+    }
+}
+
+/// The policies on this computer. The token is the policy state itself.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalBackend {
+    pub kind: Kind,
+    pub wait_secs: u64,
+}
+
+fn unreadable() -> crate::WorkflowError {
+    crate::WorkflowError::internal("the local run state is unreadable")
+}
+
+impl LocalBackend {
+    fn advance_debug(state: &debug::State) -> Result<DevAdvance> {
+        Ok(DevAdvance {
+            decision: state.decision(),
+            token: serde_json::to_string(state)?,
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+
+    fn stale(advance: Result<DevAdvance>) -> Result<DevAdvance> {
+        advance.map(|a| DevAdvance { stale: true, ..a })
+    }
+
+    fn advance_coding(state: &coding::State) -> Result<DevAdvance> {
+        Ok(DevAdvance {
+            decision: state.decision(),
+            token: serde_json::to_string(state)?,
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+}
+
+impl DevBackend for LocalBackend {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    fn workflow_id(&self) -> &'static str {
+        self.kind.local_workflow_id()
+    }
+
+    fn engine(&self) -> &'static str {
+        "local"
+    }
+
+    fn start(&self, _: &str, _: &RunContext, spec: &StartSpec, _: i64) -> Result<DevAdvance> {
+        match self.kind {
+            Kind::Debug => {
+                let mut s = debug::State::initial(self.wait_secs);
+                s.tools = spec.answered_tools.clone();
+                Self::advance_debug(&s)
+            }
+            Kind::Coding => {
+                let mut s = coding::State::initial(&spec.labels, self.wait_secs);
+                s.tools = spec.answered_tools.clone();
+                Self::advance_coding(&s)
+            }
+        }
+    }
+
+    fn answered_tools(&self, token: &str) -> missing_tool::Answered {
+        let tools = match self.kind {
+            Kind::Debug => serde_json::from_str::<debug::State>(token).map(|s| s.tools),
+            Kind::Coding => serde_json::from_str::<coding::State>(token).map(|s| s.tools),
+        };
+        tools.unwrap_or_default()
+    }
+
+    fn charge_work(&self, token: &str, steps: u32, work_ms: i64) -> Result<String> {
+        if self.kind != Kind::Coding {
+            return Ok(token.to_owned());
+        }
+        let mut s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+        s.charge_work(steps, work_ms);
+        Ok(serde_json::to_string(&s)?)
+    }
+
+    fn add_answered_tools(&self, token: &str, tools: &missing_tool::Answered) -> Result<String> {
+        Ok(match self.kind {
+            Kind::Debug => {
+                let mut s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                s.tools.merge(tools);
+                serde_json::to_string(&s)?
+            }
+            Kind::Coding => {
+                let mut s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                s.tools.merge(tools);
+                serde_json::to_string(&s)?
+            }
+        })
+    }
+
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
+        now_ms: i64,
+    ) -> Result<DevAdvance> {
+        match self.kind {
+            Kind::Debug => {
+                let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                // A stale delivery (the step already advanced) replays the current state.
+                if s.stage != stage_id || s.steps + 1 != step_seq || s.pending.is_some() {
+                    return Self::stale(Self::advance_debug(&s));
+                }
+                // A receipt outside the cell's limits reads as unreadable (a failed step).
+                let valid = debug::receipt_valid(receipt);
+                Self::advance_debug(&s.advance(valid.then_some(receipt), now_ms))
+            }
+            Kind::Coding => {
+                let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                if s.stage != stage_id || s.steps + 1 != step_seq || s.pending.is_some() {
+                    return Self::stale(Self::advance_coding(&s));
+                }
+                let valid = coding::receipt_valid(receipt);
+                Self::advance_coding(&s.advance(valid.then_some(receipt), now_ms))
+            }
+        }
+    }
+
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        now_ms: i64,
+    ) -> Result<DevAdvance> {
+        match self.kind {
+            Kind::Debug => {
+                let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                match &s.pending {
+                    Some(w) if w.wait_id == wait_id => {
+                        Self::advance_debug(&s.apply_human(Some(choice), answer))
+                    }
+                    _ => Self::advance_debug(&s),
+                }
+            }
+            Kind::Coding => {
+                let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                match &s.pending {
+                    Some(w) if w.wait_id == wait_id => {
+                        Self::advance_coding(&s.apply_human(Some(choice), answer, now_ms))
+                    }
+                    _ => Self::advance_coding(&s),
+                }
+            }
+        }
+    }
+
+    fn cancel(&self, token: &str) -> Result<DevAdvance> {
+        match self.kind {
+            Kind::Debug => {
+                let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                Self::advance_debug(&s.cancel())
+            }
+            Kind::Coding => {
+                let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                Self::advance_coding(&s.cancel())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Facts stored before the kinds of model were named keep their authors' accounts, with
+    /// the models unknown; new facts keep each kind.
+    #[test]
+    fn old_facts_authors_read_with_unknown_models() {
+        let facts: store::Facts = serde_json::from_value(json!({
+            "authors": [["acct-old", "m-old"]],
+            "turn_authors": [{"provider_instance_id": "acct-new", "model_resolved": "m", "model_reported": "m-ran"}],
+        }))
+        .unwrap();
+        let authors: Vec<_> = facts_authors(facts).collect();
+        assert_eq!(authors[0].provider_instance_id, "acct-old");
+        assert_eq!(authors[0].models, crate::ports::TurnModels::default());
+        assert_eq!(authors[1].models.reported.as_deref(), Some("m-ran"));
+        assert_eq!(authors.len(), 2);
+    }
+}

@@ -1,27 +1,27 @@
 # Fast decisions
 
-Fast decisions is an optional, experimental feature. It uses TypeSafe Jev for small structured choices — such as which configured model size fits a task, tool safety hints, review triage, failure recovery, and notification priority — using **only abstract metadata**.
+Fast decisions is an optional, experimental feature. It uses TypeSafe Jev for small structured choices — such as what a chat message asks for, whether an issue is clear enough to plan, which configured model size fits a task, tool safety hints, review triage, failure recovery, and notification priority.
 
-It does not write code or run tools. Tamma and your coding tools keep control of the work and its permissions. Chat intent/flow selection and clarity checks stay permanently local on your own tools and are never sent to TypeSafe.
+It does not write code or run tools. Tamma and your coding tools keep control of the work and its permissions. Chat intent and clarity checks are asked only in **full** context: in privacy mode (**abstract**) they stay local on your own tools and nothing is sent.
 
-## What is sent (abstract data only)
+## What is sent
 
-Fast decisions sends TypeSafe only action types, your automation level, and abstract counts and categories (closed enums, booleans, and counts):
+By default (**full** context), fast decisions sends TypeSafe the real code and text each decision needs, such as parts of files, commands, issue and review text, and log lines, under **TypeSafe's published data terms**:
 
-- **Model size per task (P3):** role category and coarse size buckets.
-- **Tool safety hints (P4):** tool category (MCP tools collapse to `external_tool`), abstract operation category, local policy baseline, and your automation level.
-- **Review feedback (P5):** verdict, reviewer kind (`agent` vs `human`), severity/category tags, issue counts, and touched file kinds (`src`, `test`, `config`, `ci`, `docs`, `other`).
-- **Failure recovery (P6):** failure class (`compile`, `test`, `lint`, `timeout`, `tool_error`, `network`, `other`), attempt count, stage category, touched file kinds, duration bucket, and retry flags.
-- **Notifications (P7):** event class (`finished`, `failure`, `approval`).
+- Known keys and tokens are removed before anything is sent.
+- Secret files (such as `.env`, SSH and cloud keys) are never sent.
+- Tamma keeps no question, context or option text in its own records: only ids, probabilities, tokens and cost.
 
-**Never sent:** code, commands, command arguments, file paths, MCP server/tool names, issue text, review comments, failure logs, or your messages.
+**Privacy mode (opt-in):** turn on **Send only abstract categories (privacy mode)** to send only action types, counts and categories instead. Decisions may be less accurate. The setting lives only in Tamma's own settings, never in a project's files.
 
 ## Turn it on
 
 Fast decisions is off by default and needs no launch flag. Open **Settings → Agents → Fast decisions (TypeSafe Jev)** (marked **Experimental**):
 
 1. Read and accept the consent notice:
-   > Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.
+   > Fast decisions sends TypeSafe the real code and text each decision you turn on needs, such as parts of files, commands, issue and review text, and log lines, under TypeSafe's published data terms. Known keys and tokens are removed first, and secret files such as .env or SSH keys are never sent.
+
+   If you accepted an earlier version of this notice, accept the new text again: nothing is sent until you do.
 2. Add your own TypeSafe API key (use **Get a key** to open TypeSafe Console, then paste your key and click **Save key**).
 3. Optionally click **Check key** to verify your key with a free read-only check (`GET /v1/models`) before turning anything on.
 4. Turn on the decision points you want.

@@ -2,7 +2,7 @@
 //! provider switches.
 //!
 //! * **Roles, never accounts.** A delegated child names a role; its turns follow that role's
-//!   ranking (Settings → Providers → Roles). A `target_instance_id` / `target_model` sent by an older
+//!   ranking (Settings → Agents → Roles). A `target_instance_id` / `target_model` sent by an older
 //!   caller is accepted and ignored, with a one-time notice.
 //!
 //! * **Local only (ADR-D7).** Every child turn launches through this daemon's provider hub;
@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tamma_providers::{handoff::SuppliedContext, hub::SwitchRouteSpec};
 use uuid::Uuid;
 
 use crate::config::{self, Resolved};
@@ -35,6 +36,7 @@ use crate::tree::{
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegateParams {
+    context: Option<SuppliedContext>,
     parent_thread_id: String,
     role: String,
     task: String,
@@ -106,6 +108,26 @@ struct SwitchParams {
     instance_id: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    allow_outside_fallback: bool,
+    context: Option<SuppliedContext>,
+}
+
+impl SwitchParams {
+    fn route_spec(self, row: ThreadRow, role: String) -> SwitchRouteSpec {
+        SwitchRouteSpec {
+            workflow_id: row.thread_id,
+            project_id: row.project_id,
+            role,
+            stage_id: None,
+            target_instance_id: Some(self.instance_id),
+            target_model: self.model,
+            next_fallback: false,
+            allow_outside_fallback: self.allow_outside_fallback,
+            authorized_kind: None,
+            context: self.context,
+        }
+    }
 }
 
 /// A child to create (shared by delegate and panel).
@@ -154,7 +176,7 @@ fn insert_child(
     };
     tx.execute(
         &format!(
-            "INSERT INTO threads ({THREAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, 'delegated', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 'working', ?17, ?18, 1, 0, ?19, ?20, ?21, ?22, ?23, ?24, 0, 0, NULL, NULL, ?25, ?25)"
+            "INSERT INTO threads ({THREAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, 'delegated', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, ?26, NULL, 'working', ?17, ?18, 1, 0, ?19, ?20, ?21, ?22, ?23, ?24, 0, 0, NULL, NULL, ?25, ?25)"
         ),
         params![
             spec.id,
@@ -171,7 +193,9 @@ fn insert_child(
             options_of(spec).to_string(),
             spec.workspace_mode,
             ws_state,
-            parent.worktree_path.as_ref().or(parent.repo_path.as_ref()),
+            // The project folder stays the child's repository (config, setup and governance
+            // resolve from it); a `shared` child works in its parent's own checkout.
+            parent.repo_path,
             spec.base_ref,
             i64::from(spec.autonomy),
             i64::from(parent.depth + 1),
@@ -181,7 +205,11 @@ fn insert_child(
             spec.family,
             spec.fork_of,
             spec.fork_point,
-            ts
+            ts,
+            parent
+                .worktree_path
+                .as_ref()
+                .filter(|_| spec.workspace_mode == "shared"),
         ],
     )?;
     let child = load_thread(tx, &spec.id)?;
@@ -265,6 +293,34 @@ impl Threads {
             }
         }
         (decision, hits)
+    }
+
+    /// Whether a parked thread may resume on its own: the live config has no governance-floor
+    /// violation, its autonomy is still within the floor, and governance still lets its role
+    /// run turns without a person. `Ok(Err(reason))` names what changed (plain words).
+    pub(crate) fn resume_allowed(
+        &self,
+        thread_id: &str,
+    ) -> Result<std::result::Result<(), &'static str>> {
+        let row = self.read(|c| crate::tree::load_thread(c, thread_id))?;
+        let Ok(resolved) = self.resolve_for(row.repo_path.as_deref()) else {
+            return Ok(Err("the project's settings changed and need fixing first"));
+        };
+        if row.autonomy_level < resolved.min_autonomy() {
+            return Ok(Err("its automation level is now below the allowed minimum"));
+        }
+        if row.autonomy_level > resolved.max_autonomy() {
+            return Ok(Err("its automation level is now above the allowed maximum"));
+        }
+        let mut keys = vec!["effect:model.turn.run".to_owned()];
+        if row.parent_thread_id.is_some() {
+            keys.push(format!("agent-action:delegate.{}", row.role_id));
+        }
+        Ok(match self.governance_for(&resolved, &keys).0 {
+            "denied" => Err("the rules no longer allow this work"),
+            "human" => Err("the rules now need your OK before this work continues"),
+            _ => Ok(()),
+        })
     }
 
     fn admit_governance(
@@ -394,16 +450,19 @@ impl Threads {
         }
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
-        let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
-        let isolation = p
-            .isolation
-            .clone()
-            .or_else(|| {
-                role_def["default_workspace_mode"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "shared".into());
+        parent_checkout_ready(&parent)?;
+        // Thread turns carry no tool restriction, so a role marked read-only can still write:
+        // with no explicit choice every child gets its own checkout (only `scratch`, no folder
+        // at all, is kept from the role). Nothing shares the project's orch worktree.
+        let role_mode = resolved
+            .role(&role)
+            .and_then(|r| r["default_workspace_mode"].as_str());
+        let isolation = match (p.isolation.as_deref(), role_mode) {
+            (Some("shared"), _) if parent.workspace_mode == "orch" => "worktree".to_owned(),
+            (Some(explicit), _) => explicit.to_owned(),
+            (None, Some("scratch")) => "scratch".to_owned(),
+            (None, _) => "worktree".to_owned(),
+        };
         if !matches!(isolation.as_str(), "worktree" | "shared" | "scratch") {
             return Err(ThreadsError::invalid(
                 "isolation must be worktree, shared or scratch",
@@ -421,11 +480,16 @@ impl Threads {
         } else {
             isolation
         };
-        if isolation == "worktree" && self.cfg.workspace.is_none() {
-            return Err(ThreadsError::conflict(
-                codes::WORKSPACE,
-                "worktree isolation is not available",
-            ));
+        // A child that cannot have its checkout is refused, never sent to the project folder.
+        if isolation == "worktree" {
+            if let Some(why) = parent
+                .worktree_path
+                .as_deref()
+                .or(parent.repo_path.as_deref())
+                .and_then(|r| self.checkout_blocker(r))
+            {
+                return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+            }
         }
         let mut keys = vec![
             "effect:model.turn.run".to_owned(),
@@ -477,7 +541,7 @@ impl Threads {
                 .base_ref
                 .clone()
                 .or_else(|| (isolation == "worktree").then(|| "HEAD".to_owned())),
-            brief: task,
+            brief: crate::tree::with_supplied_context(task, p.context),
         };
         let child = self.tx(|tx| {
             let mut parent = load_thread(tx, &p.parent_thread_id)?;
@@ -541,7 +605,44 @@ impl Threads {
         })
     }
 
-    /// Creates (or re-attempts) a child's managed worktree after its row committed.
+    /// Why no managed worktree can be made from `path`, or `None` when one can.
+    pub(crate) fn checkout_blocker(&self, path: &str) -> Option<&'static str> {
+        let path = std::path::Path::new(path);
+        let Some(ws) = &self.cfg.workspace else {
+            return Some("Git isn't installed on this computer, so Tamma can't give this work its own copy of the project (a worktree).");
+        };
+        let in_git = ws
+            .git()
+            .cmd(path)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .run_allow_fail()
+            .is_ok_and(|o| o.success() && o.text() == "true");
+        if !in_git {
+            return Some("This project's folder has no Git, so Tamma can't give this work its own copy of the project (a worktree).");
+        }
+        if ws.git().resolve_commit(path, "HEAD").is_err() {
+            return Some("the repository has no commit yet: make a first commit, then try again");
+        }
+        None
+    }
+
+    /// Whether `path` is a project folder without Git. Its threads work in the folder itself,
+    /// as with the local thread mode, since no worktree can be made; Tamma never makes a
+    /// repository there.
+    pub(crate) fn without_git(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        match &self.cfg.workspace {
+            Some(ws) => !ws
+                .git()
+                .cmd(path)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .run_allow_fail()
+                .is_ok_and(|o| o.success() && o.text() == "true"),
+            None => !path.join(".git").exists(),
+        }
+    }
+
+    /// Creates (or re-attempts) a thread's managed worktree after its row committed.
     pub(crate) fn checkout(&self, thread_id: &str) {
         let Some(ws) = self.cfg.workspace.clone() else {
             return;
@@ -552,7 +653,15 @@ impl Threads {
         if row.workspace_state != "pending" || row.cancel_fenced {
             return;
         }
-        let Some(repo) = row.repo_path.clone() else {
+        // A root thread checks out the project folder; a child, the checkout its parent works in.
+        let source = match &row.parent_thread_id {
+            None => row.repo_path.clone(),
+            Some(p) => self
+                .read(|c| load_thread(c, p))
+                .ok()
+                .and_then(|p| p.worktree_path.or(p.repo_path)),
+        };
+        let Some(repo) = source else {
             return;
         };
         // An earlier attempt may have created it before a crash: adopt the registered record.
@@ -560,26 +669,37 @@ impl Threads {
             .list(Some(std::path::Path::new(&repo)))
             .ok()
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
-        let target_branch = ws
+        let local_branch = ws
             .git()
             .cmd(std::path::Path::new(&repo))
             .args(["symbolic-ref", "-q", "HEAD"])
             .run()
             .ok()
             .map(|o| o.text());
+        // The setup command comes from the project folder's config, whatever the base checkout.
+        let setup_root = row.repo_path.clone().unwrap_or_else(|| repo.clone());
         let result = match existing {
             Some(rec) => Ok(rec),
-            None => ws.create(&tamma_git::CreateRequest {
-                repo_path: repo.into(),
-                workflow_id: row.thread_id.clone(),
-                base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
-                mode: tamma_git::CheckoutMode::Branch,
-            }),
+            None => ws.create_with_setup_root(
+                &tamma_git::CreateRequest {
+                    repo_path: repo.clone().into(),
+                    workflow_id: row.thread_id.clone(),
+                    base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                    mode: tamma_git::CheckoutMode::Branch,
+                    start_from_origin: starts_from_origin(&row),
+                },
+                std::path::Path::new(&setup_root),
+            ),
         };
         let _ = self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             match &result {
                 Ok(rec) => {
+                    let target_branch = if rec.started_from_origin {
+                        rec.resolved_base_ref.clone()
+                    } else {
+                        local_branch.clone()
+                    };
                     let path = rec.worktree_path.to_string_lossy().into_owned();
                     tx.execute(
                         "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, options=json_set(options,'$.target_branch',?6), updated_at = ?5 WHERE thread_id = ?1",
@@ -610,6 +730,13 @@ impl Threads {
             }
             Ok(())
         });
+        if let Ok(rec) = &result {
+            self.record_hook_baseline(
+                thread_id,
+                &rec.worktree_path,
+                Some(std::path::Path::new(&repo)),
+            );
+        }
     }
 
     /// Restart: retries checkouts whose intent committed but whose side effect never settled.
@@ -627,6 +754,15 @@ impl Threads {
         for t in &pending {
             self.checkout(t);
         }
+        // A project thread whose orch worktree was never attached (a crash, or Git failed) is
+        // marked failed; it is attached again on its next use.
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE threads SET workspace_state = 'failed' WHERE workspace_mode = 'orch' AND worktree_path IS NULL AND workspace_state != 'failed'",
+                [],
+            )?;
+            Ok(())
+        })?;
         Ok(pending.len())
     }
 
@@ -664,10 +800,28 @@ impl Threads {
             p.role.as_deref().unwrap_or("reviewer"),
             None,
         )?;
-        let keys = vec![
+        // Members share the parent's own managed worktree. When the parent works in the
+        // project folder or the project's orch worktree, each member gets its own checkout
+        // (their turns can write); when none can be made, the panel is refused.
+        parent_checkout_ready(&parent)?;
+        let member_mode = match (&parent.repo_path, parent.workspace_mode.as_str()) {
+            (None, _) => "scratch",
+            (Some(_), mode) if mode != "orch" && parent.worktree_path.is_some() => "shared",
+            (Some(repo), _) => {
+                let base = parent.worktree_path.as_deref().unwrap_or(repo);
+                if let Some(why) = self.checkout_blocker(base) {
+                    return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+                }
+                "worktree"
+            }
+        };
+        let mut keys = vec![
             "effect:model.turn.run".to_owned(),
             format!("agent-action:delegate.{role}"),
         ];
+        if member_mode == "worktree" {
+            keys.push("effect:worktree.create".into());
+        }
         let admission = self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
         let routing_role = resolved
             .role(&role)
@@ -765,7 +919,7 @@ impl Threads {
                     role: role.clone(),
                     title: clip(&format!("review ({fam}): {subject}"), 120),
                     task: clip(&subject, 4096),
-                    workspace_mode: if parent.repo_path.is_some() { "shared".into() } else { "scratch".into() },
+                    workspace_mode: member_mode.into(),
                     autonomy,
                     requires_approval: false,
                     one_shot: true,
@@ -776,7 +930,7 @@ impl Threads {
                     family: Some(fam.clone()),
                     fork_of: None,
                     fork_point: None,
-                    base_ref: None,
+                    base_ref: (member_mode == "worktree").then(|| "HEAD".to_owned()),
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;
@@ -811,6 +965,9 @@ impl Threads {
             Ok(response)
         })?;
         for (thread, ..) in &members {
+            if member_mode == "worktree" {
+                self.checkout(thread);
+            }
             if p.mode.as_deref() == Some("wait") {
                 self.drive(thread)?;
             } else {
@@ -887,57 +1044,120 @@ impl Threads {
     pub(crate) fn thread_switch_provider(&self, raw: Value) -> Result<Value> {
         let p: SwitchParams = parse(raw)?;
         let row = self.read(|c| load_thread(c, &p.thread_id))?;
-        guard_live(&row)?;
-        let resolved = self.resolve_for(row.repo_path.as_deref())?;
-        let routing_role = resolved
-            .role(&row.role_id)
-            .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| row.role_id.clone());
-        // The person's choice must be in the role's ranking; it runs the next turn only.
-        let ranking = self.cfg.providers.ranking(&routing_role, &row.project_id)?;
-        let Some((instance, model)) = ranking
-            .iter()
-            .find(|(i, m)| {
-                i.eq_ignore_ascii_case(&p.instance_id)
-                    && p.model.as_deref().is_none_or(|want| want == m)
-            })
-            .cloned()
-        else {
-            return Err(ThreadsError::conflict(
-                codes::ADMISSION_DENIED,
-                format!(
-                    "`{}` is not in the ranking for this kind of work (Settings → Providers → Roles)",
-                    p.instance_id
-                ),
-            ));
-        };
-        let model = Some(model).filter(|m| !m.is_empty());
-        self.tx(|tx| {
-            let mut row = load_thread(tx, &p.thread_id)?;
-            guard_live(&row)?;
-            let previous = row.provider_instance_id.clone();
-            // A live switch the person asked for: it starts the thread's next turn only.
-            // Nothing is pinned, so the turns after it follow the role's ranking again.
-            row.provider_instance_id = Some(instance.clone());
-            row.model_id = model.clone();
-            if let Some(o) = row.options.as_object_mut() {
-                o.insert(
-                    crate::tree::NEXT_TURN_START.into(),
-                    json!({"instance_id": instance, "model": model.clone().unwrap_or_default()}),
-                );
-            } else {
-                row.options = json!({crate::tree::NEXT_TURN_START: {"instance_id": instance, "model": model.clone().unwrap_or_default()}});
-            }
-            tx.execute(
-                "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4, updated_at = ?5 WHERE thread_id = ?1",
-                params![row.thread_id, instance, model, row.options.to_string(), now()],
-            )?;
-            if previous.as_deref() != Some(instance.as_str()) {
-                self.provider_switched(tx, &row, previous.as_deref().unwrap_or("unassigned"), &instance, model.as_deref(), "manual", None)?;
-            }
-            Ok(json!({"thread_id": row.thread_id, "provider_instance_id": instance, "model_id": model, "previous": previous}))
-        })
+        let role = self.switch_role(&row)?;
+        self.apply_provider_switch(p.route_spec(row, role))
     }
+
+    fn switch_role(&self, row: &ThreadRow) -> Result<String> {
+        guard_live(row)?;
+        let resolved = self.resolve_for(row.repo_path.as_deref())?;
+        Ok(routing_role_of(&resolved, &row.role_id))
+    }
+
+    fn apply_provider_switch(&self, spec: SwitchRouteSpec) -> Result<Value> {
+        let id = spec.workflow_id.clone();
+        let (result, resume) = self.tx(|tx| {
+            let row = load_thread(tx, &id)?;
+            if row.project_id != spec.project_id
+                || (spec.authorized_kind.is_some() && row.parent_thread_id.is_none())
+            {
+                return Err(ThreadsError::conflict(
+                    codes::SCOPE,
+                    "The thread's routing scope changed.",
+                ));
+            }
+            guard_live(&row)?;
+            let resolved = self.resolve_for_conn(tx, row.repo_path.as_deref())?;
+            if routing_role_of(&resolved, &row.role_id) != spec.role {
+                return Err(ThreadsError::conflict(codes::SCOPE, "The thread's routing role changed."));
+            }
+            let mut result = self.cfg.providers.switch_route(spec)?;
+            let instance = result["selected"]["instance_id"]
+                .as_str()
+                .unwrap_or_default();
+            let model = result["selected"]["model"]
+                .as_str()
+                .filter(|m| !m.is_empty());
+            let working = row.work_state == "working" || result["scheduled_for_next_turn"] == true;
+            let stalled = row.work_state == "idle"
+                && row
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("suspended: "));
+            if !working {
+                let mut options = row.options.clone();
+                if let Some(options) = options.as_object_mut() {
+                    options.remove(crate::tree::NEXT_TURN_START);
+                }
+                tx.execute(
+                    "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4,
+                       last_error = CASE WHEN ?5 THEN NULL ELSE last_error END, updated_at = ?6
+                     WHERE thread_id = ?1",
+                    params![
+                        row.thread_id,
+                        instance,
+                        model,
+                        options.to_string(),
+                        stalled,
+                        now()
+                    ],
+                )?;
+                if row.provider_instance_id.as_deref() != Some(instance)
+                    || row.model_id.as_deref() != model
+                {
+                    self.provider_switched(
+                        tx,
+                        &row,
+                        row.provider_instance_id.as_deref().unwrap_or("unassigned"),
+                        instance,
+                        model,
+                        "manual",
+                        None,
+                    )?;
+                }
+            }
+            let provider = json!(instance);
+            let model = json!(model);
+            result["thread_id"] = json!(id);
+            result["provider_instance_id"] = provider;
+            result["model_id"] = model;
+            result["previous"] = json!(row.provider_instance_id);
+            result["scheduled_for_next_turn"] = json!(working);
+            let resume = row.work_state == "idle" && (stalled || row.last_error.is_none())
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state = 'queued')",
+                    [&id], |r| r.get::<_, bool>(0),
+                )?;
+            Ok((result, resume))
+        })?;
+        if resume {
+            self.resume_one(&id)?;
+        }
+        Ok(result)
+    }
+}
+
+impl tamma_workflows::tools::ThreadSwitchSource for Threads {
+    fn role(&self, project: &str, thread: &str) -> tamma_workflows::Result<String> {
+        let row = self
+            .read(|c| load_thread(c, thread))
+            .map_err(thread_switch_error)?;
+        if row.project_id != project || row.parent_thread_id.is_none() {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "Choose a sub-agent thread in the active project.",
+            ));
+        }
+        self.switch_role(&row).map_err(thread_switch_error)
+    }
+
+    fn switch(&self, spec: SwitchRouteSpec) -> tamma_workflows::Result<Value> {
+        self.apply_provider_switch(spec)
+            .map_err(thread_switch_error)
+    }
+}
+
+fn thread_switch_error(error: ThreadsError) -> tamma_workflows::WorkflowError {
+    tamma_workflows::WorkflowError::new(error.code, error.message)
 }
 
 /// The notice for an ignored account pin, once per process.
@@ -947,7 +1167,7 @@ fn pin_notice_once() -> Option<&'static str> {
         return None;
     }
     tracing::info!("a delegation named an account; it follows the role's ranking instead");
-    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Providers → Roles.")
+    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Agents → Roles.")
 }
 
 fn record_fork(
@@ -1173,4 +1393,24 @@ fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
         &[tamma_providers::roles::work_role_id(Some(routing_role))],
     )
     .into()
+}
+
+/// A child or panel never starts while its parent's own checkout is still missing: it would
+/// otherwise land in the project folder.
+fn parent_checkout_ready(parent: &ThreadRow) -> Result<()> {
+    if matches!(parent.workspace_mode.as_str(), "worktree" | "orch")
+        && parent.worktree_path.is_none()
+    {
+        return Err(ThreadsError::conflict(
+            codes::WORKSPACE,
+            "the parent's checkout is not ready yet; try again in a moment",
+        ));
+    }
+    Ok(())
+}
+
+/// Only a root thread with no requested base starts from the fetched remote default. A
+/// delegated child merges back into its parent's local checkout, so it keeps that local base.
+pub(crate) fn starts_from_origin(row: &ThreadRow) -> bool {
+    row.parent_thread_id.is_none() && row.base_ref.is_none()
 }

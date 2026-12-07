@@ -8,6 +8,7 @@
   import type { CliInstallResult, CliInstallStatus } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import SystemToolsPanel from "./SystemToolsPanel.svelte";
 
   let status = $state<CliInstallStatus | null>(null);
   let loading = $state(true);
@@ -109,6 +110,7 @@
                 type="radio"
                 name="cli-install-target"
                 value={opt.id}
+                data-testid="cli-install-target-{opt.id}"
                 checked={selectedTarget === opt.id}
                 onchange={() => (selectedTarget = opt.id)}
                 class="mt-0.5"
@@ -155,6 +157,7 @@
               type="button"
               class="btn btn-sm btn-primary"
               disabled={installing}
+              data-testid="cli-install-confirm-button"
               onclick={() => void confirmInstall()}
             >
               {installing ? "Installing…" : "Confirm install"}
@@ -163,6 +166,7 @@
               type="button"
               class="btn btn-sm btn-ghost"
               disabled={installing}
+              data-testid="cli-install-cancel"
               onclick={() => (confirming = false)}
             >
               Cancel
@@ -175,6 +179,7 @@
             type="button"
             class="btn btn-sm btn-primary"
             disabled={!status.bundledAvailable || installing}
+            data-testid="cli-install-button"
             onclick={() => (confirming = true)}
           >
             {status.installed ? "Reinstall command-line tool" : "Install command-line tool"}
@@ -190,12 +195,13 @@
           {/if}
         </div>
       {/if}
-
-      {#if error}
-        <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
-          {error}
-        </p>
-      {/if}
+    {/if}
+    {#if error}
+      <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+        {error}
+      </p>
     {/if}
   </div>
+
+  <SystemToolsPanel />
 </section>

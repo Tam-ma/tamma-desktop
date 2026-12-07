@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-project-clone-cancel"
+description = "Enables the project_clone_cancel command without any pre-configured scope."
+commands.allow = ["project_clone_cancel"]
+
+[[permission]]
+identifier = "deny-project-clone-cancel"
+description = "Denies the project_clone_cancel command without any pre-configured scope."
+commands.deny = ["project_clone_cancel"]

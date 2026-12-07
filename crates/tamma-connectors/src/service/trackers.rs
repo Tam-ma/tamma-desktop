@@ -13,7 +13,7 @@ use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::github_projects::{self as ghp, FieldValue, ProjectField};
 use crate::http::{encode_segment, Api};
-use crate::ids::validate_remote_id;
+use crate::ids::{github_graphql_url, validate_remote_id};
 use crate::jira::{self, FieldContext};
 
 const ITEMS_PAGE: u64 = 50;
@@ -214,20 +214,13 @@ fn post_effect(api: &Api<'_>, path: &str, body: &Value) -> Result<()> {
 }
 
 impl Connectors {
-    fn gh_graphql_url(account: &Account) -> Result<String> {
-        account
-            .kind
-            .graphql_url(&account.host)
-            .ok_or_else(|| ConnectorError::internal("account has no GraphQL endpoint"))
-    }
-
     /// Discovers project fields (fresh), caching them for offline reads.
     fn discover_project(
         &self,
         account: &Account,
         project: &str,
     ) -> Result<(String, Vec<ProjectField>, bool)> {
-        let url = Self::gh_graphql_url(account)?;
+        let url = github_graphql_url(&account.host);
         let resp = self.with_api(account, Some(&url), |api| {
             api.graphql(
                 &url,
@@ -319,7 +312,7 @@ impl Connectors {
                 "provider is unreachable",
             ));
         }
-        let url = Self::gh_graphql_url(account)?;
+        let url = github_graphql_url(&account.host);
         let resource = format!("github_project:{project}");
         let acct = account.account_id.clone();
         let mut after: Option<String> = None;
@@ -424,7 +417,7 @@ impl Connectors {
                     .with_detail(json!({"fields": fields.iter().map(|f| json!({"id": f.id, "name": f.name})).collect::<Vec<_>>()}))
             })?;
         let value = ghp::validate_value(&field, &p.value)?;
-        let url = Self::gh_graphql_url(&account)?;
+        let url = github_graphql_url(&account.host);
         let acct = account.account_id.clone();
         let (project, item) = (p.gh_project_id.clone(), p.item_id.clone());
         self.mutate(
@@ -437,6 +430,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target: format!("ghp:{}:{}:{}", acct, project, item),
+                metadata: None,
             },
             || {
                 let (op, query, root, input) = match &value {
@@ -455,11 +449,12 @@ impl Connectors {
                     ));
                 }
                 let version = updated["updatedAt"].as_str().unwrap_or_default().to_owned();
-                let typed = match &p.value {
-                    FieldValue::SingleSelectOptionId(o) => json!({"single_select_option_id": o, "name": field.options.iter().find(|x| &x.id == o).map(|x| x.name.clone())}),
-                    FieldValue::IterationId(i) => json!({"iteration_id": i, "title": field.options.iter().find(|x| &x.id == i).map(|x| x.name.clone())}),
-                    FieldValue::Clear(_) => Value::Null,
-                    other => value.clone().unwrap_or_else(|| json!(other)),
+                // `value` is `None` only for a clear; text, number and date echo their input.
+                let typed = match (&p.value, &value) {
+                    (FieldValue::SingleSelectOptionId(o), _) => json!({"single_select_option_id": o, "name": field.options.iter().find(|x| &x.id == o).map(|x| x.name.clone())}),
+                    (FieldValue::IterationId(i), _) => json!({"iteration_id": i, "title": field.options.iter().find(|x| &x.id == i).map(|x| x.name.clone())}),
+                    (_, Some(v)) => v.clone(),
+                    (_, None) => Value::Null,
                 };
                 let response = json!({"item_id": item, "field": {"id": field.id, "name": field.name, "data_type": field.data_type},
                                       "value": typed, "updated_at": version});
@@ -732,6 +727,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target: format!("jira:{acct}:{key}"),
+                metadata: None,
             },
             || {
                 let mut body = json!({"transition": {"id": chosen.id}});

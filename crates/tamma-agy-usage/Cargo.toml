@@ -1,0 +1,23 @@
+[package]
+name = "tamma-agy-usage"
+description = "Reads the token usage of one Antigravity (agy) conversation from its database, read-only and bounded."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Protobuf encoders for building small test databases.
+test-fixtures = []
+
+[dependencies]
+rusqlite.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

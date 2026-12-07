@@ -1,11 +1,12 @@
 //! `tracker.issue.*`: one issue shape over GitHub and the Linear cache, governed and
 //! idempotent updates, and metadata-only search for alert watchers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use common::{Fx, GH_TOKEN_A};
-use serde_json::json;
+use common::{Fx, GH_TOKEN_A, GH_TOKEN_B};
+use serde_json::{json, Value};
 use tamma_connectors::Decision;
 
 fn seeded() -> Fx {
@@ -140,8 +141,13 @@ fn updates_follow_the_connector_autonomy_gate() {
 #[test]
 fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
     let fx = seeded();
-    fx.fake
-        .gh_add_issue("acme/app", 8, "Crash on start", "", &["bug"]);
+    fx.fake.gh_add_issue(
+        "acme/app",
+        8,
+        "Crash on start",
+        "CANARY_SEARCH_BODY",
+        &["bug"],
+    );
     fx.fake.gh_add_issue("acme/app", 9, "Docs", "", &["docs"]);
     fx.fake.gh_add_alert("acme/app", 4);
     let v = fx.call(
@@ -155,14 +161,69 @@ fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
         .map(|i| i["key"].as_str().unwrap())
         .collect();
     assert_eq!(keys, vec!["#7", "#8"]);
-    // Only keys, labels and times: never titles or bodies.
-    assert!(!v.to_string().contains("Crash on start"));
+    // Keys, titles, labels and times, for finding work: never bodies.
+    assert_eq!(v["items"][1]["title"], "Crash on start");
+    assert!(!v.to_string().contains("CANARY_SEARCH_BODY"));
 
     let v = fx.call(
         "tracker.issue.search",
         json!({"account_id": "gh-a", "repo": "acme/app", "source": "security_alerts"}),
     );
     assert_eq!(v["items"][0]["key"], "alert:4");
+    assert_eq!(v["items"][0]["number"], 4);
+}
+
+#[test]
+fn reads_a_repository_id_and_nothing_else() {
+    let fx = seeded();
+    let v = fx.call(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app"}),
+    );
+    let id = v["repo_id"].as_u64().unwrap();
+    assert!(id > 0);
+    assert_eq!(v, json!({"repo_id": id}));
+    let again = fx.call(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app"}),
+    );
+    assert_eq!(again["repo_id"], id);
+    fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/missing"}),
+    );
+    fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "not-a-repo"}),
+    );
+}
+
+#[test]
+fn repository_ids_use_a_github_account_on_the_remotes_host() {
+    let fx = seeded();
+    // A second GitHub account: without a binding the choice is ambiguous.
+    fx.bind_github("gh-b", GH_TOKEN_B);
+    let e = fx.err("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.AMBIGUOUS"));
+    // An org binding for the repository's owner settles it.
+    fx.call(
+        "connector.account.bind",
+        json!({"account_id": "gh-b", "kind": "github", "credential": {"secret": GH_TOKEN_B},
+               "scopes": ["repo"], "bindings": [{"org": "Acme", "purpose": "forge"}]}),
+    );
+    let v = fx.call("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    assert!(v["repo_id"].as_u64().is_some());
+    // A remote on another host never uses a github.com account.
+    let e = fx.err(
+        "tracker.github.repo_id",
+        json!({"repo": "acme/app", "host": "ghe.example.com"}),
+    );
+    assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.NOT_FOUND"));
+    let e = fx.err(
+        "tracker.github.repo_id",
+        json!({"account_id": "gh-a", "repo": "acme/app", "host": "ghe.example.com"}),
+    );
+    assert!(e.to_string().contains("not a GitHub account on"));
 }
 
 #[test]
@@ -181,7 +242,19 @@ fn reads_linear_issues_from_the_offline_cache() {
     assert_eq!(issue["comments"][0]["author"], "Ada");
 
     let v = fx.call("tracker.issue.search", json!({}));
-    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let item = |key: &str| items.iter().find(|i| i["key"] == key).unwrap().clone();
+    // The epic has two open sub-issues, so it can never look ready to work on.
+    let epic = item("ENG-1");
+    assert_eq!(epic["title"], "Desktop epic");
+    assert_eq!(epic["open_children"], 2);
+    assert_eq!(epic["milestone"], "Alpha");
+    assert_eq!(epic["parent"], Value::Null);
+    let child = item("ENG-3");
+    assert_eq!(child["open_children"], 0);
+    assert_eq!(child["milestone"], "Beta");
+    assert_eq!(child["parent"], "ENG-1");
 
     let e = fx.err(
         "tracker.issue.update",

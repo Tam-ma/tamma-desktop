@@ -16,9 +16,12 @@
 //! sessions it created, so a resumed session on the same process needs no `session/load`.
 //!
 //! Antigravity additionally gets [`antigravity_launch_env`]: file-backed credential storage (no
-//! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only the
-//! user-global *skills* directories linked into the private profile (MCP servers, hooks and rules
-//! in the real `~/.gemini` stay out). Antigravity cannot roll back its conversation, so
+//! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only an
+//! allowlist of instructions and skills shared from the real `~/.gemini`
+//! ([`super::antigravity_skills`]; MCP servers, hooks, settings and sign-ins stay out). On `agy`
+//! 1.5.22 and later a separate account also gets its own folder and sign-in file, and each new
+//! process must show in its own log that it used that file before the first prompt
+//! ([`antigravity_layout`]). Antigravity cannot roll back its conversation, so
 //! `native_rollback` is `false` and rollback is refused before any effect.
 
 use std::collections::BTreeMap;
@@ -34,6 +37,8 @@ use crate::driver::{
     HealthReport, McpServerSpec, Protocol, ProviderDriver, ProviderError, TokenUsage, TurnEvent,
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
+use crate::drivers::antigravity_errors;
+use crate::drivers::antigravity_layout;
 use crate::drivers::codex::{
     absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
     str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
@@ -71,67 +76,13 @@ pub const ANTIGRAVITY_STRIPPED_ENV: &[&str] = &[
     "AGY_ACP_FORCE_FILE_STORAGE",
     "ANTIGRAVITY_HARNESS_PATH",
     "BROWSER",
+    "SSH_CONNECTION",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 
-/// The two user-global skill directories under a Gemini home.
-fn skill_dirs(gemini_home: &Path) -> [PathBuf; 2] {
-    [
-        gemini_home.join("config").join("skills"),
-        gemini_home.join("antigravity-cli").join("skills"),
-    ]
-}
-
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn link_dir(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-}
-
-/// Links `<user_home>/.gemini/{config,antigravity-cli}/skills` into the private Gemini home.
-/// Nothing else from the real `~/.gemini` (MCP servers, hooks, rules, credentials) is linked.
-/// Returns the links that now point at user skills. Failures are non-fatal.
-pub fn link_antigravity_user_skills(gemini_home: &Path, user_home: &Path) -> Vec<PathBuf> {
-    let links = skill_dirs(gemini_home);
-    let targets = skill_dirs(&user_home.join(".gemini"));
-    let mut linked = Vec::new();
-    for (link, target) in links.iter().zip(targets.iter()) {
-        let existing = std::fs::read_link(link).ok();
-        if !target.is_dir() {
-            // A dangling link would make the harness's own mkdir fail.
-            if existing.is_some() {
-                let _ = std::fs::remove_file(link);
-            }
-            continue;
-        }
-        if existing.as_deref() == Some(target.as_path()) {
-            linked.push(link.clone());
-            continue;
-        }
-        if existing.is_some() {
-            let _ = std::fs::remove_file(link);
-        } else if link.is_dir() {
-            // An empty placeholder from a launch without the link; never delete content.
-            if std::fs::remove_dir(link).is_err() {
-                continue;
-            }
-        }
-        if let Some(parent) = link.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if link_dir(target, link).is_ok() {
-            linked.push(link.clone());
-        }
-    }
-    linked
+fn wall_now() -> i64 {
+    crate::clock::Clock::now_ms(&crate::clock::SystemClock)
 }
 
 fn private_dir(path: &Path) -> Result<(), ProviderError> {
@@ -151,7 +102,7 @@ fn private_dir(path: &Path) -> Result<(), ProviderError> {
 
 /// The real user home whose `.gemini` skills are linked: `config.user_home` (absolute) or the
 /// daemon's own home.
-fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
+pub(crate) fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
     absolute_config_path(&ctx.instance, "user_home")
         .map(PathBuf::from)
         .or_else(|| {
@@ -162,33 +113,54 @@ fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
         })
 }
 
-/// Builds the isolated Antigravity launch environment and prepares its private profile.
+/// Whether `key` is one Tamma removes from every Antigravity launch ([`ANTIGRAVITY_STRIPPED_ENV`]),
+/// in any case.
+fn antigravity_stripped(key: &str) -> bool {
+    ANTIGRAVITY_STRIPPED_ENV
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(key))
+}
+
+/// Builds the Antigravity launch environment, and for a separate account prepares its private
+/// profile.
 ///
-/// Starts from the instance's [`crate::launch_env::LaunchEnv`], removes
-/// [`ANTIGRAVITY_STRIPPED_ENV`], pins `GEMINI_HOME` to the instance's private directory, forces
-/// file-backed credential storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) and links user skills.
+/// Every account starts from the instance's [`crate::launch_env::LaunchEnv`] without
+/// [`ANTIGRAVITY_STRIPPED_ENV`] (in any case). The normal sign-in keeps its own `GEMINI_HOME`
+/// when one is set; an account with its own folder gets that folder. A separate account also
+/// gets file-backed credential storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) and the shared
+/// instructions and skills. Tamma's own values are set last, replacing any case variant.
 pub fn antigravity_launch_env(
     ctx: &DriverContext,
 ) -> Result<BTreeMap<String, String>, ProviderError> {
-    if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
-        return Ok(ctx.env.vars().clone());
-    }
-    let gemini_home = ctx
-        .env
-        .get("GEMINI_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
     let mut env: BTreeMap<String, String> = ctx
         .env
         .vars()
         .iter()
-        .filter(|(k, _)| {
-            let upper = k.to_ascii_uppercase();
-            !ANTIGRAVITY_STRIPPED_ENV.contains(&upper.as_str())
-        })
+        .filter(|(k, _)| !antigravity_stripped(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    match &ctx.instance.account_home {
+        crate::registry::AccountHome::System => {
+            if let Some((_, home)) = ctx
+                .env
+                .vars()
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("GEMINI_HOME"))
+            {
+                antigravity_layout::set_env(&mut env, "GEMINI_HOME", home);
+            }
+            return Ok(env);
+        }
+        crate::registry::AccountHome::Custom(_) => {
+            if let Some(folder) = antigravity_layout::own_folder(ctx) {
+                antigravity_layout::set_env(&mut env, "GEMINI_HOME", &folder.to_string_lossy());
+            }
+            return Ok(env);
+        }
+        crate::registry::AccountHome::Isolated => {}
+    }
+    let gemini_home = antigravity_errors::gemini_home(ctx)
+        .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
     let acp_dir = gemini_home.join("antigravity-acp");
     private_dir(&gemini_home)?;
     private_dir(&acp_dir)?;
@@ -198,14 +170,12 @@ pub fn antigravity_launch_env(
         let _ = std::fs::write(&settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
     }
     if let Some(home) = user_home(ctx) {
-        link_antigravity_user_skills(&gemini_home, &home);
+        // Refusals are logged there, and shown in Settings by the setup check.
+        let _ = super::antigravity_skills::share_user_entries(&gemini_home, &home);
     }
-    env.insert(
-        "GEMINI_HOME".into(),
-        gemini_home.to_string_lossy().into_owned(),
-    );
-    env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-    env.insert("PYTHONUNBUFFERED".into(), "1".into());
+    antigravity_layout::set_env(&mut env, "GEMINI_HOME", &gemini_home.to_string_lossy());
+    antigravity_layout::set_env(&mut env, "AGY_ACP_FORCE_FILE_STORAGE", "1");
+    antigravity_layout::set_env(&mut env, "PYTHONUNBUFFERED", "1");
     Ok(env)
 }
 
@@ -315,7 +285,6 @@ pub fn acp_permission_outcome(options: &Value, decision: &ApprovalDecision) -> V
     };
     let chosen = match decision {
         ApprovalDecision::AllowOnce => find(&["allow_once"]),
-        ApprovalDecision::AllowSession => find(&["allow_always", "allow_once"]),
         ApprovalDecision::Deny { .. } => find(&["reject_once", "reject_always"]),
     };
     let chosen = match (chosen, decision) {
@@ -430,6 +399,51 @@ struct AcpTurn {
     streamed_reported: crate::driver::UsageReported,
 }
 
+/// What a permission request's tool call is given: its raw input, plus every file the call
+/// says it touches (its `locations` and its diffs' paths), so a read or edit is judged by
+/// all of its paths.
+fn acp_tool_input(tool: &Value) -> Value {
+    let mut input = match tool.get("rawInput") {
+        Some(Value::Object(raw)) => raw.clone(),
+        Some(other) => return other.clone(),
+        None => tool.as_object().cloned().unwrap_or_default(),
+    };
+    // Every file the call says it touches is judged, and the strictest wins: its locations,
+    // the files its diffs write, and any locations its raw input names.
+    let mut locations: Vec<Value> = input
+        .get("locations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    locations.extend(
+        tool.get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    let diffs = tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for diff in diffs.filter(|c| c.get("type").and_then(Value::as_str) == Some("diff")) {
+        if let Some(path) = diff.get("path").filter(|p| p.is_string()) {
+            locations.push(json!({ "path": path }));
+        }
+    }
+    let mut seen = Vec::new();
+    locations.retain(|l| {
+        let new = !seen.contains(l);
+        seen.push(l.clone());
+        new
+    });
+    if !locations.is_empty() {
+        input.insert("locations".into(), Value::Array(locations));
+    }
+    Value::Object(input)
+}
+
 impl AcpTurn {
     fn on_update(&mut self, params: &Value, exec: &TurnExecutionContext) {
         if str_at(params, "sessionId").is_some_and(|s| s != self.session_id) {
@@ -459,11 +473,13 @@ impl AcpTurn {
                 if kind == "tool_call" && self.started.insert(id.clone()) {
                     exec.sink.on_event(TurnEvent::ToolCallStarted {
                         call_id: id.clone(),
-                        name: str_at(update, "title")
-                            .or_else(|| str_at(update, "kind"))
-                            .unwrap_or("tool")
-                            .to_owned(),
-                        input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                        name: crate::tool_actions::acp_tool_name(
+                            str_at(update, "kind"),
+                            str_at(update, "title"),
+                        ),
+                        // The input the approval request carries, so both name the same action.
+                        input: acp_tool_input(update),
+                        tool_set: Some(crate::tool_actions::ToolSet::Acp),
                     });
                 }
                 let status = str_at(update, "status");
@@ -475,6 +491,7 @@ impl AcpTurn {
                             TOOL_OUTPUT_BUDGET,
                         ),
                         is_error: status == Some("failed"),
+                        exit_code: None,
                     });
                 }
             }
@@ -516,6 +533,8 @@ pub struct AcpDriver {
     limits: RpcLimits,
     pool: Arc<ConnPool>,
     health: HarnessDriver,
+    /// The wall clock the quiet usage read judges cache age and resets by.
+    clock: Arc<dyn crate::clock::Clock>,
 }
 
 impl AcpDriver {
@@ -528,7 +547,15 @@ impl AcpDriver {
             launcher: Arc::new(ProcessLauncher),
             limits: RpcLimits::default(),
             pool: Arc::new(ConnPool::default()),
+            clock: Arc::new(crate::clock::SystemClock),
         }
+    }
+
+    /// Reads the usage cache's time from `clock` instead of the system clock, so a test can
+    /// pass a reset without waiting for it.
+    pub fn with_clock(mut self, clock: Arc<dyn crate::clock::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn with_launcher(mut self, launcher: Arc<dyn RpcLauncher>) -> Self {
@@ -552,21 +579,7 @@ impl AcpDriver {
         match &self.kind {
             DriverKind::Cursor => Ok(absolute_config_path(&ctx.instance, "binary")
                 .unwrap_or_else(|| "cursor-agent".into())),
-            DriverKind::Antigravity => {
-                if let Some(program) = absolute_config_path(&ctx.instance, "binary") {
-                    return Ok(program);
-                }
-                let env: Vec<_> = ctx.env.vars().clone().into_iter().collect();
-                Ok(crate::detect::driver_binary_candidates(&self.kind)
-                    .iter()
-                    .find_map(|name| {
-                        crate::detect::resolve_executable_in_env(name, &env, cfg!(windows))
-                    })
-                    .map_or_else(
-                        || "antigravity-acp".to_owned(),
-                        |path| path.to_string_lossy().into_owned(),
-                    ))
-            }
+            DriverKind::Antigravity => Ok(antigravity_layout::program(ctx)),
             DriverKind::AcpRegistry(_) => absolute_config_path(&ctx.instance, "binary")
                 .filter(|p| Path::new(p).is_file())
                 .ok_or_else(|| {
@@ -605,20 +618,127 @@ impl AcpDriver {
             .collect()
     }
 
+    /// Quiet Tier-1 read. Antigravity: `agy usage --json` (cached unless `fresh`). Other agents:
+    /// only when they advertise a quota extension method in `initialize`
+    /// (`agentCapabilities._meta.quotaMethod`). No session is created; agents without the
+    /// extension report `Unsupported` so Tier 2/3 stay active.
+    fn read_usage(
+        &self,
+        ctx: &DriverContext,
+        fresh: bool,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        // Antigravity: `agy usage --json`. It has no way to name a folder, so it would answer
+        // for this computer's account: never run for a separate account on 1.5.22+, which
+        // falls back to "out until" from the errors its turns get.
+        if self.kind == DriverKind::Antigravity {
+            let launch = self.launch(ctx)?;
+            if antigravity_layout::needs_file_sign_in(ctx, &launch.program) {
+                return Err(ProviderError::unsupported(
+                    "agy cannot report limits for a separate account",
+                ));
+            }
+            if Path::new(&launch.program)
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+            {
+                return super::antigravity_limits::read_limits(
+                    &super::antigravity_limits::AgyCall {
+                        program: &launch.program,
+                        env: &launch.env,
+                        cwd: &launch.cwd,
+                        agent_pids: &ctx.agent_pids,
+                    },
+                    self.clock.now_ms(),
+                    &account_models(ctx),
+                    fresh,
+                );
+            }
+        }
+        // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
+        if let DriverKind::AcpRegistry(slug) = &self.kind {
+            let now = self.clock.now_ms();
+            let home = |var: &str, fallback: &str| {
+                ctx.env
+                    .get(var)
+                    .map(PathBuf::from)
+                    .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(fallback)))
+            };
+            match slug.as_str() {
+                "kimi-code" => {
+                    let home = home("KIMI_CODE_HOME", ".kimi-code").ok_or_else(|| {
+                        ProviderError::unsupported("Kimi's folder is unknown for this account")
+                    })?;
+                    return crate::plan_sources::kimi_plan(
+                        &home,
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                "glm-acp-agent" => {
+                    return crate::plan_sources::zai_plan(
+                        ctx.env.get("Z_AI_API_KEY"),
+                        home("XDG_CONFIG_HOME", ".config").as_deref(),
+                        ctx.env.get("ACP_GLM_BASE_URL"),
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let cancel = crate::driver::TurnControl::new();
+        let timeout = self.limits.request_timeout;
+        self.with_agent(ctx, &cancel, |conn, init| {
+            let Some(method) = crate::probers::acp_quota_method(init) else {
+                return Err(ProviderError::unsupported(
+                    "this ACP agent advertises no quiet quota query",
+                ));
+            };
+            let result = match conn.call(&method, json!({}), timeout, &cancel) {
+                Ok(v) => v,
+                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
+                    return Err(ProviderError::unsupported(
+                        "this ACP agent advertises no quiet quota query",
+                    ))
+                }
+                Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
+                Err(e) => return Err(call_error(&method, e, conn)),
+            };
+            crate::probers::acp_quota_snapshot(&result, self.clock.now_ms())
+        })
+    }
+
     fn launch(&self, ctx: &DriverContext) -> Result<RpcLaunch, ProviderError> {
         let program = self.program(ctx)?;
-        let env = match self.kind {
+        let mut env = match self.kind {
             DriverKind::Antigravity => antigravity_launch_env(ctx)?,
             _ => ctx.env.vars().clone(),
         };
+        let tamma_args = (self.kind == DriverKind::Antigravity)
+            .then(|| antigravity_layout::launch_args(ctx, &program))
+            .flatten();
+        if self.kind == DriverKind::Antigravity {
+            // Updates happen only when the person asks, from Settings.
+            antigravity_layout::agy_env(&mut env);
+            // A separate account on 1.5.22+: its own folder, its own sign-in file, never the
+            // keyring. Turns, checks and model lists all start here.
+            if antigravity_layout::needs_file_sign_in(ctx, &program) {
+                let folder = antigravity_layout::own_folder(ctx)
+                    .filter(|_| tamma_args.is_some())
+                    .ok_or_else(|| {
+                        ProviderError::new(
+                            ErrorKind::CannotRun,
+                            "Tamma can't start this separate Antigravity account: its folder is \
+                             unknown, or it has agy arguments of its own",
+                        )
+                    })?;
+                antigravity_layout::own_sign_in_env(&mut env, &folder);
+            }
+        }
         Ok(RpcLaunch {
-            args: if self.kind == DriverKind::Cursor
-                || (self.kind == DriverKind::Antigravity
-                    && Path::new(&program)
-                        .file_stem()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
-                    && ctx.instance.config.get("args").is_none())
-            {
+            args: if let Some(args) = tamma_args {
+                args
+            } else if self.kind == DriverKind::Cursor {
                 vec!["acp".into()]
             } else {
                 Self::args(ctx)?
@@ -635,12 +755,23 @@ impl AcpDriver {
         ctx: &DriverContext,
         exec: &TurnExecutionContext,
     ) -> Result<(RpcConn, String), ProviderError> {
+        // Also before a pooled process is reused: a quiet check may have started it without
+        // sealing (#246), and a turn must not run on it before the folder is sealed.
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
         let launch = self.launch(ctx)?;
         let slot = pool_slot(&ctx.instance, &launch);
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
             return Ok((conn, slot));
         }
+        // A separate account's logs as they are just before its process starts: only what that
+        // process writes afterwards can confirm its sign-in.
+        let proof = (self.kind == DriverKind::Antigravity
+            && antigravity_layout::needs_file_sign_in(ctx, &launch.program))
+        .then(|| antigravity_layout::own_folder(ctx))
+        .flatten()
+        .map(antigravity_layout::LogBaseline::before_launch);
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, true);
+        conn.sign_in_proof = proof;
         let init = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -677,12 +808,45 @@ impl AcpDriver {
         Ok((conn, slot))
     }
 
+    /// For a process that still owes proof of its own sign-in ([`RpcConn::sign_in_proof`]):
+    /// reads that process's own `agy` log. On failure the process is stopped.
+    fn confirm_sign_in(conn: &mut RpcConn) -> Result<(), ProviderError> {
+        let Some(baseline) = conn.sign_in_proof.clone() else {
+            return Ok(());
+        };
+        match antigravity_layout::confirm_own_sign_in(
+            &baseline,
+            conn.pid(),
+            antigravity_layout::LOG_CHECK_TIMEOUT,
+        ) {
+            Ok(()) => {
+                conn.sign_in_proof = None;
+                Ok(())
+            }
+            Err(e) => {
+                conn.kill();
+                Err(e)
+            }
+        }
+    }
+
     fn rpc_failure(r: &crate::drivers::codex::RpcError) -> ProviderError {
         let mut e = classify_text(&r.detail());
         if r.code == AUTH_REQUIRED {
             e.kind = ErrorKind::AuthExpired;
         }
         e
+    }
+
+    /// A failed `session/prompt`: Antigravity's limit errors (message and `data`) first, so the
+    /// account is known to be out until the reset time the error gives.
+    fn prompt_failure(&self, r: &crate::drivers::codex::RpcError) -> ProviderError {
+        if self.kind == DriverKind::Antigravity && r.code != AUTH_REQUIRED {
+            if let Some(e) = antigravity_errors::limit_error(&r.detail(), wall_now()) {
+                return e;
+            }
+        }
+        Self::rpc_failure(r)
     }
 
     /// Creates or loads the native session; returns its id.
@@ -755,6 +919,9 @@ impl AcpDriver {
                 (id, v.get("models").cloned().unwrap_or(Value::Null))
             }
         };
+        // A separate account's new process: its own log must say the sign-in came from the
+        // account's file before anything is sent.
+        Self::confirm_sign_in(conn)?;
         conn.sessions.insert(session_id.clone());
         if let Some(model) = model {
             let current = str_at(&models, "currentModelId");
@@ -797,18 +964,18 @@ impl AcpDriver {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     },
-                    tool_name: str_at(tool, "title")
-                        .or_else(|| str_at(tool, "kind"))
-                        .unwrap_or("tool")
-                        .to_owned(),
-                    input: tool
-                        .get("rawInput")
-                        .cloned()
-                        .unwrap_or_else(|| tool.clone()),
+                    // Mapped by the protocol's tool kind, never by the free-text title.
+                    tool_name: crate::tool_actions::acp_tool_name(
+                        str_at(tool, "kind"),
+                        str_at(tool, "title"),
+                    ),
+                    input: acp_tool_input(tool),
                     tool_use_id: str_at(tool, "toolCallId").map(str::to_owned),
                     // Native option ids survive normalization: they are the only valid replies.
                     suggestions: Some(options.clone()),
+                    tool_set: Some(crate::tool_actions::ToolSet::Acp),
                 };
+                crate::tool_actions::log_if_unknown(&self.kind.to_string(), &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
                 let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);
@@ -838,15 +1005,29 @@ impl AcpDriver {
         }
     }
 
-    /// Agents that report no per-turn usage over ACP: read the tool's own session log
-    /// (read-only) for this turn's counts and model.
+    /// Agents that report no per-turn usage over ACP (Antigravity, Kimi Code): read the tool's
+    /// own session log (read-only) for this turn's counts and model.
     fn fill_from_session_log(
         &self,
         ctx: &DriverContext,
         session_id: &str,
         since_ms: i64,
+        antigravity_baseline: Option<&(PathBuf, crate::antigravity_usage::TurnBaseline)>,
         outcome: &mut TurnOutcome,
     ) {
+        if self.kind == DriverKind::Antigravity {
+            // Without a baseline from before the turn, earlier calls could be counted again.
+            let logged = antigravity_baseline.and_then(|(conversations, before)| {
+                crate::antigravity_usage::session_turn_usage(conversations, session_id, before)
+            });
+            if let Some(logged) = logged {
+                outcome.usage = logged.usage;
+                outcome.usage_reported = Some(logged.reported);
+                outcome.model = logged.model;
+                outcome.usage_from_session_log = true;
+            }
+            return;
+        }
         let DriverKind::AcpRegistry(slug) = &self.kind else {
             return;
         };
@@ -901,6 +1082,21 @@ impl AcpDriver {
             session_id: session_id.clone(),
             ..AcpTurn::default()
         };
+        // Where this `agy` keeps its session logs: they moved in 1.5.22.
+        let conversations = (self.kind == DriverKind::Antigravity)
+            .then(|| {
+                antigravity_layout::conversations_dir(ctx, antigravity_layout::account_layout(ctx))
+            })
+            .flatten();
+        // Antigravity's own session log, and its last step before this prompt.
+        let session_log = conversations
+            .as_deref()
+            .and_then(|dir| antigravity_errors::SessionLog::locate(dir, &session_id))
+            .and_then(|log| log.last_index().map(|i| (log, i)));
+        // The calls already in that log, so the turn's own usage is exactly what it adds.
+        let usage_baseline = conversations.and_then(|dir| {
+            crate::antigravity_usage::session_baseline(&dir, &session_id).map(|b| (dir, b))
+        });
         let prompt = |conn: &mut RpcConn, text: String| {
             conn.request(
                 "session/prompt",
@@ -932,7 +1128,7 @@ impl AcpDriver {
                     return (Err(cancelled()), false);
                 }
             }
-            if now.duration_since(started) >= self.limits.turn_timeout {
+            if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
@@ -952,7 +1148,12 @@ impl AcpDriver {
                     if cancelled_at.is_some() {
                         return (Err(cancelled()), false);
                     }
-                    let mut e = if stderr.trim().is_empty() {
+                    let limit = (self.kind == DriverKind::Antigravity)
+                        .then(|| antigravity_errors::limit_error(&stderr, wall_now()))
+                        .flatten();
+                    let mut e = if let Some(limit) = limit {
+                        limit
+                    } else if stderr.trim().is_empty() {
                         ProviderError::new(ErrorKind::Unavailable, "the ACP agent exited mid-turn")
                     } else {
                         classify_text(&stderr)
@@ -982,7 +1183,7 @@ impl AcpDriver {
                 Frame::Response { id, result } if id == prompt_id => {
                     let v = match result {
                         Ok(v) => v,
-                        Err(r) => break Err(Self::rpc_failure(&r)),
+                        Err(r) => break Err(self.prompt_failure(&r)),
                     };
                     if let Some(meta) = v.get("_meta") {
                         for e in acp_rate_limit_events(meta) {
@@ -994,7 +1195,30 @@ impl AcpDriver {
                         st.prompt_reported = st.prompt_reported.union(acp_usage_reported(u));
                     }
                     exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
-                    match str_at(&v, "stopReason") {
+                    let stop = str_at(&v, "stopReason");
+                    // Antigravity: `refusal` is its used-up quota; an `end_turn` whose last log
+                    // step is a limit error is one too. Either way the error step (when there is
+                    // one) says when the quota comes back.
+                    if let Some((log, before)) =
+                        session_log.as_ref().filter(|_| stop != Some("cancelled"))
+                    {
+                        let step = log.error_after(*before);
+                        if stop == Some("refusal") {
+                            break Err(antigravity_errors::refusal_error(
+                                step.as_deref().unwrap_or_default(),
+                                wall_now(),
+                            ));
+                        }
+                        if let Some(e) = step
+                            .as_deref()
+                            .and_then(|t| antigravity_errors::limit_error(t, wall_now()))
+                        {
+                            break Err(e);
+                        }
+                    } else if stop == Some("refusal") && self.kind == DriverKind::Antigravity {
+                        break Err(antigravity_errors::refusal_error("", wall_now()));
+                    }
+                    match stop {
                         Some("cancelled") => break Err(cancelled()),
                         Some("refusal") => {
                             break Err(ProviderError::new(
@@ -1037,9 +1261,16 @@ impl AcpDriver {
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             };
             if !st.reported().any() {
-                self.fill_from_session_log(ctx, &st.session_id, started_wall_ms, &mut outcome);
+                self.fill_from_session_log(
+                    ctx,
+                    &st.session_id,
+                    started_wall_ms,
+                    usage_baseline.as_ref(),
+                    &mut outcome,
+                );
             }
             outcome
         });
@@ -1067,6 +1298,9 @@ impl AcpDriver {
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         let (mut conn, slot) = self.acquire(ctx, exec)?;
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         let (result, reusable) = self.turn(&mut conn, ctx, req, exec);
         if reusable {
             self.pool.put(slot, conn);
@@ -1093,10 +1327,22 @@ impl AcpDriver {
         ctx: &DriverContext,
         cancel: &crate::driver::TurnControl,
     ) -> Result<(), ProviderError> {
-        let result = conn
+        self.open_quiet_session(conn, ctx, cancel)?;
+        Self::confirm_sign_in(conn)
+    }
+
+    /// `session/new` in the account's folder with no MCP servers, nothing prompted: the
+    /// sign-in check and the model list both open one. Returns the session id and the answer.
+    fn open_quiet_session(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<(String, Value), ProviderError> {
+        let opened = conn
             .call(
                 "session/new",
-                json!({"cwd":ctx.profile_root, "mcpServers":[]}),
+                json!({"cwd": ctx.profile_root, "mcpServers": []}),
                 self.limits.request_timeout,
                 cancel,
             )
@@ -1104,12 +1350,114 @@ impl AcpDriver {
                 CallError::Rpc(r) => Self::rpc_failure(&r),
                 other => call_error("session/new", other, conn),
             })?;
-        if str_at(&result, "sessionId").is_none() {
+        let session = str_at(&opened, "sessionId")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderError::new(ErrorKind::Unknown, "The agent did not open a session.")
+            })?
+            .to_owned();
+        Ok((session, opened))
+    }
+
+    /// The models a fresh session advertises (`session/new` → `configOptions` or `models`).
+    /// An agent that names fewer than two there may settle its catalog shortly after, in a
+    /// `config_option_update`; that is awaited for [`RpcLimits::catalog_grace`]. The session
+    /// is then deleted (or closed) when the agent can; nothing is prompted. An agent that
+    /// opens the session and lists no model has no model list (`Unsupported`).
+    fn session_models(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<Vec<String>, ProviderError> {
+        let (session, opened) = self.open_quiet_session(conn, ctx, cancel)?;
+        let models = Self::confirm_sign_in(conn).map(|()| {
+            let models = crate::probers::acp_session_models(&opened);
+            if models.len() > 1 {
+                return models;
+            }
+            self.settled_models(conn, &session).unwrap_or(models)
+        });
+        conn.discard_queued(|f| {
+            matches!(f, Frame::Notification { method, params }
+                if method == "session/update" && str_at(params, "sessionId") == Some(&session))
+        });
+        // A failed sign-in proof has already stopped the process.
+        if conn.alive() {
+            self.end_session(conn, &session, cancel);
+        }
+        let models = models?;
+        if models.is_empty() {
             return Err(ProviderError::unsupported(
-                "The agent did not open a session.",
+                "the agent opened a session and listed no models",
             ));
         }
-        Ok(())
+        Ok(models)
+    }
+
+    /// The catalog the last `config_option_update` for `session` gave within the grace
+    /// (each replaces the whole option set); stops early at one that lists two or more. An
+    /// update that lists no model (only a mode or thinking change) leaves the catalog as it was.
+    fn settled_models(&self, conn: &mut RpcConn, session: &str) -> Option<Vec<String>> {
+        let deadline = Instant::now() + self.limits.catalog_grace;
+        let mut settled = None;
+        while let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            let Ok(Frame::Notification { method, params }) = conn.read(left) else {
+                // A timeout or a closed peer ends the wait; other frames are not ours.
+                if !conn.alive() {
+                    break;
+                }
+                continue;
+            };
+            let update = &params["update"];
+            if method != "session/update"
+                || str_at(&params, "sessionId") != Some(session)
+                || update["sessionUpdate"] != "config_option_update"
+            {
+                continue;
+            }
+            let models = crate::probers::acp_session_models(update);
+            if models.is_empty() {
+                continue;
+            }
+            let done = models.len() > 1;
+            settled = Some(models);
+            if done {
+                break;
+            }
+        }
+        settled
+    }
+
+    /// Ends a session Tamma opened only to read it: `session/delete` when the agent offers
+    /// it (so no empty session stays in its history), else `session/close`.
+    fn end_session(&self, conn: &mut RpcConn, session: &str, cancel: &crate::driver::TurnControl) {
+        let offers = |name: &str| {
+            conn.agent
+                .pointer(&format!("/agentCapabilities/sessionCapabilities/{name}"))
+                .is_some_and(|v| !v.is_null())
+        };
+        let method = if offers("delete") {
+            "session/delete"
+        } else if offers("close") {
+            "session/close"
+        } else {
+            return;
+        };
+        if conn
+            .call(
+                method,
+                json!({"sessionId": session}),
+                self.limits.request_timeout,
+                cancel,
+            )
+            .is_err()
+        {
+            tracing::debug!(method, "the agent did not end the model-list session");
+        }
     }
 
     /// Discover the vendor's terminal method only on explicit sign-in. The executable
@@ -1173,6 +1521,13 @@ impl AcpDriver {
     }
 }
 
+/// The account's model ids (its list and default model): what a turn can name.
+fn account_models(ctx: &DriverContext) -> Vec<String> {
+    let mut models = ctx.instance.models.clone();
+    models.extend(ctx.instance.default_model.clone());
+    models
+}
+
 impl ProviderDriver for AcpDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Acp);
@@ -1209,75 +1564,30 @@ impl ProviderDriver for AcpDriver {
         self.health.health(ctx)
     }
 
-    /// Quiet Tier-1 probe: only when the agent advertises a quota extension method in
-    /// `initialize` (`agentCapabilities._meta.quotaMethod`). No session is created; agents
-    /// without the extension report `Unsupported` so Tier 2/3 stay active.
+    /// Quiet Tier-1 probe (see [`AcpDriver::read_usage`]).
     fn probe_usage(
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
-        if let DriverKind::AcpRegistry(slug) = &self.kind {
-            let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
-            let home = |var: &str, fallback: &str| {
-                ctx.env
-                    .get(var)
-                    .map(PathBuf::from)
-                    .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(fallback)))
-            };
-            match slug.as_str() {
-                "kimi-code" => {
-                    let home = home("KIMI_CODE_HOME", ".kimi-code").ok_or_else(|| {
-                        ProviderError::unsupported("Kimi's folder is unknown for this account")
-                    })?;
-                    return crate::plan_sources::kimi_plan(
-                        &home,
-                        now,
-                        &crate::plan_sources::https_get,
-                    );
-                }
-                "glm-acp-agent" => {
-                    return crate::plan_sources::zai_plan(
-                        ctx.env.get("Z_AI_API_KEY"),
-                        home("XDG_CONFIG_HOME", ".config").as_deref(),
-                        ctx.env.get("ACP_GLM_BASE_URL"),
-                        now,
-                        &crate::plan_sources::https_get,
-                    );
-                }
-                _ => {}
-            }
-        }
-        let cancel = crate::driver::TurnControl::new();
-        let timeout = self.limits.request_timeout;
-        self.with_agent(ctx, &cancel, |conn, init| {
-            let Some(method) = crate::probers::acp_quota_method(init) else {
-                return Err(ProviderError::unsupported(
-                    "this ACP agent advertises no quiet quota query",
-                ));
-            };
-            let result = match conn.call(&method, json!({}), timeout, &cancel) {
-                Ok(v) => v,
-                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
-                    return Err(ProviderError::unsupported(
-                        "this ACP agent advertises no quiet quota query",
-                    ))
-                }
-                Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
-                Err(e) => return Err(call_error(&method, e, conn)),
-            };
-            crate::probers::acp_quota_snapshot(
-                &result,
-                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
-            )
-        })
+        self.read_usage(ctx, false)
     }
 
-    /// Explicit catalog refresh from the models the agent advertises in `initialize`
-    /// (`agentCapabilities._meta.models`); no session is created to list them.
+    fn probe_usage_fresh(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        self.read_usage(ctx, true)
+    }
+
+    /// Explicit catalog refresh: the models the agent advertises in `initialize`
+    /// (`agentCapabilities._meta.models`), else those a fresh session advertises (see
+    /// [`AcpDriver::session_models`]). Nothing is prompted.
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         let launch = self.launch(ctx)?;
+        // `agy models` has no way to name a folder: a separate account on 1.5.22+ lists the
+        // models `initialize` advertises (or the built-in list) instead.
         if self.kind == DriverKind::Antigravity
+            && !antigravity_layout::needs_file_sign_in(ctx, &launch.program)
             && Path::new(&launch.program)
                 .file_stem()
                 .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
@@ -1289,6 +1599,7 @@ impl ProviderDriver for AcpDriver {
                 &launch.env.into_iter().collect::<Vec<_>>(),
                 Some(&launch.cwd),
                 std::time::Duration::from_secs(10),
+                &ctx.agent_pids,
             )
             .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "could not start agy"))?;
             if result.success {
@@ -1304,13 +1615,14 @@ impl ProviderDriver for AcpDriver {
             }
         }
         let cancel = crate::driver::TurnControl::new();
-        self.with_agent(ctx, &cancel, |_, init| {
-            crate::probers::acp_advertised_models(init).ok_or_else(|| {
-                ProviderError::unsupported(
-                    "this ACP agent does not advertise its model catalog without a session",
-                )
-            })
-        })
+        self.with_agent(
+            ctx,
+            &cancel,
+            |conn, init| match crate::probers::acp_advertised_models(init) {
+                Some(models) => Ok(models),
+                None => self.session_models(conn, ctx, &cancel),
+            },
+        )
     }
 
     /// ACP sign-in: the agent's own `authenticate` flow with the first advertised auth method
@@ -1321,6 +1633,15 @@ impl ProviderDriver for AcpDriver {
         cancel: &crate::driver::TurnControl,
         progress: &dyn Fn(crate::setup::LoginProgress),
     ) -> Result<crate::setup::LoginOutcome, ProviderError> {
+        // A separate account on agy 1.5.22+ signs in with a code pasted in Settings
+        // (`antigravity_login`), never through the agent.
+        if self.kind == DriverKind::Antigravity
+            && antigravity_layout::account_needs_file_sign_in(ctx)
+        {
+            return Err(ProviderError::unsupported(
+                "sign in to this account with the code from the Google page, in Settings",
+            ));
+        }
         self.with_agent(ctx, cancel, |conn, init| {
             let methods: Vec<String> = init
                 .get("authMethods")
@@ -1396,7 +1717,14 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -1436,3 +1764,6 @@ impl ProviderDriver for AcpDriver {
         ))
     }
 }
+
+#[cfg(test)]
+mod update_tests;

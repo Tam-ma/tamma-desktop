@@ -1,0 +1,66 @@
+[package]
+name = "tamma-sandbox"
+description = "OS sandbox for commands Tamma runs: the policy model, per-OS backends and the per-spawn confinement check."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+# The confinement probe. Production builds run the same code from inside `tammad`
+# (`tammad tamma-sandbox-probe ...`); this binary is what the tests use.
+name = "tamma-sandbox-probe"
+path = "src/bin/tamma-sandbox-probe.rs"
+
+[dependencies]
+tamma-core.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Owner checks (`geteuid`) and killing a spawn's whole process group (`killpg`).
+nix = { workspace = true, features = ["signal", "user", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+# Linux backend (bwrap + Landlock + seccomp). The probe applies Landlock and seccomp to itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+libc = "0.2"
+nix = { workspace = true, features = ["fs", "ptrace", "sched"] }
+seccompiler = "0.5"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Only the audited `cfg(windows)` FFI modules under `src/windows/` call Win32 (AppContainer, Job
+# Object, ACLs). `src/lib.rs` and the probe binary re-apply `#![deny(unsafe_code)]`, and each FFI
+# module opts back in with `#![allow(unsafe_code)]`, so every other module stays unsafe-free.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

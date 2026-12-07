@@ -6,6 +6,7 @@
   device codes, and triggers status re-verification on exit.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { openExternal } from "../../../shell/open-external";
   import { i18n } from "../../../i18n/i18n.svelte";
   import { onDestroy, onMount } from "svelte";
@@ -80,15 +81,12 @@
     const raw = match[0].replace(/[.,;:)\]}]+$/, "");
     const safe = safeVerificationUri(raw);
     if (!safe) return null;
-    try {
-      const u = new URL(safe);
-      for (const k of u.searchParams.keys()) {
-        if (SENSITIVE_URL_KEYS.has(k.toLowerCase())) return null;
-      }
-      return u.toString();
-    } catch {
-      return null;
+    // safeVerificationUri already parsed and normalized this URL.
+    const u = new URL(safe);
+    for (const k of u.searchParams.keys()) {
+      if (SENSITIVE_URL_KEYS.has(k.toLowerCase())) return null;
     }
+    return u.toString();
   }
 
   function extractCode(text: string): string | null {
@@ -235,10 +233,9 @@
     await writeRaw(payload);
   }
 
-  async function openSignInLink(): Promise<void> {
-    if (!verificationUrl) return;
+  async function openSignInLink(url: string): Promise<void> {
     try {
-      await openExternal(verificationUrl);
+      await openExternal(url);
     } catch {
       error = i18n.t("external.failed");
     }
@@ -286,7 +283,7 @@
     <code class="truncate font-mono text-faint">{commandText || loginCommandDisplay}</code>
     <div class="ms-auto flex items-center gap-1.5">
       {#if phase === "running"}
-        <button
+        <button data-testid="provider-auth-send-enter"
           type="button"
           class="btn btn-sm !h-6 text-2xs"
           title="Send Enter"
@@ -294,7 +291,7 @@
         >
           Enter
         </button>
-        <button
+        <button data-testid="provider-auth-send-ctrl-c"
           type="button"
           class="btn btn-sm !h-6 text-2xs"
           title="Send Ctrl+C"
@@ -303,7 +300,7 @@
           Ctrl+C
         </button>
       {/if}
-      <button type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
+      <button data-testid="provider-auth-cancel" type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
         {phase === "running" ? "Cancel" : "Close"}
       </button>
     </div>
@@ -318,11 +315,12 @@
         </code>
       {/if}
       {#if verificationUrl}
+        {@const url = verificationUrl}
         <button
           type="button"
           class="btn btn-sm btn-primary !h-6 text-2xs"
           data-testid="auth-open-browser"
-          onclick={() => void openSignInLink()}
+          onclick={() => void openSignInLink(url)}
         >
           <Icon name="external" size={11} />Open sign-in page
         </button>
@@ -350,17 +348,16 @@
 
   {#if phase === "running"}
     <form class="flex items-center gap-1.5" onsubmit={(e) => void submitInput(e)}>
-      <input
+      <input {...plainText}
         type="text"
         class="field !h-7 flex-1 font-mono text-xs"
         placeholder="Type input and press Enter…"
         aria-label="Sign-in terminal input"
         autocomplete="off"
-        spellcheck="false"
         bind:value={inputText}
         data-testid="provider-auth-terminal-input"
       />
-      <button type="submit" class="btn btn-sm !h-7">Send</button>
+      <button data-testid="provider-auth-input-send" type="submit" class="btn btn-sm !h-7">Send</button>
     </form>
   {:else if phase === "exited"}
     <p class="text-xs {exitCode === 0 ? 'text-ok' : 'text-warn'}" role="status">

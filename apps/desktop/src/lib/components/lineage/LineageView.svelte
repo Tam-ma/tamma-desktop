@@ -8,6 +8,7 @@
   render of the projection.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import { copyText } from "../../shell/handoff";
   import { exportMarkdown, generations, normalizeLineage, ringPhase, typeCoverage, typeName, type DocumentLineage, type RingPhase } from "../../lineage/model";
@@ -21,6 +22,7 @@
   let error = $state<string | null>(null);
   let detail = $state<DocumentLineage | null>(null);
   let detailError = $state<string | null>(null);
+  let selectSeq = 0;
 
   const cols = $derived(docs ? generations(docs) : []);
   const coverage = $derived(docs ? typeCoverage(docs) : []);
@@ -31,18 +33,31 @@
       const raw = await daemon.request("daemon_call", { op: { op: "document_lineage", issue_id: issueId.trim() } });
       docs = normalizeDocuments(raw);
       if (ui.lineageDocument && !docs.some((d) => d.id === ui.lineageDocument)) ui.lineageDocument = null;
-      if (ui.lineageDocument) void select(ui.lineageDocument);
+      if (ui.lineageDocument) {
+        void select(ui.lineageDocument);
+      } else {
+        selectSeq += 1;
+        detail = null;
+        detailError = null;
+      }
     } catch (e) {
+      selectSeq += 1;
       docs = [];
+      detail = null;
+      detailError = null;
       error = e instanceof Error ? e.message : String(e);
     }
   }
   async function select(id: string): Promise<void> {
+    const gen = ++selectSeq;
     ui.lineageDocument = id;
     detailError = null;
     try {
-      detail = normalizeLineage(await daemon.request("daemon_call", { op: { op: "document_lineage", document_id: id } }));
+      const loaded = normalizeLineage(await daemon.request("daemon_call", { op: { op: "document_lineage", document_id: id } }));
+      if (gen !== selectSeq) return;
+      detail = loaded;
     } catch (e) {
+      if (gen !== selectSeq) return;
       detail = null;
       detailError = e instanceof Error ? e.message : String(e);
     }
@@ -76,7 +91,7 @@
 
 <div class="flex flex-col gap-4 p-5" data-testid="lineage-view">
   <form class="flex flex-wrap items-center gap-2" onsubmit={(e) => { e.preventDefault(); docs = null; void load(); }}>
-    <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("lineage.issue")}</span><input class="field !h-7 !w-40 font-mono" bind:value={issueId} /></label>
+    <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("lineage.issue")}</span><input {...plainText} class="field !h-7 !w-40 font-mono" bind:value={issueId} /></label>
     <button type="submit" class="btn btn-sm"><Icon name="refresh" size={13} />{i18n.t("lineage.load")}</button>
     <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => void exportChain()} disabled={!docs?.length}><Icon name="upload" size={13} />{i18n.t("lineage.export")} <span class="kbd">⌘E</span></button>
   </form>

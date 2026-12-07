@@ -21,7 +21,7 @@
 
 <p {id} bind:this={paragraph} class={className} class:line-clamp-3={!expanded}>{text}</p>
 {#if clipped || expanded}
-  <button type="button" class="mt-1 text-xs text-accent" aria-expanded={expanded} aria-controls={id} onclick={() => (expanded = !expanded)}>
+  <button data-testid="summary-toggle-{id}" type="button" class="mt-1 text-xs text-accent" aria-expanded={expanded} aria-controls={id} onclick={() => (expanded = !expanded)}>
     {i18n.t(expanded ? "approval.showLess" : "decision.showMore")}
   </button>
 {/if}

@@ -1,0 +1,351 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DaemonOp } from "../../ipc/daemon-ops";
+import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
+import { ar } from "../../i18n/catalog.ar";
+import { en } from "../../i18n/catalog.en";
+import { i18n } from "../../i18n/i18n.svelte";
+import { daemon } from "../../stores/daemon.svelte";
+import DevRunCard from "../canvas/DevRunCard.svelte";
+
+const sha = (c: string) => c.repeat(64);
+
+function debugRun(runId: string, waitId: string, extra: Record<string, unknown> = {}) {
+  return {
+    run_id: runId,
+    kind: "debug",
+    project_id: "shop",
+    thread_id: "orc:shop",
+    status: "active",
+    stage: "intake",
+    waiting_for: "human",
+    waiting_for_you: true,
+    wait: {
+      wait_id: waitId,
+      stage_id: "intake",
+      kind: "question",
+      reason_code: "clarifying_questions",
+      options: [{ id: "answer" }, { id: "proceed" }, { id: "escalate" }],
+      questions: [{ id: "s1q1", text: "Which format crashes?", options: ["CSV", "PDF"] }],
+    },
+    summary: {},
+    ...extra,
+  };
+}
+
+function serve(detail: (op: Extract<DaemonOp, { op: "devruns_get" }>) => unknown, sent: DaemonOp[] = []) {
+  vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+    sent.push(args.op);
+    if (args.op.op === "devruns_get") return detail(args.op);
+    if (args.op.op === "devruns_list") return { runs: [] };
+    return {};
+  }) as never);
+  return sent;
+}
+
+afterEach(() => {
+  cleanup();
+  devruns.reset();
+  vi.restoreAllMocks();
+});
+
+describe("DevRunCard", () => {
+  it("never carries answers typed for one run into another with the same wait id", async () => {
+    serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
+    await userEvent.type(screen.getByTestId("devrun-answer"), "CSV for A");
+    await rerender({ run: normalizeRun(debugRun("dbg-b", "w-1"))! });
+    await waitFor(() => expect(screen.getByTestId("devrun-answer")).toHaveValue(""));
+  });
+
+  it("answers with a suggested option, once, and offers only the wait's choices", async () => {
+    const sent = serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["proceed", "escalate"]);
+    expect(screen.getByTestId("devrun-send")).toBeDisabled();
+    await userEvent.click(screen.getAllByTestId("devrun-suggested")[1]!);
+    await userEvent.click(screen.getByTestId("devrun-send"));
+    const responds = sent.filter((o) => o.op === "devruns_respond");
+    expect(responds).toHaveLength(1);
+    expect(responds[0]).toMatchObject({ choice: "answer", answers: [{ question_id: "s1q1", answer: "PDF" }] });
+  });
+
+  it("shows hypotheses, experiments, the root cause, the fix and a rejected masking fix", async () => {
+    const ended = {
+      ...debugRun("dbg-a", "w-1"),
+      status: "completed",
+      stage: "review",
+      wait: null,
+      waiting_for_you: false,
+      summary: { reproduced: true, masking: ["error_swallowed"], matches_root_cause: true },
+    };
+    serve(() => ({
+      ...ended,
+      hypotheses: [
+        { id: "h1", rank: 1, round: 1, text: "Old dates make the parser panic", evidence_for: "2019 invoices fail", status: "confirmed" },
+        { id: "h2", rank: 2, round: 1, text: "Missing customers drop rows", status: "ruled_out" },
+      ],
+      experiments: [{ hypothesis_id: "h1", round: 1, prediction: "2019 export fails", result: "confirmed" }],
+      questions: [],
+      documents: [
+        { stage: "root_cause", step_seq: 8, kind: "other", sha256: sha("a"), body: "ROOT-CAUSE-BODY" },
+        { stage: "fix", step_seq: 9, kind: "patch", sha256: sha("b"), body: "FIX-DIFF-BODY" },
+      ],
+      children: [],
+    }));
+    render(DevRunCard, { props: { run: normalizeRun(ended)! } });
+    await waitFor(() => expect(screen.getAllByTestId("devrun-hypothesis")).toHaveLength(2));
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.debug.completed"]);
+    expect(screen.getAllByTestId("devrun-hypothesis").map((h) => h.dataset["status"])).toEqual(["confirmed", "ruled_out"]);
+    expect(screen.getByTestId("devrun-experiment")).toHaveTextContent("2019 export fails");
+    expect(screen.getByTestId("devrun-root-cause")).toHaveTextContent("ROOT-CAUSE-BODY");
+    expect(screen.getByTestId("devrun-fix")).toHaveTextContent("FIX-DIFF-BODY");
+    expect(screen.getByTestId("devrun-masking")).toHaveTextContent(en["devruns.debug.masking"]);
+    expect(screen.getByTestId("devrun-matches")).toHaveTextContent(en["devruns.yes"]);
+    expect(screen.queryByTestId("devrun-cancel")).toBeNull();
+    await userEvent.click(screen.getByTestId("devrun-dismiss"));
+    expect(devruns.dismissed).toEqual(["dbg-a"]);
+  });
+
+  it("shows the coding run's counts, its hand-off to debugging, and a denied commit as an approval card", async () => {
+    const run = {
+      run_id: "cod-a",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "green",
+      waiting_for: "debug",
+      waiting_for_you: false,
+      wait: { wait_id: "w-nd", stage_id: "green", kind: "question", reason_code: "needs_debug", options: [{ id: "retry" }, { id: "abort" }], questions: [] },
+      summary: { tests_written: 4, tests_failed: 4, red_tests_sha256: sha("c"), tests_passed: false, debug_runs: [{ run_id: "dbg-h", status: "active", stage: "hypothesize" }] },
+    };
+    const child = { ...debugRun("dbg-h", "w-x"), stage: "hypothesize", wait: null, waiting_for_you: false, parent_run_id: "cod-a" };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [child] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.handedOff"]);
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("4");
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("4");
+    // The hand-off answers itself: the person is never asked to retry.
+    expect(screen.queryByTestId("devrun-choice")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("devrun-handoff-run")).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId("devrun-handoff-open"));
+    expect(devruns.focusRun).toBe("dbg-h");
+
+    const denied = { ...run, status: "escalated", waiting_for: "none", wait: null, outcome_code: "action_denied" };
+    await rerender({ run: normalizeRun(denied)! });
+    expect(screen.getByTestId("devrun-approval")).toHaveTextContent(en["devruns.approval.deniedTitle"]);
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
+  });
+
+  it("says why Tamma did not accept the failing tests while red runs again", async () => {
+    const run = {
+      run_id: "cod-r",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "red",
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 72, tests_failed: 0, red_refused: "old_test_broke" },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const why = screen.getByTestId("devrun-red-refused");
+    expect(why).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(why).toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    expect(why.dataset["code"]).toBe("old_test_broke");
+    expect(why).not.toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    // Once Tamma stops and asks, the card keeps the reason and says it is asking, not that it will.
+    const asking = {
+      ...run,
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-red-1", stage_id: "red", kind: "escalation", reason_code: "repeating", question: "The failing tests were not accepted.", options: [{ id: "more_info" }, { id: "abort" }], questions: [] },
+    };
+    await rerender({ run: normalizeRun(asking)! });
+    const asked = screen.getByTestId("devrun-red-refused");
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(asked).not.toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    // The step limit stops red with the same wait reason, after any mix of results: the hint
+    // claims no count and no repeated result, so it is true at either wait.
+    const stepLimit = {
+      ...asking,
+      wait: { ...asking.wait, wait_id: "wait-red-2", question: "Writing failing tests: the run took 40 steps without finishing. Tamma stopped instead of going on the same way." },
+    };
+    await rerender({ run: normalizeRun(stepLimit)! });
+    expect(screen.getByTestId("devrun-red-refused")).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(en["devruns.coding.redRefusedAsked"]).not.toMatch(/three|3|same result/i);
+    expect(ar["devruns.coding.redRefusedAsked"]).not.toMatch(/ثلاث|3|النتيجة نفسها/);
+    // Accepted, or past red: nothing to explain.
+    await rerender({ run: normalizeRun({ ...run, summary: { tests_written: 72, tests_failed: 72 } })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
+    await rerender({ run: normalizeRun({ ...run, stage: "green" })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
+  });
+
+  it("stops at a broken agent shell with what it saw, and says tests that did not run did not run", async () => {
+    const question = 'The agent cannot run commands: its last 5 shell commands all failed the same way ("Exit code 1"; the last one was `ls`).';
+    const run = {
+      run_id: "cod-s",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "red",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-shell-3", stage_id: "red", kind: "escalation", reason_code: "cannot_run_commands", question, options: [{ id: "retry" }, { id: "abort" }], questions: [] },
+      summary: { tests_passed: null, tests_ran: false, lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.cannot_run_commands"].replace("{name}", en["devruns.name.coding"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("Exit code 1");
+    expect(screen.getByTestId("devrun-tests-passed")).toHaveTextContent(en["devruns.didNotRun"]);
+    expect(screen.getByTestId("devrun-lint-passed")).toHaveTextContent(en["devruns.didNotRun"]);
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["retry", "abort"]);
+    await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
+  });
+
+  it("asks once what to do about a program Tamma could not install: skip its checks, an alternative, or stop", async () => {
+    const question = "Fixing the cause: this needs wrangler, and Tamma could not install it because a global install was refused. How should it go on: skip the checks that need wrangler, use an alternative (say which), or stop?";
+    const run = {
+      run_id: "dbg-w",
+      kind: "debug",
+      project_id: "tabby",
+      thread_id: "orc:tabby",
+      status: "active",
+      stage: "fix",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-fix-1", stage_id: "fix", kind: "escalation", reason_code: "missing_tool", question, options: [{ id: "proceed" }, { id: "more_info" }, { id: "abort" }], questions: [] },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.missing_tool"].replace("{name}", en["devruns.name.debug"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("needs wrangler");
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["proceed", "more_info", "abort"]);
+    await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "proceed" });
+  });
+
+  // v0.1.44 benchmark: the person confirmed `npm run lint` and the ended run's card said
+  // "Lint passes: Not configured". The card says what Tamma measured with the run's lint
+  // command, names it, and says "Not configured" only for a run with none.
+  it.each([
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: true, lint_ran: true }, "devruns.yes", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: false, lint_ran: true }, "devruns.no", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false }, "devruns.didNotRun", "npm run lint"],
+    [{ lint_command: null, lint_passed: null, lint_ran: false }, "devruns.notConfigured", null],
+  ] as const)("shows an ended coding run's lint result with its command: %o", async (lint, key, command) => {
+    const run = {
+      run_id: "cod-lint",
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status: "completed",
+      stage: "self_review",
+      waiting_for: "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 44, tests_failed: 40, tests_passed: true, tests_ran: true, ...lint },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    i18n.setExperimental(["arabic"]);
+    for (const [locale, catalog] of [["en", en], ["ar", ar]] as const) {
+      i18n.setLocale(locale);
+      const { unmount } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+      const cell = screen.getByTestId("devrun-lint-passed");
+      expect(cell).toHaveTextContent(catalog[key]);
+      if (command) {
+        const code = screen.getByTestId("devrun-lint-command");
+        expect(code).toHaveTextContent(command);
+        // A command stays left-to-right in the Arabic view.
+        expect(code).toHaveAttribute("dir", "ltr");
+      } else expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
+      if (key !== "devruns.notConfigured") expect(cell).not.toHaveTextContent(catalog["devruns.notConfigured"]);
+      unmount();
+    }
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+  });
+
+  // The lint command is fixed when the run starts, so a run without one says so before it ends
+  // and after it is stopped, not "Did not run".
+  it.each(["active", "cancelled"] as const)("says a %s coding run with no lint command has none configured", (status) => {
+    const run = {
+      run_id: `cod-nolint-${status}`,
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status,
+      stage: "green",
+      waiting_for: status === "active" ? "agent" : "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_passed: null, tests_ran: false, lint_command: null, lint_passed: null, lint_ran: false },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-lint-passed")).toHaveTextContent(en["devruns.notConfigured"]);
+    expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
+  });
+
+  it("asks with what keeps happening when a stage gets the same result again and again", () => {
+    const run = {
+      ...debugRun("dbg-r", "wait-reproduce-2"),
+      stage: "reproduce",
+      wait: {
+        wait_id: "wait-reproduce-2",
+        stage_id: "reproduce",
+        kind: "escalation",
+        reason_code: "repeating",
+        question: "Reproduce: the same result 3 times in a row (it did not show the repro check).",
+        options: [{ id: "more_info" }, { id: "abort" }],
+        questions: [],
+      },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.repeating"].replace("{name}", en["devruns.name.debug"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("3 times in a row");
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["more_info", "abort"]);
+  });
+
+  it("refreshes when a finite wait deadline passes while keeping the wait answerable", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const at = Date.now() + 60_000;
+    const run = debugRun("dbg-a", "w-1", {});
+    (run.wait as Record<string, unknown>)["expires_at_ms"] = at;
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [{ hypothesis_id: "h1", round: 1, prediction: "p", result: "ruled_out", evidence: "OBSERVED-CANARY" }], questions: [], documents: [{ stage: "gather", step_seq: 2, kind: "summary", sha256: sha("e"), body: "EVIDENCE-BODY" }], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    await vi.waitFor(() => expect(screen.getByTestId("devrun-evidence")).toHaveTextContent("EVIDENCE-BODY"));
+    expect(screen.getByTestId("devrun-experiment")).toHaveTextContent("OBSERVED-CANARY");
+    expect(screen.queryByTestId("devrun-expired")).toBeNull();
+    const lists = sent.filter((o) => o.op === "devruns_list").length;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(sent.filter((o) => o.op === "devruns_list").length).toBeGreaterThan(lists);
+    // Backend accepts late answers, so pending controls stay enabled.
+    expect(screen.getByTestId("devrun-answer")).toBeEnabled();
+    expect(screen.getAllByTestId("devrun-choice").every((b) => !(b as HTMLButtonElement).disabled)).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it("treats expires_at_ms === 0 as no deadline on DevRunCard", () => {
+    const run = debugRun("dbg-zero", "w-zero", {});
+    (run.wait as Record<string, unknown>)["expires_at_ms"] = 0;
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const normalized = normalizeRun(run)!;
+    expect(normalized.wait?.expiresAtMs).toBeNull();
+    render(DevRunCard, { props: { run: normalized } });
+    expect(screen.queryByTestId("devrun-expired")).toBeNull();
+    expect(screen.getByTestId("devrun-answer")).toBeEnabled();
+    expect(screen.getAllByTestId("devrun-choice").every((b) => !(b as HTMLButtonElement).disabled)).toBe(true);
+  });
+});

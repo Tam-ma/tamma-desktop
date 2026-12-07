@@ -213,13 +213,15 @@ impl NewEvent {
         for tag in &self.tags {
             tag.validate()?;
         }
-        let unique: BTreeSet<Tag> = self.tags.drain(..).collect();
-        if unique.len() > MAX_TAGS_PER_EVENT {
+        if self.tags.len() > MAX_TAGS_PER_EVENT
+            && self.tags.iter().collect::<BTreeSet<_>>().len() > MAX_TAGS_PER_EVENT
+        {
             return Err(CoreError::InvalidEvent(format!(
                 "at most {MAX_TAGS_PER_EVENT} tags per event"
             )));
         }
-        self.tags = unique.into_iter().collect();
+        self.tags.sort_unstable();
+        self.tags.dedup();
         Ok(())
     }
 }
@@ -318,5 +320,28 @@ mod tests {
             json!([1, 2]),
         );
         assert!(not_object.validate().is_err());
+    }
+
+    #[test]
+    fn tag_limit_error_preserves_original_tags() {
+        let mut event = NewEvent::new(
+            EventType::parse("WORKFLOW.START.COMPLETED").unwrap(),
+            json!({}),
+        );
+        event.tags = (0..=MAX_TAGS_PER_EVENT)
+            .rev()
+            .map(|i| Tag::new("scope", i.to_string()).unwrap())
+            .collect();
+        let original_tags = event.tags.clone();
+
+        for _ in 0..2 {
+            assert!(matches!(event.validate(), Err(CoreError::InvalidEvent(_))));
+            assert_eq!(event.tags, original_tags);
+        }
+
+        event.tags.pop();
+        event.tags.push(event.tags[0].clone());
+        event.validate().unwrap();
+        assert_eq!(event.tags.len(), MAX_TAGS_PER_EVENT);
     }
 }

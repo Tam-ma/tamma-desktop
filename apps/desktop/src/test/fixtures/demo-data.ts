@@ -50,6 +50,7 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
       id: "tamma-desktop",
       name: "TammaDesktop",
       scratch: false,
+      registered: true,
       branch: "feat/d5-1-tauri2-svelte5-shell",
       pr: { number: 2, state: "open", checks: "pending", url: "https://github.com/Tam-ma/tamma-desktop/pulls" },
       status: "running",
@@ -269,15 +270,24 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
     subThreads,
     quota: { provider: "Claude", account: "Max", sessionPct: 62, weeklyPct: 41, level: "ok" },
     autonomy: 75,
-    // D4 action-catalog read model: the level from which each class is permitted
-    // (null = always-escalate floor that no dial setting unlocks).
+    // v2 action-matrix dial summary: the level from which each action is permitted
+    // (null = always asks, even at 100).
     actionCatalog: [
-      { actionClass: "review.accept", label: "Reviews auto-accepted", at: 75 },
-      { actionClass: "deps.bump", label: "Dependency bumps", at: 85 },
-      { actionClass: "pr.merge", label: "Merges to main", at: 95 },
-      { actionClass: "git.force_push", label: "Force-push", at: null },
-      { actionClass: "deploy.prod", label: "Production deploys", at: null },
-      { actionClass: "secret.read", label: "Secret reads", at: null },
+      { actionClass: "fs.read", label: "Read project files", at: 1 },
+      { actionClass: "fs.write", label: "Edit project files", at: 25 },
+      { actionClass: "git.commit", label: "Local git commits", at: 30 },
+      { actionClass: "doc.accept.plan", label: "Accept plans", at: 45 },
+      { actionClass: "git.push", label: "Push to a branch", at: 60 },
+      { actionClass: "forge.pr.create", label: "Open pull requests", at: 65 },
+      { actionClass: "deploy.qa", label: "Deploy to staging or QA", at: 75 },
+      { actionClass: "forge.pr.merge.non_default", label: "Merge into non-default branches", at: 80 },
+      { actionClass: "shell.run", label: "Unclassified shell commands", at: 85 },
+      { actionClass: "fs.read.outside", label: "Read files outside the project", at: 90 },
+      { actionClass: "forge.pr.merge.default", label: "Merge into the default branch", at: 95 },
+      { actionClass: "deploy.production", label: "Deploy to production", at: null },
+      { actionClass: "fs.delete.outside", label: "Delete files outside the project", at: null },
+      { actionClass: "fs.read.secrets", label: "Read secrets or credentials", at: null },
+      { actionClass: "governance.change", label: "Change approval rules or settings", at: null },
     ],
     policyHistory: [{ id: "pol-seed", at: t(600), old: 70, new: 75, surface: "welcome", actor: "you" }],
     decisions: [

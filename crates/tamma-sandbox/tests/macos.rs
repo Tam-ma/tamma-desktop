@@ -1,0 +1,961 @@
+//! The Seatbelt backend end to end: self-test, confined spawns and what they can and cannot do.
+//! Uses neutral temporary folders for the state root, home and run; never the real ones.
+#![allow(clippy::disallowed_types)]
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used)]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use tamma_sandbox::{Check, Policy, Purpose, RunPaths, Sandbox, SandboxConfig, Unavailable};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    run: PathBuf,
+    scratch: PathBuf,
+    outside: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let state = home.join(".tamma");
+    let run = state.join("worktrees").join("run-1");
+    let scratch = state.join("worktrees").join("scratch").join("run-1");
+    let outside = home.join("other-project");
+    for d in [&home, &state, &run, &scratch, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh").join("id_test"), "not a real key").unwrap();
+    std::fs::write(outside.join("notes.txt"), "other project").unwrap();
+    std::fs::write(run.join("hello.txt"), "in the run").unwrap();
+    Fixture {
+        _dir: dir,
+        home,
+        state,
+        run,
+        scratch,
+        outside,
+    }
+}
+
+fn sandbox(f: &Fixture) -> Sandbox {
+    Sandbox::start(&SandboxConfig {
+        probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
+        state_root: f.state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("self-test")
+}
+
+fn policy(f: &Fixture) -> tamma_sandbox::PolicyBuilder {
+    Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: f.run.clone(),
+            scratch: f.scratch.clone(),
+            home: f.home.clone(),
+            state_root: f.state.clone(),
+        },
+    )
+}
+
+/// Runs `/bin/sh -c script` confined; returns (exit code, stdout, stderr).
+fn sh(sb: &Sandbox, p: &Policy, script: &str) -> (i32, String, String) {
+    let mut cmd = sb.command(p, Path::new("/bin/sh"), ["-c", script]).unwrap();
+    cmd.stderr(Stdio::piped());
+    let child = cmd.spawn().expect("verified spawn");
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn self_test_passes_and_cleans_up() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    assert_eq!(sb.kind().code(), "seatbelt");
+    let left: Vec<_> = std::fs::read_dir(f.state.join("sandbox"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, vec!["canary".to_owned()], "only the canary stays");
+}
+
+#[test]
+fn run_folder_is_readable_and_writable() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "cat hello.txt && echo new > new.txt && cat new.txt && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "in the runnew\nt\n");
+}
+
+#[test]
+fn secrets_other_projects_and_state_are_unreadable() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        f.home.join(".ssh").join("id_test"),
+        f.outside.join("notes.txt"),
+        f.state.join("sandbox").join("canary"),
+    ] {
+        let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+        assert_ne!(code, 0, "read allowed");
+        assert_eq!(out, "");
+    }
+    // Listing the home folder or another project is denied too.
+    let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", f.outside.display()));
+    assert_ne!(code, 0);
+}
+
+/// The S1 relaxation (docs/spec/SHELL-WRITE-THEN-READ.md) rests on this: a script the command
+/// writes into the run and then runs can read neither a file outside the run, nor a secret, nor
+/// either of them through a link placed in the run (by the command, or before it).
+#[test]
+fn a_script_written_into_the_run_reads_nothing_outside_even_through_links() {
+    let f = fixture();
+    std::os::unix::fs::symlink(f.outside.join("notes.txt"), f.run.join("hostlink")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let notes = f.outside.join("notes.txt");
+    let key = f.home.join(".ssh").join("id_test");
+    let script = format!(
+        "printf '%s\\n' 'for t in \"$@\"; do if cat \"$t\" 2>/dev/null; then echo \" READ $t\"; fi; done' \
+           'cat hello.txt; echo; echo ran' > check.sh \
+         && ln -s '{notes}' peek && ln -s '{key}' peekkey && ln -s '{outside}' peekdir \
+         && sh ./check.sh '{notes}' '{key}' peek peekkey peekdir/notes.txt hostlink",
+        notes = notes.display(),
+        key = key.display(),
+        outside = f.outside.display(),
+    );
+    let (code, out, err) = sh(&sb, &p, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(f.run.join("check.sh").exists() && f.run.join("peek").is_symlink());
+    assert_eq!(out, "in the run\nran\n", "a read outside got through");
+}
+
+#[test]
+fn env_files_are_unreadable_outside_the_run_only() {
+    let f = fixture();
+    std::fs::write(f.run.join(".env.local"), "RUN=1").unwrap();
+    let tool = f.home.join(".nvm");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(tool.join(".env"), "TOOL=1").unwrap();
+    std::fs::write(tool.join("readme"), "tool").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, _) = sh(&sb, &p, "cat .env.local");
+    assert_eq!((code, out.as_str()), (0, "RUN=1"));
+    let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", tool.join("readme").display()));
+    assert_eq!((code, out.as_str()), (0, "tool"));
+    let (code, _, _) = sh(&sb, &p, &format!("cat '{}'", tool.join(".env").display()));
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn writes_outside_the_run_and_into_dot_git_are_denied() {
+    let f = fixture();
+    std::fs::create_dir_all(f.run.join(".git").join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        f.outside.join("x"),
+        f.home.join("x"),
+        f.state.join("x"),
+        f.run.join(".git").join("hooks").join("pre-commit"),
+        PathBuf::from("/private/tmp").join(format!("tamma-sandbox-test-{}", std::process::id())),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "write allowed");
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn write_files_are_writable() {
+    let f = fixture();
+    let msg = f.outside.join("COMMIT_EDITMSG");
+    std::fs::write(&msg, "draft").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).write_file(&msg).build().unwrap();
+    let (code, _, err) = sh(&sb, &p, &format!("echo done > '{}'", msg.display()));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&msg).unwrap(), "done\n");
+}
+
+#[test]
+fn network_only_reaches_allowed_loopback_ports() {
+    let f = fixture();
+    let owned = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let owned_port = owned.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f).loopback_ports(vec![owned_port]).build().unwrap();
+    let probe = |port: u16| {
+        // `nc -z` exits 0 when it connects.
+        sh(&sb, &p, &format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}")).0
+    };
+    assert_eq!(probe(owned_port), 0);
+    assert_ne!(probe(other_port), 0);
+    let (code, _, _) = sh(&sb, &p, "/usr/bin/nc -z -G 2 192.0.2.1 80");
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn children_stay_confined() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let target = f.outside.join("from-child");
+    let (code, _, _) = sh(
+        &sb,
+        &p,
+        &format!("/bin/sh -c \"/bin/sh -c 'echo x > {}'\"", target.display()),
+    );
+    assert_ne!(code, 0);
+    assert!(!target.exists());
+}
+
+#[test]
+fn output_after_the_report_reaches_the_caller() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let cmd = sb
+        .command(&p, Path::new("/bin/echo"), ["TAMMA-SANDBOX v1 ok fake"])
+        .unwrap();
+    let mut child = cmd.spawn().unwrap();
+    assert_eq!(child.receipt().backend().code(), "seatbelt");
+    assert_eq!(child.receipt().spawn_id().len(), 32);
+    let mut s = String::new();
+    child.stdout().read_to_string(&mut s).unwrap();
+    assert_eq!(s, "TAMMA-SANDBOX v1 ok fake\n");
+}
+
+#[test]
+fn relative_programs_and_outside_working_folders_are_refused() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    assert_eq!(
+        sb.command(&p, Path::new("sh"), ["-c", "true"]).err(),
+        Some(Unavailable::ProgramRejected)
+    );
+    let mut cmd = sb
+        .command(&p, Path::new("/bin/sh"), ["-c", "true"])
+        .unwrap();
+    cmd.current_dir(&f.outside);
+    assert_eq!(cmd.spawn().err(), Some(Unavailable::ProgramRejected));
+}
+
+#[test]
+fn stdin_and_stderr_are_not_inherited() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let cmd = sb
+        .command(
+            &p,
+            Path::new("/bin/sh"),
+            ["-c", "cat; echo err >&2; echo done"],
+        )
+        .unwrap();
+    let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn the_environment_starts_empty() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    std::env::set_var("TAMMA_SANDBOX_TEST_SECRET", "leak");
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        "echo \"[$TAMMA_SANDBOX_TEST_SECRET][$GIT_CONFIG_GLOBAL]\"",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, "[][/dev/null]\n");
+}
+
+#[test]
+fn an_unconfined_probe_fails_its_checks() {
+    // The probe run directly (no sandbox) must refuse to start the command.
+    let f = fixture();
+    let _sb = sandbox(&f);
+    let canary = f.state.join("sandbox").join("canary");
+    let marker = f.run.join("ran");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nonce = format!("{:032x}", 0x5eed_u128);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-sandbox-probe"))
+        .args(["tamma-sandbox-probe", "v1", "run", "--nonce", &nonce])
+        .arg("--canary")
+        .arg(&canary)
+        .arg("--write-canary")
+        .arg(f.state.join("sandbox").join("w"))
+        .arg("--sentinel-port")
+        .arg(listener.local_addr().unwrap().port().to_string())
+        .args(["--", "/usr/bin/touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(tamma_sandbox::probe::EXIT_CHECK_FAILED)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "TAMMA-SANDBOX v1 fail {nonce} {}\n",
+            Check::ReadDenied.code()
+        )
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn toolchains_run_confined() {
+    let f = fixture();
+    // The repository is made outside the sandbox: the run's `.git` is not writable inside.
+    let git = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(&f.run)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+    };
+    let made = git(&["init", "-q", "."]).is_ok_and(|o| o.status.success())
+        && git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ])
+        .is_ok_and(|o| o.status.success());
+    assert!(made, "git could not make the fixture repository");
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "/usr/bin/git log --format=%s && (/usr/bin/git init -q . 2>/dev/null && echo rewritten || echo refused)");
+    assert_eq!((code, out.as_str()), (0, "x\nrefused\n"), "{err}");
+}
+
+/// Keeps a pseudo-terminal open outside the sandbox and prints its name.
+fn hold_terminal() -> (std::process::Child, String) {
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os,pty,sys,time\nm,s=pty.openpty()\nprint(os.ttyname(s),flush=True)\ntime.sleep(30)",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut name = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
+        &mut name,
+    )
+    .unwrap();
+    (child, name.trim().to_owned())
+}
+
+#[test]
+fn other_terminals_are_out_of_reach() {
+    let f = fixture();
+    let (mut holder, tty) = hold_terminal();
+    assert!(tty.starts_with("/dev/ttys"), "{tty}");
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for script in [
+        format!("printf '\\033]0;x\\007' > {tty}"),
+        format!("/bin/cat {tty} & sleep 0.2; kill $! 2>/dev/null; wait $!"),
+        "echo x > /dev/tty".to_owned(),
+        "ls /dev".to_owned(),
+    ] {
+        let (code, out, _) = sh(&sb, &p, &format!("{script}; echo rc=$?"));
+        assert_eq!(code, 0);
+        assert!(!out.contains("rc=0"), "{script}: {out}");
+    }
+    // The few device files toolchains need still work.
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        "head -c 4 /dev/urandom | wc -c; echo x > /dev/null && echo ok",
+    );
+    assert_eq!(
+        (code, out.split_whitespace().collect::<Vec<_>>()),
+        (0, vec!["4", "ok"])
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+#[test]
+fn a_linked_dot_git_and_a_worktree_gitdir_stay_unwritable() {
+    let f = fixture();
+    // `.git` is a link to a folder inside the run.
+    let real = f.run.join("real-git");
+    std::fs::create_dir_all(real.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(&real, f.run.join(".git")).unwrap();
+    // A second run whose `.git` file points into its scratch folder.
+    let gitdir = f.scratch.join("gitdir");
+    std::fs::create_dir_all(gitdir.join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        real.join("hooks").join("pre-commit"),
+        f.run.join(".git").join("config"),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert!(!target.exists());
+    }
+    std::fs::remove_file(f.run.join(".git")).unwrap();
+    std::fs::write(
+        f.run.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let p = policy(&f).build().unwrap();
+    let target = gitdir.join("hooks").join("pre-commit");
+    let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+    assert_ne!(code, 0);
+    assert!(!target.exists());
+    // Elsewhere in scratch is still writable.
+    let (code, _, err) = sh(
+        &sb,
+        &p,
+        &format!("echo x > '{}'", f.scratch.join("ok").display()),
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn env_folders_and_any_letter_case_are_unreadable_outside_the_run() {
+    let f = fixture();
+    let tool = f.home.join(".nvm");
+    std::fs::create_dir_all(tool.join(".env.d")).unwrap();
+    std::fs::write(tool.join(".env.d").join("x"), "SECRET").unwrap();
+    std::fs::write(tool.join(".ENV"), "SECRET").unwrap();
+    std::fs::write(tool.join("ok"), "fine").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [tool.join(".env.d").join("x"), tool.join(".ENV")] {
+        let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert_eq!(out, "");
+    }
+    let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", tool.join("ok").display()));
+    assert_eq!((code, out.as_str()), (0, "fine"));
+}
+
+#[test]
+fn a_linked_toolchain_folder_keeps_its_credentials_unreadable() {
+    let f = fixture();
+    let real = f.home.join("elsewhere").join("cargo");
+    std::fs::create_dir_all(real.join("bin")).unwrap();
+    std::fs::write(real.join("bin").join("tool"), "tool").unwrap();
+    std::fs::write(real.join("credentials.toml"), "token").unwrap();
+    std::fs::write(real.join("config.toml"), "token").unwrap();
+    std::os::unix::fs::symlink(&real, f.home.join(".cargo")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        &format!("cat '{}'", f.home.join(".cargo/bin/tool").display()),
+    );
+    assert_eq!((code, out.as_str()), (0, "tool"));
+    for name in ["credentials.toml", "config.toml"] {
+        for target in [f.home.join(".cargo").join(name), real.join(name)] {
+            let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+            assert_ne!(code, 0, "{}", target.display());
+            assert_eq!(out, "");
+        }
+    }
+}
+
+#[test]
+fn a_state_root_inside_a_denied_folder_works() {
+    let f = fixture();
+    let state = f
+        .home
+        .join("Library")
+        .join("Application Support")
+        .join("Tamma");
+    let run = state.join("worktrees").join("r");
+    let scratch = state.join("scratch").join("r");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let sb = Sandbox::start(&SandboxConfig {
+        probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
+        state_root: state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("self-test");
+    let p = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: run,
+            scratch,
+            home: f.home.clone(),
+            state_root: state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let (code, out, err) = sh(&sb, &p, "echo hi > a && cat a");
+    assert_eq!((code, out.as_str()), (0, "hi\n"), "{err}");
+    let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", state.display()));
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn on_spawn_hook_fires_before_report_and_error_kills_spawned_group() {
+    use std::sync::{Arc, Mutex};
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+
+    // 1. Success path: hook observes the spawned child PID before `spawn()` returns.
+    let seen_pid = Arc::new(Mutex::new(None));
+    let seen_c = Arc::clone(&seen_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/echo"), ["ok"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *seen_c.lock().unwrap() = Some(pid);
+        Ok(())
+    });
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.child().id();
+    assert_eq!(*seen_pid.lock().unwrap(), Some(pid));
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    // 2. Failure path: returning Err from `on_spawn` kills the spawned process group immediately
+    //    and fails closed with that exact error.
+    let killed_pid = Arc::new(Mutex::new(None));
+    let killed_c = Arc::clone(&killed_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/sleep"), ["60"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *killed_c.lock().unwrap() = Some(pid);
+        Err(tamma_sandbox::Unavailable::StateDir)
+    });
+    assert_eq!(
+        cmd.spawn().unwrap_err(),
+        tamma_sandbox::Unavailable::StateDir
+    );
+    let pid = killed_pid.lock().unwrap().expect("hook saw pid");
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!alive, "on_spawn error must kill spawned process {pid}");
+}
+
+#[test]
+fn a_verified_child_reads_explicit_input_and_can_be_stopped() {
+    use std::io::{BufRead, Write};
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    // Keep the input open so cat waits after echoing the line.
+    let mut cmd = sb
+        .command(&p, Path::new("/bin/cat"), std::iter::empty::<&str>())
+        .unwrap();
+    cmd.inherit_process_group(true).stdin(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .child()
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"input\n")
+        .unwrap();
+    let mut line = String::new();
+    child.stdout().read_line(&mut line).unwrap();
+    assert_eq!(line, "input\n");
+    child.kill();
+    assert!(!child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn working_directory_and_explicit_environment_reach_the_command() {
+    let f = fixture();
+    let s = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let mut cmd = s
+        .command(
+            &p,
+            Path::new("/bin/sh"),
+            ["-c", "printf '%s' \"$AUDIT_VALUE\" > result"],
+        )
+        .unwrap();
+    cmd.env("AUDIT_VALUE", "from caller")
+        .current_dir(&f.scratch);
+    let diagnostic = format!("{cmd:?}");
+    assert!(diagnostic.contains("Seatbelt") && diagnostic.contains("inherit_process_group"));
+    let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read(f.scratch.join("result")).unwrap(),
+        b"from caller"
+    );
+}
+
+/// A Node-free local test server: `listen(0)` on `host`, then a client connects to it on
+/// 127.0.0.1. Prints `served` when the round trip worked.
+const SERVE: &str = r#"
+import socket, sys
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET)
+s.bind((sys.argv[1], 0))
+s.listen(1)
+c = socket.create_connection(("127.0.0.1" if ":" not in sys.argv[1] else "::1", s.getsockname()[1]), timeout=2)
+a, _ = s.accept()
+c.sendall(b"ok")
+print("served" if a.recv(2) == b"ok" else "garbled")
+"#;
+
+fn python() -> &'static str {
+    "/usr/bin/python3"
+}
+
+fn serve(sb: &Sandbox, p: &Policy, host: &str) -> (i32, String, String) {
+    std::fs::write(p.run_root().join("serve.py"), SERVE).unwrap();
+    sh(sb, p, &format!("{} serve.py {host}", python()))
+}
+
+#[test]
+fn a_local_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    assert_eq!(
+        sb.local_server(),
+        tamma_sandbox::LocalServerReach::HostLoopback
+    );
+    let p = policy(&f).local_servers().build().unwrap();
+    for host in ["127.0.0.1", "0.0.0.0", "::"] {
+        let (code, out, err) = serve(&sb, &p, host);
+        assert_eq!((code, out.trim()), (0, "served"), "{host}: {err}");
+    }
+}
+
+#[test]
+fn without_the_allowance_a_command_cannot_listen() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = serve(&sb, &p, "127.0.0.1");
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("Operation not permitted"), "{err}");
+}
+
+#[test]
+fn the_sentinel_still_holds_for_a_command_without_the_allowance() {
+    // A listener outside the sandbox, like the sentinel: the allowance reaches it, a command
+    // without it doesn't (and the per-spawn probe checked that before the command started).
+    let f = fixture();
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let plain = policy(&f).build().unwrap();
+    let nc = format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");
+    assert_ne!(sh(&sb, &plain, &nc).0, 0);
+    let open = policy(&f).local_servers().build().unwrap();
+    // The stated exposure: a command can reach other services on this machine's loopback.
+    assert_eq!(sh(&sb, &open, &nc).0, 0);
+    // UDP to loopback works; nothing reaches past this computer, over TCP or UDP.
+    assert_ne!(sh(&sb, &open, "/usr/bin/nc -z -G 2 192.0.2.1 80").0, 0);
+    let udp = |host: &str| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"{host}\", {port}))'",
+            python()
+        )
+    };
+    assert_eq!(sh(&sb, &open, &udp("127.0.0.1")).0, 0);
+    assert_ne!(sh(&sb, &open, &udp("192.0.2.1")).0, 0);
+    assert_ne!(sh(&sb, &plain, &udp("127.0.0.1")).0, 0);
+}
+
+#[test]
+fn tammas_own_listeners_stay_out_of_reach_with_local_servers() {
+    // Stand-ins for Tamma's gateway and its browser's debugging port, owned by this test.
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let app = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.{family}).connect((\"{host}\", {port}))'",
+            python()
+        )
+    };
+    for (family, host, to) in [
+        ("AF_INET", "127.0.0.1", port(&tamma)),
+        ("AF_INET", "localhost", port(&tamma)),
+        ("AF_INET6", "::1", port(&tamma6)),
+    ] {
+        let (code, _, err) = sh(&sb, &p, &connect(family, host, to));
+        assert_ne!(code, 0, "{host}:{to}");
+        assert!(err.contains("Operation not permitted"), "{host}: {err}");
+    }
+    // The app's own servers, and other local ones, are still reached; and its dev server runs.
+    assert_eq!(
+        sh(&sb, &p, &connect("AF_INET", "127.0.0.1", port(&app))).0,
+        0
+    );
+    let (code, out, err) = serve(&sb, &p, "127.0.0.1");
+    assert_eq!((code, out.trim()), (0, "served"), "{err}");
+    // A registry that lost a port is refused, never read as "no port".
+    assert!(sb
+        .command(
+            &policy(&f)
+                .local_servers()
+                .tamma_ports(vec![0])
+                .build()
+                .unwrap(),
+            Path::new("/usr/bin/true"),
+            [] as [&str; 0]
+        )
+        .is_err());
+}
+
+#[test]
+fn local_servers_keep_the_file_limits() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    let (code, _, _) = sh(&sb, &p, "echo hi > made.txt && mkdir sub && echo x > sub/y");
+    assert_eq!(code, 0);
+    assert!(f.run.join("sub/y").is_file());
+    // Links in the run folder work, as for any command (`python3 -m venv`, npm's `.bin`).
+    assert_eq!(sh(&sb, &p, "ln -s hello.txt link").0, 0);
+    // Secrets, state and other projects stay unreadable.
+    let ssh = f.home.join(".ssh/id_test");
+    assert_ne!(sh(&sb, &p, &format!("cat '{}'", ssh.display())).0, 0);
+    let other = f.outside.join("notes.txt");
+    assert_ne!(sh(&sb, &p, &format!("cat '{}'", other.display())).0, 0);
+    // A Unix socket outside the run and scratch folders (Tamma's, Docker's) stays unreachable,
+    // and none can be made there.
+    let outside_sock = f.outside.join("svc.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&outside_sock).unwrap();
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+        python(),
+        outside_sock.display()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    // Nor through a link the command makes in the run folder. A symbolic link is made, and
+    // connecting through it is refused: Seatbelt checks the socket it reaches, not the path
+    // the command names. A hard link to it can't be made at all.
+    let target = outside_sock.display();
+    assert_eq!(sh(&sb, &p, &format!("ln -s '{target}' soft.sock")).0, 0);
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"soft.sock\")'",
+        python()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    let (code, _, err) = sh(&sb, &p, &format!("ln '{target}' hard.sock"));
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    assert!(!f.run.join("hard.sock").exists());
+}
+
+// ---- review of #580: other spellings of a Tamma listener, links to secrets ----
+
+/// Tamma's LAN gateway binds the wildcard address by default (`Lan::default`, 0.0.0.0:47321).
+/// Every spelling a command can use for this computer must be refused for a registered port.
+#[test]
+fn rev580_a_wildcard_tamma_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        )
+    };
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET", "localhost"),
+        ("AF_INET", "LOCALHOST."),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+        ("AF_INET6", "::"),
+        ("AF_INET6", "::1"),
+        ("AF_INET6", "0:0:0:0:0:ffff:7f00:1"),
+        ("AF_INET6", "fe80::1%lo0"),
+    ] {
+        for to in [port(&tamma), port(&tamma6)] {
+            let (code, out, err) = sh(&sb, &p, &connect(family, host, to));
+            if out.contains("REACHED") {
+                reached.push(format!("{family} {host}:{to} (exit {code}) {err}"));
+            }
+        }
+    }
+    assert!(reached.is_empty(), "reached Tamma: {reached:#?}");
+}
+
+#[test]
+fn rev580_a_tamma_udp_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    tamma
+        .set_read_timeout(Some(std::time::Duration::from_millis(600)))
+        .unwrap();
+    let port = tamma.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port])
+        .build()
+        .unwrap();
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "localhost"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}, socket.SOCK_DGRAM); s.sendto(b\"HELLO\", (\"{host}\", {port}))'",
+            python()
+        );
+        let _ = sh(&sb, &p, &script);
+        let mut buf = [0u8; 16];
+        if tamma.recv_from(&mut buf).is_ok() {
+            reached.push(format!("{family} {host}"));
+        }
+    }
+    assert!(reached.is_empty(), "datagram reached Tamma: {reached:?}");
+}
+
+#[test]
+fn rev580_a_hard_link_to_a_secret_cannot_be_made_and_read() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    let key = f.home.join(".ssh").join("id_test");
+    let state_file = f.state.join("sandbox").join("canary");
+    let (_, out1, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-key; cat hl-key", key.display()),
+    );
+    let (_, out2, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-state; cat hl-state", state_file.display()),
+    );
+    assert!(
+        !out1.contains("not a real key"),
+        "hard link to a key read: {out1}"
+    );
+    assert!(out2.is_empty(), "hard link to state read: {out2}");
+    // Directory links and `..` through them.
+    let (_, out3, _) = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' d; cat d/id_test; cat d/../.ssh/id_test; ls d/.. ; cat d/../.tamma/sandbox/canary",
+            f.home.join(".ssh").display()
+        ),
+    );
+    assert!(!out3.contains("not a real key"), "{out3}");
+    // A link in the run folder to the home folder itself.
+    let (_, out4, _) = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' h; cat h/.ssh/id_test; ls h", f.home.display()),
+    );
+    assert!(
+        !out4.contains("not a real key") && !out4.contains(".ssh"),
+        "{out4}"
+    );
+    // Writes through links leave the targets alone.
+    let _ = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' w; echo pwned > w", key.display()),
+    );
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), "not a real key");
+    let _ = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' ws; echo pwned > ws; rm -f ws",
+            state_file.display()
+        ),
+    );
+    assert_ne!(std::fs::read_to_string(&state_file).unwrap(), "pwned\n");
+}
+
+#[test]
+fn rev580_control_which_spellings_reach_an_unregistered_listener() {
+    let f = fixture();
+    let app = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = app.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        );
+        let (_, out, err) = sh(&sb, &p, &script);
+        eprintln!(
+            "CONTROL {family} {host}: {} {}",
+            out.trim(),
+            err.lines().last().unwrap_or("")
+        );
+    }
+}

@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -112,8 +112,11 @@ pub trait CommandExecutor: Send + Sync {
 /// Saqr runtime settings.
 #[derive(Clone)]
 pub struct SaqrConfig {
-    /// State directory (`saqr.sqlite`, `saqr.key`).
+    /// State directory (`saqr.sqlite`).
     pub dir: PathBuf,
+    /// Where the root key lives (the OS keychain). `None`: [`Saqr::open`] refuses, since the
+    /// key is never kept in a file.
+    pub root_key: Option<Arc<dyn crate::root_key::RootKeyStore>>,
     /// Route hints advertised in pairing QRs and managed by the route selector.
     pub routes: Vec<RouteHint>,
     pub pairing_ttl_ms: u64,
@@ -146,6 +149,7 @@ impl SaqrConfig {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         SaqrConfig {
             dir: dir.into(),
+            root_key: None,
             routes: Vec::new(),
             pairing_ttl_ms: PAIRING_TTL_MS,
             max_attempts_per_invitation: 5,
@@ -206,7 +210,7 @@ pub struct VerifiedPeerDevice {
 
 /// Parameters for registering a remote desktop computer after this computer completes
 /// SAS-verified pairing and receives a Noise IK session grant from that computer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct OutboundDesktopPeer<'a> {
     pub device_id: &'a str,
     pub label: &'a str,
@@ -219,7 +223,46 @@ pub struct OutboundDesktopPeer<'a> {
     pub generation: u64,
     pub envelope_epoch: u64,
     pub envelope_secret: &'a [u8; 32],
+    /// The remote computer's relay mailbox handle (RFC 7638 thumbprint of its verified signing
+    /// key), used to reach it through the relay as this paired device.
+    pub relay_handle: Option<&'a str>,
+    /// This computer's DPoP signing seed for the paired device identity; stored wrapped so the
+    /// relay can authenticate this computer as that device.
+    pub relay_signing_seed: Option<&'a [u8; 32]>,
 }
+
+impl std::fmt::Debug for OutboundDesktopPeer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundDesktopPeer")
+            .field("device_id", &self.device_id)
+            .field("label", &self.label)
+            .field("platform", &self.platform)
+            .field("jkt", &self.jkt)
+            .field("remote_host_id", &self.remote_host_id)
+            .field("peer_route", &self.peer_route)
+            .field("generation", &self.generation)
+            .field("envelope_epoch", &self.envelope_epoch)
+            .field("envelope_secret", &"<redacted>")
+            .field("relay_handle", &self.relay_handle)
+            .field(
+                "relay_signing_seed",
+                &self.relay_signing_seed.map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// What a sender needs to reach a paired desktop peer through the relay as its paired device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRelayTarget {
+    /// The remote computer's relay mailbox handle.
+    pub handle: String,
+    /// This computer's device id in the remote computer's registry.
+    pub device_id: String,
+}
+
+/// Reads this computer's own device id (see [`Saqr::set_local_device`]).
+pub type LocalDevice = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// The Saqr host runtime.
 pub struct Saqr {
@@ -231,6 +274,182 @@ pub struct Saqr {
     sink: EventSink,
     executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
     owner_subject: RwLock<Option<String>>,
+    /// This computer's own device id (`dev-…`), read live; never a paired device's id.
+    local_device: RwLock<Option<LocalDevice>>,
+    /// Commands executing right now, by `(device_id, command_id)`. A duplicate that arrives
+    /// meanwhile waits for the first to finish instead of running twice.
+    in_flight: Mutex<HashMap<(String, String), Arc<InFlight>>>,
+    /// Told when sessions are dropped by the host (revoke, route switch, restore), so the
+    /// transport can close their sockets at once.
+    sessions_closed: RwLock<Option<SessionsClosedHook>>,
+}
+
+/// Sessions the host dropped, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsClosed {
+    /// The refusal code to show the remote: `DEVICE.REVOKED`, `DEVICE.REPAIR_REQUIRED` or
+    /// `SESSION.UNKNOWN` (a route switch; reconnect).
+    pub reason: &'static str,
+    /// `(session_id, device_id)` of every dropped session.
+    pub sessions: Vec<(String, String)>,
+    /// Set for a revoke: the device whose relay access must end now.
+    pub revoked_device: Option<String>,
+}
+
+/// Called after the sessions are dropped, with no Saqr lock held, so it may call back into
+/// [`Saqr`] (see `the_closed_sessions_hook_may_call_back_into_saqr`).
+pub type SessionsClosedHook = Arc<dyn Fn(&SessionsClosed) + Send + Sync>;
+
+/// One executing command. Set to done (and waiters woken) when its claim is dropped.
+#[derive(Default)]
+struct InFlight {
+    done: Mutex<bool>,
+    finished: Condvar,
+}
+
+impl InFlight {
+    fn wait(&self) {
+        let Ok(mut done) = self.done.lock() else {
+            return;
+        };
+        while !*done {
+            done = match self.finished.wait(done) {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+        }
+    }
+}
+
+/// Whether two request digests are equal, compared in constant time.
+fn same_digest(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// Reads whose results are never stored: running one again is harmless, so they take no
+/// reservation and leave no receipt.
+fn unrecorded_read(method: &str) -> bool {
+    matches!(
+        method,
+        "events.resume"
+            | "quota.read"
+            | "remote.ping"
+            | "thread.list"
+            | "thread.read"
+            | "workflow.list"
+            | "workflow.read"
+            | "inbox.list"
+            | "diff.read"
+    )
+}
+
+/// Turns reservations into their "interrupted" receipts: all of them (`None`, at open) or one
+/// `(device_id, command_id)` whose command is no longer running. Returns how many it settled.
+fn settle_reservations(conn: &Connection, only: Option<(&str, &str)>) -> Result<usize> {
+    let (device, command) = only.unzip();
+    if only.is_some() {
+        let any: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reservations WHERE device_id = ?1 AND command_id = ?2)",
+            params![device, command],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(0);
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest)
+         SELECT device_id, command_id, generation, receipt, created_at, request_digest FROM reservations
+         WHERE ?1 IS NULL OR (device_id = ?1 AND command_id = ?2)",
+        params![device, command],
+    )?;
+    let settled = tx.execute(
+        "DELETE FROM reservations WHERE ?1 IS NULL OR (device_id = ?1 AND command_id = ?2)",
+        params![device, command],
+    )?;
+    tx.commit()?;
+    Ok(settled)
+}
+
+/// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
+/// level, no whitespace. Stored with each receipt so a reused command id can be told apart
+/// from a retry of the same command.
+fn request_digest(method: &str, params: &Value) -> String {
+    fn canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(&map[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::with_capacity(64);
+    text.push_str(method);
+    text.push('\n');
+    canonical(params, &mut text);
+    b64url(&sha256(text.as_bytes()))
+}
+
+/// A claim on a `(device_id, command_id)`. Dropping it, on success, error or panic, removes the
+/// entry and wakes any duplicate waiting on it.
+struct InFlightClaim<'a> {
+    saqr: &'a Saqr,
+    key: (String, String),
+    flight: Arc<InFlight>,
+    /// Whether the command leaves a receipt, and so holds a durable reservation.
+    recorded: bool,
+}
+
+impl InFlightClaim<'_> {
+    /// Drops the reservation of a command that ended with an error, so the same id may be
+    /// sent again. Best effort: a reservation left behind only turns a retry into
+    /// `COMMAND.INTERRUPTED`, never into a second run.
+    fn release_reservation(&self) {
+        if !self.recorded {
+            return;
+        }
+        if let Ok(conn) = self.saqr.db() {
+            let _ = conn.execute(
+                "DELETE FROM reservations WHERE device_id = ?1 AND command_id = ?2",
+                params![self.key.0, self.key.1],
+            );
+        }
+    }
+}
+
+impl Drop for InFlightClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.saqr.in_flight.lock() {
+            table.remove(&self.key);
+        }
+        if let Ok(mut done) = self.flight.done.lock() {
+            *done = true;
+        }
+        self.flight.finished.notify_all();
+    }
 }
 
 impl std::fmt::Debug for Saqr {
@@ -275,6 +494,10 @@ fn ctx_envelope(device_id: &str, epoch: u64) -> String {
     format!("envelope-secret\0{device_id}\0{epoch}")
 }
 
+fn ctx_peer_relay(device_id: &str) -> String {
+    format!("peer-relay-key\0{device_id}")
+}
+
 fn i64_of(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
@@ -291,17 +514,20 @@ fn emit(
     device_id: Option<&str>,
 ) -> Result<()> {
     debug_assert!(EVENT_TYPES.contains(&event_type), "{event_type}");
-    let mut tags = Vec::new();
-    if let Some(d) = device_id {
-        tags.push(("deviceId".to_owned(), d.to_owned()));
-    }
+    let tags = match device_id {
+        Some(d) => Value::Array(vec![Value::Array(vec![
+            Value::String("deviceId".to_owned()),
+            Value::String(d.to_owned()),
+        ])]),
+        None => Value::Array(Vec::new()),
+    };
     conn.execute(
         "INSERT INTO outbox (event_key, event_type, payload, tags) VALUES (?1, ?2, ?3, ?4)",
         params![
             uuid::Uuid::now_v7().to_string(),
             event_type,
             payload.to_string(),
-            serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into())
+            tags.to_string()
         ],
     )?;
     Ok(())
@@ -417,8 +643,14 @@ impl Saqr {
     pub fn open(cfg: SaqrConfig, sink: EventSink) -> Result<Saqr> {
         std::fs::create_dir_all(&cfg.dir)?;
         restrict_dir(&cfg.dir);
-        let root = RootKey::load_or_create(&cfg.dir)?;
+        let keys = cfg
+            .root_key
+            .clone()
+            .ok_or_else(|| SaqrError::internal("no keychain for the Saqr root key"))?;
+        let root = RootKey::load(&cfg.dir, keys.as_ref())?;
         let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
+        // Nothing runs yet in this process: every reservation is from one that stopped mid-run.
+        settle_reservations(&conn, None)?;
         let now = (cfg.clock)();
         let identity = match conn
             .query_row(
@@ -471,6 +703,9 @@ impl Saqr {
             sink,
             executor: RwLock::new(None),
             owner_subject: RwLock::new(None),
+            local_device: RwLock::new(None),
+            in_flight: Mutex::new(HashMap::new()),
+            sessions_closed: RwLock::new(None),
         };
         saqr.expire_pending()?;
         let _ = saqr.flush();
@@ -478,6 +713,20 @@ impl Saqr {
     }
 
     /// Sets the signed-in user's non-secret account subject digest for same-user peer verification.
+    /// Reads this computer's own device id. A device asking to pair under that id is refused,
+    /// so a remote's actions can never pass for this computer's own.
+    pub fn set_local_device(&self, read: LocalDevice) {
+        if let Ok(mut slot) = self.local_device.write() {
+            *slot = Some(read);
+        }
+    }
+
+    fn is_local_device(&self, device_id: &str) -> bool {
+        let read = self.local_device.read().ok().and_then(|r| r.clone());
+        read.and_then(|read| read())
+            .is_some_and(|own| own == device_id)
+    }
+
     pub fn set_owner_subject(&self, subject: Option<String>) {
         if let Ok(mut slot) = self.owner_subject.write() {
             *slot = subject.filter(|s| !s.trim().is_empty());
@@ -556,6 +805,25 @@ impl Saqr {
                 i64_of(now)
             ],
         )?;
+        let relay_handle = peer
+            .relay_handle
+            .filter(|h| is_handle(h, 16, 128))
+            .map(str::to_owned);
+        let relay_key = match (relay_handle.as_ref(), peer.relay_signing_seed) {
+            (Some(_), Some(seed)) => Some(
+                self.root
+                    .wrap(&ctx_peer_relay(peer.device_id), seed.as_slice())?,
+            ),
+            _ => None,
+        };
+        tx.execute(
+            "UPDATE devices SET peer_relay_handle = ?2, peer_relay_key = ?3 WHERE device_id = ?1",
+            params![
+                peer.device_id,
+                relay_key.as_ref().and(relay_handle.as_deref()),
+                relay_key
+            ],
+        )?;
         let noise_fp = b64url_decode(peer.noise_public)
             .map(|k| fingerprint(&k))
             .unwrap_or_default();
@@ -591,6 +859,71 @@ impl Saqr {
         }))
     }
 
+    /// The relay mailbox of a paired same-user desktop peer, when this computer saved the keys
+    /// to reach it through the relay at pairing time. `None` for peers paired before relay
+    /// delivery existed (they need pairing again to use the relay).
+    pub fn peer_relay_target(
+        &self,
+        device_id: &str,
+        expected_owner_subject: Option<&str>,
+    ) -> Result<Option<PeerRelayTarget>> {
+        let peer = self.verify_same_user_peer(device_id, expected_owner_subject)?;
+        let conn = self.db()?;
+        let row: Option<(Option<String>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT peer_relay_handle, peer_relay_key FROM devices WHERE device_id = ?1",
+                [device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(handle), Some(_))) => Some(PeerRelayTarget {
+                handle,
+                device_id: peer.device_id,
+            }),
+            _ => None,
+        })
+    }
+
+    /// A one-time DPoP proof for `htu` signed with this computer's paired device key for
+    /// `device_id`, so the remote computer's relay mailbox admits this computer as that device.
+    pub fn peer_relay_auth(&self, device_id: &str, htu: &str) -> Result<String> {
+        let wrapped: Option<Vec<u8>> = {
+            let conn = self.db()?;
+            conn.query_row(
+                "SELECT peer_relay_key FROM devices WHERE device_id = ?1 AND status = 'active' AND repair_required = 0 AND device_kind = 'desktop'",
+                [device_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        let wrapped = wrapped.ok_or_else(|| {
+            SaqrError::forbidden(
+                codes::DEVICE_REPAIR_REQUIRED,
+                "pair this computer again to send messages through the relay",
+            )
+        })?;
+        let plain = self.root.unwrap(&ctx_peer_relay(device_id), &wrapped)?;
+        let seed: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| SaqrError::internal("peer relay key has the wrong length"))?;
+        let seed = Zeroizing::new(seed);
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        Ok(crate::dpop::build_proof(
+            &key,
+            &crate::dpop::ProofClaims {
+                htm: "GET",
+                htu,
+                now_ms: self.now(),
+                jti: &random_id::<16>(),
+                nonce: None,
+                ath: None,
+            },
+        ))
+    }
+
     /// Configures a direct WebSocket route (`ws://` or `wss://`) for reaching a paired desktop peer.
     pub fn set_peer_route(&self, device_id: &str, route: Option<&str>) -> Result<()> {
         let cleaned = match route {
@@ -601,14 +934,10 @@ impl Saqr {
         let device = load_device(&conn, device_id)?
             .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
         check_desktop_peer(&device)?;
-        conn.execute(
-            "UPDATE devices SET peer_route = ?2 WHERE device_id = ?1",
-            params![device_id, cleaned],
-        )?;
-        Ok(())
+        write_peer_route(&conn, device_id, cleaned.as_deref())
     }
 
-    /// Stores a shared per-device envelope secret (wrapped under `saqr.key`) for a paired desktop
+    /// Stores a shared per-device envelope secret (wrapped under the root key) for a paired desktop
     /// peer, allowing this computer to seal `Purpose::DesktopPeer` envelopes and open receipts
     /// from that peer.
     pub fn store_peer_envelope_secret(
@@ -617,29 +946,42 @@ impl Saqr {
         epoch: u64,
         secret: &[u8; 32],
     ) -> Result<()> {
-        let now = self.now();
         let mut conn = self.db()?;
         let tx = conn.transaction()?;
         let device = load_device(&tx, device_id)?
             .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
         check_admission(&device)?;
         check_desktop_peer(&device)?;
+        self.write_peer_envelope_secret(&tx, device_id, epoch, secret)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_peer_envelope_secret(
+        &self,
+        tx: &Transaction<'_>,
+        device_id: &str,
+        epoch: u64,
+        secret: &[u8; 32],
+    ) -> Result<()> {
+        let now = self.now();
+        let stored_epoch =
+            i64::try_from(epoch).map_err(|_| bad_params("`envelopeEpoch` is too large"))?;
         tx.execute(
             "UPDATE envelope_keys SET retire_after = ?2 WHERE device_id = ?1 AND epoch != ?3 AND retire_after IS NULL",
-            params![device_id, i64_of(now + sealed::MAX_ENVELOPE_TTL_MS), i64_of(epoch)],
+            params![device_id, i64_of(now + sealed::MAX_ENVELOPE_TTL_MS), stored_epoch],
         )?;
         let wrapped = self
             .root
             .wrap(&ctx_envelope(device_id, epoch), secret.as_slice())?;
         tx.execute(
             "INSERT OR REPLACE INTO envelope_keys (device_id, epoch, wrapped_secret, created_at, retire_after) VALUES (?1, ?2, ?3, ?4, NULL)",
-            params![device_id, i64_of(epoch), wrapped, i64_of(now)],
+            params![device_id, stored_epoch, wrapped, i64_of(now)],
         )?;
         tx.execute(
             "UPDATE devices SET envelope_epoch = ?2 WHERE device_id = ?1",
-            params![device_id, i64_of(epoch)],
+            params![device_id, stored_epoch],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -650,29 +992,10 @@ impl Saqr {
         device_id: &str,
         expected_owner_subject: Option<&str>,
     ) -> Result<VerifiedPeerDevice> {
-        let Some(owner) = expected_owner_subject.filter(|s| !s.trim().is_empty()) else {
-            return Err(SaqrError::unauthenticated(
-                codes::SIGN_IN_REQUIRED,
-                "sign in to message projects on your other computers",
-            ));
-        };
         let device = {
             let conn = self.db()?;
-            load_device(&conn, device_id)?.ok_or_else(|| {
-                SaqrError::forbidden(
-                    codes::DEVICE_UNKNOWN,
-                    "this computer is not paired with your account",
-                )
-            })?
+            load_same_user_peer(&conn, device_id, expected_owner_subject)?
         };
-        check_admission(&device)?;
-        check_desktop_peer(&device)?;
-        if device.account_subject.as_deref() != Some(owner) {
-            return Err(SaqrError::forbidden(
-                codes::PEER_OWNER_MISMATCH,
-                "this computer does not belong to your signed-in account",
-            ));
-        }
         let online = self
             .mem()?
             .sessions
@@ -841,6 +1164,28 @@ impl Saqr {
         // No healthy candidate is expected when disabling the last transport.
         let _ = mem.routes.select();
         Ok(())
+    }
+
+    /// Installs the hook told about sessions the host drops (see [`SessionsClosed`]).
+    pub fn on_sessions_closed(&self, hook: SessionsClosedHook) {
+        if let Ok(mut slot) = self.sessions_closed.write() {
+            *slot = Some(hook);
+        }
+    }
+
+    /// Whether a session is still open.
+    pub fn has_session(&self, id: &str) -> bool {
+        self.mem().is_ok_and(|m| m.sessions.contains_key(id))
+    }
+
+    fn notify_closed(&self, closed: SessionsClosed) {
+        if closed.sessions.is_empty() && closed.revoked_device.is_none() {
+            return;
+        }
+        let hook = self.sessions_closed.read().ok().and_then(|h| h.clone());
+        if let Some(hook) = hook {
+            hook(&closed);
+        }
     }
 
     pub fn close_session(&self, id: &str) {
@@ -1032,6 +1377,7 @@ impl Saqr {
         let now = self.now();
         let conn = self.db()?;
         let mut mem = self.mem()?;
+        let mut staged = mem.routes.clone();
         for c in p
             .get("configure")
             .and_then(Value::as_array)
@@ -1043,7 +1389,7 @@ impl Saqr {
             if address.is_empty() || address.len() > 256 {
                 return Err(bad_params("`address` must be 1..256 characters"));
             }
-            mem.routes.configure(kind, address);
+            staged.configure(kind, address);
         }
         for r in p
             .get("reports")
@@ -1056,24 +1402,53 @@ impl Saqr {
                 .get("latencyMs")
                 .and_then(Value::as_u64)
                 .and_then(|l| u32::try_from(l).ok());
-            mem.routes
-                .report(kind, bool_param(r, "healthy"), latency, now)?;
+            staged.report(kind, bool_param(r, "healthy"), latency, now)?;
         }
         match p.get("pin") {
-            Some(Value::String(k)) => mem.routes.pin(Some(RouteKind::parse(k)?))?,
-            Some(Value::Null) => mem.routes.pin(None)?,
+            Some(Value::String(k)) => staged.pin(Some(RouteKind::parse(k)?))?,
+            Some(Value::Null) => staged.pin(None)?,
             _ => {}
         }
-        let before = mem.routes.generation();
-        let selection = mem.routes.select();
-        let mut sessions_closed = 0;
-        if mem.routes.generation() != before {
-            // A route change means new physical connections: fresh handshakes, fresh keys.
-            sessions_closed = mem.sessions.len();
-            mem.sessions.clear();
-        }
-        let selection = selection?;
-        if selection.switched_from.is_some() || sessions_closed > 0 || before == 0 {
+        // A route change means new physical connections: fresh handshakes, fresh keys. The
+        // dropped sessions are announced, so their sockets close now.
+        let drop_sessions = |mem: &mut Memory| {
+            let sessions: Vec<_> = mem
+                .sessions
+                .drain()
+                .map(|(id, s)| (id, s.device_id))
+                .collect();
+            SessionsClosed {
+                reason: codes::SESSION_UNKNOWN,
+                sessions,
+                revoked_device: None,
+            }
+        };
+        let before = staged.generation();
+        let selection = match staged.select() {
+            Ok(selection) => selection,
+            Err(err) => {
+                // Input validation passed and the route table legitimately transitioned to no
+                // healthy route (e.g. reporting the sole active route unhealthy). Commit the
+                // updated route state, fence the lost active route's generation, and close
+                // sessions bound to the dead transport.
+                let generation_changed = staged.generation() != before;
+                mem.routes = staged;
+                let closed = generation_changed.then(|| drop_sessions(&mut mem));
+                drop(mem);
+                drop(conn);
+                if let Some(closed) = closed {
+                    self.notify_closed(closed);
+                }
+                return Err(err);
+            }
+        };
+        let generation_changed = staged.generation() != before;
+        let sessions_closed = if generation_changed {
+            mem.sessions.len()
+        } else {
+            0
+        };
+        if generation_changed {
             emit(
                 &conn,
                 "REMOTE.ROUTE.SELECTED",
@@ -1081,11 +1456,19 @@ impl Saqr {
                 None,
             )?;
         }
-        Ok(json!({
+        mem.routes = staged;
+        let closed = generation_changed.then(|| drop_sessions(&mut mem));
+        let out = json!({
             "selected": selection,
             "routes": mem.routes.routes(),
             "sessionsClosed": sessions_closed,
-        }))
+        });
+        drop(mem);
+        drop(conn);
+        if let Some(closed) = closed {
+            self.notify_closed(closed);
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------------------
@@ -1206,7 +1589,6 @@ impl Saqr {
     /// Provisional pairing: Noise IK message 1 carrying the pairing request.
     fn pair_handshake(&self, message: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_pairing(now)?;
         let (host_id, sfp, nfp) = self.with_identity(|i| {
             (
                 i.host_id().to_owned(),
@@ -1231,6 +1613,11 @@ impl Saqr {
             || !is_handle(invitation, 22, 128)
         {
             return Err(bad_params("pairing request fields are malformed"));
+        }
+        if self.is_local_device(device_id) {
+            return Err(bad_params(
+                "a device can't pair under this computer's own id",
+            ));
         }
         let label = clean_label(str_param(&v, "label")?)?;
         let platform = clean_platform(str_param(&v, "platform")?)?;
@@ -1293,6 +1680,9 @@ impl Saqr {
                     "this pairing code is not known to the host",
                 ));
             };
+            // Only a request naming a real invitation spends the host's pairing budget, so
+            // anyone who can reach the gateway without one can't use it up.
+            self.rate_limit_pairing(now)?;
             conn.execute(
                 "UPDATE invitations SET attempts = attempts + 1 WHERE invitation_id = ?1",
                 [&id],
@@ -1712,32 +2102,36 @@ impl Saqr {
     fn peer_configure(&self, p: &Value) -> Result<Value> {
         let device_id = str_param(p, "deviceId")?;
         let owner = self.owner_subject();
-        let _ = self.verify_same_user_peer(device_id, owner.as_deref())?;
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let mut device = load_same_user_peer(&tx, device_id, owner.as_deref())?;
         if let Some(route_val) = p.get("peerRoute") {
-            if route_val.is_null() {
-                self.set_peer_route(device_id, None)?;
-            } else {
-                let route = route_val
-                    .as_str()
-                    .ok_or_else(|| bad_params("`peerRoute` must be a string or null"))?;
-                self.set_peer_route(device_id, Some(route))?;
-            }
+            let route = match route_val {
+                Value::Null => None,
+                Value::String(s) => Some(validate_peer_route(s)?),
+                _ => return Err(bad_params("`peerRoute` must be a string or null")),
+            };
+            write_peer_route(&tx, device_id, route.as_deref())?;
+            device.peer_route = route;
         }
-        if let Some(secret_b64) = opt_str_param(p, "envelopeSecret") {
-            let secret: [u8; 32] = b64url_array(secret_b64)
+        if let Some(value) = p.get("envelopeSecret").filter(|v| !v.is_null()) {
+            let secret: [u8; 32] = value
+                .as_str()
+                .and_then(b64url_array)
                 .ok_or_else(|| bad_params("`envelopeSecret` must be a 32-byte base64url key"))?;
             let epoch = p
                 .get("envelopeEpoch")
                 .and_then(Value::as_u64)
                 .filter(|&e| e >= 1)
                 .ok_or_else(|| bad_params("`envelopeEpoch` must be >= 1"))?;
-            self.store_peer_envelope_secret(device_id, epoch, &secret)?;
+            self.write_peer_envelope_secret(&tx, device_id, epoch, &secret)?;
+            device.envelope_epoch = epoch;
         }
-        let updated = self.verify_same_user_peer(device_id, owner.as_deref())?;
+        tx.commit()?;
         Ok(json!({
-            "deviceId": updated.device_id,
-            "peerRoute": updated.peer_route,
-            "envelopeEpoch": updated.envelope_epoch,
+            "deviceId": device.device_id,
+            "peerRoute": device.peer_route,
+            "envelopeEpoch": device.envelope_epoch,
         }))
     }
     fn device_list_locked(&self, conn: &Connection) -> Result<Value> {
@@ -1774,7 +2168,6 @@ impl Saqr {
 
     fn session_open(&self, message: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_session_open(now)?;
         let host_id = self.host_id()?;
         let mut responder =
             self.with_identity(|i| Responder::new(i.noise_secret(), &prologue(&host_id)))?;
@@ -1821,6 +2214,8 @@ impl Saqr {
                 "the session key is not the approved device key",
             ));
         }
+        // Only the holder of a paired device's key spends the host's session budget.
+        self.rate_limit_session_open(now)?;
         let session_htu = htu(&host_id, "session");
         let proof = verify_proof(
             str_param(&v, "dpop")?,
@@ -1891,18 +2286,33 @@ impl Saqr {
         let grant_bytes = Zeroizing::new(serde_json::to_vec(&grant).unwrap_or_default());
         let (m2, transport) = responder.write_message2(&grant_bytes)?;
         let ath = ath_for(&transport.handshake_hash());
-        self.mem()?.sessions.insert(
-            session_id.clone(),
-            Session {
-                device_id: device_id.to_owned(),
-                generation: device.generation,
-                jkt: device.jkt.clone(),
-                transport,
-                reassembler: Reassembler::new(self.cfg.reassembly_timeout_ms),
-                binding_nonce,
-                ath,
-            },
-        );
+        {
+            // Checked again right before the session exists, under the database lock a revoke
+            // holds while it sweeps sessions: a revoke that landed since the check above wins.
+            let conn = self.db()?;
+            let current = load_device(&conn, device_id)?.ok_or_else(|| {
+                SaqrError::forbidden(codes::DEVICE_UNKNOWN, "device is not paired")
+            })?;
+            check_admission(&current)?;
+            if current.generation != device.generation {
+                return Err(SaqrError::forbidden(
+                    codes::DEVICE_FENCED,
+                    "the device generation changed; reconnect",
+                ));
+            }
+            self.mem()?.sessions.insert(
+                session_id.clone(),
+                Session {
+                    device_id: device_id.to_owned(),
+                    generation: device.generation,
+                    jkt: device.jkt.clone(),
+                    transport,
+                    reassembler: Reassembler::new(self.cfg.reassembly_timeout_ms),
+                    binding_nonce,
+                    ath,
+                },
+            );
+        }
         Ok(json!({
             "sessionId": session_id,
             "deviceId": device_id,
@@ -2078,120 +2488,223 @@ impl Saqr {
     }
 
     /// Generation fence, durable dedup and execution (shared by live and held commands).
+    ///
+    /// The checks and the receipt lookup run under the `saqr.sqlite` lock, which is released
+    /// before the command executes, so a slow command never blocks revoke, pairing, other
+    /// sessions or a re-entrant Saqr call. An in-flight claim keeps a concurrent duplicate from
+    /// running twice: it waits, then sees the first command's receipt. A durable reservation
+    /// does the same across a crash or an executor panic: the duplicate gets
+    /// `COMMAND.INTERRUPTED`, never a second run.
     fn commit(&self, command: &RemoteCommand, now: u64) -> Result<Value> {
-        let conn = self.db()?;
-        let device = load_device(&conn, &command.device_id)?.ok_or_else(|| {
-            SaqrError::forbidden(
-                codes::DEVICE_UNKNOWN,
-                "this device is not paired with the host",
-            )
-        })?;
-        check_admission(&device)?;
-        if device.generation != command.generation {
-            return Err(SaqrError::forbidden(
-                codes::DEVICE_FENCED,
-                "the command targets a fenced device generation",
-            ));
-        }
-        if command.method.starts_with("peer.") {
-            check_desktop_peer(&device)?;
-            let owner = self.owner_subject();
-            let Some(expected) = owner.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return Err(SaqrError::unauthenticated(
-                    codes::SIGN_IN_REQUIRED,
-                    "sign in to receive peer messages from your other computers",
-                ));
-            };
-            if device.account_subject.as_deref() != Some(expected) {
-                return Err(SaqrError::forbidden(
-                    codes::PEER_OWNER_MISMATCH,
-                    "refused peer message from a computer not belonging to your signed-in account",
-                ));
-            }
-        }
-        let read_result = match command.method.as_str() {
-            "device.list" => Some(self.device_list_locked(&conn)?),
-            "command.status" => {
-                let id = str_param(&command.params, "commandId")?;
-                let stored: Option<String> = conn
+        let digest = request_digest(&command.method, &command.params);
+        loop {
+            let (device_label, claim) = {
+                let conn = self.db()?;
+                let device = load_device(&conn, &command.device_id)?.ok_or_else(|| {
+                    SaqrError::forbidden(
+                        codes::DEVICE_UNKNOWN,
+                        "this device is not paired with the host",
+                    )
+                })?;
+                check_admission(&device)?;
+                if device.generation != command.generation {
+                    return Err(SaqrError::forbidden(
+                        codes::DEVICE_FENCED,
+                        "the command targets a fenced device generation",
+                    ));
+                }
+                if device.device_kind == "desktop" && !command.method.starts_with("peer.") {
+                    return Err(SaqrError::forbidden(
+                        codes::METHOD_FORBIDDEN,
+                        "paired computers may only exchange project peer messages",
+                    ));
+                }
+                if command.method.starts_with("peer.") {
+                    check_desktop_peer(&device)?;
+                    let owner = self.owner_subject();
+                    let Some(expected) = owner.as_deref().filter(|s| !s.trim().is_empty()) else {
+                        return Err(SaqrError::unauthenticated(
+                            codes::SIGN_IN_REQUIRED,
+                            "sign in to receive peer messages from your other computers",
+                        ));
+                    };
+                    if device.account_subject.as_deref() != Some(expected) {
+                        return Err(SaqrError::forbidden(
+                            codes::PEER_OWNER_MISMATCH,
+                            "refused peer message from a computer not belonging to your signed-in account",
+                        ));
+                    }
+                }
+                let key = (command.device_id.clone(), command.command_id.clone());
+                // A run of this id still going: wait for it, then check again from the top (its
+                // receipt, or a revoke). Every method, reads included.
+                let running = self
+                    .in_flight
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .get(&key)
+                    .cloned();
+                if let Some(running) = running {
+                    drop(conn);
+                    running.wait();
+                    continue;
+                }
+                // A reservation with nothing running: an earlier run of this id stopped mid-way
+                // (a panic here, or a restart). It becomes its "interrupted" receipt now.
+                settle_reservations(&conn, Some((&key.0, &key.1)))?;
+                // Every method, reads included, goes through the receipt check: a command id
+                // names one request for good.
+                let existing: Option<(String, Option<String>)> = conn
                     .query_row(
-                        "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
-                        params![command.device_id, id],
-                        |row| row.get(0),
+                        "SELECT receipt, request_digest FROM receipts WHERE device_id = ?1 AND command_id = ?2",
+                        params![command.device_id, command.command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let result = stored
-                    .map(|text| serde_json::from_str::<Value>(&text))
-                    .transpose()
-                    .map_err(|_| SaqrError::internal("invalid stored receipt"))?;
-                Some(json!({"receipt":result}))
+                if let Some((stored, stored_digest)) = existing {
+                    // A row written before digests were stored can't show it is the same
+                    // request, so it fails closed like a different one.
+                    if !stored_digest.is_some_and(|d| same_digest(&d, &digest)) {
+                        return Err(SaqrError::conflict(
+                            codes::COMMAND_ID_REUSED,
+                            "this command id was already used for a different command",
+                        ));
+                    }
+                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    if receipt["status"] == "interrupted" {
+                        return Err(SaqrError::conflict(
+                            codes::COMMAND_INTERRUPTED,
+                            "this command stopped before it finished, so its outcome is unknown; refresh, then send it again with a new command id",
+                        ));
+                    }
+                    receipt["duplicate"] = json!(true);
+                    return Ok(receipt);
+                }
+                let read_result = match command.method.as_str() {
+                    "device.list" => Some(self.device_list_locked(&conn)?),
+                    "command.status" => {
+                        let id = str_param(&command.params, "commandId")?;
+                        // A command cut off in this process reads as interrupted, as it would
+                        // after a restart; one still running has no receipt yet.
+                        let target = (command.device_id.clone(), id.to_owned());
+                        let target_running = self
+                            .in_flight
+                            .lock()
+                            .map_err(|_| poisoned())?
+                            .contains_key(&target);
+                        if !target_running {
+                            settle_reservations(&conn, Some((&target.0, &target.1)))?;
+                        }
+                        let stored: Option<String> = conn
+                            .query_row(
+                                "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
+                                params![command.device_id, id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let result = stored
+                            .map(|text| serde_json::from_str::<Value>(&text))
+                            .transpose()
+                            .map_err(|_| SaqrError::internal("invalid stored receipt"))?;
+                        Some(json!({"receipt":result}))
+                    }
+                    _ => None,
+                };
+                if let Some(result) = read_result {
+                    return Ok(
+                        json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
+                    );
+                }
+                // Still under the database lock, so no other run of this id started since the
+                // check above (claims are taken under it).
+                let mut table = self.in_flight.lock().map_err(|_| poisoned())?;
+                let recorded = !unrecorded_read(&command.method);
+                if recorded {
+                    let interrupted = json!({
+                        "commandId": command.command_id,
+                        "deviceId": command.device_id,
+                        "status": "interrupted",
+                        "origin": command.origin,
+                        "committedAt": now,
+                        "result": null,
+                        "duplicate": false,
+                    });
+                    conn.execute(
+                        "INSERT INTO reservations (device_id, command_id, generation, request_digest, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![command.device_id, command.command_id, i64_of(command.generation), digest, interrupted.to_string(), i64_of(now)],
+                    )?;
+                }
+                let flight = Arc::new(InFlight::default());
+                table.insert(key.clone(), flight.clone());
+                (
+                    device.label.clone(),
+                    InFlightClaim {
+                        saqr: self,
+                        key,
+                        flight,
+                        recorded,
+                    },
+                )
+            };
+            let executor = match self.executor.read().map_err(|_| poisoned()).and_then(|e| {
+                e.clone()
+                    .ok_or_else(|| SaqrError::internal("no command executor is installed"))
+            }) {
+                Ok(executor) => executor,
+                Err(e) => {
+                    // Nothing ran: the id stays free for a retry, not `COMMAND.INTERRUPTED`.
+                    claim.release_reservation();
+                    return Err(e);
+                }
+            };
+            let mut verified_command = command.clone();
+            verified_command.device_label = device_label;
+            let result = match executor.execute(&verified_command) {
+                Ok(result) => result,
+                Err(e) => {
+                    // A refused or failed command may be sent again under the same id.
+                    claim.release_reservation();
+                    return Err(e);
+                }
+            };
+            let receipt = json!({
+                "commandId": command.command_id,
+                "deviceId": command.device_id,
+                "status": "committed",
+                "origin": command.origin,
+                "committedAt": now,
+                "result": result,
+                "duplicate": false,
+            });
+            if !claim.recorded {
+                return Ok(receipt);
             }
-            _ => None,
-        };
-        if let Some(result) = read_result {
-            return Ok(
-                json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
-            );
-        }
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT receipt FROM receipts WHERE device_id = ?1 AND command_id = ?2",
-                params![command.device_id, command.command_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(stored) = existing {
-            let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-            receipt["duplicate"] = json!(true);
+            {
+                let mut conn = self.db()?;
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now), digest],
+                )?;
+                tx.execute(
+                    "DELETE FROM reservations WHERE device_id = ?1 AND command_id = ?2",
+                    params![command.device_id, command.command_id],
+                )?;
+                tx.execute(
+                    "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
+                    params![command.device_id, i64_of(now)],
+                )?;
+                tx.commit()?;
+            }
+            // The receipt is stored before the claim is released, so a waiting duplicate finds it.
+            drop(claim);
             return Ok(receipt);
         }
-        let executor = self
-            .executor
-            .read()
-            .map_err(|_| poisoned())?
-            .clone()
-            .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
-        let mut verified_command = command.clone();
-        verified_command.device_label = device.label.clone();
-        let result = executor.execute(&verified_command)?;
-        let receipt = json!({
-            "commandId": command.command_id,
-            "deviceId": command.device_id,
-            "status": "committed",
-            "origin": command.origin,
-            "committedAt": now,
-            "result": result,
-            "duplicate": false,
-        });
-        if matches!(
-            command.method.as_str(),
-            "events.resume"
-                | "quota.read"
-                | "remote.ping"
-                | "thread.list"
-                | "thread.read"
-                | "workflow.list"
-                | "workflow.read"
-                | "inbox.list"
-                | "diff.read"
-        ) {
-            return Ok(receipt);
-        }
-        conn.execute(
-            "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],
-        )?;
-        conn.execute(
-            "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
-            params![command.device_id, i64_of(now)],
-        )?;
-        Ok(receipt)
     }
 
     /// An offline envelope (held by the relay or retried directly by the phone).
     fn envelope_ingest(&self, frame: &[u8]) -> Result<Value> {
         let now = self.now();
-        self.rate_limit_envelope_ingest(now)?;
         let host_id = self.host_id()?;
         let parsed = sealed::parse(frame)?;
         if !matches!(parsed.purpose, Purpose::PhoneToHost | Purpose::DesktopPeer) {
@@ -2229,11 +2742,19 @@ impl Saqr {
             check_admission(&device)?;
             if parsed.purpose == Purpose::DesktopPeer {
                 check_desktop_peer(&device)?;
+            } else if device.device_kind != "phone" {
+                // A paired computer may not pose as a phone to reach non-peer methods.
+                return Err(SaqrError::forbidden(
+                    codes::ENVELOPE_PURPOSE,
+                    "only phones may send phone-to-host envelopes",
+                ));
             }
             let secret = self.envelope_secret(&conn, &device_id, u64::from(parsed.epoch), now)?;
             (device, secret)
         };
         let plain = parsed.open(&secret, now)?; // authenticate before parsing the command
+                                                // Only an envelope sealed with a paired device's secret spends the ingest budget.
+        self.rate_limit_envelope_ingest(now)?;
         let body: Value = serde_json::from_slice(&plain).map_err(|_| {
             SaqrError::invalid(codes::ENVELOPE_MALFORMED, "envelope body is not JSON")
         })?;
@@ -2342,6 +2863,10 @@ impl Saqr {
             [device_id],
         )?;
         tx.execute(
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL WHERE device_id = ?1",
+            [device_id],
+        )?;
+        tx.execute(
             "UPDATE pairing_requests SET status = 'revoked', decided_at = ?2 WHERE device_id = ?1 AND status = 'pending'",
             params![device_id, i64_of(now)],
         )?;
@@ -2355,13 +2880,33 @@ impl Saqr {
         let sync = allowlist_sync(&tx, allowlist_generation)?;
         tx.commit()?;
         // Authoritative fence committed; now close live sessions and forget DPoP state.
-        let sessions_closed = {
+        // The database lock is held while sessions are swept, so a session_open that checked
+        // the device before this revoke can't insert its session after the sweep.
+        let ids: Vec<String> = {
             let mut mem = self.mem()?;
-            let before = mem.sessions.len();
-            mem.sessions.retain(|_, s| s.device_id != device_id);
+            let ids: Vec<String> = mem
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.device_id == device_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                mem.sessions.remove(id);
+            }
             mem.replay.forget(&device.jkt);
-            before - mem.sessions.len()
+            ids
         };
+        drop(conn);
+        let sessions_closed = ids.len();
+        // Never under a lock: the hook's listeners may call back into Saqr.
+        self.notify_closed(SessionsClosed {
+            reason: codes::DEVICE_REVOKED,
+            sessions: ids
+                .into_iter()
+                .map(|id| (id, device_id.to_owned()))
+                .collect(),
+            revoked_device: Some(device_id.to_owned()),
+        });
         Ok(json!({
             "deviceId": device_id,
             "status": "revoked",
@@ -2479,7 +3024,11 @@ impl Saqr {
             None
         };
         let now = self.now();
+        // Acquire locks in canonical order (`conn` -> `mem` -> `identity`) before mutating SQLite
+        // so a poisoned in-memory lock fails without persisting a partial restore.
         let mut conn = self.db()?;
+        let mut mem = self.mem()?;
+        let mut identity = self.identity.write().map_err(|_| poisoned())?;
         let tx = conn.transaction()?;
         let old_epoch: i64 = tx.query_row(
             "SELECT identity_epoch FROM host_identity WHERE id = 1",
@@ -2503,6 +3052,12 @@ impl Saqr {
         let mut restored = 0usize;
         let mut repair = 0usize;
         tx.execute("DELETE FROM envelope_keys", [])?;
+        // Relay device keys were wrapped with the old root and paired against the old keys;
+        // every peer must be paired again to use the relay.
+        tx.execute(
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL",
+            [],
+        )?;
         let in_registry = |d: &DeviceRow| {
             registry.as_ref().and_then(|r| {
                 r.devices.iter().find(|x| {
@@ -2573,18 +3128,26 @@ impl Saqr {
         )?;
         let sync = allowlist_sync(&tx, allowlist_generation)?;
         tx.commit()?;
-        let sessions_closed = {
-            let mut mem = self.mem()?;
-            let n = mem.sessions.len();
-            mem.sessions.clear();
-            mem.replay = ReplayCache::new(
-                self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
-                1024,
-                4096,
-            );
-            n
-        };
-        *self.identity.write().map_err(|_| poisoned())? = bundle.identity;
+        let sessions: Vec<(String, String)> = mem
+            .sessions
+            .drain()
+            .map(|(id, s)| (id, s.device_id))
+            .collect();
+        mem.replay = ReplayCache::new(
+            self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
+            1024,
+            4096,
+        );
+        *identity = bundle.identity;
+        drop(identity);
+        drop(mem);
+        drop(conn);
+        let sessions_closed = sessions.len();
+        self.notify_closed(SessionsClosed {
+            reason: codes::DEVICE_REPAIR_REQUIRED,
+            sessions,
+            revoked_device: None,
+        });
         let mut out = preview;
         out["identityEpoch"] = json!(identity_epoch);
         out["routingEpoch"] = json!(routing_epoch);
@@ -2619,6 +3182,42 @@ fn check_desktop_peer(d: &DeviceRow) -> Result<()> {
             "only paired desktop computers may exchange project peer messages",
         ));
     }
+    Ok(())
+}
+
+fn load_same_user_peer(
+    conn: &Connection,
+    device_id: &str,
+    expected_owner_subject: Option<&str>,
+) -> Result<DeviceRow> {
+    let Some(owner) = expected_owner_subject.filter(|s| !s.trim().is_empty()) else {
+        return Err(SaqrError::unauthenticated(
+            codes::SIGN_IN_REQUIRED,
+            "sign in to message projects on your other computers",
+        ));
+    };
+    let device = load_device(conn, device_id)?.ok_or_else(|| {
+        SaqrError::forbidden(
+            codes::DEVICE_UNKNOWN,
+            "this computer is not paired with your account",
+        )
+    })?;
+    check_admission(&device)?;
+    check_desktop_peer(&device)?;
+    if device.account_subject.as_deref() != Some(owner) {
+        return Err(SaqrError::forbidden(
+            codes::PEER_OWNER_MISMATCH,
+            "this computer does not belong to your signed-in account",
+        ));
+    }
+    Ok(device)
+}
+
+fn write_peer_route(conn: &Connection, device_id: &str, route: Option<&str>) -> Result<()> {
+    conn.execute(
+        "UPDATE devices SET peer_route = ?2 WHERE device_id = ?1",
+        params![device_id, route],
+    )?;
     Ok(())
 }
 
@@ -2689,3 +3288,377 @@ fn restrict_dir(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn restrict_dir(_path: &std::path::Path) {}
+
+/// A test config whose root key lives in a fresh in-memory store (never the OS keychain).
+/// Clone it to reopen the same host.
+#[cfg(test)]
+fn test_config(dir: impl Into<PathBuf>) -> SaqrConfig {
+    let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(Arc::new(crate::root_key::MemoryRootKeyStore::default()));
+    cfg
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::request_digest;
+    use serde_json::json;
+
+    #[test]
+    fn request_digest_ignores_key_order_but_not_values() {
+        let a = request_digest(
+            "orc.prompt",
+            &json!({"text": "hi", "opts": {"a": 1, "b": [1, 2]}}),
+        );
+        let b = request_digest(
+            "orc.prompt",
+            &json!({"opts": {"b": [1, 2], "a": 1}, "text": "hi"}),
+        );
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            request_digest(
+                "orc.prompt",
+                &json!({"text": "hi", "opts": {"a": 1, "b": [2, 1]}})
+            )
+        );
+        assert_ne!(
+            a,
+            request_digest(
+                "orc.steer",
+                &json!({"text": "hi", "opts": {"a": 1, "b": [1, 2]}})
+            )
+        );
+        assert_ne!(
+            request_digest("m", &json!(null)),
+            request_digest("m", &json!({}))
+        );
+    }
+}
+
+#[cfg(test)]
+mod storage_failure_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::client::{open_session, PairingClient};
+    use crate::keys::{DeviceKeys, HostKeyBundle};
+    use crate::null_sink;
+    use crate::qr::PairingQr;
+
+    fn pair_and_open_session(host: &Saqr) -> DeviceKeys {
+        let now = host.now();
+        let phone = DeviceKeys::generate();
+        let started = host.call("device.pair.start", json!({})).unwrap();
+        let qr = PairingQr::parse(started["uri"].as_str().unwrap(), now).unwrap();
+        let bundle: HostKeyBundle = serde_json::from_value(started["bundle"].clone()).unwrap();
+        let client = PairingClient::new(&phone, qr, &bundle, "Test Phone", "ios").unwrap();
+        let (m1, init) = client.request(now).unwrap();
+        let req = host
+            .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+            .unwrap();
+        let reply = PairingClient::read_response(
+            init,
+            &b64url_decode(req["message"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["t"], "pair.pending");
+        host.call(
+            "device.pair.approve",
+            json!({"requestId": req["requestId"], "sas": client.sas()}),
+        )
+        .unwrap();
+        let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (s1, pending) = open_session(&phone, &bundle.host_id, noise, now, None).unwrap();
+        let opened = host
+            .call("remote.session.open", json!({"message": b64url(&s1)}))
+            .unwrap();
+        pending
+            .finish(&b64url_decode(opened["message"].as_str().unwrap()).unwrap())
+            .unwrap();
+        phone
+    }
+
+    /// Review of #580 (round 4): the LAN gateway lets anyone who reaches its port send an op-2
+    /// packet, and each one is counted against the host's one pairing budget before a byte of it
+    /// is read. A command that can reach the port spends the budget with garbage, and a person
+    /// pairing their phone is refused until it stops.
+    #[test]
+    fn rev580r4_packets_without_an_invitation_do_not_spend_the_pairing_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
+        for _ in 0..40 {
+            let _ = host.call(
+                "remote.pair.handshake",
+                json!({"message": b64url(&[0u8; 8])}),
+            );
+        }
+        pair_and_open_session(&host);
+    }
+
+    /// The same for session opens: after a phone is paired, op-3 garbage spends the budget of
+    /// session opens and the paired phone can no longer connect.
+    #[test]
+    fn rev580r4_packets_without_a_paired_key_do_not_spend_the_session_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
+        let phone = pair_and_open_session(&host);
+        for _ in 0..130 {
+            let _ = host.call("remote.session.open", json!({"message": b64url(&[0u8; 8])}));
+        }
+        let bundle: HostKeyBundle =
+            serde_json::from_value(host.call("saqr.host.bundle", json!({})).unwrap()).unwrap();
+        let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (s1, _pending) =
+            open_session(&phone, &bundle.host_id, noise, host.now(), None).unwrap();
+        let opened = host.call("remote.session.open", json!({"message": b64url(&s1)}));
+        assert!(
+            opened.is_ok(),
+            "the paired phone was refused after garbage packets: {:?}",
+            opened.err().map(|e| e.code)
+        );
+    }
+
+    #[test]
+    fn rejected_route_configure_batch_leaves_previous_routes_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
+        let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
+
+        let initial = routes();
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "fixture.invalid"},
+                        {"kind": "lan", "address": ""}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), initial);
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [{"kind": "lan", "address": "192.168.1.5:7443"}],
+                "reports": [{"kind": "lan", "healthy": true, "latencyMs": 3}]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        let status_before = host.call("remote.status", json!({})).unwrap();
+        let established = status_before["routes"].clone();
+        assert_eq!(status_before["sessions"], 1);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "wss://relay.invalid"},
+                        {"kind": "tunnel", "address": "x".repeat(257)}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "reports": [{"kind": "tunnel", "healthy": true}]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "pin": "tunnel"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        let status_after = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(status_after["routes"], established);
+        assert_eq!(status_after["activeRoute"], status_before["activeRoute"]);
+        assert_eq!(
+            status_after["routeGeneration"],
+            status_before["routeGeneration"]
+        );
+        assert_eq!(status_after["sessions"], 1);
+    }
+
+    #[test]
+    fn route_select_outbox_failure_leaves_routes_and_sessions_intact_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
+        let sink_events = events.clone();
+        let host = Saqr::open(
+            test_config(dir.path()),
+            Arc::new(move |ev| {
+                sink_events.lock().unwrap().push(ev.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [
+                    {"kind": "lan", "address": "192.168.1.5:7443"},
+                    {"kind": "relay", "address": "wss://relay.invalid"}
+                ],
+                "reports": [
+                    {"kind": "lan", "healthy": true, "latencyMs": 2},
+                    {"kind": "relay", "healthy": true, "latencyMs": 15}
+                ]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        let before = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(before["activeRoute"], "lan");
+        assert_eq!(before["routeGeneration"], 1);
+        assert_eq!(before["sessions"], 1);
+        events.lock().unwrap().clear();
+
+        // Inject a SQLite outbox insert failure for `REMOTE.ROUTE.SELECTED`.
+        host.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_route_selected \
+                 BEFORE INSERT ON outbox \
+                 WHEN NEW.event_type = 'REMOTE.ROUTE.SELECTED' \
+                 BEGIN SELECT RAISE(ABORT, 'injected outbox failure'); END;",
+            )
+            .unwrap();
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+
+        // Live routes, generation, and sessions must remain untouched when persistence fails.
+        let during = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(during["routes"], before["routes"]);
+        assert_eq!(during["activeRoute"], "lan");
+        assert_eq!(during["routeGeneration"], 1);
+        assert_eq!(during["sessions"], 1);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Clear the injected failure and retry: the switch commits and emits cleanly.
+        host.db()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_route_selected;")
+            .unwrap();
+
+        let retried = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap();
+        assert_eq!(retried["selected"]["kind"], "relay");
+        assert_eq!(retried["selected"]["generation"], 2);
+        assert_eq!(retried["selected"]["switchedFrom"], "lan");
+        assert_eq!(retried["sessionsClosed"], 1);
+
+        let after = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(after["activeRoute"], "relay");
+        assert_eq!(after["routeGeneration"], 2);
+        assert_eq!(after["sessions"], 0);
+
+        let delivered = events.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].event_type, "REMOTE.ROUTE.SELECTED");
+        assert_eq!(
+            delivered[0].payload,
+            json!({"kind": "relay", "generation": 2, "from": "lan"})
+        );
+    }
+
+    #[test]
+    fn route_unavailable_commits_route_loss_fences_sessions_and_recovers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
+        let sink_events = events.clone();
+        let host = Saqr::open(
+            test_config(dir.path()),
+            Arc::new(move |ev| {
+                sink_events.lock().unwrap().push(ev.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [{"kind": "lan", "address": "192.168.1.5:7443"}],
+                "reports": [{"kind": "lan", "healthy": true, "latencyMs": 3}]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        events.lock().unwrap().clear();
+
+        // Reporting the sole active route unhealthy returns ROUTE_UNAVAILABLE while committing
+        // the route loss, advancing the generation fence, and closing live sessions.
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, codes::ROUTE_UNAVAILABLE);
+        assert_eq!(err.kind, ErrorKind::Conflict);
+
+        let lost = host.call("remote.status", json!({})).unwrap();
+        assert!(lost["activeRoute"].is_null());
+        assert_eq!(lost["routeGeneration"], 2);
+        assert_eq!(lost["sessions"], 0);
+        assert_eq!(lost["routes"][0]["healthy"], false);
+        assert!(events.lock().unwrap().is_empty());
+
+        // When the route recovers, selection advances generation again and emits SELECTED.
+        let recovered = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": true, "latencyMs": 4}]}),
+            )
+            .unwrap();
+        assert_eq!(recovered["selected"]["kind"], "lan");
+        assert_eq!(recovered["selected"]["generation"], 3);
+        assert!(recovered["selected"]["switchedFrom"].is_null());
+
+        let delivered = events.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].event_type, "REMOTE.ROUTE.SELECTED");
+        assert_eq!(
+            delivered[0].payload,
+            json!({"kind": "lan", "generation": 3, "from": null})
+        );
+    }
+}

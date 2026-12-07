@@ -11,13 +11,18 @@
 //! |---|---|
 //! | `provider.account.register` / `list` / `remove` / `status` | Isolated multi-account registry (D3-1/2) |
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
+//! | `provider.account.env.set` / `env.remove` | An account's agent variables; secret values go to the OS keychain and are never returned (Desktop session only) |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
-//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with the suggested order when none is saved |
+//! | `provider.sandbox.local_server` / `.set` | Whether agent commands may run local servers and reach them (action `net.listen.local`, on by default, never asked), and what the sandbox gives them; set is the off switch (Desktop session only) |
+//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
+//! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
+//! | `provider.account.agy.version` / `agy.hint` / `agy.update` | The installed `agy` version at once (with the newest one listed, when a recent reading is kept); the newest one listed, read when needed; `agy update` on the person's request (update: Desktop session only) |
+//! | `provider.cli.install.plan` / `provider.cli.install` | A provider's official install command for its CLI, then running it in a terminal, governed as action `provider.cli.install` (install: Desktop session only; see `cli_install.rs`) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -29,11 +34,12 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
-    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
-    RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec, TurnSpec,
+    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, EnvRemoveSpec,
+    EnvSetSpec, RedeemSpec, RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec,
+    TurnSpec,
 };
 use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
@@ -105,6 +111,37 @@ fn require_ranking(
     }
 }
 
+/// Who the provider turns' records are appended as: the receipts of their commands.
+const APPROVALS_PRINCIPAL: &str = "tammad.approvals";
+
+/// The provider turns' store append for their writer: the store's own answer, so a failed
+/// append is retried and reported. A record with a receipt is appended as that command, so a
+/// record the journal replays after the store already took it is stored once.
+pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer::StoreAppend {
+    Arc::new(
+        move |r: &tamma_providers::turns::store_writer::StoreRecord| {
+            let tags: Vec<(&str, &str)> = r
+                .tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let command = r.receipt.map(|command_id| tamma_store::CommandIdentity {
+                principal: tamma_core::PrincipalId::new(APPROVALS_PRINCIPAL)
+                    .expect("APPROVALS_PRINCIPAL is a valid principal ID"),
+                command_id,
+                digest: tamma_core::RequestDigest::compute("approval.record", &r.to_value()),
+            });
+            super::workspace::try_record_as(
+                &store,
+                command,
+                &r.event_type,
+                r.payload.clone(),
+                &tags,
+            )
+        },
+    )
+}
+
 /// Appends hub events to the store (failures are logged; the hub state is authoritative).
 pub(crate) fn event_sink(store: Store) -> EventSink {
     Arc::new(move |e: ProviderEvent| {
@@ -118,6 +155,20 @@ pub(crate) fn event_sink(store: Store) -> EventSink {
 struct ListParams {
     #[serde(default)]
     include_removed: bool,
+}
+
+/// `provider.signins.detect`: the tool folder variables Tamma Desktop was started with.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignInsParams {
+    #[serde(default)]
+    inherited: Vec<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalServerSetParams {
+    enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +234,22 @@ struct LoginIdParams {
     login_id: String,
 }
 
+/// A pasted sign-in code. `Debug` never prints it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitCodeParams {
+    login_id: String,
+    code: String,
+}
+
+impl std::fmt::Debug for SubmitCodeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmitCodeParams")
+            .field("login_id", &self.login_id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TurnIdParams {
@@ -218,13 +285,10 @@ struct EventsParams {
     wait_ms: Option<u64>,
 }
 
-fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HubError> {
-    serde_json::to_value(v).map_err(|e| HubError::internal(e.to_string()))
-}
-
 fn call(
     state: &ServerState,
     hub: &Arc<ProviderHub>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -250,6 +314,17 @@ fn call(
         "provider.account.login.cancel" => {
             hub.login_cancel(&params::<LoginIdParams>(raw)?.login_id)
         }
+        "provider.account.login.submit_code" => {
+            let p: SubmitCodeParams = params(raw)?;
+            hub.login_submit_code(&p.login_id, &p.code)
+        }
+        "provider.account.agy.version" => {
+            hub.agy_version(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.agy.hint" => hub.agy_hint(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.account.agy.update" => {
+            hub.agy_update(&params::<InstanceParams>(raw)?.instance_id)
+        }
         "provider.account.models.refresh" => {
             hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)
         }
@@ -266,21 +341,38 @@ fn call(
         "provider.turn.cancel" => turns.cancel(&params::<TurnIdParams>(raw)?.turn_id),
         "provider.turn.approval.respond" => {
             let p: ApprovalRespondParams = params(raw)?;
-            turns
-                .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
-                .and_then(|v| {
-                    let decision = v["decision"].as_str().unwrap_or("recorded");
-                    let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(reason) => format!("Tool approval: {decision} — {reason}"),
-                        None => format!("Tool approval: {decision}"),
-                    };
-                    record(
-                        &p.turn_id,
-                        &format!("{}:{}", p.turn_id, p.request_id),
-                        &note,
-                    )?;
-                    Ok(v)
-                })
+            let input_id = format!("{}:{}", p.turn_id, p.request_id);
+            // The completion input is written while the approval is still pending, so a
+            // failed write leaves the approval to be answered again instead of consuming it.
+            let record_answer = |decision: &tamma_providers::driver::ApprovalDecision| {
+                let decision = approval_decision_name(decision);
+                let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(reason) => format!("Tool approval: {decision} — {reason}"),
+                    None => format!("Tool approval: {decision}"),
+                };
+                record(&p.turn_id, &input_id, &note)
+            };
+            let retract_answer = || {
+                if let (Some(w), Some(id)) = (&state.workflows, turns.workflow_owner(&p.turn_id)) {
+                    if let Err(e) = w.retract_turn_input(&id, &input_id) {
+                        tracing::warn!(
+                            workflow_id = %id,
+                            input_id = %input_id,
+                            error = %e.message,
+                            "an undelivered tool approval stays in the completion inputs"
+                        );
+                    }
+                }
+            };
+            turns.respond_recorded(
+                &p.turn_id,
+                &p.request_id,
+                p.decision,
+                p.reason.as_deref(),
+                principal,
+                &record_answer,
+                &retract_answer,
+            )
         }
         "provider.turn.events" => {
             let p: EventsParams = params(raw)?;
@@ -300,6 +392,30 @@ fn call(
         }
         "provider.acp.agents" => hub.acp_agents(),
         "provider.detect" => hub.detect(params::<DetectSpec>(raw)?),
+        // "Check again" in Settings, and the window coming back to the front: read the tool
+        // PATH again and log each tool whose result changed.
+        "provider.tools.refresh" => {
+            let force = raw
+                .as_ref()
+                .and_then(|v| v.get("force"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(crate::tool_path::refresh(force))
+        }
+        "provider.cli.install.plan" => {
+            let gate = install_gate(state);
+            return super::cli_install::plan(hub, gate, params(raw)?);
+        }
+        "provider.cli.install" => {
+            let gate = install_gate(state);
+            return super::cli_install::start(
+                hub,
+                &super::cli_install::PtyRunner(&state.pty),
+                gate,
+                tamma_providers::cli_install::running_elevated(),
+                params(raw)?,
+            );
+        }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
             let Some(launch) = hub
@@ -335,6 +451,20 @@ fn call(
         }
         "provider.account.remove" => {
             let p: InstanceParams = params(raw)?;
+            // Validate first, then close any sign-in terminal still running in the account's
+            // folder, and only then delete the folder: a terminal's working folder can't be
+            // deleted on Windows, and elsewhere its CLI could keep writing into it.
+            if let Err(e) = hub.check_removable(&p.instance_id, p.expected_generation) {
+                return Err(hub_error(e));
+            }
+            if let Some(dir) = hub.account_dir(&p.instance_id) {
+                for term in state.pty.list() {
+                    if term.cwd.starts_with(&dir) {
+                        let _ = state.pty.kill(&term.terminal_id);
+                        let _ = state.pty.remove(&term.terminal_id);
+                    }
+                }
+            }
             hub.remove(&p.instance_id, p.expected_generation)
         }
         "provider.account.status" => hub.status(&params::<InstanceParams>(raw)?.instance_id),
@@ -342,6 +472,9 @@ fn call(
             let p: CredentialParams = params(raw)?;
             hub.set_credential(&p.instance_id, p.expected_generation, p.credential)
         }
+        "provider.account.env.set" => hub.set_env(params::<EnvSetSpec>(raw)?),
+        "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
+        "provider.signins.detect" => hub.detect_sign_ins(&params::<SignInsParams>(raw)?.inherited),
         "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
         // Settings only (Tamma Desktop session gate): credential variables in the keychain.
         "provider.account.secret_env.list" => {
@@ -359,20 +492,43 @@ fn call(
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
         "provider.quota.probe" => hub.probe(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.limits.try_again" => {
+            let id = params::<InstanceParams>(raw)?.instance_id;
+            hub.limit_try_again(&id).map(|mut v| {
+                match v["status"].as_str() {
+                    // Back: the work waiting on it resumes now, not at the next minute's check.
+                    Some("back") => resume_waiting_work(state, hub),
+                    // A CLI or agent tool: the person's oldest waiting work is the check.
+                    Some("next_task") => v["resumed"] = json!(resume_oldest_on(state, hub, &id)),
+                    _ => {}
+                }
+                v
+            })
+        }
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
         "provider.routing.switching.set" => hub.set_switching(params::<SwitchingSetSpec>(raw)?),
+        "provider.sandbox.local_server" => Ok(hub.local_test_server()),
+        // Desktop only (see `governance::required_action`).
+        "provider.sandbox.local_server.set" => {
+            hub.set_local_test_server(params::<LocalServerSetParams>(raw)?.enabled)
+        }
         "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
         "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),
         "provider.roles.set" => hub.set_roles(params::<RolesSetSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),
+        // Desktop only (see `governance::required_action`): the person takes the account
+        // Tamma's chat offered when its account ran out.
+        "provider.routing.switch.accept" => {
+            hub.accept_switch(params::<tamma_providers::hub::AcceptSwitchSpec>(raw)?)
+        }
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
             hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
-                .and_then(|h| to_value(&h))
+                .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {
             hub.budget_status(params::<BudgetStatusParams>(raw)?.scope.as_deref())
@@ -388,6 +544,76 @@ fn call(
     r.map_err(hub_error)
 }
 
+/// Try again on a CLI or agent tool: the one piece of work (a run or a thread) that has waited
+/// longest on `account` gets the pass and resumes through the normal path. A thread whose rules
+/// no longer let it run on its own says why and the next-oldest is tried. With nothing able to
+/// resume, the pass goes to whichever task comes next. `null` when nothing resumed.
+fn resume_oldest_on(state: &ServerState, hub: &ProviderHub, account: &str) -> Option<Value> {
+    let mut order: Vec<(i64, &str, String)> = Vec::new();
+    if let Some(wf) = &state.workflows {
+        for (at, id) in wf.limits_waits_on(account).unwrap_or_default() {
+            order.push((at, "run", id));
+        }
+    }
+    if let Some(threads) = &state.threads {
+        for (at, id) in threads.waiting_on(account).unwrap_or_default() {
+            order.push((at, "thread", id));
+        }
+    }
+    order.sort();
+    for (_, kind, id) in order {
+        // The pass is for this work only: no other turn can take it.
+        if hub.grant_try_pass(account, Some(&id)).is_err() {
+            return None;
+        }
+        let resumed = match kind {
+            "run" => state
+                .workflows
+                .as_ref()
+                .is_some_and(|wf| wf.resume_limits_wait(&id).unwrap_or(false)),
+            _ => state
+                .threads
+                .as_ref()
+                .is_some_and(|t| t.resume_one(&id).unwrap_or(false)),
+        };
+        if resumed {
+            return Some(json!({"kind": kind, "id": id}));
+        }
+    }
+    let _ = hub.grant_try_pass(account, None);
+    None
+}
+
+/// Resumes workflow runs and threads waiting on an account that can run again (the hub
+/// decides per account). Shared by Try again and the daemon's 60-second limits check.
+pub(crate) fn resume_waiting_work(state: &ServerState, hub: &ProviderHub) {
+    let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
+    if let Some(wf) = &state.workflows {
+        match wf.limits_tick(&ready) {
+            Ok(resumed) if !resumed.is_empty() => {
+                tracing::info!(
+                    count = resumed.len(),
+                    "resumed runs that waited for an account"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "resuming waiting runs failed"),
+        }
+    }
+    if let Some(threads) = &state.threads {
+        match threads.resume_waiting(&ready) {
+            Ok(resumed) if !resumed.is_empty() => {
+                tracing::info!(
+                    count = resumed.len(),
+                    "resumed work that waited for an account"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "resuming waiting work failed"),
+        }
+    }
+}
+
 fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
     state.providers.clone().ok_or_else(|| {
         RpcError::new(
@@ -401,7 +627,7 @@ fn hub_of(state: &ServerState) -> Result<Arc<ProviderHub>, RpcError> {
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, RpcError> {
-    if method != "provider.quota.probe" {
+    if method != "provider.quota.probe" && method != "provider.limits.try_again" {
         return Ok(None);
     }
     QUOTA_PROBES.try_acquire().map(Some).map_err(|_| {
@@ -412,8 +638,21 @@ fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'sta
     })
 }
 
+/// How the dial decides `provider.cli.install` now (always ask without the workflow service).
+fn install_gate(state: &ServerState) -> super::cli_install::Gate {
+    state
+        .workflows
+        .as_ref()
+        .and_then(|w| w.effective_autonomy_policy().ok())
+        .map_or_else(super::cli_install::Gate::ask_always, |p| {
+            super::cli_install::Gate::from_policy(&p)
+        })
+}
+
+/// `principal` is who called: an "always" approval answer is remembered as theirs.
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -437,10 +676,11 @@ pub(crate) async fn dispatch(
     let hub = hub_of(state)?;
     let permit = probe_permit(method)?;
     let method = method.to_owned();
+    let principal = principal.to_owned();
     let state = state.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        call(&state, &hub, &method, raw)
+        call(&state, &hub, &principal, &method, raw)
     })
     .await
     {
@@ -519,4 +759,37 @@ impl std::fmt::Debug for SecretEnvSet {
 struct SecretEnvRemove {
     instance_id: String,
     name: String,
+}
+
+#[cfg(test)]
+#[path = "providers/tests/diagnostics.rs"]
+mod diagnostics_tests;
+
+#[cfg(test)]
+#[path = "providers/tests/waiting_work.rs"]
+mod waiting_work_tests;
+
+/// The name a completion input records for a tool approval: the decision's serde tag.
+fn approval_decision_name(decision: &tamma_providers::driver::ApprovalDecision) -> &'static str {
+    use tamma_providers::driver::ApprovalDecision;
+    match decision {
+        ApprovalDecision::AllowOnce => "allow_once",
+        ApprovalDecision::Deny { .. } => "deny",
+    }
+}
+
+#[cfg(test)]
+mod approval_decision_name_tests {
+    use tamma_providers::driver::ApprovalDecision;
+
+    #[test]
+    fn every_decision_records_its_serde_tag() {
+        for d in [ApprovalDecision::AllowOnce, ApprovalDecision::deny("no")] {
+            let tag = serde_json::to_value(&d).unwrap()["decision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(super::approval_decision_name(&d), tag);
+        }
+    }
 }

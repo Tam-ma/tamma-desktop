@@ -5,6 +5,7 @@
   never carry live credentials, so each needs a fresh sign-in.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { normalizeImport, normalizeImportStatus, reauthProgress, type ImportResult, type ReauthItem } from "../../config/layers";
   import { daemon } from "../../stores/daemon.svelte";
@@ -87,7 +88,7 @@
         </ol>
         {#if step === "pick"}
           <Dialog.Description class="mb-2 text-muted">Tamma verifies the export's signature before anything is written. A dry run changes nothing.</Dialog.Description>
-          <input class="field font-mono text-xs" placeholder="/absolute/path/to/export.tamma-export" bind:value={path} aria-label="Export archive path" spellcheck="false" />
+          <input {...plainText} data-testid="legacy-import-path" class="field font-mono text-xs" placeholder="/absolute/path/to/export.tamma-export" bind:value={path} aria-label="Export archive path" />
         {:else if step === "preview" && preview}
           <p class="flex items-center gap-1.5 {preview.verified ? 'text-ok' : 'text-danger'}"><Icon name="shield" size={14} />{preview.verified ? `Signature verified · key ${preview.keyId}` : "Signature NOT verified"}</p>
           <p class="mt-1 text-2xs text-faint">Export {preview.exportId}</p>
@@ -111,7 +112,7 @@
               <li class="flex items-center gap-2 rounded-md border border-line px-2 py-1.5">
                 <Icon name={r.status === "completed" ? "checkCircle" : "key"} size={14} class={r.status === "completed" ? "text-ok" : "text-faint"} />
                 <span class="min-w-0 flex-1 truncate">{r.name} <span class="text-2xs text-faint">{r.kind}</span></span>
-                {#if r.status === "completed"}<span class="text-2xs text-ok">done</span>{:else}<button type="button" class="btn btn-sm" onclick={() => void complete(r)}>Mark signed in</button>{/if}
+                {#if r.status === "completed"}<span class="text-2xs text-ok">done</span>{:else}<button data-testid="legacy-import-signed-in-{r.id}" type="button" class="btn btn-sm" onclick={() => void complete(r)}>Mark signed in</button>{/if}
               </li>
             {:else}
               <li class="text-faint">Nothing needs re-auth.</li>
@@ -122,12 +123,12 @@
       </div>
       <div class="flex justify-end gap-2 border-t border-line px-4 py-3">
         {#if step === "pick"}
-          <button type="button" class="btn btn-sm btn-primary" disabled={busy || !path.trim()} onclick={() => void run(true)}>{busy ? "Verifying…" : "Verify & dry run"}</button>
+          <button data-testid="legacy-import-preview" type="button" class="btn btn-sm btn-primary" disabled={busy || !path.trim()} onclick={() => void run(true)}>{busy ? "Verifying…" : "Verify & dry run"}</button>
         {:else if step === "preview"}
-          <button type="button" class="btn btn-sm" onclick={reset}>Back</button>
-          <button type="button" class="btn btn-sm btn-primary" disabled={busy || !preview?.verified} onclick={() => void run(false)}>{busy ? "Importing…" : "Commit import"}</button>
+          <button data-testid="legacy-import-reset" type="button" class="btn btn-sm" onclick={reset}>Back</button>
+          <button data-testid="legacy-import-run" type="button" class="btn btn-sm btn-primary" disabled={busy || !preview?.verified} onclick={() => void run(false)}>{busy ? "Importing…" : "Commit import"}</button>
         {:else}
-          <button type="button" class="btn btn-sm btn-primary" onclick={() => (open = false)}>{progress.complete ? "Done" : "Finish later"}</button>
+          <button data-testid="legacy-import-done" type="button" class="btn btn-sm btn-primary" onclick={() => (open = false)}>{progress.complete ? "Done" : "Finish later"}</button>
         {/if}
       </div>
     </Dialog.Content>

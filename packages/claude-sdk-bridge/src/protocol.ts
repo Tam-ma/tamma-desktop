@@ -20,6 +20,8 @@
  *   - `done`              the session ended
  */
 
+import { Buffer } from "node:buffer";
+
 export const PROTOCOL_VERSION = 1;
 
 /** Upper bound on any single inbound line. */
@@ -71,6 +73,9 @@ export interface ApprovalFrame {
   readonly scope?: "once" | "session";
   readonly message?: string;
   readonly updatedPermissions?: unknown;
+  /** The input an allowed tool runs with instead of the one it asked with (Tamma removes a
+   * request to turn the sandbox off). Absent: the tool runs with its own input. */
+  readonly updatedInput?: Record<string, unknown>;
 }
 
 export interface InterruptFrame {
@@ -220,7 +225,7 @@ function parseMaxTurns(v: unknown): number | null {
 }
 
 function parseApproval(o: Json): ApprovalFrame {
-  onlyKeys(o, ["type", "requestId", "behavior", "scope", "message", "updatedPermissions"]);
+  onlyKeys(o, ["type", "requestId", "behavior", "scope", "message", "updatedPermissions", "updatedInput"]);
   const behavior = o["behavior"];
   if (behavior !== "allow" && behavior !== "deny") {
     throw new ProtocolError("`behavior` must be `allow` or `deny`");
@@ -230,6 +235,10 @@ function parseApproval(o: Json): ApprovalFrame {
     throw new ProtocolError("`scope` must be `once` or `session`");
   }
   const message = str(o, "message", { optional: true });
+  const updatedInput = o["updatedInput"];
+  if (updatedInput !== undefined && !isObject(updatedInput)) {
+    throw new ProtocolError("`updatedInput` must be an object");
+  }
   return {
     type: "approval",
     requestId: str(o, "requestId") as string,
@@ -237,12 +246,13 @@ function parseApproval(o: Json): ApprovalFrame {
     ...(scope === undefined ? {} : { scope }),
     ...(message === undefined || message === null ? {} : { message }),
     ...(o["updatedPermissions"] === undefined ? {} : { updatedPermissions: o["updatedPermissions"] }),
+    ...(updatedInput === undefined ? {} : { updatedInput }),
   };
 }
 
 /** Parses and strictly validates one inbound line. */
 export function parseInbound(line: string): InboundFrame {
-  if (line.length > MAX_LINE_BYTES) throw new ProtocolError("frame too large");
+  if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) throw new ProtocolError("frame too large");
   let raw: unknown;
   try {
     raw = JSON.parse(line);

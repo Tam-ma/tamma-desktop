@@ -77,6 +77,52 @@
       ]
     }
   },
+  "tutorial": {
+    "op": {
+      "op": "governance_tutorial_complete",
+      "version": 1,
+      "level": 75,
+      "ticks": [
+        {
+          "screen": 2,
+          "statement": "ai-mistakes/1",
+          "at": "2026-12-01T10:00:00.000Z"
+        },
+        {
+          "screen": 5,
+          "statement": "default-75/1",
+          "at": "2026-12-01T10:02:00.000Z"
+        },
+        {
+          "screen": 12,
+          "statement": "turn-on/1",
+          "at": "2026-12-01T10:05:00.000Z"
+        }
+      ]
+    },
+    "method": "governance.tutorial.complete",
+    "params": {
+      "version": 1,
+      "level": 75,
+      "ticks": [
+        {
+          "screen": 2,
+          "statement": "ai-mistakes/1",
+          "at": "2026-12-01T10:00:00.000Z"
+        },
+        {
+          "screen": 5,
+          "statement": "default-75/1",
+          "at": "2026-12-01T10:02:00.000Z"
+        },
+        {
+          "screen": 12,
+          "statement": "turn-on/1",
+          "at": "2026-12-01T10:05:00.000Z"
+        }
+      ]
+    }
+  },
   "dial": {
     "op": {
       "op": "governance_dial_set",

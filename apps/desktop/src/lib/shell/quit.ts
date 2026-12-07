@@ -2,7 +2,8 @@ import { tick } from "svelte";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
 
-export async function requestQuit(choice?: "quit" | "background"): Promise<void> {
+/** `cancel`: the person closed the quit prompt without quitting. */
+export async function requestQuit(choice?: "quit" | "background" | "cancel"): Promise<void> {
   try {
     await daemon.request("quit_ui", choice ? { choice } : {});
   } catch (e) {

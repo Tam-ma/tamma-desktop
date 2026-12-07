@@ -8,12 +8,14 @@
   policy at their next gate; the popover says so instead of pretending.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Popover, Slider } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { AUTONOMY_MAX, AUTONOMY_MIN } from "../../ipc/types";
   import { affectedWorkflows, clampDial, effectSummary, latestChanges, nextUnlock, stepDial, ticksFor } from "../../policy/dial";
   import { daemon } from "../../stores/daemon.svelte";
+  import { tutorial } from "../../stores/tutorial.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -117,6 +119,13 @@
         <span class="font-mono text-2xl font-semibold tabular-nums">{shown}</span>
       </div>
       <p class="mt-1 mb-3 text-xs leading-relaxed text-muted" data-testid="dial-help">{i18n.t("dial.explanation")}</p>
+      {#if tutorial.paused}
+        <p class="mb-3 flex items-start gap-1.5 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2" data-testid="dial-tutorial-paused">
+          <Icon name="shield" size={13} class="mt-px shrink-0 text-warn" />
+          <span class="min-w-0 flex-1">{i18n.t("tutorial.dial.paused")}</span>
+          <button data-testid="dial-open-tutorial" type="button" class="btn btn-sm" onclick={() => { ui.dialOpen = false; settingsOpen = false; tutorial.open(); }}>{i18n.t("tutorial.banner.start")}</button>
+        </p>
+      {/if}
       <Slider.Root
         type="single"
         min={AUTONOMY_MIN}
@@ -140,8 +149,8 @@
 
       <form class="mt-2 flex items-center gap-2" onsubmit={onTyped}>
         <label class="text-2xs text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
-        <input id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
-        <button type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
+        <input {...plainText} data-testid="dial-typed" id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
+        <button data-testid="dial-typed-apply" type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
       </form>
 
       {#if summary.unavailable}
@@ -152,14 +161,25 @@
           {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}
           {#if summary.escalate.length}<span class="text-muted"> — {i18n.t("dial.escalateList", { list: summary.escalate.join(" · ") })}</span>{/if}
         </p>
-        <ul class="mt-2 flex flex-col gap-1" aria-label={i18n.t("dial.ticksLabel")}>
+        <ul class="mt-2 flex max-h-48 flex-col gap-1 overflow-y-auto" aria-label={i18n.t("dial.ticksLabel")}>
           {#each ticks as tk (tk.at)}
-            <li class="flex items-center gap-2"><span class="w-7 font-mono tabular-nums text-muted">{tk.at}</span><Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class={tk.reached ? "text-ok" : "text-faint"} /><span>{tk.labels.join(" · ")}</span></li>
+            <li class="flex items-center gap-2">
+              <span class="w-7 shrink-0 font-mono tabular-nums text-muted">{tk.at}</span>
+              <Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class="shrink-0 {tk.reached ? 'text-ok' : 'text-faint'}" />
+              <span class="min-w-0 flex-1 truncate">{tk.labels.join(" · ")}</span>
+              <span class="shrink-0 font-mono text-2xs text-faint">{tk.actionClasses.join(", ")}</span>
+            </li>
           {/each}
         </ul>
         {#if next}<p class="mt-2 text-muted">{i18n.t("dial.next", { at: next.at, list: next.labels.join(" · ") })}</p>{/if}
         {#if summary.floor.length}
-          <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor"><Icon name="lock" size={13} class="mt-px shrink-0" />{i18n.t("dial.floor", { list: summary.floor.join(" · ") })}</p>
+          <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor">
+            <Icon name="lock" size={13} class="mt-px shrink-0" />
+            <span>
+              {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}
+              <span class="block font-mono text-2xs text-faint">{summary.floorEntries.map((f) => f.actionClass).join(", ")}</span>
+            </span>
+          </p>
         {/if}
       {/if}
 
@@ -168,7 +188,7 @@
         <span>{i18n.t("dial.midRun")}{#if running.length} {i18n.t("dial.runningNow", { list: running.join(", ") })}{/if}</span>
       </p>
 
-      <button type="button" class="btn btn-sm btn-ghost mt-2" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
+      <button data-testid="dial-history-toggle" type="button" class="btn btn-sm btn-ghost mt-2" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
         <Icon name="clock" size={13} />{i18n.t("dial.history", { count: daemon.state.policyHistory.length })}
       </button>
       {#if showHistory}

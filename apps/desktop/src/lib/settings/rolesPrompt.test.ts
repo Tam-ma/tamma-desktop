@@ -28,7 +28,7 @@ function setup(roles: () => Promise<unknown>) {
   return { ops, showSettings, prompt: new RolesPrompt({ call }, { showSettings, notice: null }) };
 }
 
-const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Providers → Roles.");
+const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Agents → Roles.");
 
 beforeEach(() => i18n.setLocale("en"));
 
@@ -63,7 +63,7 @@ describe("The Roles question before work starts", () => {
     await prompt.useSuggested();
     expect(prompt.open).toBe(true);
     prompt.chooseInSettings();
-    expect(showSettings).toHaveBeenCalledWith("providers", ROLES_PAGE);
+    expect(showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
     expect(await go).toBe(false);
   });
 
@@ -133,5 +133,21 @@ describe("The note after an upgrade set up new roles", () => {
     const failing = new RolesPrompt({ call: vi.fn().mockRejectedValue(new Error("offline")) }, ui, null);
     await failing.announceSetup();
     expect(ui.notice).toBeNull();
+  });
+  it("says once that a signed-in account was added as the last fallback, with a link to Roles", async () => {
+    const appended = { ...view(true), revision: 9, appended: [{ instance_id: "hamza", account: "hamza", work_roles: [...WORK_ROLE_IDS], revision: 9 }] };
+    const { ui, prompt, store } = announcer(appended);
+    await prompt.announceSetup();
+    expect(ui.notice).toMatchObject({ level: "info", message: "Added hamza as the last fallback in 8 roles.", action: { label: "Open Roles" } });
+    (ui.notice as unknown as { action: { run: () => void } }).action.run();
+    expect(ui.showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
+    // Once per append on this computer.
+    const again = announcer(appended, store);
+    await again.prompt.announceSetup();
+    expect(again.ui.notice).toBeNull();
+    // A later append is announced; one role reads in the singular.
+    const later = announcer({ ...appended, appended: [...appended.appended, { instance_id: "codex", account: "Codex (home)", work_roles: ["developer"], revision: 11 }] }, store);
+    await later.prompt.announceSetup();
+    expect(later.ui.notice).toMatchObject({ message: "Added Codex (home) as the last fallback in 1 role." });
   });
 });

@@ -18,21 +18,24 @@
       loaded = true;
     }).catch(() => {});
   });
-  async function setBackground(value: boolean): Promise<void> {
+  async function setBackground(checkbox: HTMLInputElement): Promise<void> {
     loaded = false;
     try {
-      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "background" : "quit"}) === "background";
+      keepRunning = await daemon.request("set_close_behavior", {behavior: checkbox.checked ? "background" : "quit"}) === "background";
     } catch { ui.notice = {level: "error", message: i18n.t("app.settingError")}; }
-    finally { loaded = true; }
+    finally {
+      checkbox.checked = keepRunning;
+      loaded = true;
+    }
   }
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
-  // Settings shows this one page at a time; without `page` it keeps the older two-way split.
-  let { notifications = false, page = undefined }: { notifications?: boolean; page?: "theme" | "window" | "notifications" } = $props();
-  const showNotifications = $derived(page === undefined ? notifications : page === "notifications");
-  const showTheme = $derived(page === undefined ? !notifications : page === "theme");
-  const showWindow = $derived(page === undefined ? !notifications : page === "window");
+  // Settings shows this one page at a time.
+  let { page }: { page: "theme" | "window" | "notifications" } = $props();
+  const showNotifications = $derived(page === "notifications");
+  const showTheme = $derived(page === "theme");
+  const showWindow = $derived(page === "window");
 
   const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
     workflow: { name: "tamma-desktop", status: "running" },
@@ -68,21 +71,21 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-[44rem] flex-col gap-4 {page === undefined ? 'p-6' : 'px-6 pb-6'}" data-testid="preferences">
+<div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="preferences">
   {#if !showNotifications}
   {#if showWindow && daemon.connection.native}
     <label class="card flex cursor-pointer items-center gap-3 p-4 text-[13px] font-medium">
-      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget)} />
       {i18n.t("app.keepOnClose")}
     </label>
   {/if}
   {#if page === "window"}
     <section class="card px-4 py-2.5" data-testid="prefs-panels">
-      <Toggle label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+      <Toggle testId="toggle-auto-open" label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
     </section>
     <section class="card flex items-center justify-between gap-4 p-4">
       <span class="text-[13px]">Go through the first-run setup again</span>
-      <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+      <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")} data-testid="prefs-rerun-welcome"><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
     </section>
   {/if}
   {#if showTheme}
@@ -90,10 +93,9 @@
     <h2 id="prefs-theme" class="text-[13px] font-semibold">{i18n.t("prefs.theme")}</h2>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
       {#each THEMES as th (th)}
-        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
+        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)} data-testid="prefs-theme-{th}">{i18n.t(`prefs.theme.${th}`)}</button>
       {/each}
     </div>
-    {#if page === undefined}<button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>{/if}
   </section>
 
   <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-lang">
@@ -136,7 +138,7 @@
       </table>
     </div>
     <div class="flex items-center gap-2">
-      <select class="field !h-7 !w-auto" bind:value={previewLevel} aria-label={i18n.t("prefs.previewLevel")}>
+      <select class="field !h-7 !w-auto" bind:value={previewLevel} aria-label={i18n.t("prefs.previewLevel")} data-testid="prefs-preview-level">
         {#each VERBOSITIES as v (v)}
 <option value={v}>{i18n.t(`prefs.verbosity.${v}`)}</option>{/each}
       </select>

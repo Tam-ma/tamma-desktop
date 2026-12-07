@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-daemon-service-info"
+description = "Enables the daemon_service_info command without any pre-configured scope."
+commands.allow = ["daemon_service_info"]
+
+[[permission]]
+identifier = "deny-daemon-service-info"
+description = "Denies the daemon_service_info command without any pre-configured scope."
+commands.deny = ["daemon_service_info"]

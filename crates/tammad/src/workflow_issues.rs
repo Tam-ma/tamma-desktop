@@ -7,6 +7,10 @@
 //! The tool call was already decided by the project's governance gate; the connector still
 //! applies its own rule for `effect:tracker.issue.update`, and a mutation counts as confirmed
 //! only when a person at Tamma Desktop confirmed the call.
+//!
+//! [`issue_sources`] registers this backend for GitHub and Linear. The local tracker has no
+//! store yet ([`NoIssueTracker`] serves no project), so a project with neither keeps today's
+//! "connect a tracker" answer until the local tracker lands.
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -14,14 +18,40 @@ use serde_json::{json, Value};
 use tamma_connectors::error::codes;
 use tamma_connectors::Connectors;
 use tamma_git::Workspace;
+use tamma_workflows::issue_sources::IssueSources;
 use tamma_workflows::issues::{
-    AlertItem, AlertQuery, AlertSource, Issue, IssueChange, IssueContext, IssueRef, IssueState,
-    IssueTracker, Tracker,
+    cannot_yet, AlertItem, AlertKind, AlertQuery, AlertRef, AlertSource, AlertSummary, FindKind,
+    FindQuery, Issue, IssueChange, IssueContext, IssueRef, IssueState, IssueSummary, IssueTracker,
+    NoIssueTracker, Tracker, AUTO_LABEL, TRIAGING_LABEL,
 };
 use tamma_workflows::ports::PortError;
 
 /// Who the connector records as the actor of tool mutations.
 const PRINCIPAL: &str = "tamma:issue-tools";
+/// Most labels the connector adds or removes in one update.
+const MAX_LABELS: usize = 20;
+
+/// The project's issue sources: this backend for GitHub and Linear, and no local tracker yet.
+pub(crate) fn issue_sources(backend: ConnectorIssues) -> IssueSources {
+    let backend = Arc::new(backend);
+    IssueSources::new()
+        .with(Tracker::Github, backend.clone())
+        .with(Tracker::Linear, backend)
+        .with(Tracker::Local, Arc::new(NoIssueTracker))
+}
+
+/// Label names match case-insensitively on the whole name, as on GitHub.
+fn has_label(labels: &[String], wanted: &str) -> bool {
+    labels.iter().any(|l| l.eq_ignore_ascii_case(wanted))
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str().map(str::to_owned))
+        .collect()
+}
 
 #[derive(Debug)]
 pub(crate) struct ConnectorIssues {
@@ -46,6 +76,7 @@ fn port_error(e: tamma_connectors::ConnectorError) -> PortError {
         message,
         retryable: false,
         outcome_unknown: e.is_uncertain(),
+        data: None,
     }
 }
 
@@ -55,24 +86,11 @@ fn invalid(message: &str) -> PortError {
         message: message.to_owned(),
         retryable: false,
         outcome_unknown: false,
+        data: None,
     }
 }
 
-/// `owner/name` from a GitHub remote URL (the first one when git lists several).
-pub(crate) fn github_slug(origin: &str) -> Option<String> {
-    let origin = origin.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let rest = origin
-        .strip_prefix("https://github.com/")
-        .or_else(|| origin.strip_prefix("git@github.com:"))
-        .or_else(|| origin.strip_prefix("ssh://git@github.com/"))?;
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let slug = rest.strip_suffix(".git").unwrap_or(rest);
-    let mut parts = slug.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => Some(slug.to_owned()),
-        _ => None,
-    }
-}
+pub(crate) use tamma_providers::own_scope::github_slug;
 
 impl ConnectorIssues {
     fn svc(&self) -> Result<Arc<Connectors>, PortError> {
@@ -100,21 +118,28 @@ impl ConnectorIssues {
         github_slug(&out.text()).ok_or_else(unknown)
     }
 
-    /// The GitHub repository a call may touch: always the project's own `origin`. A named
-    /// repository must be that same one, so a project's Tamma or agents never reach other
-    /// repositories the connected account can see.
+    /// The GitHub repository a call may change: the project folder's own `origin`, or a named
+    /// one the project tracks, so a project's Tamma or agents never change other repositories
+    /// the connected account can see.
     fn scoped_repo(&self, ctx: &IssueContext, named: Option<&str>) -> Result<String, PortError> {
         let own = self.project_repo(ctx.repo_path.as_deref())?;
-        match named {
-            Some(r) if !r.eq_ignore_ascii_case(&own) => Err(invalid(&format!(
-                "Tamma's issue tools work only with this project's repository ({own})."
-            ))),
-            _ => Ok(own),
-        }
+        let Some(named) = named.filter(|r| !r.eq_ignore_ascii_case(&own)) else {
+            return Ok(own);
+        };
+        ctx.tracked_repos
+            .iter()
+            .filter_map(|path| self.project_repo(Some(path)).ok())
+            .find(|slug| slug.eq_ignore_ascii_case(named))
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "Tamma's issue tools change only this project's repositories ({own})."
+                ))
+            })
     }
 
-    /// The Linear account bound to this project. Without a binding there is none: falling
-    /// back to the only connected account would let every project see the same workspace.
+    /// The active Linear account bound to this project. Without a binding there is none:
+    /// falling back to the only connected account would let every project see the same
+    /// workspace. A bound account that was removed or is paused does not count either.
     fn linear_account(&self, ctx: &IssueContext) -> Result<String, PortError> {
         let list = self
             .svc()?
@@ -124,6 +149,12 @@ impl ConnectorIssues {
                 json!({"kind": "linear"}),
             )
             .map_err(port_error)?;
+        let active = |id: &str| {
+            list["accounts"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|a| a["account_id"] == id && a["status"] == "active")
+            })
+        };
         list["bindings"]
             .as_array()
             .into_iter()
@@ -134,34 +165,95 @@ impl ConnectorIssues {
                     && b["purpose"] == "linear"
             })
             .and_then(|b| b["account_id"].as_str())
+            .filter(|id| active(id))
             .map(str::to_owned)
             .ok_or_else(|| {
                 invalid("Choose a Linear account for this project in Settings → Connectors to work with its Linear issues.")
             })
     }
 
+    /// The connector selector for a GitHub or Linear issue. The router sends this backend
+    /// only those two (see [`issue_sources`]).
     fn selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
-        Ok(match issue.tracker {
-            Tracker::Github => {
-                let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
-                json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number})
+        if issue.tracker == Tracker::Linear {
+            return Ok(json!({"account_id": self.linear_account(ctx)?, "key": issue.key}));
+        }
+        let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
+        Ok(json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number}))
+    }
+
+    /// [`Self::selector`] for a read: any GitHub repository the account can see may be read,
+    /// like any website. Changes stay with the project's own repository.
+    fn read_selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
+        let own = self.project_repo(ctx.repo_path.as_deref()).ok();
+        match issue.repo.as_deref() {
+            Some(named)
+                if issue.tracker == Tracker::Github
+                    && !own.is_some_and(|own| own.eq_ignore_ascii_case(named)) =>
+            {
+                Ok(json!({"project_id": ctx.project_id, "repo": named, "number": issue.number}))
             }
-            Tracker::Linear => {
-                json!({"account_id": self.linear_account(ctx)?, "key": issue.key})
-            }
-        })
+            _ => self.selector(ctx, issue),
+        }
+    }
+
+    /// Whether an active account of `kind` is connected at all (the connector picks which).
+    fn has_active_account(&self, kind: &str) -> bool {
+        let Ok(svc) = self.svc() else {
+            return false;
+        };
+        svc.call("connector.account.list", PRINCIPAL, json!({"kind": kind}))
+            .ok()
+            .is_some_and(|list| {
+                list["accounts"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|a| a["status"] == "active"))
+            })
+    }
+
+    fn search_raw(&self, params: Value) -> Result<Vec<Value>, PortError> {
+        let v = self
+            .svc()?
+            .call("tracker.issue.search", PRINCIPAL, params)
+            .map_err(port_error)?;
+        Ok(v["items"].as_array().cloned().unwrap_or_default())
     }
 }
 
 impl IssueTracker for ConnectorIssues {
+    fn serves(&self, ctx: &IssueContext, tracker: Tracker) -> bool {
+        match tracker {
+            Tracker::Github => {
+                self.project_repo(ctx.repo_path.as_deref()).is_ok()
+                    && self.has_active_account("github")
+            }
+            Tracker::Linear => self.linear_account(ctx).is_ok(),
+            Tracker::Local => false,
+        }
+    }
+
+    fn has_github_origin(&self, ctx: &IssueContext) -> bool {
+        self.project_repo(ctx.repo_path.as_deref()).is_ok()
+    }
+
+    fn has_account(&self, _ctx: &IssueContext, tracker: Tracker) -> bool {
+        match tracker {
+            Tracker::Github => self.has_active_account("github"),
+            Tracker::Linear => self.has_active_account("linear"),
+            Tracker::Local => false,
+        }
+    }
+
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Issue, PortError> {
-        let params = self.selector(ctx, issue)?;
+        let params = self.read_selector(ctx, issue)?;
         let v = self
             .svc()?
             .call("tracker.issue.read", PRINCIPAL, params)
             .map_err(port_error)?;
-        serde_json::from_value(v["issue"].clone())
-            .map_err(|_| invalid("The issue tracker returned an issue Tamma could not read."))
+        let mut found: Issue = serde_json::from_value(v["issue"].clone())
+            .map_err(|_| invalid("The issue tracker returned an issue Tamma could not read."))?;
+        found.triaging = has_label(&found.labels, TRIAGING_LABEL);
+        Ok(found)
     }
 
     fn update(
@@ -172,14 +264,34 @@ impl IssueTracker for ConnectorIssues {
         command_id: &str,
         confirmed: bool,
     ) -> Result<Value, PortError> {
+        if change.set_parent.is_some() || change.clear_parent {
+            return Err(cannot_yet("change an issue's parent"));
+        }
         let mut params = self.selector(ctx, issue)?;
+        // GitHub and Linear keep the triaging marker as a label (once, whatever its case).
+        let mut labels_add = change.labels_add.clone();
+        let mut labels_remove = change.labels_remove.clone();
+        match change.triaging {
+            Some(true) if !has_label(&labels_add, TRIAGING_LABEL) => {
+                labels_add.push(TRIAGING_LABEL.to_owned());
+            }
+            Some(false) if !has_label(&labels_remove, TRIAGING_LABEL) => {
+                labels_remove.push(TRIAGING_LABEL.to_owned());
+            }
+            _ => {}
+        }
+        if labels_add.len() > MAX_LABELS || labels_remove.len() > MAX_LABELS {
+            return Err(invalid(&format!(
+                "At most {MAX_LABELS} labels can change at once, counting the triaging marker."
+            )));
+        }
         params["state"] = match change.state {
             Some(IssueState::Open) => json!("open"),
             Some(IssueState::Closed) => json!("closed"),
             None => Value::Null,
         };
-        params["labels_add"] = json!(change.labels_add);
-        params["labels_remove"] = json!(change.labels_remove);
+        params["labels_add"] = json!(labels_add);
+        params["labels_remove"] = json!(labels_remove);
         params["comment"] = json!(change.comment);
         params["link_pr"] = json!(change.link_pr);
         params["command_id"] = json!(command_id);
@@ -222,10 +334,97 @@ impl IssueTracker for ConnectorIssues {
             self.scoped_repo(ctx, query.repo.as_deref()).map(|_| ())
         }
     }
+
+    fn find(
+        &self,
+        ctx: &IssueContext,
+        tracker: Tracker,
+        query: &FindQuery,
+    ) -> Result<Vec<IssueSummary>, PortError> {
+        // Ready issues all carry `tamma:auto`, so only those are listed; the rules still decide.
+        let labels: Vec<&str> = match query.kind {
+            FindKind::Ready => vec![AUTO_LABEL],
+            FindKind::Untriaged => vec![],
+        };
+        let mut params = json!({"project_id": ctx.project_id, "labels": labels, "state": "open", "source": "issues"});
+        let repo = match tracker {
+            Tracker::Github => {
+                let repo = self.scoped_repo(ctx, None)?;
+                params["repo"] = json!(repo);
+                Some(repo)
+            }
+            Tracker::Linear => {
+                params["account_id"] = json!(self.linear_account(ctx)?);
+                None
+            }
+            Tracker::Local => return Err(cannot_yet("list local issues")),
+        };
+        Ok(self
+            .search_raw(params)?
+            .iter()
+            .map(|i| {
+                let key = i["key"].as_str().unwrap_or_default();
+                let labels = strings(&i["labels"]);
+                IssueSummary {
+                    tracker,
+                    reference: match &repo {
+                        Some(repo) => format!("{repo}{key}"),
+                        None => key.to_owned(),
+                    },
+                    title: i["title"].as_str().unwrap_or_default().to_owned(),
+                    triaging: has_label(&labels, TRIAGING_LABEL),
+                    labels,
+                    milestone: i["milestone"].as_str().map(str::to_owned),
+                    open: true,
+                    parent: i["parent"].as_str().map(str::to_owned),
+                    open_children: i["open_children"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    // Blocked-by relations are read in a later change.
+                    blocked: false,
+                    updated_at: i["updated_at"].as_str().unwrap_or_default().to_owned(),
+                    triage: None,
+                }
+            })
+            .collect())
+    }
+
+    /// The whole page fetched: the router filters out handled alerts before it cuts the list.
+    fn find_alerts(
+        &self,
+        ctx: &IssueContext,
+        _limit: usize,
+    ) -> Result<Vec<AlertSummary>, PortError> {
+        let repo = self.scoped_repo(ctx, None)?;
+        let params = json!({"project_id": ctx.project_id, "repo": repo, "state": "open",
+                            "source": "security_alerts"});
+        Ok(self
+            .search_raw(params)?
+            .iter()
+            .filter_map(|a| {
+                let number = a["number"].as_u64().filter(|n| *n > 0)?;
+                Some(AlertSummary {
+                    alert: AlertRef {
+                        source: AlertKind::Dependabot,
+                        repo: repo.clone(),
+                        number,
+                    },
+                    title: a["title"].as_str().unwrap_or_default().to_owned(),
+                    severity: a["severity"].as_str().map(str::to_owned),
+                    open: true,
+                    updated_at: a["updated_at"].as_str().unwrap_or_default().to_owned(),
+                    url: a["url"].as_str().unwrap_or_default().to_owned(),
+                    triage: None,
+                })
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod account_selection;
     use super::*;
     use std::sync::Mutex;
     use tamma_connectors::testing::FakeProviders;
@@ -295,6 +494,7 @@ mod tests {
             ctx: IssueContext {
                 project_id: "p1".into(),
                 repo_path: Some(repo),
+                tracked_repos: Vec::new(),
             },
         }
     }
@@ -307,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_calls_stay_inside_the_project_repository() {
+    fn issue_changes_stay_inside_the_project_repository() {
         let f = fx();
         let own = f
             .issues
@@ -320,11 +520,13 @@ mod tests {
             .unwrap();
         assert_eq!(same.title, "Broken login");
 
-        let e = f
+        // Reading another repository is fine (the account decides what it can see);
+        // changing it is not.
+        let other = f
             .issues
             .read(&f.ctx, &IssueRef::parse("other/secret#1").unwrap())
-            .unwrap_err();
-        assert!(e.message.contains("only with this project's repository"));
+            .unwrap();
+        assert_eq!(other.reference, "other/secret#1");
         let e = f
             .issues
             .update(
@@ -335,13 +537,53 @@ mod tests {
                 true,
             )
             .unwrap_err();
-        assert!(e.message.contains("only with this project's repository"));
+        assert!(e.message.contains("only this project's repositories"));
         assert!(f
             .fake
             .gh_issue("other/secret", 1)
             .unwrap()
             .comments
             .is_empty());
+
+        // A second repository the project tracks may be changed too.
+        let api = f._dir.path().join("api");
+        std::fs::create_dir(&api).unwrap();
+        let git = f.issues.workspace.as_ref().unwrap().git();
+        git.cmd(&api)
+            .args(["init", "-q", "-b", "main"])
+            .run()
+            .unwrap();
+        git.cmd(&api)
+            .args(["remote", "add", "origin", "https://github.com/acme/api.git"])
+            .run()
+            .unwrap();
+        f.fake
+            .gh_add_issue("acme/api", 3, "Add invoices", "Needed by the app", &[]);
+        let two = IssueContext {
+            tracked_repos: vec![f.ctx.repo_path.clone().unwrap(), api],
+            ..f.ctx.clone()
+        };
+        f.issues
+            .update(
+                &two,
+                &IssueRef::parse("acme/api#3").unwrap(),
+                &comment("on it"),
+                "cmd-2",
+                true,
+            )
+            .unwrap();
+        assert_eq!(f.fake.gh_issue("acme/api", 3).unwrap().comments.len(), 1);
+        let e = f
+            .issues
+            .update(
+                &f.ctx,
+                &IssueRef::parse("acme/api#3").unwrap(),
+                &comment("not tracked here"),
+                "cmd-3",
+                true,
+            )
+            .unwrap_err();
+        assert!(e.message.contains("only this project's repositories"));
         let query = AlertQuery {
             source: AlertSource::Issues,
             labels: vec![],
@@ -416,6 +658,122 @@ mod tests {
     }
 
     #[test]
+    fn the_project_sources_list_github_items_and_alerts_and_keep_the_marker_as_a_label() {
+        let f = fx();
+        f.fake.gh_add_issue(
+            "acme/app",
+            8,
+            "Dark theme",
+            "Body text",
+            &["Frontend", "tamma:ui-bug", AUTO_LABEL],
+        );
+        f.fake.gh_add_alert("acme/app", 4);
+        assert!(f.issues.serves(&f.ctx, Tracker::Github));
+        assert!(
+            !f.issues.serves(&f.ctx, Tracker::Linear),
+            "no Linear account is bound"
+        );
+        assert!(!f.issues.serves(&f.ctx, Tracker::Local));
+        let sources = issue_sources(ConnectorIssues {
+            workspace: f.issues.workspace.clone(),
+            connectors: f.issues.connectors.clone(),
+        });
+        assert_eq!(sources.create_target(&f.ctx), Tracker::Github);
+        assert_eq!(sources.bare_target(&f.ctx), Tracker::Github);
+
+        let untriaged = sources.find(
+            &f.ctx,
+            &FindQuery {
+                kind: FindKind::Untriaged,
+                limit: 10,
+            },
+            &|_| None,
+            &|_| false,
+        );
+        assert!(untriaged.notes.is_empty(), "{:?}", untriaged.notes);
+        let names: Vec<String> = untriaged
+            .items
+            .iter()
+            .map(|i| match i {
+                tamma_workflows::issues::WorkItem::Issue(s) => {
+                    assert!(!s.title.is_empty());
+                    s.reference.clone()
+                }
+                tamma_workflows::issues::WorkItem::Alert(a) => a.alert.key(),
+            })
+            .collect();
+        assert!(names.contains(&"acme/app#7".to_owned()), "{names:?}");
+        assert!(
+            names.contains(&"dependabot:acme/app#4".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"acme/app#8".to_owned()),
+            "a kind and tamma:auto mean it is triaged"
+        );
+        let ready = sources.find(
+            &f.ctx,
+            &FindQuery {
+                kind: FindKind::Ready,
+                limit: 10,
+            },
+            &|_| None,
+            &|_| false,
+        );
+        let tamma_workflows::issues::WorkItem::Issue(item) = &ready.items[0] else {
+            panic!("{ready:?}")
+        };
+        assert_eq!(item.reference, "acme/app#8");
+        assert_eq!(item.title, "Dark theme");
+        assert_eq!(item.labels, ["Frontend", "tamma:ui-bug", AUTO_LABEL]);
+        assert!(!serde_json::to_string(&ready).unwrap().contains("Body text"));
+
+        // The triaging marker is a label on GitHub.
+        let seven = IssueRef::parse("#7").unwrap();
+        let mark = IssueChange {
+            triaging: Some(true),
+            ..IssueChange::default()
+        };
+        f.issues
+            .update(&f.ctx, &seven, &mark, "cmd-t", true)
+            .unwrap();
+        assert!(f
+            .fake
+            .gh_issue("acme/app", 7)
+            .unwrap()
+            .labels
+            .contains(&TRIAGING_LABEL.to_owned()));
+        assert!(f.issues.read(&f.ctx, &seven).unwrap().triaging);
+        // Parents and creation come later: each says so plainly.
+        let parent = IssueChange {
+            set_parent: Some(IssueRef::parse("#8").unwrap()),
+            ..IssueChange::default()
+        };
+        let e = f
+            .issues
+            .update(&f.ctx, &seven, &parent, "cmd-p", true)
+            .unwrap_err();
+        assert!(
+            e.message.contains("can't change an issue's parent yet"),
+            "{}",
+            e.message
+        );
+        let e = sources
+            .create(
+                &f.ctx,
+                &tamma_workflows::issues::NewIssue::default(),
+                "cmd-n",
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            e.message.contains("can't create issues yet"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
     fn github_slugs_come_from_common_remote_forms() {
         for (url, want) in [
             ("https://github.com/acme/app.git\n", Some("acme/app")),
@@ -432,6 +790,13 @@ mod tests {
                 "\nhttps://github.com/acme/app.git\nhttps://github.com/mirror/app.git\n",
                 Some("acme/app"),
             ),
+            ("https://user@GitHub.com/acme/app.git", Some("acme/app")),
+            ("alice@github.com:acme/app.git", Some("acme/app")),
+            ("ssh://git@github.com:22/acme/app.git", Some("acme/app")),
+            ("git+ssh://git@GITHUB.COM/acme/app", Some("acme/app")),
+            ("https://github.com.evil.example/acme/app", None),
+            ("http://github.com/acme/app", None),
+            ("ssh://git@gitlab.com/acme/app", None),
             ("https://gitlab.com/acme/app.git", None),
             ("https://github.com/acme", None),
             ("", None),

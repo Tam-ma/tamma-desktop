@@ -17,6 +17,8 @@ use serde_json::{json, Map, Value};
 const MAX_ID: usize = 128;
 const MAX_PATH: usize = 4096;
 const MAX_BODY: usize = 16_000;
+/// Matches `tamma_providers::turns::DENY_REASON_MAX_BYTES`, what the agent receives in full.
+const MAX_DENY_REASON: usize = 2_000;
 const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
@@ -36,6 +38,15 @@ pub struct PtyCursor {
     pub offset: u64,
 }
 
+/// One answer to a clarity-check question, sent with `task_respond` accept.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClarificationAnswer {
+    #[serde(rename = "questionId")]
+    pub question_id: String,
+    pub answer: String,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewComment {
@@ -44,21 +55,34 @@ pub struct ReviewComment {
     pub body: String,
 }
 
-/// An operator's answer to an interactive tool approval.
+/// One statement ticked in the automation tutorial.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TutorialTick {
+    pub screen: u8,
+    pub statement: String,
+    pub at: String,
+}
+
+/// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
+/// `AllowAlways` / `DenyAlways` remember the decision for the request's command shape in its
+/// project; tammad refuses them for a request it cannot remember.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
-    AllowSession,
     Deny,
+    AllowAlways,
+    DenyAlways,
 }
 
 impl ApprovalDecisionChoice {
     fn wire(self) -> &'static str {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
-            ApprovalDecisionChoice::AllowSession => "allow_session",
             ApprovalDecisionChoice::Deny => "deny",
+            ApprovalDecisionChoice::AllowAlways => "allow_always",
+            ApprovalDecisionChoice::DenyAlways => "deny_always",
         }
     }
 }
@@ -66,6 +90,55 @@ impl ApprovalDecisionChoice {
 /// Bounds of a streaming turn's steering / input text.
 const MAX_TURN_INPUT: usize = 64 * 1024;
 const MAX_STEER: usize = 16 * 1024;
+
+/// One environment label from Settings (the environment access floor).
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentLabel {
+    kind: String,
+    name: String,
+    environment: String,
+    #[serde(default)]
+    read_only_role: bool,
+    #[serde(default)]
+    redacting: bool,
+}
+
+const MAX_ENV_LABELS: usize = 2000;
+
+fn environment_labels(targets: &[EnvironmentLabel]) -> Result<Value, CommandError> {
+    if targets.len() > MAX_ENV_LABELS {
+        return Err(bad(format!(
+            "at most {MAX_ENV_LABELS} targets can be labeled"
+        )));
+    }
+    targets
+        .iter()
+        .map(|t| {
+            if !matches!(t.kind.as_str(), "connector" | "ssh" | "kube" | "db") {
+                return Err(bad("unknown target kind"));
+            }
+            if !matches!(
+                t.environment.as_str(),
+                "local" | "dev" | "qa" | "staging" | "prod"
+            ) {
+                return Err(bad("unknown environment"));
+            }
+            let name = t.name.trim();
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return Err(bad("each target name must be 1-256 characters"));
+            }
+            Ok(json!({
+                "kind": t.kind,
+                "name": name,
+                "environment": t.environment,
+                "read_only_role": t.read_only_role,
+                "redacting": t.redacting,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
 
 /// The complete set of operations the desktop may run against tammad.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
@@ -153,7 +226,7 @@ fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, Comm
         .transpose()
 }
 
-/// One kind of work's ranking (Settings → Providers → Roles).
+/// One kind of work's ranking (Settings → Agents → Roles).
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRanking {
@@ -182,8 +255,26 @@ pub enum DaemonOp {
     OrcApproveStart {
         project_id: String,
         proposal_id: String,
+        /// The test command as the person left or edited it on the start card.
+        #[serde(default)]
+        test_command: Option<String>,
+        /// The lint command as the person left or edited it on the start card (empty: declined).
+        #[serde(default)]
+        lint_command: Option<String>,
+    },
+    OrcDismissStart {
+        project_id: String,
+        proposal_id: String,
+    },
+    OrcStartProposal {
+        project_id: String,
+        proposal_id: String,
     },
     WorkflowStatus {
+        workflow_id: String,
+    },
+    /// Where a run's time went, from the event store (`workflow.timing`).
+    WorkflowTiming {
         workflow_id: String,
     },
     WorkflowResume {
@@ -290,6 +381,8 @@ pub enum DaemonOp {
     WorktreeList {
         #[serde(default)]
         repo_path: Option<String>,
+        #[serde(default)]
+        include_status: Option<bool>,
     },
     DiffPage {
         #[serde(default)]
@@ -387,6 +480,11 @@ pub enum DaemonOp {
     QuotaProbe {
         instance_id: String,
     },
+    /// Try again: is this out-of-usage account back? (One quiet read, or one small request.)
+    #[serde(alias = "provider_limits_try_again")]
+    LimitsTryAgain {
+        instance_id: String,
+    },
     // -- Wave 13D provider setup / sign-in / streaming turns ---------------------------
     // Only instance / turn / request ids and operator text cross the webview: sign-in runs
     // the provider's official flow inside the daemon, so no credential is ever sent here.
@@ -438,6 +536,9 @@ pub enum DaemonOp {
         models: Option<Vec<String>>,
         #[serde(default)]
         default_model: Option<String>,
+        /// The context window Tamma assumes for this account's models; 0 clears it.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     ProviderAcpVerify {
         instance_id: String,
@@ -450,6 +551,11 @@ pub enum DaemonOp {
         driver: Option<String>,
         #[serde(default)]
         binary: Option<String>,
+    },
+    /// Reads the tool PATH again ("Check again", or the window coming back to the front).
+    ProviderToolsRefresh {
+        #[serde(default)]
+        force: bool,
     },
     ProviderLoginTerminalStart {
         instance_id: String,
@@ -469,6 +575,24 @@ pub enum DaemonOp {
         expected_generation: Option<u64>,
         credential: ProviderCredentialInput,
     },
+    /// One of an account's agent variables. A secret value goes to the system keychain.
+    ProviderAccountEnvSet {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+        value: AccountEnvValue,
+        #[serde(default)]
+        secret: bool,
+    },
+    ProviderAccountEnvRemove {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+    },
+    /// Sign-ins already on this computer that an account can use (Settings only).
+    ProviderSigninsDetect,
     ProviderAccountSignout {
         instance_id: String,
         #[serde(default)]
@@ -488,6 +612,39 @@ pub enum DaemonOp {
     },
     ProviderLoginCancel {
         login_id: String,
+    },
+    /// The code from the Google page, for a pending sign-in that waits for one.
+    ProviderLoginSubmitCode {
+        login_id: String,
+        code: SignInCode,
+    },
+    /// The installed `agy` version and the newest one listed.
+    ProviderAgyVersion {
+        instance_id: String,
+    },
+    /// The installed `agy` version and the newest one listed, read when needed.
+    ProviderAgyHint {
+        instance_id: String,
+    },
+    /// Runs `agy update`, because the person pressed **Update agy**.
+    ProviderAgyUpdate {
+        instance_id: String,
+    },
+    /// The provider's official install command for its CLI on this computer (shown first).
+    ProviderCliInstallPlan {
+        driver: String,
+    },
+    /// Runs that command in a terminal, because the person pressed **Install**.
+    ProviderCliInstall {
+        driver: String,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        allow_elevation: bool,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
     },
     ProviderModelsRefresh {
         instance_id: String,
@@ -560,9 +717,87 @@ pub enum DaemonOp {
         target_instance_id: String,
     },
     GovernanceDialGet,
+    /// Known targets (connector accounts, SSH hosts, kube contexts, databases) and their
+    /// environment labels.
+    GovernanceEnvironmentsList,
+    /// Replaces every environment label (Desktop only; agents are refused by tammad).
+    GovernanceEnvironmentsSet {
+        targets: Vec<EnvironmentLabel>,
+    },
     GovernanceDialSet {
         value: u8,
         surface: Option<String>,
+    },
+    /// The secret scan's hosts for a project (H6): approved hosts and the caller-info warn and
+    /// block lists. Desktop only (tammad refuses agents and the CLI).
+    GovernanceHostsList {
+        project_id: String,
+    },
+    /// The person approves a host for the project, from the approval card or Settings.
+    GovernanceHostsGrant {
+        project_id: String,
+        #[serde(default)]
+        kind: Option<String>,
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        source_request_id: Option<String>,
+    },
+    /// The person revokes an approved host.
+    GovernanceHostsRevoke {
+        project_id: String,
+        entry_id: String,
+    },
+    /// The person takes a site off the warn or block list.
+    GovernanceHostsClear {
+        project_id: String,
+        entry_id: String,
+    },
+    /// Remembered approval decisions (a project's, or every project's). Desktop only.
+    GovernanceMemoryList {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// The person removes a remembered decision; Tamma asks again for that shape.
+    GovernanceMemoryRemove {
+        entry_id: String,
+    },
+    /// Settings → Agents → Juice budget: the project's monthly budget, used and remaining.
+    GovernanceDesignBudgetGet {
+        project_id: String,
+    },
+    /// The person sets the project's monthly Juice budget in US dollars; 0 turns it off.
+    GovernanceDesignBudgetSet {
+        project_id: String,
+        usd: f64,
+    },
+    /// Settings → Storage: the last measured sizes (measured in the background).
+    StorageReport,
+    /// Measure the sizes again, in the background.
+    StorageRefresh,
+    /// What clearing one row would remove, shown before the person confirms.
+    StorageClearPreview {
+        section: String,
+        row: String,
+    },
+    /// The person clears one expendable row after seeing its preview: `token` names that
+    /// preview, so only what it listed may go.
+    StorageClear {
+        section: String,
+        row: String,
+        token: String,
+    },
+    /// Whether the automation tutorial is finished (nothing runs by itself until it is).
+    GovernanceTutorialStatus,
+    /// The action levels the tutorial builds its lists from.
+    GovernanceTutorialLevels,
+    /// The person finished the automation tutorial: the ticks, the tutorial version and the
+    /// starting level they chose.
+    GovernanceTutorialComplete {
+        version: u32,
+        level: u8,
+        ticks: Vec<TutorialTick>,
     },
     RoutingOrderGet {
         role: String,
@@ -599,6 +834,13 @@ pub enum DaemonOp {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    /// Whether agent commands may run local servers (on by default, never asked), and what this
+    /// computer's sandbox gives them.
+    SandboxLocalServerGet,
+    /// The person turns local servers on or off (off restores the plain sandbox).
+    SandboxLocalServerSet {
+        enabled: bool,
+    },
     /// Drops a project's own Tamma chat model so it follows the global order again.
     ProjectTammaModelClear {
         project_id: String,
@@ -607,6 +849,16 @@ pub enum DaemonOp {
     TammaStatus {
         #[serde(default)]
         project_id: Option<String>,
+    },
+    /// The person takes the account Tamma's chat offered when its account ran out of usage
+    /// (`provider.routing.switch.accept`; the daemon allows it from Desktop only).
+    RoutingSwitchAccept {
+        workflow_id: String,
+        /// The offer's id: only the offer the person saw is taken.
+        offer_id: String,
+        instance_id: String,
+        #[serde(default)]
+        model: Option<String>,
     },
     RoutingSimulate {
         #[serde(default)]
@@ -624,12 +876,65 @@ pub enum DaemonOp {
     // -- D9-4 thread tree, config studio, legacy import -------------------------
     ProjectAdd {
         drop_token: Option<String>,
+        /// A folder path the person typed or pasted, used instead of the dialog.
+        #[serde(default)]
+        path: Option<TypedFolderPath>,
     },
     ProjectRename {
         project_id: String,
         name: String,
     },
     ProjectRemove {
+        project_id: String,
+    },
+    /// Whether a project's folder has Git now, and its branch.
+    ProjectGitStatus {
+        project_id: String,
+    },
+    /// "Make this a Git repo": `git init` in the project's own folder (`git.init`), the
+    /// person's own request.
+    ProjectGitInit {
+        project_id: String,
+    },
+    /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
+    ProjectJevReasoningGet {
+        project_id: String,
+    },
+    ProjectJevReasoningSet {
+        project_id: String,
+        enabled: bool,
+    },
+    /// The pre-commit secret check: the global switch and each project's state (codes only).
+    SecretHookStatus,
+    /// "Block secret files in my own commits" for every project.
+    SecretHookSet {
+        enabled: bool,
+    },
+    /// One project's own switch; `None` follows the global one again.
+    ProjectSecretHookSet {
+        project_id: String,
+        enabled: Option<bool>,
+    },
+    /// The latest repository check for a project (enums and counts only).
+    RepoHygieneStatus {
+        project_id: String,
+    },
+    /// Runs the repository check (`project-opened` is skipped after a recent run).
+    RepoHygieneRun {
+        project_id: String,
+        trigger: String,
+    },
+    /// The files behind a check's proposal (local only: never on the remote allowlist).
+    RepoHygieneProposal {
+        workflow_id: String,
+    },
+    /// "Keep tracked" for one file of a check.
+    RepoHygieneKeep {
+        workflow_id: String,
+        path: String,
+    },
+    /// The person replaced the secrets that were in git.
+    RepoHygieneReplaced {
         project_id: String,
     },
     ThreadList {
@@ -675,6 +980,31 @@ pub enum DaemonOp {
         path: String,
         #[serde(default)]
         repo_path: Option<String>,
+    },
+    /// Settings → Agents → Prompts: every SaaS role+action prompt and where it comes from.
+    ConfigPrompts {
+        #[serde(default)]
+        repo_path: Option<String>,
+    },
+    /// Writes a role+action prompt override: `scope` `user` (default, this computer) or
+    /// `project` (with `repo_path`; kept in Tamma's own state, never in the repository).
+    ConfigPromptSet {
+        role: String,
+        action: String,
+        body: String,
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    /// Removes the role+action prompt override at `scope` (same meaning as for set).
+    ConfigPromptReset {
+        role: String,
+        action: String,
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     ConfigSetLocal {
         path: String,
@@ -741,6 +1071,13 @@ pub enum DaemonOp {
         /// An agent question's chosen option (`option_{n}`), only with `accept`.
         #[serde(default)]
         choice: Option<String>,
+        /// A clarity check's answers (`[{questionId, answer}]`), only with `accept`.
+        #[serde(default)]
+        answers: Option<Vec<ClarificationAnswer>>,
+        /// The test command card: the lint command confirmed with the test command, only
+        /// with `accept` or `request_revision`.
+        #[serde(default)]
+        lint_command: Option<String>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -885,6 +1222,9 @@ pub enum DaemonOp {
     BrainConfigure {
         #[serde(default)]
         tamma_ai_enabled: Option<bool>,
+        /// A paid seat's Tamma AI engine: `full` or `lite`.
+        #[serde(default)]
+        engine: Option<String>,
     },
     BrainDeviceRegister {
         #[serde(default)]
@@ -915,6 +1255,112 @@ pub enum DaemonOp {
     BrainRunCancel {
         run_id: String,
     },
+    /// Questions and approvals paused Tamma AI runs wait on (one run, or all when omitted).
+    BrainRunPending {
+        #[serde(default)]
+        run_id: Option<String>,
+    },
+    /// Answers one wait: ids plus optional answer text, sent to Tamma AI's respond only.
+    BrainRunRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answer: Option<BrainAnswerInput>,
+    },
+    // -- Requirements: the stage before planning --------------------------------------
+    // Questions in the thread, the person's answers and the requirements document. Answer
+    // text goes to tammad only (it never leaves this computer).
+    /// Ongoing requirements runs across projects (or one project or thread).
+    RequirementsList {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        open_only: Option<bool>,
+    },
+    /// One run with its questions, answers, document and held messages.
+    RequirementsGet {
+        run_id: String,
+    },
+    /// At startup and when a thread opens: picks open runs up where they stopped.
+    RequirementsResume {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    /// The person's answer at a wait: `answer` (answers and/or a note), `proceed`,
+    /// `escalate`, `approve`, or `change` (with the change).
+    RequirementsRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answers: Vec<RequirementsAnswerInput>,
+        #[serde(default)]
+        note: Option<BrainAnswerInput>,
+        #[serde(default)]
+        change: Option<BrainAnswerInput>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
+    /// Where a held chat message goes: `answer` or `new_request`.
+    RequirementsRoute {
+        run_id: String,
+        message_id: String,
+        route: String,
+    },
+    RequirementsCancel {
+        run_id: String,
+    },
+    // -- Debugging and test-first coding (`desktop-debug`, `desktop-coding`) --------------
+    // The hunt and the coding run in the thread. Answer text goes to tammad only.
+    /// Debug and coding runs across projects (or one project or thread).
+    DevrunsList {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        open_only: Option<bool>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// One run with its hypotheses, experiments, questions, documents and hand-offs.
+    DevrunsGet {
+        run_id: String,
+    },
+    /// At startup and when a thread opens: picks open runs up at the step they were at.
+    DevrunsResume {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    /// The person's answer at a wait: `answer`, `proceed`, `more_info`, `no_repro`,
+    /// `escalate` or `abort` (a coding run's `retry` comes only from its finished debug run).
+    DevrunsRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answers: Vec<RequirementsAnswerInput>,
+        #[serde(default)]
+        note: Option<BrainAnswerInput>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
+    DevrunsCancel {
+        run_id: String,
+    },
+    /// Runs a held step again once the person has checked the workspace.
+    DevrunsRetry {
+        run_id: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -931,6 +1377,18 @@ pub enum DaemonOp {
         login_id: Option<String>,
     },
     BrainLogout {},
+    // -- Tamma Desktop GitHub App ---------------------------------------------------
+    // The install ticket comes back to tammad's own loopback port; only a typed fallback code
+    // crosses the WebView. Answers carry ids, repo names of this computer's projects and
+    // plain-English problems, never a ticket or token.
+    BrainGithubStatus {},
+    BrainGithubConnectStart {},
+    BrainGithubConnectCode {
+        code: String,
+    },
+    BrainGithubConnectCancel {},
+    BrainGithubDisconnect {},
+    BrainGithubSync {},
     // -- Epic D7 mobile companion pairing & device management (tamma-saqr) ------
     SaqrStatus {},
     SaqrHostBundle {},
@@ -1024,6 +1482,15 @@ pub enum DaemonOp {
         instance_id: String,
         name: String,
     },
+    // -- Juice design connector: the person's sign-in only. Design calls are made by the
+    // designer role through governed tools, never from the page. There is no key readback op.
+    ConnectorJuiceStatus {},
+    ConnectorJuiceSignInStart {},
+    ConnectorJuiceSignInCancel {},
+    ConnectorJuiceKeySet {
+        key: JuiceKeyInput,
+    },
+    ConnectorJuiceSignOut {},
 }
 
 /// A secret typed into a private field. `Debug` never prints it.
@@ -1058,6 +1525,17 @@ fn secret_input(
     }
 }
 
+/// Redacted wrapper for a Juice API key so Debug logs never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JuiceKeyInput(String);
+
+impl std::fmt::Debug for JuiceKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JuiceKey([REDACTED])")
+    }
+}
+
 /// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -1067,6 +1545,40 @@ impl std::fmt::Debug for DecisionKeyInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionKey([REDACTED])")
     }
+}
+
+/// The person's answer to a paused Tamma AI run. `Debug` never prints it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BrainAnswerInput(String);
+
+impl std::fmt::Debug for BrainAnswerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrainAnswer([REDACTED])")
+    }
+}
+
+/// One answer to one requirements question. `Debug` never prints the answer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementsAnswerInput {
+    question_id: String,
+    answer: BrainAnswerInput,
+}
+
+/// Longest answer, note or change to a requirements question (characters).
+const MAX_REQUIREMENTS_ANSWER: usize = 8_000;
+/// Most answers in one reply.
+const MAX_REQUIREMENTS_ANSWERS: usize = 8;
+
+fn requirements_text(field: &str, v: &BrainAnswerInput) -> Result<Option<String>, CommandError> {
+    let t = v.0.trim();
+    if t.chars().count() > MAX_REQUIREMENTS_ANSWER || t.contains('\0') {
+        return Err(bad(format!(
+            "{field} must be at most {MAX_REQUIREMENTS_ANSWER} characters"
+        )));
+    }
+    Ok((!t.is_empty()).then(|| t.to_owned()))
 }
 
 /// Redacted wrapper for a connector credential so Debug logs and errors never leak it.
@@ -1084,6 +1596,103 @@ impl std::fmt::Debug for ConnectorSecretInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConnectorSecret([REDACTED])")
     }
+}
+
+/// An account variable's value from Settings. `Debug` never prints it (it may be an API key).
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AccountEnvValue(pub(crate) String);
+
+impl std::fmt::Debug for AccountEnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountEnvValue([REDACTED])")
+    }
+}
+
+/// A folder path typed or pasted in Add project. `Debug` never prints it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct TypedFolderPath(pub(crate) String);
+
+impl std::fmt::Debug for TypedFolderPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TypedFolderPath([REDACTED])")
+    }
+}
+
+/// Turns a typed or pasted folder path into the path the folder dialog would have returned:
+/// surrounding whitespace and one pair of quotes are dropped and a leading `~` is the home
+/// folder. A relative path is refused. The daemon then checks it exactly as a picked folder.
+/// No error repeats the path.
+pub fn typed_folder(
+    raw: &str,
+    home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, CommandError> {
+    let fail = |code: &str, message: &str| CommandError {
+        code: code.into(),
+        message: message.into(),
+    };
+    let mut p = raw.trim();
+    for q in ['"', '\'', '`'] {
+        if p.len() >= 2 && p.starts_with(q) && p.ends_with(q) {
+            p = p[1..p.len() - 1].trim();
+            break;
+        }
+    }
+    if p.is_empty() {
+        return Err(fail("PROJECT.PATH_EMPTY", "Type or paste a folder path"));
+    }
+    if p.len() > MAX_PATH || p.chars().any(char::is_control) {
+        return Err(fail("PROJECT.PATH_INVALID", "That folder path isn't valid"));
+    }
+    let path = match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let home = home.ok_or_else(|| {
+                fail(
+                    "PROJECT.PATH_INVALID",
+                    "Tamma couldn't find your home folder",
+                )
+            })?;
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => std::path::PathBuf::from(p),
+    };
+    if !path.is_absolute() {
+        return Err(fail(
+            "PROJECT.PATH_RELATIVE",
+            "Type the folder's full path, starting from / or ~, not a relative path",
+        ));
+    }
+    Ok(path)
+}
+
+/// A sign-in code pasted in Settings. `Debug` never prints it, and no error repeats it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SignInCode(pub(crate) String);
+
+impl std::fmt::Debug for SignInCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignInCode([REDACTED])")
+    }
+}
+
+/// The longest sign-in code (or code page address) Settings sends.
+const MAX_SIGN_IN_CODE: usize = 16 * 1024;
+
+/// An environment variable name: letters, digits and underscores, not starting with a digit.
+fn env_name(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let valid = !t.is_empty()
+        && t.len() <= 128
+        && !t.as_bytes()[0].is_ascii_digit()
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(bad(
+            "Use letters, digits and underscores for the variable name, starting with a letter or underscore.",
+        ));
+    }
+    Ok(t.to_owned())
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -1246,6 +1855,24 @@ fn one() -> u32 {
     1
 }
 
+// The values tammad takes for these fields. A contract test in tammad's own workspace
+// (`crates/tamma-workflows/tests/shell_contract.rs`) reads these lists from this file and checks
+// them against tammad's, so the two can't drift apart again (v0.1.43 refused `dismiss` here).
+/// `requirements.route`: where a held chat message goes.
+const REQUIREMENTS_ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
+/// `requirements.respond`: the choices a requirements wait offers.
+const REQUIREMENTS_CHOICES: &[&str] = &["answer", "proceed", "escalate", "approve", "change"];
+/// `devruns.respond`: the choices a debug or coding run's wait offers.
+const DEVRUNS_CHOICES: &[&str] = &[
+    "answer",
+    "proceed",
+    "more_info",
+    "no_repro",
+    "escalate",
+    "retry",
+    "abort",
+];
+
 fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
@@ -1322,7 +1949,7 @@ fn device_label(label: &Option<String>) -> Result<Option<String>, CommandError> 
 
 /// Response keys that must never reach the WebView from a `brain.*` method. tammad never
 /// sends them; the host strips them anyway (defence in depth).
-const BRAIN_SECRET_KEYS: [&str; 3] = ["device_code", "seat_jwt", "refresh_token"];
+const BRAIN_SECRET_KEYS: [&str; 4] = ["device_code", "seat_jwt", "refresh_token", "ticket"];
 
 fn scrub_brain_secrets(method: &str, mut v: Value) -> Value {
     fn walk(v: &mut Value) {
@@ -1365,6 +1992,36 @@ fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
         )));
     }
     Ok(p)
+}
+
+/// Where a prompt edit is kept: `user` (this computer) or `project` (needs a project).
+fn prompt_scope(
+    scope: &Option<String>,
+    repo_path: &Option<String>,
+) -> Result<Option<&'static str>, CommandError> {
+    match scope.as_deref().map(str::trim) {
+        None => Ok(None),
+        Some("user") => Ok(Some("user")),
+        Some("project") if repo_path.is_some() => Ok(Some("project")),
+        Some("project") => Err(bad("scope `project` needs repo_path")),
+        Some(_) => Err(bad("scope must be `user` or `project`")),
+    }
+}
+
+/// A SaaS prompt role or action name (`senior_developer`, `code-review`, `_system`).
+fn prompt_name(field: &str, v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with('-')
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !ok {
+        return Err(bad(format!(
+            "{field} must be a lower-case prompt name (letters, digits, `-`, `_`)"
+        )));
+    }
+    Ok(t.to_owned())
 }
 
 fn opt_path(field: &str, v: &Option<String>) -> Result<Option<String>, CommandError> {
@@ -1489,6 +2146,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
         }
+        DaemonOp::WorkflowTiming { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.timing"
+        }
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,
@@ -1504,10 +2165,36 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcApproveStart {
             project_id,
             proposal_id,
+            test_command,
+            lint_command,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            for (key, command) in [
+                ("test_command", test_command),
+                ("lint_command", lint_command),
+            ] {
+                if let Some(command) = command {
+                    m.insert(key.into(), json!(text(key, command, MAX_BODY)?));
+                }
+            }
             "orc.approve_start"
+        }
+        DaemonOp::OrcDismissStart {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.dismiss_start"
+        }
+        DaemonOp::OrcStartProposal {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.start_proposal"
         }
         DaemonOp::OrcChat {
             project_id,
@@ -1691,8 +2378,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("seq".into(), json!(seq("seq", at)?));
             "activity.replay_state"
         }
-        DaemonOp::WorktreeList { repo_path } => {
+        DaemonOp::WorktreeList {
+            repo_path,
+            include_status,
+        } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(&mut m, "include_status", *include_status);
             "worktree.list"
         }
         DaemonOp::DiffPage {
@@ -1877,6 +2568,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.quota.probe"
         }
+        DaemonOp::LimitsTryAgain { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.limits.try_again"
+        }
         DaemonOp::ProviderAccountList { include_removed } => {
             if *include_removed {
                 m.insert("include_removed".into(), json!(true));
@@ -1990,7 +2685,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             binary,
             models,
             default_model,
+            context_tokens,
         } => {
+            if context_tokens.is_some_and(|w| w > 10_000_000) {
+                return Err(bad("context_tokens must be at most 10000000"));
+            }
+            put(&mut m, "context_tokens", *context_tokens);
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }
@@ -2063,6 +2763,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             "provider.detect"
         }
+        DaemonOp::ProviderToolsRefresh { force } => {
+            m.insert("force".into(), json!(force));
+            "provider.tools.refresh"
+        }
         DaemonOp::ProviderLoginTerminalStart {
             instance_id,
             rows,
@@ -2090,6 +2794,47 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_generation", *expected_generation);
             m.insert("credential".into(), validate_credential(credential)?);
             "provider.account.credential.set"
+        }
+        DaemonOp::ProviderAccountEnvSet {
+            instance_id,
+            expected_generation,
+            name,
+            value,
+            secret,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            let max = if *secret { 16 * 1024 } else { 4096 };
+            if value.0.len() > max || value.0.contains('\0') {
+                return Err(bad(format!(
+                    "The value must be at most {max} bytes without NUL characters."
+                )));
+            }
+            m.insert("value".into(), json!(value.0));
+            m.insert("secret".into(), json!(secret));
+            "provider.account.env.set"
+        }
+        DaemonOp::ProviderAccountEnvRemove {
+            instance_id,
+            expected_generation,
+            name,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            "provider.account.env.remove"
+        }
+        DaemonOp::ProviderSigninsDetect => {
+            // The tool folder variables this app was started with: Tamma never passes them on,
+            // but a folder set there is one of the person's sign-ins.
+            m.insert(
+                "inherited".into(),
+                json!(crate::account_env::inherited_tool_folders(
+                    &std::env::vars_os().collect::<Vec<_>>()
+                )),
+            );
+            "provider.signins.detect"
         }
         DaemonOp::ProviderAccountSignout {
             instance_id,
@@ -2121,6 +2866,48 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProviderLoginCancel { login_id } => {
             m.insert("login_id".into(), json!(id("login_id", login_id)?));
             "provider.account.login.cancel"
+        }
+        DaemonOp::ProviderLoginSubmitCode { login_id, code } => {
+            let code = code.0.trim();
+            if code.is_empty()
+                || code.len() > MAX_SIGN_IN_CODE
+                || code.chars().any(char::is_control)
+            {
+                return Err(bad("Paste the code from the Google page."));
+            }
+            m.insert("login_id".into(), json!(id("login_id", login_id)?));
+            m.insert("code".into(), json!(code));
+            "provider.account.login.submit_code"
+        }
+        DaemonOp::ProviderAgyVersion { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.version"
+        }
+        DaemonOp::ProviderAgyHint { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.hint"
+        }
+        DaemonOp::ProviderAgyUpdate { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.update"
+        }
+        DaemonOp::ProviderCliInstallPlan { driver } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            "provider.cli.install.plan"
+        }
+        DaemonOp::ProviderCliInstall {
+            driver,
+            confirmed,
+            allow_elevation,
+            rows,
+            cols,
+        } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("allow_elevation".into(), json!(allow_elevation));
+            put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
+            put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
+            "provider.cli.install"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -2186,7 +2973,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "reason",
                 reason
                     .as_deref()
-                    .map(|r| text("reason", r, 2_000))
+                    .map(|r| text("reason", r, MAX_DENY_REASON))
                     .transpose()?,
             );
             "provider.turn.approval.respond"
@@ -2257,6 +3044,102 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "provider.handoff.plan"
         }
         DaemonOp::GovernanceDialGet => "governance.dial.get",
+        DaemonOp::GovernanceEnvironmentsList => "governance.environments.list",
+        DaemonOp::GovernanceEnvironmentsSet { targets } => {
+            m.insert("targets".into(), environment_labels(targets)?);
+            "governance.environments.set"
+        }
+        DaemonOp::StorageReport => "storage.report",
+        DaemonOp::StorageRefresh => "storage.refresh",
+        DaemonOp::StorageClearPreview { section, row } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            "storage.clear.preview"
+        }
+        DaemonOp::StorageClear {
+            section,
+            row,
+            token,
+        } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            m.insert("token".into(), json!(id("token", token)?));
+            "storage.clear"
+        }
+        DaemonOp::GovernanceHostsList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.hosts.list"
+        }
+        DaemonOp::GovernanceHostsGrant {
+            project_id,
+            kind,
+            host,
+            port,
+            source_request_id,
+        } => {
+            let kind = kind.as_deref().unwrap_or("secret");
+            if !matches!(kind, "secret" | "lan") {
+                return Err(bad("kind must be secret or lan"));
+            }
+            let host = host.trim();
+            if host.is_empty()
+                || host.len() > 253
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(bad("host must be a host name"));
+            }
+            if port == &Some(0) {
+                return Err(bad("port must be 1-65535"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("kind".into(), json!(kind));
+            m.insert("host".into(), json!(host.to_ascii_lowercase()));
+            put(&mut m, "port", port.map(|p| json!(p)));
+            put(
+                &mut m,
+                "source_request_id",
+                opt_id("source_request_id", source_request_id)?,
+            );
+            "governance.hosts.grant"
+        }
+        DaemonOp::GovernanceHostsRevoke {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.revoke"
+        }
+        DaemonOp::GovernanceHostsClear {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.clear"
+        }
+        DaemonOp::GovernanceMemoryList { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "governance.memory.list"
+        }
+        DaemonOp::GovernanceMemoryRemove { entry_id } => {
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.memory.remove"
+        }
+        DaemonOp::GovernanceDesignBudgetGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.design_budget.get"
+        }
+        DaemonOp::GovernanceDesignBudgetSet { project_id, usd } => {
+            if !(0.0..=10_000.0).contains(usd) {
+                return Err(bad("usd must be 0 to 10000"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("usd".into(), json!(usd));
+            "governance.design_budget.set"
+        }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
                 return Err(bad("autonomy must be between 0 and 100"));
@@ -2264,6 +3147,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("value".into(), json!(value));
             put(&mut m, "surface", opt_id("surface", surface)?);
             "governance.dial.set"
+        }
+        DaemonOp::GovernanceTutorialStatus => "governance.tutorial.status",
+        DaemonOp::GovernanceTutorialLevels => "governance.tutorial.levels",
+        DaemonOp::GovernanceTutorialComplete {
+            version,
+            level,
+            ticks,
+        } => {
+            if !(0..=100).contains(level) {
+                return Err(bad("the starting level must be between 0 and 100"));
+            }
+            if ticks.is_empty() || ticks.len() > 8 {
+                return Err(bad("the tutorial needs its ticked statements"));
+            }
+            let mut checked = Vec::with_capacity(ticks.len());
+            for t in ticks {
+                checked.push(json!({
+                    "screen": t.screen,
+                    "statement": id("statement", &t.statement)?,
+                    "at": id("at", &t.at)?,
+                }));
+            }
+            m.insert("version".into(), json!(version));
+            m.insert("level".into(), json!(level));
+            m.insert("ticks".into(), Value::Array(checked));
+            "governance.tutorial.complete"
         }
         DaemonOp::RoutingOrderGet { role, project_id } => {
             m.insert("role".into(), json!(id("role", role)?));
@@ -2345,6 +3254,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_revision", *expected_revision);
             "provider.routing.switching.set"
         }
+        DaemonOp::SandboxLocalServerGet => "provider.sandbox.local_server",
+        DaemonOp::SandboxLocalServerSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "provider.sandbox.local_server.set"
+        }
         DaemonOp::ProjectTammaModelClear { project_id } => {
             let project = id("project_id", project_id)?;
             m.insert("chain_id".into(), json!(project_tamma_chain(&project)?));
@@ -2353,6 +3267,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::TammaStatus { project_id } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "orc.status"
+        }
+        DaemonOp::RoutingSwitchAccept {
+            workflow_id,
+            offer_id,
+            instance_id,
+            model,
+        } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert("offer_id".into(), json!(id("offer_id", offer_id)?));
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            if let Some(model) = model.as_deref().filter(|m| !m.is_empty()) {
+                m.insert("model".into(), json!(model_id("model", model)?));
+            }
+            "provider.routing.switch.accept"
         }
         DaemonOp::RoutingSimulate {
             role,
@@ -2368,7 +3296,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
             "provider.routing.simulate"
         }
-        DaemonOp::ProjectAdd { .. } => "project.add",
+        DaemonOp::ProjectAdd { drop_token, path } => {
+            if drop_token.is_some() && path.is_some() {
+                return Err(bad(
+                    "Add a project from a dropped folder or a typed path, not both",
+                ));
+            }
+            "project.add"
+        }
         DaemonOp::ProjectRename { project_id, name } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("name".into(), json!(text("name", name, 200)?));
@@ -2377,6 +3312,67 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProjectRemove { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.remove"
+        }
+        DaemonOp::ProjectGitStatus { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_status"
+        }
+        DaemonOp::ProjectGitInit { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_init"
+        }
+        DaemonOp::ProjectJevReasoningGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.jev_reasoning.get"
+        }
+        DaemonOp::ProjectJevReasoningSet {
+            project_id,
+            enabled,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("enabled".into(), json!(enabled));
+            "project.jev_reasoning.set"
+        }
+        DaemonOp::SecretHookStatus => "secret_hook.status",
+        DaemonOp::SecretHookSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "secret_hook.set"
+        }
+        DaemonOp::ProjectSecretHookSet {
+            project_id,
+            enabled,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("enabled".into(), json!(enabled));
+            "project.secret_hook.set"
+        }
+        DaemonOp::RepoHygieneStatus { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "repo.hygiene.status"
+        }
+        DaemonOp::RepoHygieneRun {
+            project_id,
+            trigger,
+        } => {
+            if !matches!(trigger.as_str(), "project-opened" | "chat-request") {
+                return Err(bad("trigger must be project-opened or chat-request"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("trigger".into(), json!(trigger));
+            "repo.hygiene.run"
+        }
+        DaemonOp::RepoHygieneProposal { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "repo.hygiene.proposal"
+        }
+        DaemonOp::RepoHygieneKeep { workflow_id, path } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert("path".into(), json!(text("path", path, 4096)?));
+            "repo.hygiene.keep"
+        }
+        DaemonOp::RepoHygieneReplaced { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "repo.hygiene.replaced"
         }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
@@ -2460,6 +3456,44 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("path".into(), json!(p));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.provenance"
+        }
+        DaemonOp::ConfigPrompts { repo_path } => {
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompts"
+        }
+        DaemonOp::ConfigPromptSet {
+            role,
+            action,
+            body,
+            repo_path,
+            scope,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            m.insert("body".into(), json!(text("body", body, MAX_CONFIG)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "scope",
+                prompt_scope(scope, repo_path)?.map(str::to_owned),
+            );
+            "config.prompt_set"
+        }
+        DaemonOp::ConfigPromptReset {
+            role,
+            action,
+            repo_path,
+            scope,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "scope",
+                prompt_scope(scope, repo_path)?.map(str::to_owned),
+            );
+            "config.prompt_reset"
         }
         DaemonOp::ConfigSetLocal {
             path,
@@ -2571,6 +3605,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             reason,
             wait,
             choice,
+            answers,
+            lint_command,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -2586,7 +3622,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     if f.chars().count() > 4000 {
                         return Err(bad("feedback must be at most 4000 characters"));
                     }
-                    Some(text("feedback", f, MAX_BODY)?)
+                    let validated = text("feedback", f, MAX_BODY)?;
+                    if validated.trim().is_empty() {
+                        None
+                    } else {
+                        Some(validated)
+                    }
                 }
                 None => None,
             };
@@ -2599,9 +3640,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 }
                 None => None,
             };
-            if resp == "request_revision" && !fb.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(bad("request_revision requires non-empty feedback"));
-            }
+            // `not_done` tasks allow `request_revision` ("Check again" / "Address N review
+            // comments") without feedback; `tammad` enforces non-empty feedback for all other
+            // task kinds where it can inspect the task's subject.
             m.insert("task_id".into(), json!(id("task_id", task_id)?));
             m.insert("expected_revision".into(), json!(expected_revision));
             m.insert(
@@ -2621,6 +3662,38 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     return Err(bad("choice must be option_<n> and only with accept"));
                 }
                 m.insert("choice".into(), json!(c));
+            }
+            if let Some(answers) = answers {
+                if resp != "accept" || answers.is_empty() || answers.len() > 128 {
+                    return Err(bad("answers must be 1 to 128 answers, only with accept"));
+                }
+                // Well inside the daemon's 1 MiB frame, with room for the rest of the request.
+                const MAX_ANSWERS_BYTES: usize = 512 * 1024;
+                if answers.iter().map(|a| a.answer.len()).sum::<usize>() > MAX_ANSWERS_BYTES {
+                    return Err(bad("the answers are too long together; shorten some"));
+                }
+                let mut out = Vec::with_capacity(answers.len());
+                for a in answers {
+                    if a.answer.chars().count() > 4000 {
+                        return Err(bad("an answer must be at most 4000 characters"));
+                    }
+                    out.push(json!({
+                        "questionId": id("questionId", &a.question_id)?,
+                        "answer": text("answer", &a.answer, MAX_BODY)?,
+                    }));
+                }
+                m.insert("answers".into(), json!(out));
+            }
+            if let Some(lint) = lint_command {
+                if !["accept", "request_revision"].contains(&resp) || lint.chars().count() > 4000 {
+                    return Err(bad(
+                        "lint_command must be at most 4000 characters, only with accept or request_revision",
+                    ));
+                }
+                m.insert(
+                    "lint_command".into(),
+                    json!(text("lint_command", lint, MAX_BODY)?),
+                );
             }
             "task.respond"
         }
@@ -2792,7 +3865,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "tracker.linear.doc.reconcile"
         }
         DaemonOp::LawhPublishDocument { document, project } => {
-            let body = serde_json::to_string(&document.body).map_err(|e| bad(e.to_string()))?;
+            let body = document.body.to_string();
             if body.len() > MAX_CONFIG || !document.body.is_object() {
                 return Err(bad(format!(
                     "document body must be a JSON object of at most {MAX_CONFIG} bytes"
@@ -2966,8 +4039,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::BrainWorkflowConsent {} => "brain.workflow_consent",
         DaemonOp::BrainStatus {} => "brain.status",
-        DaemonOp::BrainConfigure { tamma_ai_enabled } => {
+        DaemonOp::BrainConfigure {
+            tamma_ai_enabled,
+            engine,
+        } => {
             put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
+            match engine.as_deref() {
+                None => {}
+                Some(e @ ("full" | "lite")) => {
+                    m.insert("engine".into(), json!(e));
+                }
+                Some(_) => return Err(bad("engine must be full or lite")),
+            }
             "brain.configure"
         }
         DaemonOp::BrainDeviceRegister { label } => {
@@ -2987,6 +4070,24 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "brain.login.cancel"
         }
         DaemonOp::BrainLogout {} => "brain.logout",
+        DaemonOp::BrainGithubStatus {} => "brain.github.status",
+        DaemonOp::BrainGithubConnectStart {} => "brain.github.connect.start",
+        DaemonOp::BrainGithubConnectCode { code } => {
+            let code = code.trim();
+            if code.is_empty()
+                || code.chars().count() > 32
+                || !code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ' ')
+            {
+                return Err(bad("code must look like ABCDE-12345"));
+            }
+            m.insert("code".into(), json!(code));
+            "brain.github.connect.code"
+        }
+        DaemonOp::BrainGithubConnectCancel {} => "brain.github.connect.cancel",
+        DaemonOp::BrainGithubDisconnect {} => "brain.github.disconnect",
+        DaemonOp::BrainGithubSync {} => "brain.github.sync",
         DaemonOp::BrainDeviceRevoke { device_id } => {
             put(&mut m, "device_id", opt_id("device_id", device_id)?);
             "brain.device.revoke"
@@ -3052,6 +4153,194 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::BrainRunCancel { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "brain.run.cancel"
+        }
+        DaemonOp::BrainRunPending { run_id } => {
+            put(&mut m, "run_id", opt_id("run_id", run_id)?);
+            "brain.run.pending"
+        }
+        DaemonOp::BrainRunRespond {
+            run_id,
+            wait_id,
+            choice,
+            answer,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            m.insert("choice".into(), json!(id("choice", choice)?));
+            if let Some(a) = answer
+                .as_ref()
+                .map(|a| a.0.trim())
+                .filter(|a| !a.is_empty())
+            {
+                if a.chars().count() > 4_000 || a.contains('\0') {
+                    return Err(bad("answer must be at most 4000 characters"));
+                }
+                m.insert("answer".into(), json!(a));
+            }
+            m.insert("answered_by".into(), json!("user"));
+            "brain.run.respond"
+        }
+        DaemonOp::RequirementsList {
+            project_id,
+            thread_id,
+            open_only,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "open_only", *open_only);
+            "requirements.list"
+        }
+        DaemonOp::RequirementsGet { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "requirements.get"
+        }
+        DaemonOp::RequirementsResume {
+            project_id,
+            thread_id,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            "requirements.resume"
+        }
+        DaemonOp::RequirementsRespond {
+            run_id,
+            wait_id,
+            choice,
+            answers,
+            note,
+            change,
+            command_id,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            let choice = id("choice", choice)?;
+            if !REQUIREMENTS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    REQUIREMENTS_CHOICES.join(", ")
+                )));
+            }
+            m.insert("choice".into(), json!(choice));
+            if answers.len() > MAX_REQUIREMENTS_ANSWERS {
+                return Err(bad(format!(
+                    "at most {MAX_REQUIREMENTS_ANSWERS} answers at a time"
+                )));
+            }
+            let mut list = Vec::new();
+            for a in answers {
+                if let Some(text) = requirements_text("answer", &a.answer)? {
+                    list.push(
+                        json!({"question_id": id("question_id", &a.question_id)?, "answer": text}),
+                    );
+                }
+            }
+            if !list.is_empty() {
+                m.insert("answers".into(), Value::Array(list));
+            }
+            if let Some(n) = note.as_ref() {
+                put(&mut m, "note", requirements_text("note", n)?);
+            }
+            if let Some(c) = change.as_ref() {
+                put(&mut m, "change", requirements_text("change", c)?);
+            }
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "requirements.respond"
+        }
+        DaemonOp::RequirementsRoute {
+            run_id,
+            message_id,
+            route,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("message_id".into(), json!(id("message_id", message_id)?));
+            if !REQUIREMENTS_ROUTES.contains(&route.as_str()) {
+                return Err(bad(format!(
+                    "route must be one of {}",
+                    REQUIREMENTS_ROUTES.join(", ")
+                )));
+            }
+            m.insert("route".into(), json!(route));
+            "requirements.route"
+        }
+        DaemonOp::RequirementsCancel { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "requirements.cancel"
+        }
+        DaemonOp::DevrunsList {
+            project_id,
+            thread_id,
+            open_only,
+            limit,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "open_only", *open_only);
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 200)));
+            "devruns.list"
+        }
+        DaemonOp::DevrunsGet { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "devruns.get"
+        }
+        DaemonOp::DevrunsResume {
+            project_id,
+            thread_id,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            "devruns.resume"
+        }
+        DaemonOp::DevrunsRespond {
+            run_id,
+            wait_id,
+            choice,
+            answers,
+            note,
+            command_id,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            let choice = id("choice", choice)?;
+            // `retry` tries a step again after the agent's broken shell was fixed; the daemon
+            // takes it only at a wait that offers it, never at a coding run's hand-off (whose
+            // retry comes from its debug run).
+            if !DEVRUNS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    DEVRUNS_CHOICES.join(", ")
+                )));
+            }
+            m.insert("choice".into(), json!(choice));
+            if answers.len() > MAX_REQUIREMENTS_ANSWERS {
+                return Err(bad(format!(
+                    "at most {MAX_REQUIREMENTS_ANSWERS} answers at a time"
+                )));
+            }
+            let mut list = Vec::new();
+            for a in answers {
+                if let Some(text) = requirements_text("answer", &a.answer)? {
+                    list.push(
+                        json!({"question_id": id("question_id", &a.question_id)?, "answer": text}),
+                    );
+                }
+            }
+            if !list.is_empty() {
+                m.insert("answers".into(), Value::Array(list));
+            }
+            if let Some(n) = note.as_ref() {
+                put(&mut m, "note", requirements_text("note", n)?);
+            }
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.respond"
+        }
+        DaemonOp::DevrunsCancel { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "devruns.cancel"
+        }
+        DaemonOp::DevrunsRetry { run_id, command_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.retry"
         }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
@@ -3228,6 +4517,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
         DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
+        DaemonOp::ConnectorJuiceStatus {} => "connector.juice.status",
+        DaemonOp::ConnectorJuiceSignInStart {} => "connector.juice.sign_in.start",
+        DaemonOp::ConnectorJuiceSignInCancel {} => "connector.juice.sign_in.cancel",
+        DaemonOp::ConnectorJuiceKeySet { key } => {
+            let trimmed = key.0.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(bad("Juice key must be 1-512 printable characters"));
+            }
+            m.insert("key".into(), json!(trimmed));
+            "connector.juice.key.set"
+        }
+        DaemonOp::ConnectorJuiceSignOut {} => "connector.juice.sign_out",
     };
     Ok((method, Value::Object(m)))
 }
@@ -3262,7 +4563,9 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 11] = [
+const SURFACED_CODE_FAMILIES: [&str; 14] = [
+    // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
+    "PROJECT.",
     "ROLES.",
     "ENTITLEMENT.",
     "WORKFLOW.",
@@ -3274,6 +4577,11 @@ const SURFACED_CODE_FAMILIES: [&str; 11] = [
     "DEVICE.",
     "REMOTE.",
     "SAQR.",
+    // The test command card's refusals (a lint command that isn't one), shown in the UI's
+    // language.
+    "TEST_COMMAND.",
+    // Settings → Storage: a clear refused because the thing is in use or kept for good.
+    "STORAGE.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -3290,6 +4598,11 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
             .all(|c| c.is_ascii_uppercase() || c == '.' || c == '_');
     (well_formed && SURFACED_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
         .then(|| code.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) fn client_error_for_test(e: ClientError) -> CommandError {
+    client_error(e)
 }
 
 fn client_error(e: ClientError) -> CommandError {
@@ -3309,15 +4622,20 @@ fn client_error(e: ClientError) -> CommandError {
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
     let raw = match op {
-        DaemonOp::ConnectorAccountBind { secret, .. } => Some(secret.0.trim()),
+        DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
+        DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
+        DaemonOp::ConnectorJuiceKeySet { key } => key.0.trim(),
+        DaemonOp::ProviderAccountEnvSet {
+            value,
+            secret: true,
+            ..
+        } => value.0.trim(),
         DaemonOp::SecretRequestAnswer { value: Some(v), .. }
-        | DaemonOp::ProviderSecretEnvSet { value: Some(v), .. } => Some(v.0.trim()),
-        _ => None,
+        | DaemonOp::ProviderSecretEnvSet { value: Some(v), .. } => v.0.trim(),
+        _ => "",
     };
-    if let Some(raw) = raw.filter(|r| !r.is_empty()) {
-        if err.message.contains(raw) {
-            err.message = err.message.replace(raw, "[redacted]");
-        }
+    if !raw.is_empty() && err.message.contains(raw) {
+        err.message = err.message.replace(raw, "[redacted]");
     }
     err
 }
@@ -3337,24 +4655,100 @@ pub async fn execute_with_client(
 }
 
 #[tauri::command]
-pub async fn pick_account_folder(
-    app: tauri::AppHandle,
+pub async fn pick_account_folder<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
-    pick_folder_native(&app).await
+    let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
+    // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
+    #[cfg(target_os = "macos")]
+    {
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_folder_macos(&options),
+        )
+        .await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pick_folder_with_plugin(&app, options.start).await
+    }
 }
 
-async fn pick_folder_native(
-    app: &tauri::AppHandle,
+/// "Choose the file…" for a tool Tamma didn't find: the person picks the program. Only a path
+/// comes back; it is saved through `provider_account_update` like a typed one (Desktop only).
+#[tauri::command]
+pub async fn pick_tool_binary<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
+    // The native panel can show hidden folders such as `~/.local/bin`; the dialog plugin cannot.
+    #[cfg(target_os = "macos")]
+    {
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_file_macos(&options),
+        )
+        .await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut dialog = app.dialog().file();
+        if let Some(start) = options.start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_file(move |file| {
+            let _ = send.send(file);
+        });
+        picked_path(recv).await
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn pick_on_main_thread(
+    queue: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+    pick: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    queue(Box::new(move || {
+        let _ = send.send(pick());
+    }))
+    .map_err(|e| CommandError {
+        code: "DIALOG.OPEN".into(),
+        message: e.to_string(),
+    })?;
+    recv.await.map_err(|_| picker_closed())
+}
+
+fn picker_closed() -> CommandError {
+    CommandError {
+        code: "DIALOG.CLOSED".into(),
+        message: "Folder picker closed".into(),
+    }
+}
+
+/// The plain folder picker (projects, and account folders off macOS).
+async fn pick_folder_with_plugin<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    start: Option<std::path::PathBuf>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
     let (send, recv) = tokio::sync::oneshot::channel();
-    app.dialog().file().pick_folder(move |folder| {
+    let mut dialog = app.dialog().file();
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_folder(move |folder| {
         let _ = send.send(folder);
     });
-    let folder = recv.await.map_err(|_| CommandError {
-        code: "DIALOG.CLOSED".into(),
-        message: "Folder picker closed".into(),
-    })?;
+    picked_path(recv).await
+}
+
+async fn picked_path(
+    recv: tokio::sync::oneshot::Receiver<Option<tauri_plugin_dialog::FilePath>>,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let folder = recv.await.map_err(|_| picker_closed())?;
     folder
         .map(|f| {
             f.into_path().map_err(|e| CommandError {
@@ -3394,24 +4788,30 @@ where
 
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
-pub async fn daemon_call(
-    app: tauri::AppHandle,
+pub async fn daemon_call<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     link: Link<'_>,
     op: DaemonOp,
 ) -> Result<Value, CommandError> {
     run_daemon_op(
         &op,
         || async {
+            use tauri::Manager;
             if let DaemonOp::ProjectAdd {
                 drop_token: Some(token),
+                ..
             } = &op
             {
-                use tauri::Manager;
                 Ok(app
                     .state::<crate::ipc::BridgeState>()
                     .take_dropped_folder(token))
+            } else if let DaemonOp::ProjectAdd {
+                path: Some(typed), ..
+            } = &op
+            {
+                typed_folder(&typed.0, app.path().home_dir().ok().as_deref()).map(Some)
             } else {
-                pick_folder_native(&app).await
+                pick_folder_with_plugin(&app, None).await
             }
         },
         |method, params| async move {
@@ -3419,14 +4819,8 @@ pub async fn daemon_call(
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
             })?;
-            let result = if method == "orc.chat" {
-                client
-                    .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
-                    .await
-            } else {
-                client.call(method, params).await
-            };
-            result.map_err(client_error)
+            // `call` waits as long as the method needs (a chat turn can take minutes).
+            client.call(method, params).await.map_err(client_error)
         },
     )
     .await
@@ -3454,9 +4848,247 @@ mod tests {
     }
 
     #[test]
+    fn repo_hygiene_run_accepts_only_desktop_triggers() {
+        for trigger in ["project-added", "schedule", "bogus"] {
+            let bad = op(json!({"op":"repo_hygiene_run","project_id":"p1","trigger":trigger}));
+            assert!(plan(&bad.unwrap()).is_err(), "{trigger}");
+        }
+    }
+
+    #[test]
+    fn requirements_answers_reach_tammad_as_typed_and_bad_shapes_are_refused() {
+        let respond = op(
+            json!({"op": "requirements_respond", "run_id": "req-1", "wait_id": "w1",
+            "choice": "answer", "note": "  NOTE-CANARY  ",
+            "answers": [{"question_id": "r1q1", "answer": "ANSWER-CANARY"},
+                        {"question_id": "r1q2", "answer": "   "}]}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("CANARY"));
+        let (method, params) = plan(&respond).unwrap();
+        assert_eq!(method, "requirements.respond");
+        assert_eq!(
+            params["answers"],
+            json!([{"question_id": "r1q1", "answer": "ANSWER-CANARY"}])
+        );
+        assert_eq!(params["note"], "NOTE-CANARY");
+        let bad_choice = op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "delete"}),
+        )
+        .unwrap();
+        assert!(plan(&bad_choice).is_err());
+        let long = op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "change", "change": "x".repeat(8_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
+        let bad_route = op(
+            json!({"op": "requirements_route", "run_id": "r", "message_id": "m",
+            "route": "drop"}),
+        )
+        .unwrap();
+        assert!(plan(&bad_route).is_err());
+        // Every route tammad takes passes, Dismiss included: a saved message can be cleared.
+        for route in ["answer", "new_request", "dismiss"] {
+            let routed = op(json!({"op": "requirements_route", "run_id": "r",
+                "message_id": "m", "route": route}))
+            .unwrap();
+            let (method, params) = plan(&routed).unwrap();
+            assert_eq!(method, "requirements.route");
+            assert_eq!(params["route"], route);
+        }
+        assert!(op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "answer", "answered_by": "automation"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn devrun_answers_reach_tammad_as_typed_and_bad_shapes_are_refused() {
+        let respond = op(
+            json!({"op": "devruns_respond", "run_id": "dbg-1", "wait_id": "w1",
+            "choice": "answer", "note": "  NOTE-CANARY  ", "command_id": "c-1",
+            "answers": [{"question_id": "s1q1", "answer": "ANSWER-CANARY"},
+                        {"question_id": "s1q2", "answer": "   "}]}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("CANARY"));
+        let (method, params) = plan(&respond).unwrap();
+        assert_eq!(method, "devruns.respond");
+        assert_eq!(
+            params["answers"],
+            json!([{"question_id": "s1q1", "answer": "ANSWER-CANARY"}])
+        );
+        assert_eq!(params["note"], "NOTE-CANARY");
+        assert_eq!(params["command_id"], "c-1");
+        for choice in [
+            "proceed",
+            "more_info",
+            "no_repro",
+            "escalate",
+            "retry",
+            "abort",
+        ] {
+            let ok = op(
+                json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
+            )
+            .unwrap();
+            assert!(plan(&ok).is_ok(), "{choice}");
+        }
+        // Closed choices only (the daemon refuses a person's `retry` at a coding hand-off).
+        for choice in ["expired", "approve", "delete"] {
+            let bad = op(
+                json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
+            )
+            .unwrap();
+            assert!(plan(&bad).is_err(), "{choice}");
+        }
+        let long = op(
+            json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w",
+            "choice": "more_info", "note": "x".repeat(8_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
+        let bad_id = op(json!({"op": "devruns_get", "run_id": "  "})).unwrap();
+        assert!(plan(&bad_id).is_err());
+        // Nobody but the person answers from here.
+        assert!(op(
+            json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w",
+            "choice": "answer", "answered_by": "automation"})
+        )
+        .is_err());
+        let (_, params) =
+            plan(&op(json!({"op": "devruns_list", "limit": 100_000})).unwrap()).unwrap();
+        assert_eq!(params["limit"], 200);
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (json!({"op":"requirements_list"}), "requirements.list"),
+            (
+                json!({"op":"requirements_get","run_id":"req-1"}),
+                "requirements.get",
+            ),
+            (
+                json!({"op":"requirements_resume","project_id":"p1","thread_id":"orc:p1"}),
+                "requirements.resume",
+            ),
+            (
+                json!({"op":"requirements_respond","run_id":"req-1","wait_id":"w1","choice":"answer",
+                    "answers":[{"question_id":"r1q1","answer":"Admins"}]}),
+                "requirements.respond",
+            ),
+            (
+                json!({"op":"requirements_route","run_id":"req-1","message_id":"m1","route":"new_request"}),
+                "requirements.route",
+            ),
+            (
+                json!({"op":"requirements_cancel","run_id":"req-1"}),
+                "requirements.cancel",
+            ),
+            (
+                json!({"op":"devruns_list","open_only":false,"limit":50}),
+                "devruns.list",
+            ),
+            (json!({"op":"devruns_get","run_id":"dbg-1"}), "devruns.get"),
+            (
+                json!({"op":"devruns_resume","project_id":"p1","thread_id":"orc:p1"}),
+                "devruns.resume",
+            ),
+            (
+                json!({"op":"devruns_respond","run_id":"dbg-1","wait_id":"w1","choice":"no_repro"}),
+                "devruns.respond",
+            ),
+            (
+                json!({"op":"devruns_cancel","run_id":"dbg-1"}),
+                "devruns.cancel",
+            ),
+            (
+                json!({"op":"devruns_retry","run_id":"dbg-1","command_id":"c1"}),
+                "devruns.retry",
+            ),
+            (
+                json!({"op":"governance_environments_list"}),
+                "governance.environments.list",
+            ),
+            (
+                json!({"op":"governance_environments_set","targets":[
+                    {"kind":"ssh","name":"web-1","environment":"dev","read_only_role":true}
+                ]}),
+                "governance.environments.set",
+            ),
+            (
+                json!({"op":"governance_hosts_list","project_id":"p1"}),
+                "governance.hosts.list",
+            ),
+            (json!({"op":"storage_report"}), "storage.report"),
+            (json!({"op":"storage_refresh"}), "storage.refresh"),
+            (
+                json!({"op":"storage_clear_preview","section":"logs","row":"old_logs"}),
+                "storage.clear.preview",
+            ),
+            (
+                json!({"op":"storage_clear","section":"worktrees","row":"worktree:wt-1","token":"0a1b2c"}),
+                "storage.clear",
+            ),
+            (
+                json!({"op":"governance_hosts_grant","project_id":"p1","host":"api.vendor.example",
+                       "port":8443,"source_request_id":"r1"}),
+                "governance.hosts.grant",
+            ),
+            (
+                json!({"op":"governance_hosts_revoke","project_id":"p1","entry_id":"ah-1"}),
+                "governance.hosts.revoke",
+            ),
+            (
+                json!({"op":"governance_hosts_clear","project_id":"p1","entry_id":"ci-1"}),
+                "governance.hosts.clear",
+            ),
+            (
+                json!({"op":"governance_design_budget_get","project_id":"p1"}),
+                "governance.design_budget.get",
+            ),
+            (
+                json!({"op":"governance_design_budget_set","project_id":"p1","usd":20.0}),
+                "governance.design_budget.set",
+            ),
+            (
+                json!({"op":"repo_hygiene_status","project_id":"p1"}),
+                "repo.hygiene.status",
+            ),
+            (
+                json!({"op":"repo_hygiene_run","project_id":"p1","trigger":"project-opened"}),
+                "repo.hygiene.run",
+            ),
+            (
+                json!({"op":"repo_hygiene_proposal","workflow_id":"wf-1"}),
+                "repo.hygiene.proposal",
+            ),
+            (
+                json!({"op":"orc_start_proposal","project_id":"p1","proposal_id":"prop-1"}),
+                "orc.start_proposal",
+            ),
+            (
+                json!({"op":"repo_hygiene_keep","workflow_id":"wf-1","path":"a b/.env"}),
+                "repo.hygiene.keep",
+            ),
+            (
+                json!({"op":"repo_hygiene_replaced","project_id":"p1"}),
+                "repo.hygiene.replaced",
+            ),
+            (
+                json!({"op":"governance_tutorial_status"}),
+                "governance.tutorial.status",
+            ),
+            (
+                json!({"op":"governance_tutorial_levels"}),
+                "governance.tutorial.levels",
+            ),
             (
                 json!({"op":"governance_dial_set","value":0}),
                 "governance.dial.set",
@@ -3512,6 +5144,31 @@ mod tests {
             (
                 json!({"op":"project_tamma_model_clear","project_id":"p"}),
                 "provider.routing.chain.remove",
+            ),
+            (
+                json!({"op":"project_git_status","project_id":"p"}),
+                "project.git_status",
+            ),
+            (
+                json!({"op":"project_git_init","project_id":"p"}),
+                "project.git_init",
+            ),
+            (
+                json!({"op":"project_jev_reasoning_get","project_id":"p"}),
+                "project.jev_reasoning.get",
+            ),
+            (
+                json!({"op":"project_jev_reasoning_set","project_id":"p","enabled":true}),
+                "project.jev_reasoning.set",
+            ),
+            (json!({"op":"secret_hook_status"}), "secret_hook.status"),
+            (
+                json!({"op":"secret_hook_set","enabled":false}),
+                "secret_hook.set",
+            ),
+            (
+                json!({"op":"project_secret_hook_set","project_id":"p","enabled":null}),
+                "project.secret_hook.set",
             ),
             (json!({"op":"roles_get"}), "provider.roles.get"),
             (
@@ -3586,6 +5243,10 @@ mod tests {
                 "provider.quota.probe",
             ),
             (
+                json!({"op": "limits_try_again", "instance_id": "a"}),
+                "provider.limits.try_again",
+            ),
+            (
                 json!({"op": "provider_account_list"}),
                 "provider.account.list",
             ),
@@ -3600,6 +5261,10 @@ mod tests {
             (
                 json!({"op": "provider_detect", "driver": "claudeAgent"}),
                 "provider.detect",
+            ),
+            (
+                json!({"op": "provider_tools_refresh", "force": true}),
+                "provider.tools.refresh",
             ),
             (
                 json!({"op": "provider_login_terminal_start", "instance_id": "claude-main", "rows": 24, "cols": 80}),
@@ -3618,6 +5283,14 @@ mod tests {
                 "provider.account.signout",
             ),
             (
+                json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "Z_AI_API_KEY", "value": "k", "secret": true}),
+                "provider.account.env.set",
+            ),
+            (
+                json!({"op": "provider_account_env_remove", "instance_id": "glm", "name": "Z_AI_API_KEY"}),
+                "provider.account.env.remove",
+            ),
+            (
                 json!({"op": "provider_setup_check", "instance_id": "a"}),
                 "provider.account.setup.check",
             ),
@@ -3632,6 +5305,30 @@ mod tests {
             (
                 json!({"op": "provider_login_cancel", "login_id": "l1"}),
                 "provider.account.login.cancel",
+            ),
+            (
+                json!({"op": "provider_login_submit_code", "login_id": "l1", "code": "4/abc"}),
+                "provider.account.login.submit_code",
+            ),
+            (
+                json!({"op": "provider_agy_version", "instance_id": "a"}),
+                "provider.account.agy.version",
+            ),
+            (
+                json!({"op": "provider_agy_hint", "instance_id": "a"}),
+                "provider.account.agy.hint",
+            ),
+            (
+                json!({"op": "provider_agy_update", "instance_id": "a"}),
+                "provider.account.agy.update",
+            ),
+            (
+                json!({"op": "provider_cli_install_plan", "driver": "acpRegistry:kimi-code"}),
+                "provider.cli.install.plan",
+            ),
+            (
+                json!({"op": "provider_cli_install", "driver": "claudeAgent", "confirmed": true, "rows": 24, "cols": 88}),
+                "provider.cli.install",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),
@@ -3650,7 +5347,7 @@ mod tests {
                 "provider.turn.cancel",
             ),
             (
-                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"}),
+                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_once"}),
                 "provider.turn.approval.respond",
             ),
             (
@@ -3665,6 +5362,10 @@ mod tests {
             (
                 json!({"op": "routing_simulate", "role": "coder"}),
                 "provider.routing.simulate",
+            ),
+            (
+                json!({"op": "routing_switch_accept", "workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "claude-msd", "model": "opus"}),
+                "provider.routing.switch.accept",
             ),
             (
                 json!({"op": "thread_tree", "thread_id": "th-1"}),
@@ -3689,6 +5390,15 @@ mod tests {
             (
                 json!({"op": "config_set_local", "path": "agents.messaging.enabled", "value": false}),
                 "config.set_local",
+            ),
+            (json!({"op": "config_prompts"}), "config.prompts"),
+            (
+                json!({"op": "config_prompt_set", "role": "senior_developer", "action": "code-review", "body": "Review it."}),
+                "config.prompt_set",
+            ),
+            (
+                json!({"op": "config_prompt_reset", "role": "tester", "action": "_system"}),
+                "config.prompt_reset",
             ),
             (
                 json!({"op": "import_legacy", "archive_path": "/tmp/export.tar", "dry_run": true}),
@@ -3735,11 +5445,20 @@ mod tests {
                 json!({"op": "linear_doc_reconcile", "publication_id": "pub-1"}),
                 "tracker.linear.doc.reconcile",
             ),
+            (
+                json!({"op": "provider_signins_detect"}),
+                "provider.signins.detect",
+            ),
         ];
         for (raw, method) in cases {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(plan(&parsed).expect("valid op").0, method, "{raw}");
         }
+        // Decision 15: "allow_session" is removed and must be rejected at the host boundary.
+        assert!(
+            op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"})).is_err(),
+            "allow_session must be rejected"
+        );
     }
 
     #[test]
@@ -3778,6 +5497,17 @@ mod tests {
         );
         let respond = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": "no"})).unwrap();
         assert_eq!(plan(&respond).unwrap().1["decision"], "deny");
+        assert_eq!(
+            MAX_DENY_REASON,
+            tamma_providers::turns::DENY_REASON_MAX_BYTES
+        );
+        let arabic = "ل".repeat(MAX_DENY_REASON / 2);
+        let deny_with = |reason: &str| {
+            let o = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": reason})).unwrap();
+            plan(&o).map(|(_, params)| params)
+        };
+        assert_eq!(deny_with(&arabic).unwrap()["reason"], arabic);
+        assert!(deny_with(&format!("{arabic}x")).is_err());
         let events =
             op(json!({"op": "provider_turn_events", "turn_id": "t", "limit": 5000})).unwrap();
         let (_, params) = plan(&events).unwrap();
@@ -3794,6 +5524,10 @@ mod tests {
             (json!({"op": "brain_status"}), "brain.status"),
             (
                 json!({"op": "brain_configure", "tamma_ai_enabled": true}),
+                "brain.configure",
+            ),
+            (
+                json!({"op": "brain_configure", "engine": "lite"}),
                 "brain.configure",
             ),
             (
@@ -3817,6 +5551,11 @@ mod tests {
                 json!({"op": "brain_run_cancel", "run_id": "run-1"}),
                 "brain.run.cancel",
             ),
+            (json!({"op": "brain_run_pending"}), "brain.run.pending"),
+            (
+                json!({"op": "brain_run_respond", "run_id": "run-1", "wait_id": "wait-1", "choice": "approve"}),
+                "brain.run.respond",
+            ),
         ];
         for (raw, method) in cases {
             let parsed = op(raw.clone()).unwrap();
@@ -3835,7 +5574,29 @@ mod tests {
         // No credential-carrying op exists, and credentials / custom workflows are refused by
         // shape.
         assert!(op(json!({"op": "brain_auth_set_session", "seat_jwt": "x"})).is_err());
+        // An answer reaches tammad as typed and is never printed by `Debug`.
+        let answer = "ANSWER-CANARY ship it";
+        let respond = op(
+            json!({"op": "brain_run_respond", "run_id": "run-1", "wait_id": "wait-1",
+            "choice": "approve", "answer": answer}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("ANSWER-CANARY"));
+        let (_, params) = plan(&respond).unwrap();
+        assert_eq!(params["answer"], answer);
+        assert_eq!(params["answered_by"], "user");
+        let long = op(
+            json!({"op": "brain_run_respond", "run_id": "r", "wait_id": "w",
+            "choice": "c", "answer": "x".repeat(4_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
         assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
+        let fast = op(json!({"op": "brain_configure", "engine": "fast"})).unwrap();
+        assert!(plan(&fast).is_err());
+        let (_, params) =
+            plan(&op(json!({"op": "brain_configure", "engine": "full"})).unwrap()).unwrap();
+        assert_eq!(params, json!({"engine": "full"}));
         assert!(op(
             json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "definition": {}})
         )
@@ -3905,11 +5666,60 @@ mod tests {
     }
 
     #[test]
+    fn github_app_ops_are_closed_and_carry_only_a_typed_code() {
+        let cases = [
+            (json!({"op": "brain_github_status"}), "brain.github.status"),
+            (
+                json!({"op": "brain_github_connect_start"}),
+                "brain.github.connect.start",
+            ),
+            (
+                json!({"op": "brain_github_connect_code", "code": " abcde-12345 "}),
+                "brain.github.connect.code",
+            ),
+            (
+                json!({"op": "brain_github_connect_cancel"}),
+                "brain.github.connect.cancel",
+            ),
+            (
+                json!({"op": "brain_github_disconnect"}),
+                "brain.github.disconnect",
+            ),
+            (json!({"op": "brain_github_sync"}), "brain.github.sync"),
+        ];
+        for (raw, method) in cases {
+            let parsed = op(raw.clone()).unwrap();
+            assert_eq!(consent_of(&parsed), Consent::NotRequired);
+            let (m, params) = plan(&parsed).unwrap();
+            assert_eq!(m, method, "{raw}");
+            let keys: Vec<&String> = params.as_object().unwrap().keys().collect();
+            assert!(keys.iter().all(|k| *k == "code"), "{keys:?}");
+            if raw.get("code").is_some() {
+                assert_eq!(params["code"], json!("abcde-12345"));
+            }
+        }
+        for raw in [
+            json!({"op": "brain_github_connect_start", "port": 8080}),
+            json!({"op": "brain_github_connect_start", "brain_url": "https://elsewhere.example"}),
+            json!({"op": "brain_github_status", "installation_id": 1}),
+            json!({"op": "brain_github_connect_code"}),
+            json!({"op": "brain_github_disconnect", "repo_id": 5}),
+        ] {
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        for code in ["", "   ", "abc<script>", "x".repeat(40).as_str()] {
+            let parsed = op(json!({"op": "brain_github_connect_code", "code": code})).unwrap();
+            assert!(plan(&parsed).is_err(), "{code}");
+        }
+    }
+
+    #[test]
     fn brain_responses_are_scrubbed_of_secret_keys() {
         let v = json!({
             "status": "completed",
             "device_code": "dc",
             "nested": {"seat_jwt": "s", "keep": 1, "list": [{"refresh_token": "r", "ok": true}]},
+            "ticket": "t",
         });
         let out = scrub_brain_secrets("brain.login.status", v.clone());
         assert_eq!(
@@ -3938,6 +5748,11 @@ mod tests {
             client_error(rpc(json!({"code": "WORKFLOW.VERSION_RETIRED"}))).code,
             "WORKFLOW.VERSION_RETIRED"
         );
+        // A held message already routed: Desktop says "already handled" in the person's words.
+        assert_eq!(
+            client_error(rpc(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))).code,
+            "WORKFLOW.HELD_MESSAGE_GONE"
+        );
         assert_eq!(
             client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,
             "DAEMON.RPC_ERROR"
@@ -3957,6 +5772,32 @@ mod tests {
 
     #[test]
     fn params_are_validated_and_bounded() {
+        for bad_label in [
+            json!({"kind":"vpn","name":"a","environment":"dev"}),
+            json!({"kind":"ssh","name":"a","environment":"production"}),
+            json!({"kind":"ssh","name":" ","environment":"dev"}),
+            json!({"kind":"ssh","name":"a\nb","environment":"dev"}),
+        ] {
+            let o =
+                op(json!({"op": "governance_environments_set", "targets": [bad_label]})).unwrap();
+            assert!(plan(&o).is_err());
+        }
+        for bad_host in [
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": ""}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a b.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "https://a.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "port": 0}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
+            json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
+            json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": 10_000.01}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": -0.5}),
+            json!({"op": "governance_design_budget_set", "project_id": "", "usd": 5}),
+            json!({"op": "governance_design_budget_get", "project_id": ""}),
+        ] {
+            let o = op(bad_host.clone()).unwrap();
+            assert!(plan(&o).is_err(), "{bad_host}");
+        }
         let diff = op(json!({"op": "diff_page", "worktree_id": "w"})).unwrap();
         assert!(plan(&diff).is_err(), "needs checkpoint_id or worktree+turn");
         let rel = op(json!({"op": "import_legacy", "archive_path": "../etc/passwd"})).unwrap();
@@ -3973,6 +5814,29 @@ mod tests {
         let rows =
             op(json!({"op": "diff_page", "checkpoint_id": "c", "max_rows": 999999})).unwrap();
         assert_eq!(plan(&rows).unwrap().1["max_rows"], json!(2000));
+        for bad_prompt in [
+            json!({"op": "config_prompt_set", "role": "../x", "action": "code-review", "body": "b"}),
+            json!({"op": "config_prompt_set", "role": "Tester", "action": "write-tests", "body": "b"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "a/b", "body": "b"}),
+            json!({"op": "config_prompt_reset", "role": "tester", "action": ""}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "a\u{0}b"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "repo", "repo_path": "/work/app"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "project"}),
+            json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project"}),
+        ] {
+            let o = op(bad_prompt.clone()).unwrap();
+            assert!(plan(&o).is_err(), "{bad_prompt}");
+        }
+        let project = op(json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project", "repo_path": "/work/app"})).unwrap();
+        let (method, params) = plan(&project).unwrap();
+        assert_eq!(method, "config.prompt_reset");
+        assert_eq!(params["scope"], json!("project"));
+        assert_eq!(params["repo_path"], json!("/work/app"));
+        let user = op(json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b"})).unwrap();
+        assert!(
+            plan(&user).unwrap().1.get("scope").is_none(),
+            "user scope is the default"
+        );
     }
 
     #[test]
@@ -4421,6 +6285,17 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_storage_clear_keeps_its_reason() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "the run is still going".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE"})),
+        }));
+        assert_eq!(err.code, "STORAGE.ACTIVE");
+    }
+
+    #[test]
     fn validates_task_inbox_task_respond_and_document_get_ops() {
         let (m, p) = plan(&op(json!({"op": "document_get", "document_id": "doc-1"})).unwrap())
             .expect("document_get valid");
@@ -4462,13 +6337,29 @@ mod tests {
             .unwrap()
         )
         .is_ok());
-        // request_revision requires non-empty feedback; revision < 1 rejected.
-        assert!(plan(
+        // request_revision without feedback is allowed through host planning for `not_done`
+        // tasks (the daemon enforces non-empty feedback for other task kinds); revision < 1
+        // and oversized feedback are still rejected by the host.
+        let (m, p) = plan(
             &op(json!({
                 "op": "task_respond",
                 "task_id": "task-123",
                 "expected_revision": 1,
                 "response": "request_revision"
+            }))
+            .unwrap(),
+        )
+        .expect("task_respond request_revision without feedback valid for not_done");
+        assert_eq!(m, "task.respond");
+        assert_eq!(p["response"], "request_revision");
+        assert!(p.get("feedback").is_none());
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "request_revision",
+                "feedback": "x".repeat(4001)
             }))
             .unwrap()
         )
@@ -4483,6 +6374,85 @@ mod tests {
             .unwrap()
         )
         .is_err());
+    }
+
+    #[test]
+    fn task_respond_carries_clarification_answers_only_with_accept() {
+        let (m, p) = plan(
+            &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept",
+                       "answers": [{"questionId": "a1", "answer": "Per account."}]}))
+            .unwrap(),
+        )
+        .expect("answers with accept are valid");
+        assert_eq!(m, "task.respond");
+        assert_eq!(
+            p["answers"],
+            json!([{"questionId": "a1", "answer": "Per account."}])
+        );
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject",
+                   "answers": [{"questionId": "a1", "answer": "x"}]}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept", "answers": []}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
+        // As many answers as a clarity check may have questions (128), and no more.
+        let answers = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"questionId": format!("q{i}"), "answer": "yes"}))
+                .collect()
+        };
+        let respond = |n: usize| {
+            op(
+                json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                      "response": "accept", "answers": answers(n)}),
+            )
+            .unwrap()
+        };
+        assert!(plan(&respond(128)).is_ok());
+        assert!(plan(&respond(129)).is_err());
+        // Answers that pass one by one but together would not fit the daemon's frame.
+        let big: Vec<Value> = (0..128)
+            .map(|i| json!({"questionId": format!("q{i}"), "answer": "\u{1F600}".repeat(3000)}))
+            .collect();
+        let req = op(
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                            "response": "accept", "answers": big}),
+        )
+        .unwrap();
+        assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn a_refused_lint_command_keeps_its_code_for_the_card() {
+        let refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32600,
+            message: "The lint command isn't a command Tamma can run.".into(),
+            data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
+        });
+        assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
+    }
+
+    #[test]
+    fn task_respond_carries_a_lint_command_only_with_a_confirm_or_an_edit() {
+        for response in ["accept", "request_revision"] {
+            let (m, p) = plan(
+                &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                           "response": response, "feedback": "npm run test", "lint_command": "npm run lint"}))
+                .unwrap(),
+            )
+            .expect("a lint command with a confirm or an edit is valid");
+            assert_eq!(m, "task.respond");
+            assert_eq!(p["lint_command"], "npm run lint");
+        }
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject",
+                   "lint_command": "npm run lint"}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept",
+                   "feedback": "npm test", "lint_command": "x".repeat(4001)}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
     }
 
     #[test]
@@ -4509,7 +6479,10 @@ mod tests {
         let mut called_with: Option<(&'static str, Value)> = None;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async move { Ok(Some(picked_for_closure)) },
             |method, params| {
                 called_with = Some((method, params.clone()));
@@ -4536,7 +6509,10 @@ mod tests {
         let mut called = false;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async { Ok(None) },
             |_method, _params| {
                 called = true;
@@ -4555,7 +6531,10 @@ mod tests {
         let mut called = false;
 
         let err = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),
@@ -4575,6 +6554,87 @@ mod tests {
     }
 
     #[test]
+    fn typed_folder_trims_quotes_expands_home_and_refuses_relative_paths() {
+        let home = std::env::temp_dir().join("home-for-typed-folder");
+        let abs = std::env::temp_dir().join("my repo");
+        let abs_s = abs.to_str().unwrap();
+        // A pasted path keeps working with whitespace and quotes around it.
+        for raw in [
+            abs_s.to_owned(),
+            format!("  {abs_s}\n"),
+            format!("\"{abs_s}\""),
+            format!(" '{abs_s}' "),
+        ] {
+            assert_eq!(typed_folder(&raw, Some(&home)).unwrap(), abs, "{raw:?}");
+        }
+        assert_eq!(typed_folder("~", Some(&home)).unwrap(), home);
+        assert_eq!(
+            typed_folder("\"~/code/app\"", Some(&home)).unwrap(),
+            home.join("code/app")
+        );
+        for (raw, code) in [
+            ("code/app", "PROJECT.PATH_RELATIVE"),
+            ("./app", "PROJECT.PATH_RELATIVE"),
+            ("~someone/app", "PROJECT.PATH_RELATIVE"),
+            ("  \"\"  ", "PROJECT.PATH_EMPTY"),
+            ("/a\u{7}b", "PROJECT.PATH_INVALID"),
+        ] {
+            let err = typed_folder(raw, Some(&home)).unwrap_err();
+            assert_eq!(err.code, code, "{raw:?}");
+            assert!(
+                !err.message.contains("app"),
+                "an error never repeats the path"
+            );
+        }
+        assert_eq!(
+            typed_folder("~/app", None).unwrap_err().code,
+            "PROJECT.PATH_INVALID"
+        );
+        assert_eq!(
+            format!("{:?}", TypedFolderPath("/secret/place".into())),
+            "TypedFolderPath([REDACTED])"
+        );
+    }
+
+    #[test]
+    fn project_add_takes_a_dropped_folder_or_a_typed_path_not_both() {
+        let typed = op(json!({"op":"project_add","path":"/tmp/repo"})).unwrap();
+        assert_eq!(plan(&typed).unwrap().0, "project.add");
+        let both = op(json!({"op":"project_add","path":"/tmp/repo","drop_token":"t"})).unwrap();
+        assert!(plan(&both).is_err());
+    }
+
+    #[tokio::test]
+    async fn project_add_sends_a_typed_path_like_a_picked_one() {
+        let repo = std::env::temp_dir().join("demo-repo");
+        let typed = DaemonOp::ProjectAdd {
+            drop_token: None,
+            path: Some(TypedFolderPath(format!("'{}'", repo.display()))),
+        };
+        let mut sent = Value::Null;
+        run_daemon_op(
+            &typed,
+            || async {
+                let DaemonOp::ProjectAdd {
+                    path: Some(raw), ..
+                } = &typed
+                else {
+                    unreachable!()
+                };
+                typed_folder(&raw.0, None).map(Some)
+            },
+            |method, params| {
+                assert_eq!(method, "project.add");
+                sent = params.clone();
+                async { Ok(json!({"project_id":"p"})) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["path"], json!(repo));
+    }
+
+    #[test]
     fn routing_simulation_dry_runs_the_project_own_order() {
         let (method, params) = plan(
             &op(json!({"op":"routing_simulate","role":"orchestrator","project_id":"shop"}))
@@ -4590,6 +6650,42 @@ mod tests {
             plan(&op(json!({"op":"routing_simulate","role":"reviewer"})).unwrap()).unwrap();
         assert_eq!(params, json!({"role": "reviewer"}));
         assert!(plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err());
+    }
+
+    #[test]
+    fn accepting_the_chat_switch_names_the_offered_account_only() {
+        let (method, params) = plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"o-1","instance_id":"claude-msd","model":"opus"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "provider.routing.switch.accept");
+        assert_eq!(
+            params,
+            json!({"workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "claude-msd", "model": "opus"})
+        );
+        let (_, params) = plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"o-1","instance_id":"b","model":""}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            params,
+            json!({"workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "b"})
+        );
+        assert!(plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"","offer_id":"o-1","instance_id":"b"})).unwrap()
+        )
+        .is_err());
+        // Without the offer's id there is nothing to accept.
+        assert!(op(
+            json!({"op":"routing_switch_accept","workflow_id":"orc-shop","instance_id":"b"})
+        )
+        .is_err());
+        assert!(plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"","instance_id":"b"})).unwrap()
+        )
+        .is_err());
     }
 
     #[test]
@@ -4800,6 +6896,140 @@ mod tests {
     }
 
     #[test]
+    fn account_env_ops_map_and_never_echo_a_secret_value() {
+        let secret = "fixture-zai-not-a-real-key";
+        let set = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "expected_generation": 3,
+            "name": " Z_AI_API_KEY ", "value": secret, "secret": true}),
+        )
+        .unwrap();
+        assert!(!format!("{set:?}").contains(secret));
+        let (method, params) = plan(&set).unwrap();
+        assert_eq!(method, "provider.account.env.set");
+        assert_eq!(
+            params,
+            json!({"instance_id": "glm", "expected_generation": 3, "name": "Z_AI_API_KEY", "value": secret, "secret": true})
+        );
+        // A plain value defaults to not secret.
+        let (_, plain) = plan(
+            &op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "ACP_GLM_BASE_URL", "value": "https://api.z.ai"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plain["secret"], false);
+        for name in ["", "1ABC", "A-B", "A B", "PATH=x"] {
+            let bad = op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": name, "value": secret, "secret": true}))
+                .unwrap();
+            let err = plan(&bad).unwrap_err();
+            assert!(!err.message.contains(secret));
+        }
+        let long = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K",
+            "value": format!("{secret}{}", "x".repeat(17_000)), "secret": true}),
+        )
+        .unwrap();
+        assert!(!plan(&long).unwrap_err().message.contains(secret));
+        // An error that somehow repeats the value is scrubbed before the WebView sees it.
+        let scrubbed = scrub_op_error(
+            &set,
+            CommandError {
+                code: "X".into(),
+                message: format!("refused {secret}"),
+            },
+        );
+        assert!(!scrubbed.message.contains(secret));
+        assert!(
+            op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K", "value": "v", "extra": 1}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pasted_sign_in_code_is_never_echoed() {
+        let code = "4/sign-in-canary-code";
+        let submit = op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": format!("  {code}  ")}))
+            .expect("provider_login_submit_code must parse");
+        let debug_repr = format!("{submit:?}");
+        assert!(!debug_repr.contains(code), "{debug_repr}");
+        assert!(debug_repr.contains("[REDACTED]"));
+        let (method, params) = plan(&submit).expect("a code plans");
+        assert_eq!(method, "provider.account.login.submit_code");
+        assert_eq!(params["code"], code);
+
+        for invalid in ["   ", "4/canary\nmore", &"y".repeat(16 * 1024 + 1)] {
+            let parsed =
+                op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": invalid}))
+                    .unwrap();
+            let err = plan(&parsed).expect_err("an invalid code is refused");
+            assert!(
+                !err.message.contains("canary") && !err.message.contains("yyyy"),
+                "{}",
+                err.message
+            );
+        }
+        // A daemon error that repeats the code has it removed.
+        let err = scrub_op_error(
+            &submit,
+            CommandError {
+                code: "invalid".into(),
+                message: format!("bad code {code}"),
+            },
+        );
+        assert!(!err.message.contains(code), "{}", err.message);
+    }
+
+    #[test]
+    fn juice_ops_map_validate_and_redact_the_key() {
+        let secret = "fixture-not-a-real-juice-key";
+        let set_op = op(json!({ "op": "connector_juice_key_set", "key": format!("  {secret}  ") }))
+            .expect("connector_juice_key_set must parse");
+        let debug_repr = format!("{set_op:?}");
+        assert!(!debug_repr.contains(secret), "{debug_repr}");
+        assert!(debug_repr.contains("JuiceKey([REDACTED])"));
+
+        let (method, params) = plan(&set_op).expect("valid key must plan");
+        assert_eq!(method, "connector.juice.key.set");
+        assert_eq!(params, json!({ "key": secret }));
+
+        for invalid in ["   ", "bad\nsecret_value_123", &"x".repeat(513)] {
+            let parsed = op(json!({ "op": "connector_juice_key_set", "key": invalid })).unwrap();
+            let err = plan(&parsed).expect_err("invalid Juice key must be rejected");
+            assert!(
+                !err.message.contains("secret_value_123") && !err.message.contains(invalid),
+                "validation error must never echo the key"
+            );
+        }
+
+        // A daemon error that repeats the key is scrubbed before it reaches the page.
+        let scrubbed = scrub_op_error(
+            &set_op,
+            CommandError {
+                code: "CONNECTOR.JUICE.SIGN_IN".into(),
+                message: format!("rejected {secret}"),
+            },
+        );
+        assert_eq!(scrubbed.message, "rejected [redacted]");
+
+        for (name, method) in [
+            ("connector_juice_status", "connector.juice.status"),
+            (
+                "connector_juice_sign_in_start",
+                "connector.juice.sign_in.start",
+            ),
+            (
+                "connector_juice_sign_in_cancel",
+                "connector.juice.sign_in.cancel",
+            ),
+            ("connector_juice_sign_out", "connector.juice.sign_out"),
+        ] {
+            let (out, params) = plan(&op(json!({ "op": name })).unwrap()).unwrap();
+            assert_eq!(out, method);
+            assert_eq!(params, json!({}));
+            assert!(op(json!({ "op": name, "key": "x" })).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn decision_key_ops_map_validate_and_redact_secrets() {
         let secret = "fixture-not-a-real-key-one";
         let set_op = op(json!({ "op": "decision_key_set", "key": format!("  {secret}  ") }))
@@ -4876,3 +7106,7 @@ mod tests {
 #[cfg(test)]
 #[path = "daemon_controls_test.rs"]
 mod daemon_controls_test;
+
+#[cfg(test)]
+#[path = "daemon_op_cases.rs"]
+pub(crate) mod daemon_op_cases;

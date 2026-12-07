@@ -5,6 +5,7 @@
 //! - Disconnect (`connector_account_remove`) removes the account and deletes its keychain credential.
 //! - Resource discovery (`connector_account_resources`) lists repos/projects to sync and
 //!   `connector_sync_run` syncs them immediately.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

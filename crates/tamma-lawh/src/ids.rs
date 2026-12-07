@@ -52,7 +52,9 @@ pub fn uuid_v7(now_ms: i64) -> String {
 
 /// `true` for a canonical 26-character ULID.
 pub fn is_ulid(s: &str) -> bool {
-    s.len() == 26 && s.bytes().all(|b| CROCKFORD.contains(&b))
+    s.len() == 26
+        && matches!(s.as_bytes()[0], b'0'..=b'7')
+        && s.bytes().all(|b| CROCKFORD.contains(&b))
 }
 
 /// A prefixed opaque id: `<prefix>_<ulid>` (lowercase).
@@ -123,6 +125,13 @@ mod tests {
         let u = uuid_v7(1_000);
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "7");
+    }
+
+    #[test]
+    fn canonical_ulids_fit_in_128_bits() {
+        assert!(is_ulid("7ZZZZZZZZZZZZZZZZZZZZZZZZZ"));
+        assert!(!is_ulid("80000000000000000000000000"));
+        assert!(!is_ulid("A0000000000000000000000000"));
     }
 
     #[test]

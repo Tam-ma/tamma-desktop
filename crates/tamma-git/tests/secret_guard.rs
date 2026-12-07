@@ -43,8 +43,21 @@ fn env_files_are_blocked_even_after_gitignore_changes() {
         .args(["add", "-f", ".env", ".gitignore"])
         .run()
         .unwrap();
-    let err = commit(&git, dir.path(), "oops").unwrap_err().to_string();
-    assert!(err.contains(".env"), "the block names the secret file");
+    // Tamma's own commit: the shared blocked-secret error (step and counts, never a name).
+    let err = commit(&git, dir.path(), "oops").unwrap_err();
+    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    assert!(
+        !err.to_string().contains(".env"),
+        "the error never names the file"
+    );
+    // The person's own hook check names it.
+    let named = tamma_git::secret_guard::check_staged(&git, dir.path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        named.contains(".env"),
+        "the hook check names the secret file"
+    );
     // Un-ignoring it does not help.
     std::fs::write(dir.path().join(".gitignore"), "").unwrap();
     git.cmd(dir.path())
@@ -122,11 +135,11 @@ fn outgoing_commits_are_checked_before_a_push() {
     .to_owned();
     // Commit a key file with plumbing that bypasses the guard (as a user might, outside Tamma).
     std::fs::write(dir.path().join("deploy.pem"), "k\n").unwrap();
-    let _ = std::process::Command::new("git")
+    let _ = tamma_core::process::Cmd::new("git")
         .current_dir(dir.path())
         .args(["add", "deploy.pem"])
         .status();
-    let _ = std::process::Command::new("git")
+    let _ = tamma_core::process::Cmd::new("git")
         .current_dir(dir.path())
         .args([
             "-c",
@@ -147,8 +160,10 @@ fn outgoing_commits_are_checked_before_a_push() {
         .args(["push", "origin", "HEAD"])
         .run()
         .unwrap_err();
+    assert_eq!(push.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    assert_eq!(push.data().unwrap()["step_id"], "push");
     assert!(
-        push.to_string().contains("deploy.pem"),
-        "the push block names the key file"
+        !push.to_string().contains("deploy.pem"),
+        "Tamma's push block names no file"
     );
 }

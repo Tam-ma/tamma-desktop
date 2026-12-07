@@ -81,12 +81,40 @@ pub enum ShellEvent {
     DeepLinkRejected { code: String, message: String },
     #[serde(rename = "shell.quit_prompt")]
     QuitPrompt { count: i64 },
+    /// The quit prompt is no longer wanted (the window went to the background).
+    #[serde(rename = "shell.quit_prompt_closed")]
+    QuitPromptClosed,
     #[serde(rename = "shell.thread")]
     Thread { id: String },
     #[serde(rename = "shell.project_drop")]
     ProjectDrop { tokens: Vec<String> },
     #[serde(rename = "shell.menu")]
     Menu { action: MenuAction },
+    /// A clone's progress (Add project). Only the request id, a phase and a percentage: never
+    /// a path, URL or repository name.
+    #[serde(rename = "shell.clone_progress", rename_all = "camelCase")]
+    CloneProgress {
+        request_id: String,
+        phase: crate::project_create::ClonePhase,
+        percent: Option<u8>,
+    },
+}
+
+#[cfg(not(test))]
+pub(crate) use tokio::task::spawn_blocking;
+
+// A private subprocess can make a worker fail before it calls any external tool.
+#[cfg(test)]
+pub(crate) fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            std::env::var_os("TAMMA_TEST_WORKER_FAILURE").is_none(),
+            "fixture worker failure"
+        );
+        work()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -95,8 +123,12 @@ pub struct CommandError {
     pub message: String,
 }
 
+pub(crate) fn settings_directory(path: tauri::Result<PathBuf>) -> Result<PathBuf, CommandError> {
+    path.map_err(|_| CommandError::new("SETTINGS.PATH", "Cannot find settings"))
+}
+
 impl CommandError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -112,6 +144,7 @@ pub struct BridgeState {
     dropped_folders: Mutex<HashMap<String, (Instant, PathBuf)>>,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
+    tray_available: std::sync::atomic::AtomicBool,
     experimental: Vec<String>,
 }
 
@@ -178,6 +211,30 @@ impl BridgeState {
         self.close_behavior.lock().map(|g| *g).unwrap_or_default()
     }
 
+    pub fn set_tray_available(&self, available: bool) {
+        self.tray_available
+            .store(available, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether closing the window hides Tamma instead of quitting.
+    pub fn background_on_close(&self) -> bool {
+        background_on_close(
+            cfg!(target_os = "macos"),
+            self.tray_available
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.close_behavior(),
+        )
+    }
+
+    /// The setting as it applies on this computer: `Platform` resolved.
+    pub fn effective_close_behavior(&self) -> CloseBehavior {
+        if self.background_on_close() {
+            CloseBehavior::Background
+        } else {
+            CloseBehavior::Quit
+        }
+    }
+
     /// Apply a lifecycle event; on success, broadcast the new state.
     pub fn apply<R: Runtime>(&self, app: &AppHandle<R>, event: LifecycleEvent) -> Option<()> {
         let mut guard = self.lifecycle.lock().ok()?;
@@ -187,6 +244,16 @@ impl BridgeState {
         drop(guard);
         emit(app, &ShellEvent::Lifecycle { state: next });
         Some(())
+    }
+}
+
+/// The default keeps Tamma running whenever there is a way back to it: the
+/// Dock on macOS, the tray icon elsewhere. Without a tray it quits.
+pub fn background_on_close(mac: bool, tray: bool, setting: CloseBehavior) -> bool {
+    match setting {
+        CloseBehavior::Background => true,
+        CloseBehavior::Quit => false,
+        CloseBehavior::Platform => mac || tray,
     }
 }
 
@@ -240,9 +307,16 @@ pub fn redact_home(path: &Path, user_home: Option<&Path>) -> String {
 pub struct DaemonStatus {
     /// True only when a protocol handshake with `tammad` succeeded.
     pub connected: bool,
+    /// Connected, starting, disconnected, or stopped after too many automatic restarts.
+    pub phase: crate::daemon_link::LinkPhase,
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
+    /// Stable start-failure code (`START.*`) whenever `reason` is set.
+    pub error_code: Option<&'static str>,
+    /// For `START.FOLDER_ACCESS` only: the configured folder macOS refused,
+    /// shown in the Start step's message and nowhere else.
+    pub error_folder: Option<String>,
     pub lifecycle: LifecycleState,
     /// Negotiated daemon identity; `None` unless `connected`.
     pub daemon: Option<DaemonInfo>,
@@ -269,7 +343,7 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
         event_channel: EVENT_CHANNEL,
-        close_behavior: state.close_behavior(),
+        close_behavior: state.effective_close_behavior(),
         lifecycle: state.lifecycle(),
         experimental: state.experimental().to_vec(),
     }
@@ -277,12 +351,20 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
 
 /// Resolve and (re)attach to `tammad`. A missing daemon is not an error: the
 /// UI falls back to its clearly labelled demo transport.
+///
+/// With `report_only` (the status bar's heartbeat) it only reports where the link stands: it
+/// never dials or starts the service, so polling can't bring back one that stopped. Connecting
+/// and starting are for app start and the person's own Retry / Reconnect.
 #[tauri::command]
 pub async fn daemon_status<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, BridgeState>,
     link: State<'_, Arc<DaemonLink>>,
+    report_only: Option<bool>,
 ) -> Result<DaemonStatus, CommandError> {
+    if report_only == Some(true) {
+        return Ok(daemon_status_from(link.current().await, state.lifecycle()));
+    }
     if matches!(
         state.lifecycle(),
         LifecycleState::Starting | LifecycleState::Detached | LifecycleState::Failed
@@ -298,14 +380,24 @@ pub async fn daemon_status<R: Runtime>(
         };
         let _ = state.apply(&app, event);
     }
-    Ok(DaemonStatus {
+    Ok(daemon_status_from(status, state.lifecycle()))
+}
+
+fn daemon_status_from(
+    status: crate::daemon_link::LinkStatus,
+    lifecycle: LifecycleState,
+) -> DaemonStatus {
+    DaemonStatus {
         connected: status.connected,
+        phase: status.phase,
         endpoint: status.endpoint,
         endpoint_present: status.endpoint_present,
         reason: status.reason,
-        lifecycle: state.lifecycle(),
+        error_code: status.error_code,
+        error_folder: status.error_folder,
+        lifecycle,
         daemon: status.daemon,
-    })
+    }
 }
 
 #[tauri::command]
@@ -323,22 +415,81 @@ pub fn validate_deep_link(url: String) -> Result<ShellEvent, CommandError> {
 pub enum QuitChoice {
     Quit,
     Background,
+    /// The person closed the quit prompt without quitting.
+    Cancel,
 }
 
+/// How long the app may take to exit once it decided to, before the process ends anyway.
+pub const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Quits: stops the service this app launched ([`DaemonLink::quit`], bounded by
+/// [`crate::daemon_link::QUIT_BUDGET`]), then exits. With running work and no `choice` yet it
+/// asks the person first.
 pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) {
-    if matches!(choice, Some(QuitChoice::Background)) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
+    let link = app.state::<Arc<DaemonLink>>().inner().clone();
+    match choice {
+        Some(QuitChoice::Background) => {
+            link.quit_dismissed();
+            let _ = app
+                .state::<BridgeState>()
+                .apply(&app, LifecycleEvent::WindowCloseRequested);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+            return;
         }
-        return;
+        Some(QuitChoice::Cancel) => {
+            link.quit_dismissed();
+            return;
+        }
+        Some(QuitChoice::Quit) | None => {}
     }
-    let link = app.state::<Arc<DaemonLink>>();
     if let Some(count) = link.quit(choice.is_some()).await {
-        show_main_window(&app);
-        emit(&app, &ShellEvent::QuitPrompt { count });
+        // Raising or recreating the window uses native UI calls. A stuck WebView must
+        // leave the quit task free for a second request to stop the service and exit.
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if link.quit_prompt_open() {
+                show_main_window(&handle);
+                if link.quit_prompt_open() {
+                    emit(&handle, &ShellEvent::QuitPrompt { count });
+                }
+            }
+        });
     } else {
-        app.exit(0);
+        exit_app(&app);
     }
+}
+
+/// Exits the app. Exiting goes through the main thread's event loop; if that is stuck, the
+/// process still ends [`EXIT_GRACE`] later (and the service it launched stops on its own),
+/// unless an update is being installed.
+pub fn exit_app<R: Runtime>(app: &AppHandle<R>) {
+    let installing = app
+        .try_state::<Arc<DaemonLink>>()
+        .is_some_and(|link| link.installing());
+    if !installing && claim_exit_timer(&EXIT_TIMER) {
+        exit_after(EXIT_GRACE);
+    }
+    app.exit(0);
+}
+
+/// Set once the forced-exit timer runs: repeated quits start only one.
+static EXIT_TIMER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this caller is the first to start the forced-exit timer.
+fn claim_exit_timer(timer: &std::sync::atomic::AtomicBool) -> bool {
+    !timer.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn exit_after(grace: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("tamma-exit".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            eprintln!("Tamma: the app did not exit in time; ending it");
+            std::process::exit(0);
+        });
 }
 
 #[tauri::command]
@@ -374,18 +525,15 @@ pub fn set_close_behavior<R: Runtime>(
         .close_behavior
         .lock()
         .map_err(|_| CommandError::new("SHELL.STATE_POISONED", "close behaviour unavailable"))?;
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|_| CommandError::new("SETTINGS.PATH", "Cannot find settings"))?;
+    let dir = settings_directory(app.path().app_config_dir())?;
     std::fs::create_dir_all(&dir)
         .and_then(|()| {
             std::fs::write(
                 dir.join("background-on-close"),
-                if behavior == CloseBehavior::Background {
-                    "on"
-                } else {
-                    "off"
+                match behavior {
+                    CloseBehavior::Background => "on",
+                    CloseBehavior::Quit => "off",
+                    CloseBehavior::Platform => "platform",
                 },
             )
         })
@@ -418,11 +566,15 @@ struct MainWindowFocus<'a, R: Runtime> {
     window: tauri::WebviewWindow<R>,
 }
 
+fn focus_error(error: tauri::Error) -> String {
+    error.to_string()
+}
+
 impl<R: Runtime> FocusTarget for MainWindowFocus<'_, R> {
     fn activate_app(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            self.app.show().map_err(|e| e.to_string())?;
+            self.app.show().map_err(focus_error)?;
         }
         #[cfg(not(target_os = "macos"))]
         let _ = self.app;
@@ -430,25 +582,25 @@ impl<R: Runtime> FocusTarget for MainWindowFocus<'_, R> {
     }
 
     fn unminimize(&self) -> Result<(), String> {
-        self.window.unminimize().map_err(|e| e.to_string())
+        self.window.unminimize().map_err(focus_error)
     }
 
     fn show(&self) -> Result<(), String> {
-        self.window.show().map_err(|e| e.to_string())
+        self.window.show().map_err(focus_error)
     }
 
     fn set_focus(&self) -> Result<(), String> {
-        self.window.set_focus().map_err(|e| e.to_string())
+        self.window.set_focus().map_err(focus_error)
     }
 
     fn is_focused(&self) -> Result<bool, String> {
-        self.window.is_focused().map_err(|e| e.to_string())
+        self.window.is_focused().map_err(focus_error)
     }
 
     fn request_user_attention(&self, attention: tauri::UserAttentionType) -> Result<(), String> {
         self.window
             .request_user_attention(Some(attention))
-            .map_err(|e| e.to_string())
+            .map_err(focus_error)
     }
 }
 
@@ -514,6 +666,73 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quit_prompt_background_updates_shell_info() {
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonLink::default()))
+            .manage(BridgeState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<BridgeState>();
+        for event in [LifecycleEvent::BeginConnect, LifecycleEvent::DaemonAttached] {
+            state.apply(app.handle(), event).unwrap();
+        }
+        assert_eq!(shell_info(state).lifecycle, LifecycleState::Ready);
+
+        tauri::async_runtime::block_on(quit_ui(app.handle().clone(), Some(QuitChoice::Background)));
+
+        assert_eq!(
+            shell_info(app.state::<BridgeState>()).lifecycle,
+            LifecycleState::Background
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn platform_setting_replaces_a_saved_quit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().to_owned()),
+        );
+        let app = tauri::test::mock_builder()
+            .manage(BridgeState::default())
+            .build(context)
+            .unwrap();
+        let reloaded = BridgeState::default();
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Quit).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Quit);
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Platform).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Platform);
+    }
+
+    #[test]
+    fn only_one_forced_exit_timer_starts() {
+        let timer = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+    }
+
+    #[test]
+    fn default_close_goes_to_background_wherever_there_is_a_way_back() {
+        for mac in [false, true] {
+            assert!(background_on_close(mac, true, CloseBehavior::default()));
+            for tray in [false, true] {
+                assert!(background_on_close(mac, tray, CloseBehavior::Background));
+                assert!(!background_on_close(mac, tray, CloseBehavior::Quit));
+            }
+        }
+        // Windows or Linux with no tray: hiding would leave no way back.
+        assert!(!background_on_close(false, false, CloseBehavior::default()));
+        assert!(background_on_close(true, false, CloseBehavior::default()));
+    }
 
     #[test]
     fn parses_experimental_flags_from_cli_and_env() {
@@ -685,6 +904,7 @@ mod tests {
         set_focus_ok: bool,
         focused_after: bool,
         attention_calls: Mutex<Vec<tauri::UserAttentionType>>,
+        window_gone: bool,
     }
 
     impl MockFocusTarget {
@@ -694,6 +914,7 @@ mod tests {
                 set_focus_ok,
                 focused_after,
                 attention_calls: Mutex::new(Vec::new()),
+                window_gone: false,
             }
         }
     }
@@ -721,6 +942,9 @@ mod tests {
         }
         fn is_focused(&self) -> Result<bool, String> {
             self.calls.lock().unwrap().push("is_focused");
+            if self.window_gone {
+                return Err(focus_error(tauri::Error::FailedToReceiveMessage));
+            }
             Ok(self.focused_after)
         }
         fn request_user_attention(
@@ -729,6 +953,9 @@ mod tests {
         ) -> Result<(), String> {
             self.calls.lock().unwrap().push("request_user_attention");
             self.attention_calls.lock().unwrap().push(attention);
+            if self.window_gone {
+                return Err(focus_error(tauri::Error::FailedToReceiveMessage));
+            }
             Ok(())
         }
     }
@@ -783,6 +1010,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_closed_during_focus_cannot_request_attention() {
+        let mut target = MockFocusTarget::new(true, false);
+        target.window_gone = true;
+        assert_eq!(
+            bring_to_front(&target),
+            FocusResult {
+                focused: false,
+                attention_requested: false
+            }
+        );
+        assert_eq!(
+            target.attention_calls.lock().unwrap().as_slice(),
+            &[tauri::UserAttentionType::Informational]
+        );
+    }
+
+    #[test]
     fn bring_to_front_requests_attention_when_set_focus_errors() {
         let mock = MockFocusTarget::new(false, false);
         let res = bring_to_front(&mock);
@@ -804,4 +1048,48 @@ mod tests {
             ]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn new_drops_prune_expired_grants_and_preserve_recent_single_use_grants() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = BridgeState::default();
+    let initial = state.remember_drop(&[directory.path().to_owned(), directory.path().to_owned()]);
+    state
+        .dropped_folders
+        .lock()
+        .unwrap()
+        .get_mut(&initial[0])
+        .unwrap()
+        .0 = Instant::now() - Duration::from_secs(301);
+    let fresh = state.remember_drop(&[directory.path().to_owned()]);
+    assert!(state.take_dropped_folder(&initial[0]).is_none());
+    for token in [&initial[1], &fresh[0]] {
+        assert_eq!(
+            state.take_dropped_folder(token).as_deref(),
+            Some(directory.path())
+        );
+        assert!(state.take_dropped_folder(token).is_none());
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn a_poisoned_preference_lock_reports_an_error_instead_of_writing_settings() {
+    use tauri::Manager;
+    let app = tauri::test::mock_app();
+    app.manage(BridgeState::default());
+    let state = app.state::<BridgeState>();
+    std::thread::scope(|scope| {
+        assert!(scope
+            .spawn(|| {
+                let _guard = state.close_behavior.lock().unwrap();
+                panic!("interrupted write")
+            })
+            .join()
+            .is_err());
+    });
+    let error = set_close_behavior(app.handle().clone(), state, CloseBehavior::Quit).unwrap_err();
+    assert_eq!(error.code, "SHELL.STATE_POISONED");
 }

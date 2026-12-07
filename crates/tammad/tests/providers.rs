@@ -2,6 +2,7 @@
 //!
 //! No paid accounts, binaries or network: every provider is a [`ScriptedFactory`] account and
 //! the ambient environment is a fixed canary set.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -46,6 +47,8 @@ async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
         ambient: AmbientEnv::Fixed(canaries()),
         default_mcp_servers: Vec::new(),
         secrets: None,
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
     tammad::start(config).await.unwrap()
 }
@@ -101,6 +104,7 @@ fn weekly(pct: f64, at: i64) -> UsageSnapshot {
                 resets_at_ms: Some(at + 3_600_000),
                 window_duration_mins: Some(300),
                 model_scope: None,
+                group: None,
                 provenance: tamma_providers::usage::Provenance::UpstreamProbe,
             },
             UsageWindow {
@@ -111,6 +115,7 @@ fn weekly(pct: f64, at: i64) -> UsageSnapshot {
                 resets_at_ms: Some(at + 86_400_000),
                 window_duration_mins: Some(10_080),
                 model_scope: None,
+                group: None,
                 provenance: tamma_providers::usage::Provenance::UpstreamProbe,
             },
         ],
@@ -223,7 +228,7 @@ async fn multi_account_isolation_registry_and_restart() {
         "health starts no session"
     );
 
-    // Removal: stale generation rejected, tombstone blocks reuse, profile purged.
+    // Removal: stale generation rejected, profile purged, and the id is free again.
     let err = c
         .call(
             "provider.account.remove",
@@ -246,14 +251,18 @@ async fn multi_account_isolation_registry_and_restart() {
     .await
     .unwrap();
     assert!(!providers_dir.join("claude-personal").exists());
-    let err = c
+    let again = c
         .call(
             "provider.account.register",
             json!({"instance_id": "claude-personal", "driver": "codex"}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(code(&err), Some(ErrorCode::Conflict));
+        .unwrap();
+    // A new account under the old name: its generations start above the removed one's.
+    assert!(
+        again["config_generation"].as_u64().unwrap()
+            > personal["account"]["config_generation"].as_u64().unwrap()
+    );
 
     // Events: projected account shapes, no secrets or machine paths.
     let events = all_events(&mut c).await;
@@ -266,16 +275,22 @@ async fn multi_account_isolation_registry_and_restart() {
     assert_eq!(u["payload"]["account"], "work");
     assert!(u["payload"]["live"].is_object() && u["payload"]["passive"].is_object());
     assert!(u["tags"].to_string().contains("providerInstanceId"));
-    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REGISTERED").len(), 3);
+    assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REGISTERED").len(), 4);
     assert_eq!(of_type(&events, "PROVIDER.ACCOUNT.REMOVED").len(), 1);
     let all = serde_json::to_string(&events).unwrap();
     assert!(!all.contains(SECRET));
+    assert!(!all.contains("account_key") && !all.contains("accountKey"));
+    let saved = std::fs::read_to_string(providers_dir.join("state.json")).unwrap();
+    assert!(
+        !saved.contains(SECRET),
+        "the API key is never stored in the state"
+    );
     assert!(
         !all.contains(home.root.path().to_str().unwrap()),
         "no machine paths in events"
     );
 
-    // Restart preserves bindings and tombstones.
+    // Restart preserves bindings; the removed account is history only.
     drop(c);
     daemon.shutdown().await;
     let daemon = start(&home, &factory).await;
@@ -288,7 +303,9 @@ async fn multi_account_isolation_registry_and_restart() {
     assert_eq!(accounts.len(), 3);
     assert!(accounts
         .iter()
-        .any(|a| a["instance_id"] == "claude-personal" && a["state"] == "removed"));
+        .any(|a| a["instance_id"] == "claude-personal" && a["driver"] == "codex"));
+    assert!(accounts.iter().all(|a| a["state"] != "removed"));
+    assert!(!list.to_string().contains("account_key"));
     let r = c
         .call("provider.turn.run", json!({"workflow_id": "wf-api", "project_id": "api", "input": "again", "max_output_tokens": 64}))
         .await
@@ -384,6 +401,21 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
         .unwrap();
     assert_eq!(p["recovered"], true);
     assert_eq!(p["usage"]["status"], "active");
+
+    let retried = c
+        .call(
+            "provider.limits.try_again",
+            json!({"instance_id":"claude-work"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried["status"], "back");
+    assert_eq!(retried["method"], "usage_read");
+    let totals = c.call("provider.usage.totals", json!({})).await.unwrap();
+    assert_eq!(
+        totals["price_table_version"],
+        tamma_providers::pricing::Pricing::shipped().version()
+    );
 
     // The resumed native thread receives only the missed runs.
     let r = c.call("provider.turn.run", turn("step 5")).await.unwrap();
@@ -672,6 +704,8 @@ async fn idempotent_explicit_credit_redemption() {
     daemon.shutdown().await;
 }
 
+/// While its first account is under its threshold, a company's accounts switch only on
+/// exhaustion or a manual pick, and a recovered account does not take the work back.
 #[tokio::test]
 async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let home = Home::new();
@@ -714,7 +748,8 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     let turn = || json!({"workflow_id": "wf-x", "input": "continue"});
     let work = factory.account("claude-work");
     let checked = now_ms();
-    work.set_probe(Ok(weekly(95.0, checked)));
+    // Under its threshold: a sibling with room does not take the work.
+    work.set_probe(Ok(weekly(50.0, checked)));
     c.call(
         "provider.quota.probe",
         json!({"instance_id": "claude-work"}),
@@ -794,6 +829,57 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     assert_eq!(r["status"], "suspended");
     assert_eq!(r["suspension"]["reason"], "all_candidates_unavailable");
     assert_eq!(r["suspension"]["next_eligible_at_ms"], resets);
+    daemon.shutdown().await;
+}
+
+/// An account past its usage threshold ranks behind a same-company account under its
+/// threshold, or with no reading (supervisor's ruling on `preferred`; the unread sibling is
+/// the shepherd's call): an account near its limit takes no work while a sibling has room.
+#[tokio::test]
+async fn an_account_past_its_threshold_gives_turns_to_a_sibling_with_room() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut c = client(&daemon).await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-work", "driver": "claude"}),
+    )
+    .await;
+    register(
+        &mut c,
+        json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated"}),
+    )
+    .await;
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "solo", "scope": {"role": "orchestrator"}, "entries": [
+            {"instance_id": "claude-work", "model": "claude-opus-5-5"},
+            {"instance_id": "claude-personal", "model": "claude-opus-5-5"}
+        ], "policy": {"mode": "auto_any_in_chain"}}}),
+    )
+    .await
+    .unwrap();
+    let work = factory.account("claude-work");
+    work.set_probe(Ok(weekly(95.0, now_ms())));
+    c.call(
+        "provider.quota.probe",
+        json!({"instance_id": "claude-work"}),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let r = c
+            .call(
+                "provider.turn.run",
+                json!({"workflow_id": "wf-x", "input": "continue"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], "claude-personal", "{r}");
+    }
+    assert_eq!(work.counters().turns, 0);
     daemon.shutdown().await;
 }
 

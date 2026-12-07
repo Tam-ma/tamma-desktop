@@ -6,6 +6,10 @@ use crate::protocol::ErrorCode;
 /// callers handle "Tamma AI is off" and "the seat is not entitled" with one branch).
 pub const ENTITLEMENT_REQUIRED: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
 
+/// Stable code for an action refused because this app uses another computer's sign-in
+/// (`TAMMA_BORROWED_SEAT=1`).
+pub const BORROWED_SEAT: &str = "BRAIN.BORROWED_SEAT";
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BrainClientError {
     /// Tamma AI is OFF locally: refused before any network I/O.
@@ -27,6 +31,11 @@ pub enum BrainClientError {
     },
     #[error("could not reach the Tamma AI Brain: {0}")]
     Transport(String),
+    /// A sign-in refresh was sent but its answer was lost (timeout, dropped connection, a
+    /// response that couldn't be read): the portal may have used up the refresh value, so it
+    /// is never sent again.
+    #[error("the Tamma Desktop sign-in service's answer was lost: {0}")]
+    OutcomeUnknown(String),
     #[error("invalid Brain URL: {0}")]
     InvalidUrl(String),
     #[error("invalid input: {0}")]
@@ -43,8 +52,17 @@ pub enum BrainClientError {
     RestrictionsUnenforced,
     #[error("Choose a project folder before running this Tamma AI step.")]
     NoWorkspace,
+    /// A sub-workflow's question was not answered in time. The child has no final token to
+    /// prove completion with, so it fails instead of reporting a halt.
+    #[error("nobody answered a sub-workflow's question before it expired")]
+    WaitExpired,
     #[error("cancelled")]
     Cancelled,
+    /// This app runs on a copy of another computer's sign-in (`TAMMA_BORROWED_SEAT=1`):
+    /// actions that would change that computer's sign-in or device are refused before any
+    /// network I/O or local change.
+    #[error("This app is using another computer's Tamma AI sign-in, so it can't sign in, sign out, unlink or disconnect GitHub.")]
+    BorrowedSeat,
 }
 
 impl BrainClientError {
@@ -64,6 +82,7 @@ impl BrainClientError {
                 _ => "BRAIN.HTTP_ERROR".to_owned(),
             },
             BrainClientError::Transport(_) => "BRAIN.UNREACHABLE".to_owned(),
+            BrainClientError::OutcomeUnknown(_) => "BRAIN.OUTCOME_UNKNOWN".to_owned(),
             BrainClientError::InvalidUrl(_) => "BRAIN.INVALID_URL".to_owned(),
             BrainClientError::Invalid(_) => "BRAIN.INVALID_INPUT".to_owned(),
             BrainClientError::NotFound(_) => "BRAIN.NOT_FOUND".to_owned(),
@@ -71,7 +90,9 @@ impl BrainClientError {
             BrainClientError::Local(_) => "BRAIN.LOCAL_STATE".to_owned(),
             BrainClientError::RestrictionsUnenforced => "BRAIN.RESTRICTIONS_UNENFORCED".to_owned(),
             BrainClientError::NoWorkspace => "BRAIN.NO_WORKSPACE".to_owned(),
+            BrainClientError::WaitExpired => "BRAIN.WAIT_EXPIRED".to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
+            BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),
         }
     }
 
@@ -113,6 +134,22 @@ impl BrainClientError {
     /// The seat is not (or no longer) authorized: bearer rejected or device revoked.
     pub fn is_unauthorized(&self) -> bool {
         matches!(self.http_status(), Some(401))
+    }
+
+    /// The Brain cell explicitly reported the run is missing (purged under retention or unknown).
+    ///
+    /// Requires structured `ErrorCode::NotFound` so proxy/undeployed-route 404s never drop
+    /// markers. Expired step tokens (`RunTokenExpired`, HTTP 401 from the gateway) and transient
+    /// outages (`CellUnavailable`, `RateLimited`, `Transport`) return `false` because the cell
+    /// may still hold the run.
+    pub fn is_run_missing(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Api {
+                code: Some(ErrorCode::NotFound | ErrorCode::UnknownInstance),
+                ..
+            }
+        )
     }
 }
 

@@ -23,7 +23,17 @@ use crate::providers::{NoProviders, ProviderPort};
 /// `automated`, `human` or `denied`.
 pub trait Governance: Send + Sync + std::fmt::Debug {
     fn decide(&self, action_key: &str) -> &'static str;
+
+    /// Whether work may start without a person asking (the automation tutorial is finished).
+    /// While it is not, restart recovery and agent-to-agent messages leave threads waiting.
+    fn automation_on(&self) -> bool {
+        true
+    }
 }
+
+/// Why a thread waits while the automation tutorial is unfinished (shown on the thread).
+pub(crate) const TUTORIAL_WAIT: &str =
+    "automation is off until you finish the automation tutorial; send a message to continue";
 
 /// Default: only the catalog's own governance floors apply.
 #[derive(Debug, Default, Clone, Copy)]
@@ -138,6 +148,10 @@ pub const METHODS: &[&str] = &[
     "project.add",
     "project.remove",
     "project.rename",
+    "project.git_status",
+    "project.git_init",
+    "project.jev_reasoning.get",
+    "project.jev_reasoning.set",
     "thread.create",
     "thread.list",
     "thread.get",
@@ -163,6 +177,9 @@ pub const METHODS: &[&str] = &[
     "config.reset_section",
     "config.provenance",
     "config.mounts",
+    "config.prompts",
+    "config.prompt_set",
+    "config.prompt_reset",
 ];
 
 pub(crate) type LiveSteer = (String, std::sync::mpsc::Sender<()>);
@@ -179,6 +196,8 @@ pub struct Threads {
     kicker: Mutex<Option<Kicker>>,
     /// Serializes config file writes (local.toml) per daemon.
     pub(crate) config_lock: Mutex<()>,
+    /// This computer's device id, for approvals answered here (installed by the host).
+    local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -239,7 +258,23 @@ impl Threads {
             driving: Mutex::default(),
             kicker: Mutex::new(None),
             config_lock: Mutex::new(()),
+            local_device: Mutex::new(None),
         })
+    }
+
+    /// Installs how to read this computer's device id, recorded with approvals answered here.
+    pub fn set_local_device(&self, local: tamma_core::origin::LocalDeviceId) {
+        *self.local_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(local);
+    }
+
+    /// The device an action by `principal` came from (see [`tamma_core::origin::device_of`]).
+    pub(crate) fn device_of(&self, principal: &str) -> Option<String> {
+        let local = self
+            .local_device
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        tamma_core::origin::device_of(principal, local.as_ref())
     }
 
     pub fn handles(method: &str) -> bool {
@@ -268,6 +303,10 @@ impl Threads {
             "import.status" => self.import_status(raw),
             "import.reauth.complete" => self.import_reauth_complete(raw),
             "project.add" | "project.remove" | "project.rename" => self.project_change(method, raw),
+            "project.git_status" => self.project_git_status(raw),
+            "project.git_init" => self.project_git_init(raw, principal),
+            "project.jev_reasoning.get" => self.project_jev_reasoning_get(raw),
+            "project.jev_reasoning.set" => self.project_jev_reasoning_set(raw),
             "thread.create" => self.thread_create(raw, principal),
             "thread.list" => self.thread_list(raw),
             "thread.wait" => self.thread_wait(raw),
@@ -293,6 +332,9 @@ impl Threads {
             "config.reset_section" => self.config_reset_section(raw),
             "config.provenance" => self.config_provenance(raw),
             "config.mounts" => self.config_mounts(raw),
+            "config.prompts" => self.config_prompts(raw),
+            "config.prompt_set" => self.config_prompt_set(raw),
+            "config.prompt_reset" => self.config_prompt_reset(raw),
             other => Err(ThreadsError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method `{other}`"),
@@ -343,7 +385,13 @@ impl Threads {
         let woken = self.process_wakes()?;
         self.flush();
         if self.cfg.auto_drive {
+            let automation_on = self.cfg.governance.automation_on();
             for t in requeue {
+                // Resuming after a restart is work nobody asked for at that moment.
+                if !automation_on {
+                    self.park_for_tutorial(&t)?;
+                    continue;
+                }
                 self.kick(&t);
             }
         }
@@ -485,3 +533,7 @@ pub(crate) fn receipt_store(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/interrupted_operations.rs"]
+mod interrupted_operations;

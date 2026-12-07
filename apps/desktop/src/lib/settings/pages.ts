@@ -9,6 +9,7 @@
  */
 import { en } from "../i18n/catalog.en";
 import type { IconName } from "../components/primitives/Icon.svelte";
+import { roleNameKey, WORK_ROLE_IDS } from "./roles";
 
 export type SettingsSectionId =
   | "providers"
@@ -20,6 +21,7 @@ export type SettingsSectionId =
   | "updates"
   | "appearance"
   | "keybindings"
+  | "storage"
   | "advanced"
   | "tamma-ai"
   | "about";
@@ -45,6 +47,11 @@ export interface SettingsSectionDef {
   pages: readonly SettingsPageDef[];
 }
 
+/** The names of the kinds of work on the Roles page (display labels), so search finds a role card by its name. */
+const ROLE_NAMES = WORK_ROLE_IDS.map((id) => en[roleNameKey(id)])
+  .join(" ")
+  .toLowerCase();
+
 export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   {
     id: "providers",
@@ -53,7 +60,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     group: "Work",
     pages: [
       { id: "accounts", label: "Accounts", summary: "The AI accounts Tamma works through, their sign-in and their models.", keywords: "subscriptions claude code codex gemini cursor opencode cli sign in login models account provider" },
-      { id: "work-roles", label: en["roles.page.label"], summary: en["roles.page.summary"], keywords: "roles ranking order rank developer tester qa architect reviewer writer ux designer lead chat accounts models fallback first next drag rules allow deny policy task" },
       { id: "fallback", label: "When one runs out", summary: "What Tamma switches to when an account hits its limit, and when it switches back.", keywords: "fallback failover routing switch order next limit quota exhausted recovery threshold simulate" },
     ],
   },
@@ -89,7 +95,38 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         keywords: "fast decisions typesafe jev consent key api model size clarity intent triage notifications",
         badge: en["fastDecisions.badge"],
       },
+      {
+        id: "roles",
+        label: en["roles.page.label"],
+        summary: en["roles.page.summary"],
+        keywords:
+          `roles routing ranking order rank orch orchestrator chat qa accounts models model picker default providers fallback first next drag rules allow deny policy task ${ROLE_NAMES}`,
+      },
       { id: "messaging", label: "Messaging", summary: "Whether agents may message other threads.", keywords: "agents messaging threads cross project send wait" },
+      {
+        id: "environments",
+        label: en["environments.page.label"],
+        summary: en["environments.page.summary"],
+        keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access remembered approvals always allow always refuse decisions shape orchestrator remove",
+      },
+      {
+        id: "net-hosts",
+        label: en["netHosts.page.label"],
+        summary: en["netHosts.page.summary"],
+        keywords: "sites secrets hosts curl wget token api key approved allow remember revoke cookie redirect sign in warn block list caller network",
+      },
+      {
+        id: "design-budget",
+        label: en["designBudget.page.label"],
+        summary: en["designBudget.page.summary"],
+        keywords: "juice budget credits spend design designer month limit ask approve automation",
+      },
+      {
+        id: "prompts",
+        label: en["prompts.page.label"],
+        summary: en["prompts.page.summary"],
+        keywords: "prompts prompt templates system instructions role action plan implement fix test review docs triage acceptance developer tester architect senior writer edit reset override project built-in",
+      },
     ],
   },
   {
@@ -134,6 +171,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     pages: [{ id: "main", label: "Keyboard shortcuts", summary: "Change any shortcut. Conflicts are refused and every change can be reset.", keywords: "keybindings shortcuts hotkeys keyboard rebind" }],
   },
   {
+    id: "storage",
+    label: "Storage",
+    icon: "layers",
+    group: "App",
+    pages: [{ id: "main", label: "Storage", summary: "How much space each part of what Tamma keeps takes, and what can be cleared.", keywords: "storage disk space size full clear free cache logs worktrees events attachments artifacts checkpoints scratch temp sandbox cleanup" }],
+  },
+  {
     id: "advanced",
     label: "Advanced",
     icon: "sliders",
@@ -143,7 +187,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       { id: "file", label: "Configuration file", summary: "Edit the same configuration as text.", keywords: "toml power config file text editor" },
       { id: "layers", label: "Layers", summary: "Where each value comes from, and importing an older setup.", keywords: "layers provenance resolved built-in project desktop import legacy validate" },
       { id: "assistant", label: "Ask Tamma", summary: "Describe a change in words and review what Tamma proposes.", keywords: "ask tamma configure proposal natural language" },
-      { id: "cli", label: "Command-line tool", summary: "Install the tamma command on your PATH to use it from any terminal.", keywords: "cli command line tool terminal path install tamma symlink" },
+      { id: "cli", label: "Command-line tool", summary: "Install the tamma command on your PATH to use it from any terminal.", keywords: "cli command line tool tools terminal path install tamma symlink git node npm gh" },
     ],
   },
   {
@@ -151,19 +195,16 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     label: "Tamma AI account",
     icon: "sparkles",
     group: "Advanced",
-    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional" }],
+    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional github app updates webhooks events issues installation repositories privacy download data delete account" }],
   },
   {
     id: "about",
     label: "About",
     icon: "info",
     group: "Advanced",
-    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support" }],
+    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support privacy policy terms legal" }],
   },
 ];
-
-/** Experimental pages appended only when the host enabled their launch flag. */
-const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {};
 
 /** Section ids used before the two-level map; still accepted everywhere. */
 const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page: string }>> = {
@@ -174,25 +215,19 @@ const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page
 
 export type LegacySettingsSection = "general" | "projects" | "routing";
 
+/** Pages that moved to another section; their old `section/page` deep links still land on the new place. */
+const MOVED_PAGES: Readonly<Record<string, SettingsTarget>> = {
+  "providers/work-roles": { section: "agents", page: "roles" },
+};
+
 export interface SettingsTarget {
   section: SettingsSectionId;
   page: string;
 }
 
-function hasFlag(experimental: readonly string[], flag: string): boolean {
-  const wanted = flag.trim().toLowerCase();
-  return experimental.some((f) => f.trim().toLowerCase() === wanted);
-}
-
 /** Visible settings catalog for the active host experimental flags. */
-export function settingsSections(experimental: readonly string[] = []): readonly SettingsSectionDef[] {
-  if (experimental.length === 0) return SETTINGS_SECTIONS;
-  return SETTINGS_SECTIONS.map((section) => {
-    const extras = (EXPERIMENTAL_SECTION_PAGES[section.id] ?? []).filter(
-      (p) => !p.experimentalFlag || hasFlag(experimental, p.experimentalFlag),
-    );
-    return extras.length > 0 ? { ...section, pages: [...section.pages, ...extras] } : section;
-  });
+export function settingsSections(_experimental: readonly string[] = []): readonly SettingsSectionDef[] {
+  return SETTINGS_SECTIONS;
 }
 
 export function settingsSection(id: SettingsSectionId, experimental: readonly string[] = []): SettingsSectionDef {
@@ -208,6 +243,8 @@ export function resolveSettingsTarget(
   experimental: readonly string[] = [],
 ): SettingsTarget {
   const sections = settingsSections(experimental);
+  const moved = MOVED_PAGES[`${section}/${page}`];
+  if (moved) return moved;
   const legacy = section ? LEGACY_TARGETS[section] : undefined;
   const def = sections.find((s) => s.id === (legacy?.section ?? section)) ?? sections[0]!;
   const wanted = page ?? legacy?.page;

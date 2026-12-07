@@ -53,6 +53,7 @@ pub mod codes {
     pub const TRACKER_INVALID: &str = "TRACKER.FIELD_INVALID";
     pub const TRACKER_REQUIRED: &str = "TRACKER.FIELD_REQUIRED";
     pub const TRANSITION_UNAVAILABLE: &str = "TRACKER.TRANSITION_UNAVAILABLE";
+    pub const JUICE_SIGN_IN: &str = "CONNECTOR.JUICE.SIGN_IN";
     pub const TRACKER_HIERARCHY: &str = "TRACKER.HIERARCHY_INVALID";
 }
 
@@ -90,7 +91,11 @@ impl ConnectorError {
         let mut data = self.data.take().unwrap_or_else(|| json!({}));
         if let (Some(obj), Value::Object(extra)) = (data.as_object_mut(), detail) {
             for (k, v) in extra {
-                obj.insert(k, v);
+                if k == "code" {
+                    obj.entry(k).or_insert(v);
+                } else {
+                    obj.insert(k, v);
+                }
             }
         }
         self.data = Some(data);
@@ -161,6 +166,28 @@ impl From<tamma_git::GitError> for ConnectorError {
             tracing::error!(error = %e, "stack git failure");
             "internal git error".to_owned()
         };
-        ConnectorError::new(e.code(), message)
+        let err = ConnectorError::new(e.code(), message);
+        // A blocked secret keeps its own code and counts (never a name).
+        match &e {
+            tamma_git::GitError::SecretBlocked(b) => err.with_data(b.data()),
+            _ => err,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_details_keep_retry_classification_and_merge_other_fields() {
+        let err = ConnectorError::conflict(codes::UNCERTAIN, "reply lost")
+            .with_detail(json!({"attempt": 1}))
+            .with_detail(json!({"code": codes::REMOTE, "attempt": 2}));
+        assert!(err.is_uncertain());
+        assert_eq!(
+            err.data,
+            Some(json!({"code": codes::UNCERTAIN, "attempt": 2}))
+        );
     }
 }

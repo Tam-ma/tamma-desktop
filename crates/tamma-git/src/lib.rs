@@ -5,38 +5,68 @@
 //! * [`repo_lock`] — repository identity by canonical common dir and per-repo mutation locks.
 //! * [`registry`] — the durable worktree/checkpoint manifest under `TAMMA_HOME/worktrees`.
 //! * [`worktrees`] — create / list / remove managed worktrees at an exact base OID.
+//! * [`setup`] — the per-project setup command run once in each new worktree.
 //! * [`reconcile`] — restart reconciliation that never deletes dirty or foreign paths.
 //! * [`checkpoint`] — turn snapshots via a private index (the user's index is never touched),
 //!   pinned by daemon-owned refs, plus managed incoming integrations.
 //! * [`attribution`] — authored segments around integrations and uncertainty detection.
 //! * [`diff`] — bounded, paged, normalized turn diff hunks shared by unified and split views.
 //! * [`restore`] — guarded rollback that refuses before writing.
+//! * [`hygiene`] — a name-only scan for files that should not be in git (never opens a file).
+//! * [`secret_hook`] — the default-on pre-commit hook that blocks secret files in the person's
+//!   own commits (names only).
+//! * [`repo_guard`] — what an agent's checkout may make git run (its git folders and own
+//!   settings), for `git-commit-push`.
+//! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
+//! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod attribution;
 pub mod checkpoint;
+pub mod deps;
 pub mod diff;
 pub mod error;
+pub mod hook_setup;
+pub mod hygiene;
+pub mod init;
+pub mod observe;
 pub mod reconcile;
 pub mod registry;
+pub mod repo_guard;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
 pub mod secret_guard;
+pub mod secret_hook;
+pub mod setup;
+pub mod sync;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
+pub use deps::{
+    CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode,
+    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation,
+    NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe,
+    SystemShareBackend,
+};
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
 pub use reconcile::ReconcileReport;
-pub use registry::{CheckoutMode, Ownership, WorktreeRecord};
+pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
-pub use worktrees::{CreateRequest, RemoveOptions, RemoveOutcome};
+pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
+pub use sync::BranchSyncOutcome;
+pub use worktrees::{
+    dir_size_excluding_git, ready_to_merge_message, CreateRequest, Landing, MergeBack,
+    RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,
+    MAX_SIZE_WALK_ENTRIES,
+};
 
 use registry::{Layout, Manifest};
 
@@ -90,7 +120,20 @@ pub struct Workspace {
     config: WorkspaceConfig,
     layout: Layout,
     locks: RepoLocks,
+    /// Serialises remote fetches per repository so concurrent fetches never race on a
+    /// remote-tracking ref lock. Separate from `locks`: network I/O never holds the repo lock.
+    fetch_locks: RepoLocks,
     manifest: Mutex<Manifest>,
+    #[cfg(test)]
+    before_transaction: Option<fn(&mut Manifest)>,
+    #[cfg(test)]
+    watcher_unavailable: bool,
+    setup: OnceLock<setup::SetupHooks>,
+    running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    deps_hooks: Mutex<deps::DepsHooks>,
+    running_deps_installs: Mutex<std::collections::HashMap<String, (u64, std::process::Child)>>,
+    deps_install_gen: std::sync::atomic::AtomicU64,
+    deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
 
 impl Workspace {
@@ -109,12 +152,31 @@ impl Workspace {
         };
         std::fs::create_dir_all(layout.tmp_dir())?;
         let manifest = Manifest::load(&layout.manifest())?;
+        // Seed the monotonic install generation counter past any persisted `install_gen` so a
+        // daemon restart never reuses or falls below a pre-crash generation ID.
+        let initial_deps_gen = manifest
+            .worktrees
+            .iter()
+            .filter_map(|w| w.deps.as_ref()?.install_gen)
+            .max()
+            .unwrap_or(0);
         Ok(Workspace {
             git,
             config,
             layout,
             locks: RepoLocks::new(),
+            fetch_locks: RepoLocks::new(),
             manifest: Mutex::new(manifest),
+            #[cfg(test)]
+            before_transaction: None,
+            #[cfg(test)]
+            watcher_unavailable: false,
+            setup: OnceLock::new(),
+            running_setups: Mutex::default(),
+            deps_hooks: Mutex::new(deps::DepsHooks::default()),
+            running_deps_installs: Mutex::default(),
+            deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
+            deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })
     }
 
@@ -131,6 +193,27 @@ impl Workspace {
     }
 
     /// The per-repository lock set (exposed for coordination tests and callers that batch).
+    /// An empty folder Tamma owns, for `core.hooksPath` when no hook may run. Anything found
+    /// in it is an error: then no hook-free command runs (fail closed).
+    pub fn empty_hooks_dir(&self) -> Result<PathBuf> {
+        let dir = self.layout.root.join(".no-hooks");
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
+                return Err(GitError::Conflict(
+                    "the empty hooks folder is not a folder".into(),
+                ))
+            }
+            Ok(_) => {}
+            Err(_) => std::fs::create_dir_all(&dir)?,
+        }
+        if std::fs::read_dir(&dir)?.next().is_some() {
+            return Err(GitError::Conflict(
+                "the empty hooks folder is not empty".into(),
+            ));
+        }
+        Ok(dir)
+    }
+
     pub fn locks(&self) -> &RepoLocks {
         &self.locks
     }
@@ -151,6 +234,10 @@ impl Workspace {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut next = guard.clone();
+        #[cfg(test)]
+        if let Some(inject) = self.before_transaction {
+            inject(&mut next);
+        }
         let value = f(&mut next)?;
         next.save(&self.layout.manifest())?;
         *guard = next;
@@ -204,3 +291,10 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 fn secure_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "registry_recovery_tests.rs"]
+mod registry_recovery_tests;
+
+#[cfg(test)]
+mod transaction_failure_tests;

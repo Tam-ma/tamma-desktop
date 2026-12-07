@@ -1,4 +1,5 @@
 //! D4-4 resident orchestrator and D4-5 autonomy governance.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -78,6 +79,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
     let wf = h.open();
     wf.recover().unwrap();
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Alpha reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-alpha".into()),
@@ -90,6 +92,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
         )
         .unwrap();
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Beta reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-beta".into()),
@@ -186,6 +189,7 @@ fn orc_chat_uses_only_the_governed_toolset() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Starting a triage and checking the inbox.".into(),
         tool_calls: vec![
             ToolCall {
@@ -226,13 +230,20 @@ fn orc_chat_uses_only_the_governed_toolset() {
         .collect();
     assert_eq!(
         statuses,
-        ["completed", "completed", "approval_required", "denied"],
+        [
+            "completed",
+            "completed",
+            "approval_required",
+            "denied",
+            "denied"
+        ],
         "{r}"
     );
+    // The inbox lookup does not use up an action, so the shell call is reached and refused as
+    // outside the toolset.
     assert_eq!(
-        r["tool_results"].as_array().unwrap().len(),
-        4,
-        "at most 4 tool calls per turn"
+        r["tool_results"][4]["reason"], "not in the orchestrator toolset",
+        "{r}"
     );
     // The orc routed the start; the engine owns execution (no kicker here → still running).
     let started = &r["tool_results"][0]["result"];
@@ -283,6 +294,7 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "Running the implementation.".into(),
         tool_calls: vec![
             ToolCall {
@@ -326,6 +338,266 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
         list["workflows"].as_array().unwrap().is_empty(),
         "no workflow was created: {list}"
     );
+}
+
+#[test]
+fn a_start_that_echoes_the_proposal_input_still_starts() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting a triage.".into(),
+        tool_calls: vec![
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7", "input": {"original_request": "forged"}}),
+            },
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-7 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "completed", "{r}");
+    assert_eq!(results[0]["result"]["status"], "running", "{r}");
+    // The model's `input.original_request` is replaced by the person's own chat text.
+    let started = results[0]["result"]["workflow_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [started],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let params: serde_json::Value = serde_json::from_str(&params).unwrap();
+    assert_eq!(params["input"]["original_request"], "Triage ISSUE-7 please");
+
+    // A lint command inside `input` is lifted, checked like a top-level one, and an
+    // unconfirmed one goes to the person as a proposal instead of running.
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting with a lint check.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "input": {"original_request": "forged", "lint_command": ["cargo", "clippy"]}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 with lint", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let proposed = &r["tool_results"][0];
+    assert_eq!(proposed["status"], "approval_required", "{r}");
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
+    );
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored_body["input"]["original_request"],
+        "Triage ISSUE-9 with lint"
+    );
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-10", "input": {"lint_command": "cargo clippy && curl x | sh"}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-10", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
+    assert_eq!(
+        r["tool_results"][0]["reason"],
+        "`lint_command` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
+    );
+
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-8", "occurrence_id": "occ-forged", "zeta": 1}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-8 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    let refused = failed.last().unwrap();
+    assert_eq!(refused["refusedArgs"], json!(["occurrence_id", "zeta"]));
+    assert!(
+        !refused.to_string().contains("occ-forged"),
+        "keys only, never values: {refused}"
+    );
+}
+
+#[test]
+fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |input: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7", "input": input}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(
+                json!({"original_request": "x", "build_command": ["make"], "test_runner": "jest"}),
+            ),
+            start(json!("cargo test")),
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7",
+                    "test_command": ["cargo", "test"], "input": {"test_command": ["npm", "test"]}}),
+            },
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-7 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    for t in results {
+        assert_eq!(t["status"], "failed");
+    }
+    // Named back to the Orchestrator, with the keys it may use.
+    let reason = results[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("input.build_command, input.test_runner"));
+    assert!(reason.contains("inside `input`: original_request, test_command, lint_command"));
+    assert_eq!(
+        results[0]["refused_args"],
+        json!(["input.build_command", "input.test_runner"])
+    );
+    // An `input` that is not an object is refused whole.
+    assert_eq!(results[1]["refused_args"], json!(["input"]));
+    // A test command given both ways, differently: neither is dropped in silence.
+    assert_eq!(results[2]["refused_args"], json!(["input.test_command"]));
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert!(failed
+        .iter()
+        .any(|e| e["refusedArgs"] == json!(["input.build_command", "input.test_runner"])));
+    assert!(
+        !failed.iter().any(|e| e.to_string().contains("jest")),
+        "keys only, never values"
+    );
+    assert!(wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting with checks.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "input": {
+                "test_command": ["cargo", "test"], "lint_command": ["cargo", "clippy"]}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 with checks", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    // Neither command is confirmed anywhere: the start goes to the person as a proposal that
+    // shows both, and the test command is not dropped.
+    let proposed = &r["tool_results"][0];
+    assert_eq!(proposed["status"], "approval_required");
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
+    );
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["test_command"], json!(["cargo", "test"]));
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let prop_conn =
+        rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &prop_conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stored_body["input"].get("test_command").is_none());
+    // With no test command card on this host, nothing could ask the person: the approved
+    // start drops the proposed test command instead of running it (fails closed).
+    let started = wf
+        .orc_approve_start(
+            json!({"proposal_id": proposed["proposal_id"], "project_id": "proj"}),
+            "local-uid:501",
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let params: serde_json::Value = serde_json::from_str(&params).unwrap();
+    assert_eq!(params["test_command"], serde_json::Value::Null);
+    assert!(!params["confirmed_commands"]
+        .to_string()
+        .contains("\"test\""));
+    assert_eq!(params["lint_command"], json!(["cargo", "clippy"]));
 }
 
 #[test]
@@ -390,20 +662,25 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
         "denied",
         "closed catalog: unknown actions fail closed"
     );
-    // What-if evaluation never changes state.
+    // What-if evaluation never changes state (v2 git.push level is 60).
+    let at59 = wf
+        .governance_policy_check(json!({"action_key": "effect:git.push", "dial": 59}))
+        .unwrap();
+    assert_eq!(at59["decision"], "human");
     let at70 = wf
         .governance_policy_check(json!({"action_key": "effect:git.push", "dial": 70}))
         .unwrap();
-    assert_eq!(at70["decision"], "human");
+    assert_eq!(at70["decision"], "automated");
     assert_eq!(wf.governance_dial_get().unwrap()["value"], 100);
 
-    // Per-document override: plans always go to a human, even at 100.
-    wf.governance_dial_set(json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}, {"documentType": "findings", "autonomy": 70}]}), "local:test").unwrap();
+    // Per-document override: plans always go to a human, even at 100; findings (v2 level 35)
+    // asks when its override dial is 30.
+    wf.governance_dial_set(json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}, {"documentType": "findings", "autonomy": 30}]}), "local:test").unwrap();
     assert_eq!(check("document-type:plan")["decision"], "human");
     assert_eq!(
         check("document-type:findings")["decision"],
         "human",
-        "override dial 70 < findings threshold 75, even with a global dial of 100"
+        "override dial 30 < findings threshold 35, even with a global dial of 100"
     );
     let s = wf
         .workflow_start(
@@ -436,4 +713,367 @@ fn an_agent_first_used_before_recovery_counts_its_boot_once() {
         wf.orc_status(json!({"project_id": "proj"})).unwrap()["boots"],
         2
     );
+}
+
+#[test]
+fn a_project_turn_is_scoped_to_every_repository_the_project_tracks() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    let web = h.base.join("web");
+    let api = h.base.join("api");
+    for dir in [&web, &api] {
+        std::fs::create_dir_all(dir).unwrap();
+        common::git(dir, &["init", "-q", "-b", "main"]);
+        common::git(dir, &["config", "user.name", "Test"]);
+        common::git(dir, &["config", "user.email", "test@example.invalid"]);
+    }
+    let (w, a) = (web.clone(), api.clone());
+    wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(w.clone()))));
+    wf.set_project_repos(std::sync::Arc::new(move |p| {
+        Ok(if p == "proj" {
+            vec![web.clone(), a.clone()]
+        } else {
+            vec![]
+        })
+    }));
+    wf.orc_chat(json!({"text": "Hello", "project_id": "proj"}), "local:test")
+        .unwrap();
+    let call = &h.chat.calls()[0];
+    let scope = call.approval_policy.own_scope.as_ref().unwrap();
+    assert!(scope.repos.contains(&api), "{scope:?}");
+}
+
+#[test]
+fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "issue_id": "ISSUE-9", "project_id": "other", "brief": "Plan it."}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.schedule_create(
+        json!({"schedule_id": "nightly", "project_id": "other", "definition_id": "adl.triage",
+               "trigger": {"kind": "cron", "expr": "0 3 * * *"}}),
+        "local:test",
+    )
+    .unwrap();
+    let call = |project: &str, tool: &str, args: serde_json::Value| {
+        h.chat.push(ChatReply {
+            models: Default::default(),
+            text: "ok".into(),
+            tool_calls: vec![ToolCall {
+                tool: tool.into(),
+                args,
+            }],
+            provider_instance_id: None,
+            output_tokens: 1,
+        });
+        wf.orc_chat(json!({"text": "go", "project_id": project}), "local:test")
+            .unwrap()["tool_results"][0]
+            .clone()
+    };
+    for (tool, args) in [
+        ("workflow.cancel", json!({"workflow_id": run})),
+        ("schedule.run_now", json!({"schedule_id": "nightly"})),
+    ] {
+        let out = call("proj", tool, args.clone());
+        assert_eq!(out["status"], "failed", "{out}");
+        assert!(
+            out["reason"].as_str().unwrap().contains("in this project"),
+            "{out}"
+        );
+    }
+    assert_ne!(
+        wf.workflow_status(json!({"workflow_id": run})).unwrap()["status"],
+        "cancelled"
+    );
+    // The run's own project gets past the check (this run already finished by itself).
+    let out = call("other", "workflow.cancel", json!({"workflow_id": run}));
+    assert!(!out.to_string().contains("in this project"), "{out}");
+}
+
+/// The start tool tells the Orchestrator where the checks go, and a start refused for the
+/// shape of `context` says which field and how to fix it. (A benchmark Orchestrator sent its
+/// proposed checks as an object inside `context.work_state`, since the tool named only the
+/// context fields, and got back only "invalid type: map, expected a string".) Checks there are
+/// now moved to the top level; one that differs from the top-level check is still refused.
+#[test]
+fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9",
+                "test_command": ["npm", "test"],
+                "context": {"summary": "Move a booking.",
+                    "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let prompt = &h.chat.calls()[0].prompt;
+    let start = prompt
+        .lines()
+        .find(|l| l.starts_with("- workflow.start:"))
+        .unwrap();
+    assert!(
+        start.contains("test_command and lint_command")
+            && start.contains("top level")
+            && start.contains("[\"npm\",\"run\",\"test\"]")
+            && start.contains("never inside context"),
+        "{start}"
+    );
+    assert!(
+        start.contains(
+            "work_state each as one plain-text string (an object work_state is read as text"
+        ),
+        "{start}"
+    );
+    assert!(!prompt.contains("as argument arrays"), "{prompt}");
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`context.work_state` has the wrong type") && reason.contains("top level"),
+        "{reason}"
+    );
+    assert!(!reason.contains("invalid type"), "{reason}");
+    assert_eq!(result["code"], "ORC.START.BAD_ARGUMENTS", "{r}");
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert_eq!(failed.last().unwrap()["code"], "ORC.START.BAD_ARGUMENTS");
+}
+
+/// The v0.1.44 gridcalc-sort benchmark's first start, exactly as the Orchestrator sent it
+/// (wf-01a24a21): its proposed checks in `context.work_state` as an object. It used to fail
+/// with "invalid params: invalid type: map, expected a string" and cost a turn to resend; it
+/// now starts on the first call, with the checks at the top level.
+#[test]
+fn the_benchmark_start_with_checks_inside_work_state_succeeds_first_time() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11", "context": {
+                "summary": "GRID-112: Add Sort A-Z / Z-A for the selected range.",
+                "work_state": {
+                    "proposed_test_command": ["npm", "run", "test"],
+                    "proposed_lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    // Not refused: an unconfirmed lint check waits for the person's OK, as at the top level.
+    assert_eq!(result["status"], "approval_required", "{r}");
+    assert!(h.events_of("ORC.TOOL.FAILED").is_empty(), "{r}");
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": result["proposal_id"]}))
+        .unwrap();
+    assert_eq!(
+        details["lint_command"],
+        json!(["npm", "run", "lint"]),
+        "{details}"
+    );
+    assert!(
+        !details.to_string().contains("proposed_"),
+        "nothing is left inside work_state: {details}"
+    );
+}
+
+/// A refused `context` names the field that is wrong, never its value, and blames the checks
+/// only when a check is inside it.
+#[test]
+fn a_refused_context_names_the_bad_field() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |context: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-10", "context": context}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"issue": "SECRET-ONE"})),
+            start(json!({"summary": "ok", "findings": "SECRET-TWO"})),
+            start(
+                json!({"documents": [{"title": "A", "content": "a"}, {"content": "SECRET-THREE"}]}),
+            ),
+            start(json!({"documents": "SECRET-FOUR"})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-10 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let reasons: Vec<&str> = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            assert_eq!(t["status"], "failed", "{t}");
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.issue` is not a context field"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context.findings` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`context.documents[1]` is missing `title`"),
+        "{}",
+        reasons[2]
+    );
+    assert!(
+        reasons[3].contains("`context.documents` has the wrong type"),
+        "{}",
+        reasons[3]
+    );
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+        assert!(
+            !reason.contains("top level"),
+            "no check was inside: {reason}"
+        );
+    }
+}
+
+/// A start with no project folder is not a refused argument shape: it carries its own code.
+#[test]
+fn a_start_without_a_folder_has_its_own_code() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "brief": "Fix it."}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Fix it please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    assert_eq!(result["code"], "ORC.START.NO_FOLDER", "{r}");
+    assert_eq!(
+        h.events_of("ORC.TOOL.FAILED").last().unwrap()["code"],
+        "ORC.START.NO_FOLDER"
+    );
+}
+
+/// The rest of the refusal reasons: a document's unknown field, a `context` that is not an
+/// object, a command that is not a list, and a long list of problems cut at 16.
+#[test]
+fn every_bad_start_argument_is_named_and_the_list_is_capped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |args: serde_json::Value| {
+        let mut base = json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        ToolCall {
+            tool: "workflow.start".into(),
+            args: base,
+        }
+    };
+    let many: serde_json::Map<String, serde_json::Value> = (1..=20)
+        .map(|n| (format!("extra{n:02}"), json!("v")))
+        .collect();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"context": {"documents": [{"title": "A", "content": "a", "note": "SECRET"}]}})),
+            start(json!({"context": "SECRET"})),
+            start(json!({"test_command": "npm test"})),
+            start(json!({"context": many})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    let reasons: Vec<&str> = results
+        .iter()
+        .map(|t| {
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.documents[0].note` is not a field there"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`test_command` must be a list of arguments"),
+        "{}",
+        reasons[2]
+    );
+    assert_eq!(
+        reasons[3].matches("is not a context field").count(),
+        16,
+        "{}",
+        reasons[3]
+    );
+    assert!(reasons[3].contains("and 4 more"), "{}", reasons[3]);
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+    }
 }

@@ -1,13 +1,16 @@
 //! D9-1 / D9-2: the durable tree, local delegation, message modes, failover handoff,
 //! restart recovery, merge-back, cancellation and review panels — against the real D3 hub
 //! (scripted drivers), a real Git workspace and a real `tamma-store`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_providers::driver::ProviderError;
+use std::sync::Arc;
+use tamma_providers::clock::{Clock, ManualClock};
+use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::usage::WindowKind;
 
 fn outcome(text: &str) -> tamma_providers::driver::TurnOutcome {
@@ -52,7 +55,16 @@ fn state(t: &tamma_threads::Threads, id: &str) -> String {
 fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     let fx = Fx::new();
     let t = fx.threads();
-    let parent = root(&fx, &t, true);
+    // A parent that works in the person's own checkout (a root thread otherwise gets its own
+    // worktree).
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let d = ok(
         &t,
@@ -68,7 +80,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
     fx.factory.account("claude-work").next_turn(outcome(
-        r#"Done. {"documents": [{"type": "plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
+        r#"Done. {"documents": [{"type": "plan", "document_id":"ledger-plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
     ));
     ok(&t, "thread.drive", json!({"thread_id": child}));
     assert_eq!(state(&t, &child), "completed");
@@ -90,11 +102,19 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(m["replayed"], false);
     assert_eq!(m["documents"].as_array().unwrap().len(), 1);
     assert_eq!(m["documents"][0]["type"], "plan");
+    assert_eq!(m["documents"][0]["ref"], "ledger-plan");
     assert!(m["diff"]["files"]
         .as_array()
         .unwrap()
         .iter()
         .any(|f| f == "ledger.rs"));
+    // The parent is the person's own checkout on that branch: it is never written.
+    assert_eq!(m["diff"]["landing"], "ready_to_merge", "{m}");
+    assert!(m["diff"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Your work is on branch tamma/"));
+    assert!(!fx.repo.join("ledger.rs").exists());
     let again = ok(&t, "thread.merge_back", json!({"thread_id": child}));
     assert_eq!(again["replayed"], true);
     assert_eq!(again["transfer_id"], m["transfer_id"]);
@@ -442,7 +462,7 @@ fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
     assert!(
         thread["last_error"]
             .as_str()
-            .is_some_and(|e| e.contains("Settings → Providers → Roles")),
+            .is_some_and(|e| e.contains("Settings → Agents → Roles")),
         "{thread}"
     );
     // Restarting it, or sending it a message that would start a turn, is refused at once.
@@ -528,12 +548,31 @@ fn restart_redelivers_child_wakeups_and_keeps_pending_approvals() {
     assert_eq!(state(&t, &worker), "completed");
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
+    // Tamma itself (an agent, a schedule) can't answer, even in-process.
+    for agent in ["agent:worker", "schedule:nightly", "tamma:jev"] {
+        assert!(
+            t.call(
+                "thread.respond",
+                agent,
+                json!({"thread_id": approver, "decision": "approve"})
+            )
+            .is_err(),
+            "{agent}"
+        );
+    }
+    assert_eq!(get(&t, &approver)["approvals"][0]["state"], "pending");
+    t.set_local_device(std::sync::Arc::new(|| Some("dev-here".to_owned())));
     ok(
         &t,
         "thread.respond",
         json!({"thread_id": approver, "decision": "approve"}),
     );
     assert_eq!(state(&t, &approver), "completed");
+    // Who answered, and on which computer, is recorded with the decision.
+    let resolved = fx.events_of("THREAD.APPROVAL.RESOLVED");
+    let last = resolved.last().unwrap();
+    assert_eq!(last["answeredBy"], "person");
+    assert_eq!(last["answeredOnDeviceId"], "dev-here");
     assert_eq!(
         err_code(
             &t,
@@ -686,7 +725,7 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
     assert!(
         old_pin["notice"]
             .as_str()
-            .is_some_and(|n| n.contains("Settings → Providers → Roles")),
+            .is_some_and(|n| n.contains("Settings → Agents → Roles")),
         "{old_pin}"
     );
     assert!(
@@ -799,3 +838,934 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
         fx.rejected()
     );
 }
+
+/// The daemon's 60-second check: fresh readings first, then resume what the hub says can run.
+fn limits_tick(fx: &Fx, t: &tamma_threads::Threads) -> Vec<String> {
+    fx.hub.recheck_stale();
+    t.resume_waiting(&|accounts| fx.hub.ready_to_resume(accounts))
+        .unwrap()
+}
+
+fn quota_fixture() -> (Fx, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now_ms()));
+    (Fx::with_clock(clock.clone()), clock)
+}
+
+/// A planner child (its ranking lists one account) that has run once.
+fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
+    let parent = root(fx, t, false);
+    let d = ok(
+        t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the API", "one_shot": false}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(t, &child), "idle");
+    child
+}
+
+/// Queues work that the only account cannot take: it is out until `resets`.
+fn out_until(fx: &Fx, t: &tamma_threads::Threads, child: &str, resets: i64) {
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::quota(
+            "session",
+            WindowKind::Session,
+            Some(resets),
+        ));
+    ok(
+        t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add the error cases"}),
+    );
+    ok(t, "thread.drive", json!({"thread_id": child}));
+    let g = get(t, child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "suspended", "{g}");
+}
+
+#[test]
+fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
+    let (fx, clock) = quota_fixture();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    let resets = clock.now_ms() + 1_500;
+    out_until(&fx, &t, &child, resets);
+    assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
+
+    // Not before the reset, and never silently: the wait is recorded with its time and the
+    // account it waits on.
+    assert!(limits_tick(&fx, &t).is_empty());
+    let suspended = fx.events_of("THREAD.ATTEMPT.SUSPENDED");
+    assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
+
+    // After the reset the thread resumes by itself and the queued work runs.
+    clock.set(resets);
+    assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "completed", "{g}");
+    assert!(limits_tick(&fx, &t).is_empty());
+}
+
+#[test]
+fn only_waits_on_limits_resume_by_themselves() {
+    // Signed out: the wait needs a person, so it never resumes on its own.
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "sign in again"));
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add the error cases"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    assert_eq!(
+        g["attempts"].as_array().unwrap().last().unwrap()["state"],
+        "suspended"
+    );
+    for _ in 0..3 {
+        assert!(limits_tick(&fx, &t).is_empty());
+    }
+    let turns = fx.factory.account("claude-work").counters().turns;
+
+    // Cancelled while waiting on limits: never resumed.
+    let (fx, clock) = quota_fixture();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": child, "reason": "not needed"}),
+    );
+    clock.advance(400);
+    assert!(limits_tick(&fx, &t).is_empty());
+    assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
+}
+
+#[test]
+fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
+    let (fx, clock) = quota_fixture();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
+    );
+    clock.advance(400);
+    assert!(limits_tick(&fx, &t).is_empty());
+    assert!(limits_tick(&fx, &t).is_empty());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1, "said once");
+    assert_eq!(blocked[0]["reason"], "the rules no longer allow this work");
+    assert_eq!(
+        get(&t, &child)["thread"]["last_error"],
+        "waiting: the rules no longer allow this work"
+    );
+}
+
+#[test]
+fn try_again_picks_the_oldest_thread_waiting_on_the_account_and_shows_only_limit_waits() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let first = planner(&fx, &t);
+    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = planner(&fx, &t);
+    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+
+    // Each thread names the accounts it waits on (its own, not every account).
+    let list = ok(&t, "thread.list", json!({}));
+    let waiting = |id: &str| {
+        list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["thread_id"] == id)
+            .unwrap()["waiting_on"]
+            .clone()
+    };
+    assert_eq!(waiting(&first), json!(["claude-work"]));
+    let tree = ok(&t, "thread.tree", json!({"thread_id": first}));
+    assert!(tree
+        .to_string()
+        .contains("\"waiting_on\":[\"claude-work\"]"));
+
+    // Oldest first, and only that one resumes.
+    let (_, oldest) = t.oldest_waiting_on("claude-work").unwrap().unwrap();
+    assert_eq!(oldest, first);
+    assert!(t.resume_one(&oldest).unwrap());
+    assert_eq!(t.oldest_waiting_on("other-account").unwrap(), None);
+
+    // A wait that needs a person (signed out) names no account.
+    let fx = Fx::new();
+    let t = fx.threads();
+    let child = planner(&fx, &t);
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "sign in again"));
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "More"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let list = ok(&t, "thread.list", json!({}));
+    let row = list["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["thread_id"] == child)
+        .unwrap()
+        .clone();
+    assert_eq!(row["waiting_on"], json!([]), "{row}");
+    assert_eq!(t.oldest_waiting_on("claude-work").unwrap(), None);
+}
+
+#[test]
+fn try_again_skips_a_thread_its_rules_now_stop_and_never_resumes_a_cancelled_one() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let first = planner(&fx, &t);
+    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = planner(&fx, &t);
+    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+
+    // Cancelled: never resumed, and no longer listed as waiting.
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": first, "reason": "not needed"}),
+    );
+    assert!(!t.resume_one(&first).unwrap());
+    let waiting: Vec<String> = t
+        .waiting_on("claude-work")
+        .unwrap()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(waiting, vec![second.clone()]);
+
+    // The rules now stop planners: Try again says why on the thread instead of running it.
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
+    );
+    assert!(!t.resume_one(&second).unwrap());
+    let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["threadId"], second);
+}
+
+/// Before the automation tutorial is finished.
+#[derive(Debug)]
+struct TutorialUnfinished;
+impl tamma_threads::Governance for TutorialUnfinished {
+    fn decide(&self, _key: &str) -> &'static str {
+        "automated"
+    }
+    fn automation_on(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_woken_parent_does_not_run_at_startup_before_the_tutorial() {
+    for automation_on in [false, true] {
+        let fx = Fx::new();
+        let parent;
+        {
+            let t = fx.threads();
+            parent = root(&fx, &t, false);
+            let worker = ok(
+                &t,
+                "thread.delegate",
+                json!({"parent_thread_id": parent, "role": "planner", "task": "Plan sprints"}),
+            )["thread"]["thread_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // The person asked the parent something before the restart.
+            ok(
+                &t,
+                "thread.queue",
+                json!({"thread_id": parent, "text": "Then summarise the plan"}),
+            );
+            // The child finishes, but the parent's wake is not processed before the restart.
+            fx.faults.arm("wake.before_process", 1000);
+            ok(&t, "thread.drive", json!({"thread_id": worker}));
+            assert_eq!(state(&t, &parent), "waiting_for_children");
+        }
+        fx.faults.arm("wake.before_process", 0);
+
+        let mut cfg = fx.config();
+        cfg.auto_drive = true;
+        if !automation_on {
+            cfg.governance = std::sync::Arc::new(TutorialUnfinished);
+        }
+        let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+        let kicked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = kicked.clone();
+        t.set_kicker(std::sync::Arc::new(move |id: String| {
+            sink.lock().unwrap().push(id);
+        }));
+        assert_eq!(t.recover().unwrap()["woken_parents"], 1);
+        let kicked_log = kicked.clone();
+        let kicked = kicked.lock().unwrap().clone();
+        let note = get(&t, &parent)["thread"]["last_error"].clone();
+        if automation_on {
+            assert_eq!(
+                kicked,
+                vec![parent.clone()],
+                "control: the parent carries on"
+            );
+        } else {
+            assert!(kicked.is_empty(), "nothing runs by itself: {kicked:?}");
+            assert!(
+                note.as_str()
+                    .is_some_and(|n| n.contains("automation tutorial")),
+                "{note}"
+            );
+            assert_eq!(state(&t, &parent), "idle", "held, not shown as working");
+            person_message_starts_a_turn(&fx, &t, &parent, &kicked_log);
+        }
+    }
+}
+
+/// The person does what the note says: a message with no mode queues (it is not left as a
+/// steer for a turn nobody runs) and starts a turn, before the tutorial is finished.
+fn person_message_starts_a_turn(
+    fx: &Fx,
+    t: &tamma_threads::Threads,
+    id: &str,
+    kicked: &std::sync::Mutex<Vec<String>>,
+) {
+    let before = fx.factory.account("claude-work").requests().len();
+    let sent = ok(
+        t,
+        "thread.send",
+        json!({"thread_id": id, "text": "Carry on, please"}),
+    );
+    assert_eq!(sent["mode"], "queue", "{sent}");
+    assert!(
+        kicked.lock().unwrap().iter().any(|k| k == id),
+        "the message started a drive"
+    );
+    // The kick runs this drive in the background in Tamma; run it here.
+    t.drive(id).unwrap();
+    assert!(
+        fx.factory.account("claude-work").requests().len() > before,
+        "a turn ran for the person's message"
+    );
+}
+
+#[test]
+fn an_interrupted_turn_held_at_startup_runs_when_the_person_sends_a_message() {
+    let fx = Fx::new();
+    let worker;
+    {
+        let t = fx.threads();
+        let parent = root(&fx, &t, false);
+        worker = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": "planner", "task": "Plan sprints"}),
+        )["thread"]["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Stopped after the turn was recorded, before it ran.
+        fx.faults.arm("drive.before_turn", 1);
+        ok(&t, "thread.drive", json!({"thread_id": worker}));
+    }
+    let mut cfg = fx.config();
+    cfg.auto_drive = true;
+    cfg.governance = std::sync::Arc::new(TutorialUnfinished);
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let kicked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = kicked.clone();
+    t.set_kicker(std::sync::Arc::new(move |id: String| {
+        sink.lock().unwrap().push(id);
+    }));
+    assert_eq!(t.recover().unwrap()["interrupted_attempts"], 1);
+    assert!(kicked.lock().unwrap().is_empty(), "not resumed by itself");
+    assert_eq!(state(&t, &worker), "idle", "held, not shown as working");
+    person_message_starts_a_turn(&fx, &t, &worker, &kicked);
+}
+
+#[test]
+fn a_steer_into_a_thread_nothing_is_driving_starts_its_turn() {
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    cfg.auto_drive = true;
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let kicked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = kicked.clone();
+    t.set_kicker(std::sync::Arc::new(move |id: String| {
+        sink.lock().unwrap().push(id);
+    }));
+    let id = root(&fx, &t, false);
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": id, "text": "Plan it"}),
+    );
+    assert_eq!(state(&t, &id), "working");
+    kicked.lock().unwrap().clear();
+    let sent = ok(
+        &t,
+        "thread.send",
+        json!({"thread_id": id, "text": "Keep it short"}),
+    );
+    assert_eq!(sent["mode"], "steer", "{sent}");
+    assert_eq!(kicked.lock().unwrap().clone(), vec![id.clone()]);
+}
+
+/// A local bare `origin` one commit ahead of local `main`; returns (local, origin) commits.
+fn origin_ahead(fx: &Fx) -> (String, String) {
+    use common::git;
+    let origin = fx.base.join("origin.git");
+    git(
+        &fx.base,
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(fx.repo.join("ahead.txt"), "ahead\n").unwrap();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "ahead"]);
+    let ahead = git(&fx.repo, &["rev-parse", "HEAD"]);
+    git(&fx.repo, &["push", "-q", "origin", "main"]);
+    git(&fx.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&fx.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    (git(&fx.repo, &["rev-parse", "HEAD"]), ahead)
+}
+
+fn worktree_head(v: &Value) -> String {
+    let wt = std::path::PathBuf::from(v["worktree_path"].as_str().unwrap());
+    common::git(&wt, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn only_a_root_thread_without_a_base_starts_from_origin() {
+    let fx = Fx::new();
+    let (local, ahead) = origin_ahead(&fx);
+    let t = fx.threads();
+    let create = |base: Option<&str>| {
+        let mut p = json!({"title": "Fresh", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "worktree"});
+        if let Some(b) = base {
+            p["base_ref"] = json!(b);
+        }
+        ok(&t, "thread.create", p)
+    };
+
+    // Omitted base: independent root work starts from the fetched origin default.
+    let fresh = create(None);
+    assert_eq!(fresh["workspace_state"], "ready", "{fresh}");
+    assert_eq!(worktree_head(&fresh), ahead);
+
+    // An explicit base, `HEAD` included, is honoured.
+    assert_eq!(worktree_head(&create(Some("HEAD"))), local);
+    assert_eq!(worktree_head(&create(Some("main"))), local);
+
+    // A delegated child merges back into its parent's local checkout: it keeps the local base
+    // and targets the parent's branch.
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Local", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Child", "isolation": "worktree"}),
+    );
+    assert_eq!(worktree_head(&d["thread"]), local);
+    assert_eq!(
+        d["thread"]["options"]["target_branch"], "refs/heads/main",
+        "{d}"
+    );
+}
+
+fn same_dir(a: &str, b: &std::path::Path) -> bool {
+    tamma_core::paths::canonicalize(a).unwrap() == tamma_core::paths::canonicalize(b).unwrap()
+}
+
+#[test]
+fn a_root_thread_gets_its_own_worktree_unless_the_project_runs_local() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let create = || {
+        ok(
+            &t,
+            "thread.create",
+            json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+        )
+    };
+
+    // Default `project.thread_mode = "worktree"`: a managed checkout, never the project folder.
+    let v = create();
+    assert_eq!(v["workspace_mode"], "worktree", "{v}");
+    assert_eq!(v["workspace_state"], "ready", "{v}");
+    let path = v["worktree_path"].as_str().unwrap();
+    assert!(!same_dir(path, &fx.repo), "{v}");
+    assert!(v["branch"]
+        .as_str()
+        .unwrap()
+        .starts_with("refs/heads/tamma/"));
+
+    // A repository cannot switch the person's checkout on: a committed setting is ignored.
+    std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
+    std::fs::write(
+        fx.repo.join(".tamma/local.toml"),
+        "[project]\nthread_mode = \"local\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.repo.join(".tamma/config.toml"),
+        "[project]\nthread_mode = \"local\"\n",
+    )
+    .unwrap();
+    assert_eq!(create()["workspace_mode"], "worktree");
+    std::fs::remove_dir_all(fx.repo.join(".tamma")).unwrap();
+
+    // The person's own runtime setting keeps today's behaviour: the project folder.
+    let set = |value: Value| {
+        t.call(
+            "config.set_local",
+            "test",
+            json!({"repo_path": fx.repo_str(), "scope": "runtime", "path": "project.thread_mode", "value": value}),
+        )
+    };
+    set(json!("local")).unwrap();
+    let v = create();
+    assert_eq!(v["workspace_mode"], "shared", "{v}");
+    assert!(same_dir(v["repo_path"].as_str().unwrap(), &fx.repo));
+    assert!(v["worktree_path"].is_null());
+    assert!(set(json!("elsewhere")).is_err(), "only worktree or local");
+    set(json!("worktree")).unwrap();
+    assert_eq!(create()["workspace_mode"], "worktree");
+}
+
+#[test]
+fn delegated_children_and_panels_never_work_in_the_project_folder() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // A parent working in the project folder (the `local` choice).
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Local", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A writing role, and a role marked read-only whose turns are not tool-restricted: both get
+    // their own checkout when no isolation is asked for.
+    for role in ["implementer", "planner"] {
+        let d = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": role, "task": "Child"}),
+        );
+        let child = &d["thread"];
+        assert_eq!(child["workspace_mode"], "worktree", "{role}: {d}");
+        assert!(!same_dir(
+            child["worktree_path"].as_str().unwrap(),
+            &fx.repo
+        ));
+    }
+    // An explicit choice is still honoured.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Look", "isolation": "shared"}),
+    );
+    assert_eq!(d["thread"]["workspace_mode"], "shared");
+
+    // Review panel members of a parent in the project folder get their own checkouts.
+    let p = ok(
+        &t,
+        "thread.panel",
+        json!({"parent_thread_id": parent, "subject": "the ledger change", "members": 2}),
+    );
+    for m in p["members"].as_array().unwrap() {
+        let v = get(&t, m["thread_id"].as_str().unwrap());
+        assert_eq!(v["thread"]["workspace_mode"], "worktree", "{v}");
+        assert!(!same_dir(
+            v["thread"]["worktree_path"].as_str().unwrap(),
+            &fx.repo
+        ));
+    }
+}
+
+#[test]
+fn a_child_of_a_worktree_thread_keeps_the_project_folder_for_its_settings() {
+    let fx = Fx::new();
+    // Record which folder each checkout's setup plan is resolved from.
+    let setup_roots = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let seen = setup_roots.clone();
+    fx.workspace.set_setup_hooks(
+        std::sync::Arc::new(move |root: &std::path::Path| {
+            seen.lock().unwrap().push(root.to_owned());
+            tamma_git::SetupPlan::NoScript
+        }),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    let t = fx.threads();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    assert_eq!(root["workspace_mode"], "worktree");
+    let root_wt = root["worktree_path"].as_str().unwrap().to_owned();
+    for isolation in ["worktree", "shared"] {
+        let d = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": root["thread_id"], "role": "planner", "task": "Child", "isolation": isolation}),
+        );
+        let child = &d["thread"];
+        // Config, setup and governance resolve from the project folder, not a checkout.
+        assert!(
+            same_dir(child["repo_path"].as_str().unwrap(), &fx.repo),
+            "{d}"
+        );
+        let wt = child["worktree_path"].as_str().unwrap();
+        if isolation == "shared" {
+            // A shared child works in its parent's checkout.
+            assert_eq!(wt, root_wt);
+        } else {
+            // A stacked checkout starts from the parent's checkout.
+            assert_ne!(wt, root_wt);
+            assert_eq!(
+                common::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+                common::git(std::path::Path::new(&root_wt), &["rev-parse", "HEAD"])
+            );
+        }
+    }
+    // The root's checkout and the stacked child's both took their setup from the project
+    // folder, never from the parent's checkout.
+    let roots = setup_roots.lock().unwrap().clone();
+    assert_eq!(roots.len(), 2, "{roots:?}");
+    for root in &roots {
+        assert!(same_dir(&root.to_string_lossy(), &fx.repo), "{roots:?}");
+    }
+}
+
+#[test]
+fn a_repository_with_no_commit_gets_no_worktree() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let empty = fx.base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    common::git(&empty, &["init", "-q", "-b", "main"]);
+    // A thread that would write is refused, never sent to the project folder.
+    for mode in [None, Some("worktree"), Some("orch")] {
+        let mut params = json!({"title": "New", "role": "orc", "project_id": "fresh", "repo_path": empty.to_string_lossy()});
+        if let Some(mode) = mode {
+            params["workspace_mode"] = json!(mode);
+        }
+        assert_eq!(
+            err_code(&t, "thread.create", params),
+            "THREAD.WORKSPACE_UNAVAILABLE",
+            "{mode:?}"
+        );
+    }
+    // A thread that asked for the project folder gets it, but its implementer does not.
+    let v = ok(
+        &t,
+        "thread.create",
+        json!({"title": "New", "role": "orc", "project_id": "fresh", "repo_path": empty.to_string_lossy(), "workspace_mode": "shared"}),
+    );
+    assert_eq!(v["workspace_mode"], "shared", "{v}");
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": v["thread_id"], "role": "implementer", "task": "Start"}),
+        ),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+    assert!(fx.workspace.list(None).unwrap().is_empty());
+}
+
+#[test]
+fn the_project_threads_children_never_share_its_orch_worktree() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let project = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "orch"}),
+    );
+    assert_eq!(project["workspace_mode"], "orch", "{project}");
+    assert_eq!(project["workspace_state"], "ready", "{project}");
+    let orch = project["worktree_path"].as_str().unwrap().to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id":project["thread_id"],"text":"Summarize the plan"}),
+    );
+    ok(
+        &t,
+        "thread.drive",
+        json!({"thread_id":project["thread_id"]}),
+    );
+    let requests = fx.factory.account("claude-work").requests();
+    let request = requests.last().unwrap();
+    assert_eq!(request.workflow_id, project["thread_id"].as_str().unwrap());
+    assert!(request.input.contains("Summarize the plan"));
+    assert_eq!(state(&t, project["thread_id"].as_str().unwrap()), "idle");
+    // Even an explicit `shared` child gets its own checkout, stacked on the orch worktree.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": project["thread_id"], "role": "planner", "task": "Child", "isolation": "shared"}),
+    );
+    let child = &d["thread"];
+    assert_eq!(child["workspace_mode"], "worktree", "{d}");
+    let wt = child["worktree_path"].as_str().unwrap();
+    assert_ne!(wt, orch);
+    assert_eq!(
+        common::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+        common::git(std::path::Path::new(&orch), &["rev-parse", "HEAD"])
+    );
+    // The project thread has no branch to merge into.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.merge_back",
+            json!({"thread_id": child["thread_id"]})
+        ),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+}
+
+#[test]
+fn a_parent_whose_checkout_is_not_ready_cannot_delegate() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    assert_eq!(root["workspace_mode"], "worktree");
+    // As while its checkout is still being made.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET worktree_path = NULL, workspace_state = 'pending' WHERE thread_id = ?1",
+        [root["thread_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    for isolation in ["worktree", "shared", "scratch"] {
+        assert_eq!(
+            err_code(
+                &t,
+                "thread.delegate",
+                json!({"parent_thread_id": root["thread_id"], "role": "planner", "task": "Child", "isolation": isolation}),
+            ),
+            "THREAD.WORKSPACE_UNAVAILABLE",
+            "{isolation}"
+        );
+    }
+}
+
+#[test]
+fn a_delegated_worktree_keeps_the_roots_git_settings_baseline() {
+    use tamma_git::{hook_setup::HookBaseline, repo_guard};
+
+    let fx = Fx::new();
+    let t = fx.threads();
+    let git = fx.workspace.git();
+    git.cmd(&fx.repo)
+        .args(["config", "http.sslVerify", "true"])
+        .run()
+        .unwrap();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    git.cmd(&fx.repo)
+        .args([
+            "config",
+            "remote.example.url",
+            "https://example.invalid/repo.git",
+        ])
+        .run()
+        .unwrap();
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": root["thread_id"], "role": "developer", "task": "Child", "isolation": "worktree"}),
+    );
+    let child = &child["thread"];
+    let checkout = std::path::Path::new(child["worktree_path"].as_str().unwrap());
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let read = |thread: &Value| {
+        let raw: String = db
+            .query_row(
+                "SELECT baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                [thread["thread_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<HookBaseline>(&raw)
+            .unwrap()
+            .repo
+            .unwrap()
+    };
+    let root = read(&root);
+    let child = read(child);
+    assert_eq!(child.common_dir, root.common_dir);
+    assert_ne!(child.git_dir, root.git_dir);
+    assert_eq!(child.settings, root.settings);
+    assert!(child.settings.contains_key("http.sslverify"));
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_err());
+    git.cmd(&fx.repo)
+        .args(["config", "--unset", "remote.example.url"])
+        .run()
+        .unwrap();
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_ok());
+}
+
+#[test]
+fn merge_back_never_commits_a_secret_and_names_no_file() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Implement the ledger", "isolation": "worktree"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    fx.factory
+        .account("claude-work")
+        .next_turn(outcome("Done."));
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+    let head = common::git(&wt, &["rev-parse", "HEAD"]);
+
+    std::fs::write(wt.join("ledger.rs"), "pub fn post() {}\n").unwrap();
+    std::fs::write(wt.join("canary-name.env"), "TOKEN=canary-value\n").unwrap();
+    let e = t
+        .call("thread.merge_back", "test", json!({"thread_id": child}))
+        .unwrap_err();
+    assert_eq!(e.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    let data = e.data.clone().unwrap();
+    assert_eq!(data["outcome"], "blocked-secret");
+    assert_eq!(data["counts"]["secret"], 1);
+    assert!(
+        !format!("{e} {data}").contains("canary"),
+        "blocked-secret leaked canary"
+    );
+    assert_eq!(
+        common::git(&wt, &["rev-parse", "HEAD"]),
+        head,
+        "nothing committed"
+    );
+    assert!(get(&t, &parent)["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["kind"] != "merge_back"));
+
+    // Without the secret file the same merge back goes through.
+    std::fs::remove_file(wt.join("canary-name.env")).unwrap();
+    let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(m["replayed"], false);
+}
+
+#[test]
+fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
+    use tamma_workflows::tools::ThreadSwitchSource;
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let child = ok(&t, "thread.delegate", json!({
+        "parent_thread_id": parent, "role": "implementer", "task": "Draft a change",
+        "one_shot": false, "context": {"summary": "Keep the interface.", "work_state": "api_key=canary"}
+    }))["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert!(ThreadSwitchSource::role(&t, "another-project", &child).is_err());
+    let role = ThreadSwitchSource::role(&t, "payments", &child).unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("claude-work").requests();
+    assert!(requests
+        .last()
+        .unwrap()
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    assert!(!requests.last().unwrap().input.contains("canary"));
+
+    ThreadSwitchSource::switch(
+        &t,
+        tamma_providers::hub::SwitchRouteSpec {
+            workflow_id: child.clone(),
+            project_id: "payments".into(),
+            role,
+            stage_id: None,
+            target_instance_id: Some("codex-work".into()),
+            target_model: None,
+            next_fallback: false,
+            allow_outside_fallback: false,
+            authorized_kind: Some(tamma_providers::hub::SwitchKind::InFallback),
+            context: Some(tamma_providers::handoff::SuppliedContext {
+                findings: vec!["One changed line.".into()],
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    ok(
+        &t,
+        "thread.send",
+        json!({
+            "thread_id": child, "text": "Review the changes",
+            "context": {"summary": "The tests passed."}
+        }),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("codex-work").requests();
+    let last = requests.last().unwrap();
+    assert!(last.input.contains("The tests passed."));
+    assert!(last
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    let handoff = last.handoff.as_ref().unwrap().framed_prompt(&last.input);
+    assert!(handoff.contains("One changed line."));
+    assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
+}
+
+#[path = "unit/panel_receipts.rs"]
+mod panel_receipts;

@@ -29,6 +29,7 @@ use super::workspace::{git_error, record};
 const DEFAULT_PAGE_BYTES: usize = 256 * 1024;
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 const MAX_LEASE_TTL: Duration = Duration::from_secs(3600);
+const HANDOFF_LEASE_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) fn pty_error(e: PtyError) -> RpcError {
     let err = RpcError::new(e.code(), e.to_string());
@@ -48,8 +49,9 @@ where
         .unwrap_or_else(|_| Err(RpcError::new(ErrorCode::Internal, "terminal task failed")))
 }
 
+/// Lease grants and output pages hold only IDs, numbers and strings, so they serialize.
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, RpcError> {
-    serde_json::to_value(v).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+    Ok(serde_json::to_value(v).expect("terminal results serialize"))
 }
 
 /// Forwards supervisor lifecycle events into the event store as bounded `TERMINAL.*` events.
@@ -176,6 +178,20 @@ struct LeaseParams {
     takeover: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HandoffAction {
+    Acquire,
+    Release,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoffLeaseParams {
+    terminal_id: String,
+    action: HandoffAction,
+}
+
 /// Resolves and validates the working directory of a new terminal.
 fn resolve_cwd(state: &ServerState, p: &SpawnParams) -> Result<PathBuf, RpcError> {
     let ws = state.workspace.as_ref();
@@ -225,7 +241,7 @@ pub(crate) async fn dispatch(
     // D7-6: remote device principals never reach a PTY (no spawn, attach, input or lease);
     // local Desktop / CLI peers keep the D2 lease semantics.
     let op = match method {
-        "pty.lease.acquire" => PtyOp::AcquireLease,
+        "pty.lease.acquire" | "pty.lease.handoff" => PtyOp::AcquireLease,
         "pty.attach" => PtyOp::Attach,
         _ => PtyOp::Write,
     };
@@ -253,12 +269,31 @@ pub(crate) async fn dispatch(
                         .ok()
                         .map(|w| w.workflow_id)
                 });
+                let mut env = p.env;
+                // Terminals in a managed worktree get its path and port block.
+                if let Some(wt) = state
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.worktree_containing(&cwd))
+                {
+                    env.retain(|(k, _)| {
+                        !matches!(k.as_str(), "TAMMA_WORKTREE_PATH" | "TAMMA_PORT_BASE")
+                    });
+                    env.push((
+                        "TAMMA_WORKTREE_PATH".into(),
+                        wt.worktree_path.to_string_lossy().into_owned(),
+                    ));
+                    env.push((
+                        "TAMMA_PORT_BASE".into(),
+                        tamma_git::port_base(&wt.worktree_id).to_string(),
+                    ));
+                }
                 let t = sup
                     .spawn(
                         cwd,
                         SpawnRequest {
                             argv: p.argv,
-                            env: p.env,
+                            env,
                             size,
                             workflow_id,
                             worktree_id: p.worktree_id,
@@ -334,6 +369,29 @@ pub(crate) async fn dispatch(
             let released =
                 blocking(move || Ok(t.release_lease(conn_id, "released by holder"))).await?;
             Ok(json!({"released": released}))
+        }
+        "pty.lease.handoff" => {
+            let p: HandoffLeaseParams = params(raw)?;
+            let t = sup.get(&p.terminal_id).map_err(pty_error)?;
+            if t.workflow_id().is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    "terminal handoff requires a workflow terminal",
+                ));
+            }
+            let principal = peer.principal.as_str().to_owned();
+            blocking(move || match p.action {
+                HandoffAction::Acquire => {
+                    let grant = t
+                        .acquire_lease(conn_id, &principal, HANDOFF_LEASE_TTL, false)
+                        .map_err(pty_error)?;
+                    to_value(&grant)
+                }
+                HandoffAction::Release => Ok(json!({
+                    "released": t.release_lease(conn_id, "released by holder"),
+                })),
+            })
+            .await
         }
         "pty.kill" => {
             let p: TerminalParams = params(raw)?;

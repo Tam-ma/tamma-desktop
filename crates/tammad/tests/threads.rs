@@ -13,6 +13,7 @@
 //! and every event the runtime emitted landed in the real store without paths or nulls.
 //! Hermetic: scripted provider drivers, a real store, real SQLite thread state, the real D4
 //! Action Catalog and real system Git with a clean environment.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -65,7 +66,9 @@ struct Fx {
 impl Fx {
     fn new() -> Fx {
         let home = Home::new();
-        let repo = std::fs::canonicalize(home.dir.path()).unwrap().join("repo");
+        let repo = tamma_core::paths::canonicalize(home.dir.path())
+            .unwrap()
+            .join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.name", "Test"]);
@@ -92,6 +95,8 @@ impl Fx {
             ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
             default_mcp_servers: Vec::new(),
             secrets: None,
+            env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+            sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
         };
         config.schedule_tick = None;
         config.threads.auto_drive = false;
@@ -341,6 +346,29 @@ async fn d9_and_legacy_import_release_demo() {
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
     let wt = PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
     assert!(wt.join("README.md").exists());
+    // A stored root association survives removal of the original workflow row.
+    let thread_catalog =
+        rusqlite::Connection::open(fx.home.root.path().join("threads/threads.sqlite")).unwrap();
+    let archived = "archived-payment-run";
+    assert_eq!(
+        thread_catalog
+            .execute(
+                "UPDATE threads SET root_workflow_id=?1 WHERE thread_id=?2",
+                rusqlite::params![archived, child],
+            )
+            .unwrap(),
+        1
+    );
+    let linked = call(&mut c, "worktree.list", json!({"repo_path":repo})).await;
+    let row = linked["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["thread_id"] == child)
+        .unwrap();
+    assert_eq!(row["project_id"], "payments");
+    assert_eq!(row["worktree_id"], d["thread"]["worktree_id"]);
+    assert_eq!(row["run_id"], archived);
     assert_eq!(
         stable_err(
             &mut c,
@@ -547,6 +575,8 @@ async fn auto_drive_runs_children_on_the_blocking_pool_and_wakes_the_parent() {
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
         secrets: None,
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
     config.schedule_tick = None;
     let daemon = tammad::start(config).await.unwrap();
@@ -650,6 +680,13 @@ async fn project_conversation_fork_review_and_merge() {
         call(&mut c, "project.add", json!({"path":fx.repo})).await["project_id"],
         id
     );
+    // This project works in its own folder (`local`), so children merge back into it.
+    call(
+        &mut c,
+        "config.set_local",
+        json!({"repo_path":fx.repo,"scope":"runtime","path":"project.thread_mode","value":"local"}),
+    )
+    .await;
     fake_provider::register(
         &mut c,
         fx.home.dir.path(),
@@ -672,7 +709,10 @@ async fn project_conversation_fork_review_and_merge() {
     )
     .await;
     let chat_calls = fake_provider::calls(fx.home.dir.path());
-    assert!(chat_calls.iter().any(|c| c["cwd"] == json!(fx.repo)
+    assert!(chat_calls.iter().any(|c| c["cwd"] != json!(fx.repo)
+        && c["cwd"].as_str().is_some_and(|cwd| Path::new(cwd)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("orc-")))
         && c["prompt"]
             .as_str()
             .is_some_and(|prompt| prompt.contains(id))));
@@ -711,25 +751,21 @@ async fn project_conversation_fork_review_and_merge() {
     )
     .await;
     assert!(diff.to_string().contains("from child"), "{diff}");
-    std::fs::write(fx.repo.join("child.txt"), "from parent").unwrap();
-    git(&fx.repo, &["add", "child.txt"]);
-    git(&fx.repo, &["commit", "-m", "Independent parent change"]);
-    let conflict = c
-        .call("thread.merge_back", json!({"thread_id":thread}))
-        .await
-        .unwrap_err();
-    assert!(conflict.rpc().unwrap().message.contains("child.txt"));
-    assert_eq!(
-        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
-        "from parent"
-    );
-    git(&fx.repo, &["revert", "--no-edit", "HEAD"]);
+    // The parent is the person's own checkout: merging back never writes there, even when it
+    // has uncommitted edits. The work waits on the child's branch.
+    std::fs::write(fx.repo.join("README.md"), "an unsaved edit\n").unwrap();
     let receipt = call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await;
     assert_eq!(receipt["diff"]["files"][0], "child.txt");
-    git(&fx.repo, &["cat-file", "-e", "HEAD:child.txt"]);
+    assert_eq!(receipt["diff"]["landing"], "ready_to_merge", "{receipt}");
+    assert!(!fx.repo.join("child.txt").exists());
     assert_eq!(
-        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
-        "from child"
+        std::fs::read_to_string(fx.repo.join("README.md")).unwrap(),
+        "an unsaved edit\n"
+    );
+    let branch = receipt["diff"]["branch"].as_str().unwrap();
+    git(
+        &fx.repo,
+        &["cat-file", "-e", &format!("{branch}:child.txt")],
     );
     assert_eq!(
         call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await["replayed"],
@@ -748,4 +784,139 @@ async fn project_conversation_fork_review_and_merge() {
     call(&mut c, "project.remove", json!({"project_id":id})).await;
     assert!(fx.repo.join(".git").exists());
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_project_thread_works_in_the_orch_worktree() {
+    let fx = Fx::new();
+    let mut cfg = fx.home.config();
+    cfg.threads.auto_drive = false;
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
+    let id = project["project_id"].as_str().unwrap();
+    fake_provider::register(&mut c, fx.home.dir.path(), json!([{"match":"","files":{}}])).await;
+    fake_provider::rank_project(
+        &mut c,
+        id,
+        json!([{"instance_id":"fixture","model":"fixture-model"}]),
+    )
+    .await;
+    call(&mut c, "orc.chat", json!({"project_id":id,"text":"Hello"})).await;
+
+    // One Tamma worktree for the project: the orch's. The project thread has none of its own.
+    let roots = call(&mut c, "thread.list", json!({"project_id":id})).await;
+    let root = roots["threads"][0].clone();
+    assert_eq!(root["workspace_mode"], "orch", "{root}");
+    let orch = PathBuf::from(root["worktree_path"].as_str().unwrap());
+    assert_ne!(orch, fx.repo);
+    assert!(
+        orch.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+        "{}",
+        orch.display()
+    );
+    let trees = call(&mut c, "worktree.list", json!({})).await;
+    let trees = trees["worktrees"].as_array().unwrap();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert_eq!(trees[0]["worktree_path"], json!(orch));
+
+    // Its own turn runs there.
+    let thread = &root["thread_id"];
+    call(
+        &mut c,
+        "thread.send",
+        json!({"thread_id":thread,"text":"Look around"}),
+    )
+    .await;
+    call(&mut c, "thread.drive", json!({"thread_id":thread})).await;
+    let calls = fake_provider::calls(fx.home.dir.path());
+    let turn = calls
+        .iter()
+        .rev()
+        .find(|t| {
+            t["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("Look around"))
+        })
+        .expect("the project thread's turn ran");
+    assert_eq!(turn["cwd"], json!(orch), "{turn}");
+
+    // A child it delegates is stacked on the orch worktree's commit.
+    let child = call(
+        &mut c,
+        "thread.delegate",
+        json!({"parent_thread_id":thread,"role":"coder","task":"Edit","confirmed":true}),
+    )
+    .await;
+    let wt = PathBuf::from(child["thread"]["worktree_path"].as_str().unwrap());
+    let head = |p: &Path| {
+        String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(p)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    assert_eq!(head(&wt), head(&orch));
+    daemon.shutdown().await;
+}
+
+#[path = "threads/review_feedback.rs"]
+mod review_feedback;
+
+/// The event store is never deleted (`docs/architecture/EVENT-SOURCING-AND-WORKFLOWS.md`):
+/// removing a project leaves every event, including every event tagged with that project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_project_keeps_every_event_of_it() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
+    let id = project["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut c,
+        "project.rename",
+        json!({"project_id":id,"name":"Kept"}),
+    )
+    .await;
+    let db = fx.home.root.db_path();
+    let read = |db: &Path| -> (Vec<(i64, String)>, i64) {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT seq, event_id FROM dcb_events ORDER BY seq")
+            .unwrap();
+        let events = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let tagged = conn
+            .query_row(
+                "SELECT count(*) FROM dcb_event_tags WHERE tag_key = 'projectId' AND tag_value = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (events, tagged)
+    };
+    let (before, tagged_before) = read(&db);
+    assert!(tagged_before > 0, "the project has events of its own");
+    call(&mut c, "project.remove", json!({"project_id":id})).await;
+    daemon.shutdown().await;
+    let (after, tagged_after) = read(&db);
+    let missing: Vec<_> = before.iter().filter(|e| !after.contains(e)).collect();
+    assert!(
+        missing.is_empty(),
+        "removing a project deleted events: {missing:?}"
+    );
+    assert!(
+        tagged_after >= tagged_before,
+        "{tagged_after} < {tagged_before}"
+    );
 }

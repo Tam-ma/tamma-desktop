@@ -8,11 +8,14 @@
   let { project }: { project: Project } = $props();
   const active = $derived(daemon.state.activeProjectId === project.id && ui.view === "orc");
   const hasUnreadAgent = $derived(daemon.hasUnreadAgentMessages(project.id));
+  // A tool approval waiting on you for one of the project's turns (a coding run's, say) is a
+  // decision waiting, whatever its run shows.
+  const status = $derived(daemon.approvals.some((a) => a.projectId === project.id) ? "waiting_decision" : project.status);
   const tone = $derived(
-    project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting" : "idle",
+    status === "running" ? "running" : status === "waiting_decision" ? "waiting" : "idle",
   );
   const statusLabel = $derived(
-    project.status === "running" ? "Running" : project.status === "waiting_decision" ? "Waiting on decision" : "Idle",
+    status === "running" ? "Running" : status === "waiting_decision" ? "Waiting on decision" : "Idle",
   );
   let error = $state<string | null>(null);
   let busy = $state(false);
@@ -36,6 +39,7 @@
     type="button"
     class="flex w-full items-start gap-2.5 rounded-control px-2 py-1.5 text-start {project.scratch ? '' : 'group-focus-within:pe-9 group-hover:pe-9'} transition-colors {active ? 'bg-active' : 'hover:bg-hover'}"
     aria-current={active ? "page" : undefined}
+    data-testid="project-row-{project.id}"
     onclick={() => {
       daemon.selectProject(project.id);
       ui.closeView();
@@ -77,6 +81,7 @@
       aria-label={project.completed ? `Re-activate ${project.name}` : `Mark ${project.name} completed`}
       title={project.completed ? "Re-activate (move back to Active)" : "Mark completed"}
       disabled={busy}
+      data-testid="project-complete-{project.id}"
       onclick={() => void toggleCompleted()}
     ><Icon name={project.completed ? "rotateCcw" : "checkCircle"} size={16} /></button>
   {/if}

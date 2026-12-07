@@ -1,12 +1,14 @@
 //! This computer's credential store: macOS Keychain, Windows Credential Manager, or the Linux
-//! Secret Service (through the `keyring` crate).
+//! Secret Service, behind a [`KeychainBackend`] the host plugs in. `tammad` plugs in its OS
+//! store (on macOS the Security framework with Tamma-only access lists and the start-up access
+//! check); this crate never reaches the OS store itself, so no test can either.
 //!
 //! Reference syntax: `<service>/<account>`. Tamma writes its own entries under
 //! [`TAMMA_SERVICE`] with the account `<scope>:<key>`; a reference may also name an entry the
 //! user created themselves (read only — Tamma never deletes it).
 
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::{ProviderStatus, Result, SecretError, SecretProvider, SecretValue};
 
@@ -57,19 +59,6 @@ impl KeychainProvider {
         Self {
             backend,
             scope: scope.into(),
-        }
-    }
-
-    /// This computer's credential store. In test builds (`test-fixtures`) it is a process-wide
-    /// in-memory store instead: tests never touch the real keychain, not even to read it.
-    pub fn system(scope: &str) -> Self {
-        #[cfg(any(test, feature = "test-fixtures"))]
-        {
-            Self::new(test_keychain(), scope)
-        }
-        #[cfg(not(any(test, feature = "test-fixtures")))]
-        {
-            Self::new(Arc::new(OsKeychain::default()), scope)
         }
     }
 
@@ -149,118 +138,15 @@ impl SecretProvider for KeychainProvider {
     }
 }
 
-/// The OS store through `keyring`. Errors never include the value.
-#[derive(Debug, Default)]
-pub struct OsKeychain {
-    probed: OnceLock<bool>,
-}
-
-#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-mod os {
-    use super::*;
-
-    pub(super) fn map(e: keyring::Error) -> SecretError {
-        match e {
-            keyring::Error::NoEntry => SecretError::not_found("no saved secret"),
-            keyring::Error::BadEncoding(_) => {
-                SecretError::invalid("the saved secret is not valid text")
-            }
-            keyring::Error::TooLong(..) | keyring::Error::Invalid(..) => {
-                SecretError::invalid("the keychain entry name is not valid")
-            }
-            _ => SecretError::unavailable("this computer's credential store is not available"),
-        }
-    }
-
-    pub(super) fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
-        forbid_in_tests();
-        keyring::Entry::new(service, account).map_err(map)
-    }
-
-    impl KeychainBackend for OsKeychain {
-        fn available(&self) -> bool {
-            *self.probed.get_or_init(|| {
-                // A missing probe entry proves the store answers; anything else means it cannot.
-                match entry(TAMMA_SERVICE, "availability-probe")
-                    .and_then(|e| e.get_password().map(|_| ()).map_err(map))
-                {
-                    Ok(()) => true,
-                    Err(e) => e.kind == crate::SecretErrorKind::NotFound,
-                }
-            })
-        }
-        fn get(&self, service: &str, account: &str) -> Result<Option<SecretValue>> {
-            match entry(service, account)?.get_password() {
-                Ok(v) => SecretValue::new(v).map(Some),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(map(e)),
-            }
-        }
-        fn set(&self, service: &str, account: &str, value: &SecretValue) -> Result<()> {
-            entry(service, account)?
-                .set_password(value.expose())
-                .map_err(map)
-        }
-        fn delete(&self, service: &str, account: &str) -> Result<()> {
-            match entry(service, account)?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(map(e)),
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-impl KeychainBackend for OsKeychain {
-    fn available(&self) -> bool {
-        let _ = &self.probed;
-        false
-    }
-    fn get(&self, _: &str, _: &str) -> Result<Option<SecretValue>> {
-        Err(SecretError::unavailable(
-            "this computer's credential store is not available",
-        ))
-    }
-    fn set(&self, _: &str, _: &str, _: &SecretValue) -> Result<()> {
-        Err(SecretError::unavailable(
-            "this computer's credential store is not available",
-        ))
-    }
-    fn delete(&self, _: &str, _: &str) -> Result<()> {
-        Err(SecretError::unavailable(
-            "this computer's credential store is not available",
-        ))
-    }
-}
-
-/// Whether this build swaps the OS keychain for an in-memory store (test builds).
-pub const fn os_keychain_is_mocked() -> bool {
-    cfg!(any(test, feature = "test-fixtures"))
-}
-
-/// Test builds must never reach this computer's keychain.
-#[allow(dead_code)]
-fn forbid_in_tests() {
-    #[cfg(any(test, feature = "test-fixtures"))]
-    panic!("a test reached this computer's keychain; use an in-memory store");
-}
-
-/// The process-wide in-memory keychain used by test builds.
-#[cfg(any(test, feature = "test-fixtures"))]
-pub fn test_keychain() -> Arc<MemoryKeychain> {
-    static SHARED: OnceLock<Arc<MemoryKeychain>> = OnceLock::new();
-    SHARED.get_or_init(Default::default).clone()
-}
-
-/// Deterministic in-memory store for tests, with a switch to simulate a locked store.
-#[cfg(any(test, feature = "test-fixtures"))]
+/// Deterministic in-memory store, with a switch to simulate a locked store. Tests use it, and
+/// a daemon running under a test harness (`tamma_core::os_keychain::is_test_harness`) picks it
+/// at run time so it never reaches the real keychain.
 #[derive(Debug)]
 pub struct MemoryKeychain {
     entries: std::sync::Mutex<std::collections::BTreeMap<(String, String), SecretValue>>,
     available: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
 impl Default for MemoryKeychain {
     fn default() -> Self {
         Self {
@@ -270,7 +156,6 @@ impl Default for MemoryKeychain {
     }
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
 impl MemoryKeychain {
     pub fn set_available(&self, available: bool) {
         self.available
@@ -309,7 +194,6 @@ impl MemoryKeychain {
     }
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
 impl KeychainBackend for MemoryKeychain {
     fn available(&self) -> bool {
         self.check().is_ok()
@@ -354,24 +238,6 @@ mod tests {
         assert!(parse_reference("svc/").is_none());
         assert!(parse_reference("bad service/a").is_none());
         assert!(parse_reference("svc/a\tb").is_none());
-    }
-
-    #[test]
-    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-    #[should_panic(expected = "a test reached this computer's keychain")]
-    fn touching_the_os_keychain_in_a_test_panics() {
-        let _ = OsKeychain::default().get("app.tamma.desktop.secrets", "x");
-    }
-
-    #[test]
-    fn system_is_in_memory_in_tests() {
-        assert!(os_keychain_is_mocked());
-        let p = KeychainProvider::system("s");
-        assert_eq!(p.status(), ProviderStatus::Ready);
-        let r = p
-            .store("k", &SecretValue::new("mem-value-123").unwrap())
-            .unwrap();
-        assert_eq!(p.resolve(&r).unwrap().expose(), "mem-value-123");
     }
 
     #[test]

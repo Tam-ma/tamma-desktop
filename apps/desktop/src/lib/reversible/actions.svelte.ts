@@ -136,10 +136,6 @@ export class ReversibleStore {
     return this.flagsOf(id).archived || this.isSnoozed(id, now);
   }
 
-  historyFor(targetId: string): ActionRecord[] {
-    return this.history.filter((r) => r.targetId === targetId);
-  }
-
   perform(kind: ReversibleKind, targetId: string, targetLabel: string, opts: PerformOptions = {}): PerformResult {
     const cur = { ...this.flagsOf(targetId) };
     if (kind === "snooze" && cur.pinned && !opts.resolution) {
@@ -216,7 +212,7 @@ export class ReversibleStore {
       this.history = [...this.history];
       this.save();
       // Undoing must not offer to undo the undo from the chip.
-      if (this.undo?.record.id === result.record.id) this.dismissUndo();
+      this.dismissUndo();
     }
     return result;
   }

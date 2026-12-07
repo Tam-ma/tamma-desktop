@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq, StoredEvent};
-use tamma_decide::decision::{DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
+use tamma_decide::decision::{ActionShape, DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
 use tamma_providers::turn_usage::TurnUsageRecord;
 use tamma_store::{EventQuery, ReplaySession, Store};
 
@@ -22,7 +22,9 @@ use super::rpc::RpcError;
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 100;
 const MAX_REPLAY_STEPS: usize = 500;
-const MAX_STORE_CACHES: usize = 8;
+// Tests run in parallel, each with its own store; a small cache there lets one test evict
+// another's projection mid-test (seen as a flaky Windows failure).
+const MAX_STORE_CACHES: usize = if cfg!(test) { 1_024 } else { 8 };
 const MAX_PROJECT_CACHES: usize = 64;
 const MAX_ITEMS_PER_PROJECT: usize = 1_000;
 const MAX_RUN_FACETS: usize = 256;
@@ -71,6 +73,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.DENIED",
     "ORC.TOOL.FAILED",
+    "ORC.WORK.NOT_STARTED",
+    "ORC.START.DISMISSED",
     "APPROVAL.REQUEST.CREATED",
     "APPROVAL.REQUEST.PENDING",
     "APPROVAL.RESPOND.COMPLETED",
@@ -78,6 +82,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "THREAD.APPROVAL.RESOLVED",
     "READING_ROOM.ANSWER.RECORDED",
     "PROVIDER_RUN.TURN.STREAMED",
+    "ACT.TOOL.STARTED",
+    "ACT.TOOL.COMPLETED",
     "WORKSPACE.DIFF.CAPTURED",
     "CHECKPOINT.CAPTURE.SUCCEEDED",
     "PR.LINK.CHANGED",
@@ -133,6 +139,17 @@ struct DecisionDetail {
     reason: String,
     answered_by: &'static str,
     outcome: &'static str,
+    /// `git · read · remote (git.fetch, 25)`: what the action is (B9). Ids, levels and program
+    /// words only, never a path, host or URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<&'static str>,
+    /// Each part of a shell request: `git status: git.read (1)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -547,9 +564,20 @@ fn activity_id(raw: &str) -> Option<&str> {
     valid.then_some(raw)
 }
 
+/// Per-turn usage keys for Tamma's own chat turns (`orc-turn-<message id>`): they group usage
+/// for one turn and are not runs, so Activity never lists them as one.
+const ORC_TURN_RUN_PREFIX: &str = "orc-turn-";
+
 fn run_id(event: &StoredEvent, p: &Map<String, Value>) -> Option<String> {
-    string(p, &["runId", "run_id", "workflowId", "workflow_id"])
-        .or_else(|| tag(event, &["runId", "workflowId"]))
+    let real = |id: &&str| !id.starts_with(ORC_TURN_RUN_PREFIX);
+    ["runId", "run_id", "workflowId", "workflow_id"]
+        .iter()
+        .find_map(|key| string(p, &[key]).filter(real))
+        .or_else(|| {
+            ["runId", "workflowId"]
+                .iter()
+                .find_map(|key| tag(event, &[key]).filter(real))
+        })
         .and_then(activity_id)
         .map(str::to_owned)
 }
@@ -628,39 +656,123 @@ fn agent_label(id: &str) -> String {
 }
 
 fn safe_action_label(action_id: Option<&str>) -> String {
-    match action_id.unwrap_or("") {
-        "tool:file_read" => "Read project file".into(),
-        "tool:file_write" => "Edit project file".into(),
-        "tool:shell_execute" => "Run a command".into(),
-        "tool:test_run" => "Run tests".into(),
-        "tool:git_status" | "tool:git_operations.read" => "Check repository state".into(),
-        "effect:worktree.create" => "Create a working copy".into(),
-        "effect:git.push" => "Push changes".into(),
-        "effect:forge.pr.create" => "Open a pull request".into(),
-        "effect:forge.pr.merge" => "Merge a pull request".into(),
-        "effect:ci.run.trigger" => "Run checks".into(),
-        "effect:tracker.issue.update" => "Update an issue".into(),
-        "effect:deploy.production" => "Deploy to production".into(),
-        "effect:external.message.send" => "Send an external message".into(),
-        "effect:model.turn.run" => "Run an AI turn".into(),
-        "effect:secret.rotate" => "Rotate a credential".into(),
-        "platform-task:provider.account.switch" => "Switch accounts".into(),
-        "platform-task:workflow.control" => "Control a run".into(),
-        "platform-task:schedule.control" => "Control a schedule".into(),
-        "platform-task:governance.policy.update" => "Change automation settings".into(),
-        "document-type:plan" => "Accept plan".into(),
-        "document-type:review" => "Accept the change review".into(),
-        "agent-action:triage-issue" => "Triage an issue".into(),
-        "agent-action:research-context" => "Research context".into(),
-        "agent-action:assess-ambiguity" => "Check clarity".into(),
-        "agent-action:plan-work" => "Plan the work".into(),
-        "agent-action:implement-task" => "Implement the task".into(),
-        "agent-action:diagnose-failure" => "Diagnose a failure".into(),
-        "agent-action:review-diff" => "Review changes".into(),
-        "agent-action:write-release-notes" => "Write release notes".into(),
-        id if id.starts_with("document-type:") => "Accept a document".into(),
+    let raw = action_id.unwrap_or("");
+    let canonical = tamma_decide::matrix::shipped_matrix()
+        .canonical_action_id(raw)
+        .unwrap_or(raw);
+    match canonical {
+        "fs.read" => "Read project file".into(),
+        "fs.read.toolchain" => "Read installed toolchain files".into(),
+        "fs.read.outside" => "Read file outside the project".into(),
+        "fs.read.secrets" => "Read secret material".into(),
+        "fs.write" => "Edit project file".into(),
+        "fs.write.outside" => "Edit file outside the project".into(),
+        "fs.write.agent_permissions" => "Edit agent permission files".into(),
+        "shell.run" => "Run a command".into(),
+        "shell.run.elevated" => "Run an administrator command".into(),
+        "shell.run.unsandboxed" => "Run a command without the sandbox".into(),
+        "shell.run.sandboxed" => "Run a sandboxed command".into(),
+        "test.run" => "Run tests".into(),
+        "git.read" => "Check repository state".into(),
+        "git.write.outside" => "Change another project's repository".into(),
+        "git.clone" => "Copy a repository into the project".into(),
+        "git.fetch.foreign" => "Pull in another repository".into(),
+        "tracker.write.outside" => "Change another project's issues".into(),
+        "worktree.create" => "Create a working copy".into(),
+        "git.push" | "git.push.default" => "Push changes".into(),
+        "git.push.force.own" | "git.push.force.shared" => "Force-push changes".into(),
+        "forge.pr.create" => "Open a pull request".into(),
+        "forge.pr.merge.non_default" | "forge.pr.merge.default" | "forge.pr.merge.others" => {
+            "Merge a pull request".into()
+        }
+        "ci.rerun" => "Run checks".into(),
+        "tracker.issue.update" => "Update an issue".into(),
+        "deploy.production" => "Deploy to production".into(),
+        "message.send.team" | "message.send.outside" => "Send an external message".into(),
+        "model.turn" => "Run an AI turn".into(),
+        "secret.rotate" => "Rotate a credential".into(),
+        "env.observe.read" => "Read logs, metrics or traces".into(),
+        "env.shell" => "Open a server shell".into(),
+        "env.debug.attach" => "Attach a debugger".into(),
+        "env.db.read" => "Read a database".into(),
+        "env.db.write" => "Change a database".into(),
+        "env.userdata.read" => "See real user data".into(),
+        "env.config.change" => "Change hosting or configuration".into(),
+        "account.switch" => "Switch accounts".into(),
+        "workflow.start" | "workflow.cancel" => "Control a run".into(),
+        "schedule.create" | "schedule.update" | "schedule.delete" => "Control a schedule".into(),
+        "governance.change" => "Change automation settings".into(),
+        "mcp.unclassified" => "Run an unclassified tool".into(),
+        "thread.message.cross_project" => "Message another project".into(),
+        "peer.message.remote" => "Message another computer".into(),
+        "doc.accept.plan" => "Accept plan".into(),
+        "doc.accept.review" => "Accept the change review".into(),
+        "agent.analyze" => "Analyze context".into(),
+        "agent.plan" => "Plan the work".into(),
+        "agent.design" => "Prepare a design".into(),
+        "agent.implement" => "Implement the task".into(),
+        "agent.review.code" => "Review changes".into(),
+        "agent.write_docs" => "Write release notes".into(),
+        id if id.starts_with("doc.accept.") || id.starts_with("document-type:") => {
+            "Accept a document".into()
+        }
         _ => "An action".into(),
     }
+}
+
+/// What a decision's action is, from the audit event's `shape`: only for an action the shipped
+/// matrix lists, rebuilt from its own fields (never shown as stored text).
+#[allow(clippy::type_complexity)]
+fn decision_shape(
+    p: &Map<String, Value>,
+    level: u8,
+) -> (
+    Option<String>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Vec<String>,
+) {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let Some(action) = string(p, &["actionId"]).and_then(|id| matrix.action_by_id(id)) else {
+        return (None, None, None, Vec::new());
+    };
+    let Some(shape) = p
+        .get("shape")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ActionShape>(v).ok())
+    else {
+        return (None, None, None, Vec::new());
+    };
+    let word = |w: &str| {
+        (!w.is_empty() && w.len() <= 40 && w.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| w.to_owned())
+    };
+    let parts = shape
+        .parts
+        .iter()
+        .take(16)
+        .filter_map(|part| {
+            let known = matrix.action_by_id(&part.action_id)?;
+            let program = word(&part.command)?;
+            let sub = part.subcommand.as_deref().and_then(word);
+            let name = sub.map_or(program.clone(), |s| format!("{program} {s}"));
+            Some(format!("{name}: {} ({})", known.id, part.level))
+        })
+        .collect();
+    let canonical = ActionShape {
+        app: action.app.clone(),
+        verb: action.verb.clone(),
+        where_: action.where_.clone(),
+        scope: action.traits.scope,
+        cost: action.traits.cost,
+        parts: Vec::new(),
+    };
+    (
+        Some(canonical.display(&action.id, level)),
+        Some(canonical.scope.as_str()),
+        Some(canonical.cost.as_str()),
+        parts,
+    )
 }
 
 fn choice_label(choice: Option<&str>) -> Option<String> {
@@ -705,7 +817,6 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
             "the standard choice is not allowed at your automation level".into()
         }
         Some(ReasonCode::DeciderTightened) => "Tamma chose a more careful option".into(),
-        Some(ReasonCode::DeciderEscalated) => "Tamma asked you to decide".into(),
         Some(ReasonCode::DeciderRefused) => "Tamma refused this action".into(),
         Some(ReasonCode::DeciderOverrodeLooser) => {
             "Tamma kept the more careful standard choice".into()
@@ -735,6 +846,26 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::FailureRequiresReview) => "this failure needs your review".into(),
         Some(ReasonCode::CompletionNeedsVerification) => {
             "completion needs your verification".into()
+        }
+        Some(ReasonCode::OutsideProject) => {
+            "this changes another project; that project's own thread does it instead".into()
+        }
+        Some(ReasonCode::BudgetRule) => "your monthly Juice budget answered this".into(),
+        Some(ReasonCode::ActionMissing) => {
+            "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
+        }
+        Some(ReasonCode::RememberedDecision) => {
+            "answered from a decision you remembered for this project".into()
+        }
+        Some(ReasonCode::OrchestratorAllowed) => {
+            "Tamma allowed it for the agent because it fits the step".into()
+        }
+        Some(ReasonCode::OrchestratorRefused) => {
+            "Tamma refused it for the agent because it does not fit the step".into()
+        }
+        Some(ReasonCode::LlmJudgedAllowed) => {
+            "Tamma's rules allowed it for the agent once its model named what the command does"
+                .into()
         }
         None => "the reason was not recorded.".into(),
     }
@@ -796,11 +927,10 @@ fn looks_secret_like(raw: &str) -> bool {
     let bytes = lower.as_bytes();
     AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
         lower.match_indices(prefix).any(|(at, _)| {
-            let tail = bytes[at + prefix.len()..]
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
-            at_word_start(bytes, at) && tail >= MIN_SECRET_TAIL
+            // Word start first (cheap); the key rule's scan is capped, so this stays linear.
+            // ASCII lowercasing keeps byte offsets, and the shared rule needs the original case.
+            at_word_start(bytes, at)
+                && tamma_core::redact::sk_key_tail(&raw[at + prefix.len()..]) >= MIN_SECRET_TAIL
         })
     })
 }
@@ -922,6 +1052,8 @@ fn builtin_tool_activity(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "issue.read" => "read an issue",
         "issue.update" => "updated an issue",
+        "issue.create" => "created an issue",
+        "issue.find" => "looked for issues to work on",
         "watch.file" => "started watching project files",
         "watch.alert" => "started watching issues or alerts",
         "wake.schedule" => "scheduled a wake-up",
@@ -963,6 +1095,10 @@ fn item(
     }
 }
 
+/// What `tool_names` holds for a call whose row `ACT.TOOL.COMPLETED` already made: no tool kind
+/// matches it, so the older STREAMED `tool_call_completed` of the same call makes none.
+const TOOL_ROW_MADE: &str = "";
+
 fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
     match name.to_ascii_lowercase().as_str() {
         "edit" | "write" | "multiedit" | "notebookedit" | "file_write" => {
@@ -971,6 +1107,51 @@ fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
         "bash" | "shell" | "shell_execute" => Some(("Ran a command", "Command failed")),
         _ => None,
     }
+}
+
+/// What a tool call is remembered by: its turn and its call id (a harness's call ids are unique
+/// only within its session), or the call id alone for an event without a turn. `None` when
+/// either isn't a safe id. Each is checked on its own: the key is never shown, so a call id
+/// as long as any id may be is still remembered with its turn.
+fn call_key(p: &Map<String, Value>, call: &str) -> Option<String> {
+    let call = activity_id(call)?;
+    Some(match string(p, &["turnId"]) {
+        Some(turn) => format!("{}/{call}", activity_id(turn)?),
+        None => call.to_owned(),
+    })
+}
+
+/// The row for a finished call of a tool that changes files or runs commands.
+fn tool_row(
+    event: &StoredEvent,
+    project: String,
+    run: Option<String>,
+    agent: Option<String>,
+    name: &str,
+    failed: bool,
+) -> Option<ActivityItem> {
+    let (success, failure) = tool_kind(name)?;
+    Some(if failed {
+        item(
+            event,
+            project,
+            run,
+            agent,
+            ActivityCategory::Error,
+            failure,
+            None,
+        )
+    } else {
+        item(
+            event,
+            project,
+            run,
+            agent,
+            ActivityCategory::Change,
+            success,
+            None,
+        )
+    })
 }
 
 fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option<ActivityItem> {
@@ -1029,6 +1210,42 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             "Run started",
             None,
         ),
+        "WORKFLOW.RUN.WAITING" if p.get("gate").and_then(Value::as_str) == Some("limits") => item(
+            event,
+            project,
+            run,
+            payload_agent,
+            ActivityCategory::Account,
+            "Run is waiting for an account",
+            string(p, &["message"])
+                .map(|m| tamma_core::redact::sanitize(m, 300))
+                .or(stage_detail),
+        ),
+        // Waiting on its own coding run is not waiting on the person: it is coding.
+        "WORKFLOW.RUN.WAITING" if p.get("waiting_on").and_then(Value::as_str) == Some("coding") => {
+            // A fixed label for the step (never the payload's own text).
+            let step = p
+                .get("coding")
+                .and_then(|c| Some((c.get("kind")?.as_str()?, c.get("step")?.as_str()?)))
+                .map(|(kind, step)| {
+                    tamma_workflows::devruns::Kind::parse(kind)
+                        .unwrap_or(tamma_workflows::devruns::Kind::Coding)
+                        .stage_label(step, false)
+                });
+            let detail = match (stage_detail, step) {
+                (Some(stage), Some(step)) => Some(format!("{stage} · {step}")),
+                (stage, step) => stage.or(step.map(str::to_owned)),
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                ActivityCategory::Run,
+                "Run is coding",
+                detail,
+            )
+        }
         "WORKFLOW.RUN.WAITING" => item(
             event,
             project,
@@ -1059,6 +1276,8 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             ActivityCategory::Run,
             if is_tamma_ai {
                 "Tamma AI resumed the run"
+            } else if p.get("resumed_by").and_then(Value::as_str) == Some("limits") {
+                "Run resumed: an account is available again"
             } else {
                 "Run resumed"
             },
@@ -1206,6 +1425,14 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            // An Orchestrator entry answers only the Orchestrator's asks: not "you".
+            let remembered_by = p.get("remembered").and_then(|r| r.get("source"));
+            let reason = if remembered_by.and_then(Value::as_str) == Some("orchestrator") {
+                "answered from a decision Tamma remembered for this project".to_owned()
+            } else {
+                reason
+            };
+            let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",
                 Some("refuse") => "Refused",
@@ -1245,6 +1472,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason,
                 answered_by,
                 outcome,
+                shape,
+                scope,
+                cost,
+                parts,
             });
             decision
         }
@@ -1286,14 +1517,44 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             "Tamma could not complete an action",
             None,
         ),
+        // Tamma meant to start work, and none started or waits on the person.
+        "ORC.WORK.NOT_STARTED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Error,
+            "The work has not started",
+            match string(p, &["code"]) {
+                Some("refused") => Some("The start was refused for what it asked".to_owned()),
+                Some("failed") => Some("The start failed".to_owned()),
+                Some("denied") => Some("The start was not allowed to run".to_owned()),
+                Some("not_called") => Some("No start was sent".to_owned()),
+                _ => None,
+            },
+        ),
+        "ORC.START.DISMISSED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Decision,
+            "You dismissed work waiting to start",
+            None,
+        ),
         "APPROVAL.RESPOND.COMPLETED"
         | "TASK.GATE.RESOLVED"
         | "THREAD.APPROVAL.RESOLVED"
         | "READING_ROOM.ANSWER.RECORDED" => {
-            let choice = choice_label(string(
+            let answer = string(
                 p,
                 &["choice", "decision", "response", "optionId", "option_id"],
-            ));
+            )
+            .or_else(|| match ty {
+                "APPROVAL.RESPOND.COMPLETED" => string(p, &["status"]),
+                _ => None,
+            });
+            let choice = choice_label(answer);
             // A recorded id that is not a safe identifier becomes this event's own id.
             let decision_id = string(p, &["approvalId", "approval_id", "task_id", "decisionId"])
                 .map(|raw| {
@@ -1319,37 +1580,49 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason: "Resolved by you.".into(),
                 answered_by: "You",
                 outcome: "Answered",
+                shape: None,
+                scope: None,
+                cost: None,
+                parts: Vec::new(),
             });
             approval
+        }
+        // A tool call's row. Turns record `ACT.TOOL.*`; threads from before them have only the
+        // STREAMED `tool_call_*` chunks below, and threads in between have both, ACT first.
+        "ACT.TOOL.STARTED" => {
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
+            let name = string(p, &["toolName"])?;
+            tool_kind(name)?;
+            context.tool_names.insert(&call, name);
+            return None;
+        }
+        "ACT.TOOL.COMPLETED" => {
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
+            let name = context.tool_names.get(&call)?.to_owned();
+            context.tool_names.insert(&call, TOOL_ROW_MADE);
+            let failed = match string(p, &["status"])? {
+                "ok" => false,
+                "error" | "denied" => true,
+                // Cut off: the call never finished, so it made no change and no row.
+                _ => return None,
+            };
+            tool_row(event, project, run, payload_agent, &name, failed)?
         }
         "PROVIDER_RUN.TURN.STREAMED" => {
             let nested = p.get("event")?.as_object()?;
             match nested.get("type").and_then(Value::as_str)? {
                 "tool_call_started" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
                     let name = string(nested, &["name"])?;
                     tool_kind(name)?;
-                    context.tool_names.insert(call, name);
+                    context.tool_names.insert(&call, name);
                     return None;
                 }
                 "tool_call_completed" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
-                    let name = context.tool_names.get(call)?.to_owned();
-                    let (success, failure) = tool_kind(&name)?;
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
+                    let name = context.tool_names.get(&call)?.to_owned();
                     let failed = nested.get("is_error").and_then(Value::as_bool) == Some(true);
-                    item(
-                        event,
-                        project,
-                        run,
-                        payload_agent,
-                        if failed {
-                            ActivityCategory::Error
-                        } else {
-                            ActivityCategory::Change
-                        },
-                        if failed { failure } else { success },
-                        None,
-                    )
+                    tool_row(event, project, run, payload_agent, &name, failed)?
                 }
                 "approval_requested" => item(
                     event,
@@ -1567,7 +1840,8 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             )
         }
         "WORKFLOW.COMPLETION.CHECKED" => {
-            let done = p.get("verdict").and_then(Value::as_str) == Some("all_done");
+            let verdict = p.get("verdict").and_then(Value::as_str);
+            let done = verdict == Some("all_done");
             let checks = p
                 .get("checks")
                 .and_then(Value::as_array)
@@ -1578,10 +1852,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 run,
                 Some("orchestrator".into()),
                 ActivityCategory::Completion,
-                if done {
-                    "Done — everything you asked for is finished"
-                } else {
-                    "Completion checked — some work remains"
+                match verdict {
+                    Some("all_done") => "Done — everything you asked for is finished",
+                    Some("ready_to_merge") => "Ready to merge — your work is on its branch",
+                    _ => "Completion checked — some work remains",
                 },
                 Some(format!("{checks} completion checks recorded")),
             );
@@ -1618,6 +1892,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 Some("wake") => "Scheduled wake-up",
                 Some("file") => "Watched files changed",
                 Some("alert") => "Watched issues or alerts changed",
+                Some("run.failed") => "A run stopped, so Tamma is looking at what to do next",
                 _ => "Tamma woke up",
             },
             (p.get("late").and_then(Value::as_bool) == Some(true))
@@ -2482,6 +2757,7 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    mod recovery;
 
     use super::*;
     use std::cell::RefCell;
@@ -2536,6 +2812,31 @@ mod tests {
             payload,
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn per_turn_usage_keys_are_not_runs() {
+        let id = |payload: Value, tags: &[(&str, &str)]| {
+            let mut e = stored("COST.TURN.RECORDED", payload);
+            e.tags = tags
+                .iter()
+                .map(|(k, v)| tamma_core::Tag {
+                    key: (*k).into(),
+                    value: (*v).into(),
+                })
+                .collect();
+            run_id(&e, e.payload.as_object().unwrap())
+        };
+        assert_eq!(id(json!({"run_id": "orc-turn-m1"}), &[]), None);
+        assert_eq!(
+            id(
+                json!({"runId": "orc-turn-m1", "workflowId": "orc-shop"}),
+                &[]
+            ),
+            Some("orc-shop".into())
+        );
+        assert_eq!(id(json!({}), &[("workflowId", "orc-turn-m1")]), None);
+        assert_eq!(id(json!({"run_id": "wf-7"}), &[]), Some("wf-7".into()));
     }
 
     fn payload(extra: Value) -> Value {
@@ -2599,6 +2900,53 @@ mod tests {
         for chunk in events.chunks(256) {
             store.append(AppendRequest::events(chunk.to_vec())).unwrap();
         }
+    }
+
+    #[test]
+    fn cli_approval_status_supplies_the_displayed_answer() {
+        let (_dir, store) = fixture();
+        for (status, label) in [("approved", "Accept"), ("rejected", "Deny")] {
+            append(
+                &store,
+                vec![case(
+                    "APPROVAL.RESPOND.COMPLETED",
+                    json!({"approval_id": status, "status": status, "decided_by": "cli"}),
+                )],
+            );
+            let page = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+            let approval = &page["items"][0];
+            assert_eq!(approval["decision"]["id"], status);
+            assert_eq!(approval["decision"]["choice"], label);
+            assert_eq!(approval["detail"], format!("Your answer: {label}"));
+        }
+    }
+
+    #[test]
+    fn a_start_that_did_not_happen_says_why_in_plain_words() {
+        let mut context = ProjectionContext::default();
+        let detail = |context: &mut ProjectionContext, code: Value| {
+            let event = case(
+                "ORC.WORK.NOT_STARTED",
+                json!({"messageId": "m1", "code": code}),
+            );
+            let item = project_event(context, &event).unwrap();
+            assert_eq!(item.title, "The work has not started");
+            item.detail
+        };
+        for (code, said) in [
+            ("refused", "The start was refused for what it asked"),
+            ("failed", "The start failed"),
+            ("denied", "The start was not allowed to run"),
+            ("not_called", "No start was sent"),
+        ] {
+            assert_eq!(
+                detail(&mut context, json!(code)).as_deref(),
+                Some(said),
+                "{code}"
+            );
+        }
+        // A code from a newer daemon keeps only the plain title.
+        assert_eq!(detail(&mut context, json!("later_code")), None);
     }
 
     #[test]
@@ -2672,6 +3020,84 @@ mod tests {
     }
 
     #[test]
+    fn a_run_waiting_on_limits_says_for_whom_and_until_when() {
+        let mut context = ProjectionContext::default();
+        let wait = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "plan", "gate": "limits", "reason": "limits",
+                       "accounts": ["GLM Work"], "resumesAtMs": 1_796_168_340_000_i64,
+                       "message": "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wait.title, "Run is waiting for an account");
+        assert_eq!(
+            wait.detail.as_deref(),
+            Some("Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC")
+        );
+        let resumed = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.RESUMED",
+                json!({"stage_id": "plan", "resumed_by": "limits"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(resumed.title, "Run resumed: an account is available again");
+        // Other waits keep their usual wording.
+        let gate = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "plan", "gate": "acceptance"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(gate.title, "Run is waiting");
+    }
+
+    #[test]
+    fn a_run_waiting_on_its_coding_run_says_it_is_coding_not_waiting() {
+        let mut context = ProjectionContext::default();
+        let coding = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "red"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(coding.title, "Run is coding");
+        assert_eq!(coding.category, ActivityCategory::Run);
+        // A fixed expected text; nothing from the item is printed on failure.
+        assert!(coding.detail.as_deref() == Some("Step: Implementation · Writing failing tests"));
+        // A step the label table does not know is shown as plain coding, never as given.
+        let odd = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "private text"}}),
+            ),
+        )
+        .unwrap();
+        assert!(!odd.detail.unwrap().contains("private"));
+        // An older event without `waiting_on` keeps its wording.
+        let older = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(older.title, "Run is waiting");
+    }
+
+    #[test]
     fn every_supported_event_kind_maps_to_plain_text() {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
@@ -2726,6 +3152,11 @@ mod tests {
             case("ORC.TOOL.APPROVAL_REQUIRED", json!({})),
             case("ORC.TOOL.DENIED", json!({})),
             case("ORC.TOOL.FAILED", json!({})),
+            case(
+                "ORC.WORK.NOT_STARTED",
+                json!({"orcId": "orc-1", "messageId": "m1", "code": "denied"}),
+            ),
+            case("ORC.START.DISMISSED", json!({"proposalId": "p1"})),
             case("APPROVAL.REQUEST.CREATED", json!({})),
             case("APPROVAL.REQUEST.PENDING", json!({})),
             case(
@@ -2755,6 +3186,14 @@ mod tests {
             case(
                 "PROVIDER_RUN.TURN.STREAMED",
                 json!({"event": {"type": "approval_requested", "input": {"bytes": 100}}}),
+            ),
+            case(
+                "ACT.TOOL.STARTED",
+                json!({"toolCallId": "call2", "toolName": "Bash", "command": "not copied"}),
+            ),
+            case(
+                "ACT.TOOL.COMPLETED",
+                json!({"toolCallId": "call2", "status": "ok", "outputBytes": 100}),
             ),
             case("WORKSPACE.DIFF.CAPTURED", json!({"checkpoint_id": "cp1"})),
             case(
@@ -2816,8 +3255,10 @@ mod tests {
 
         for event in &mut cases {
             let projected = project_event(&mut context, event);
-            if event.event_type.as_str() == "PROVIDER_RUN.TURN.STREAMED"
-                && event.payload["event"]["type"] == "tool_call_started"
+            let ty = event.event_type.as_str();
+            if ty == "ACT.TOOL.STARTED"
+                || ty == "PROVIDER_RUN.TURN.STREAMED"
+                    && event.payload["event"]["type"] == "tool_call_started"
             {
                 assert!(
                     projected.is_none(),
@@ -2859,6 +3300,228 @@ mod tests {
                     event.event_type
                 );
             }
+        }
+    }
+
+    /// One tool call as a turn records it now: `ACT.TOOL.*`, tagged with the thread only, so the
+    /// project and agent come from the run.
+    fn act_call(run: &str, call: &str, name: Option<&str>, status: &str) -> Vec<StoredEvent> {
+        let event = |ty: &str, extra: Value| {
+            let mut base = json!({"workflowId": run, "turnId": "t1", "toolCallId": call});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stored(ty, base)
+        };
+        let mut out = Vec::new();
+        if let Some(name) = name {
+            out.push(event(
+                "ACT.TOOL.STARTED",
+                json!({"toolName": name, "command": "not copied"}),
+            ));
+        }
+        out.push(event(
+            "ACT.TOOL.COMPLETED",
+            json!({"status": status, "decision": "auto"}),
+        ));
+        out
+    }
+
+    /// The same call as threads from before `ACT.TOOL.*` recorded it, in turn `t1`.
+    fn streamed_call(run: &str, call: &str, name: &str, is_error: bool) -> Vec<StoredEvent> {
+        vec![
+            stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_started", "call_id": call, "name": name}}),
+            ),
+            stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_completed", "call_id": call, "is_error": is_error}}),
+            ),
+        ]
+    }
+
+    /// A call id as long as any id may be is remembered with its turn: the two are checked one
+    /// by one, not joined.
+    #[test]
+    fn a_call_id_of_any_allowed_length_is_keyed_with_its_turn() {
+        let turn = "t".repeat(MAX_ACTIVITY_ID_LEN);
+        let call = "c".repeat(MAX_ACTIVITY_ID_LEN);
+        let p = json!({"turnId": turn}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&p, &call), Some(format!("{turn}/{call}")));
+        assert_eq!(call_key(&p, &format!("{call}c")), None);
+        let bad_turn = json!({"turnId": "bad turn"}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&bad_turn, "c1"), None);
+        assert_eq!(call_key(&Map::new(), "c1"), Some("c1".to_owned()));
+    }
+
+    #[test]
+    fn tool_rows_read_act_events_and_older_threads_still_show_theirs() {
+        let (_dir, store) = fixture();
+        let mut events = Vec::new();
+        for run in ["new", "old", "both"] {
+            events.push(stored(
+                "WORKFLOW.RUN.STARTED",
+                json!({"project_id": "p1", "workflow_id": run, "stage_id": "implement", "status": "running"}),
+            ));
+        }
+        // A thread recorded now: ACT only.
+        events.extend(act_call("new", "n1", Some("Edit"), "ok"));
+        events.extend(act_call("new", "n2", Some("Bash"), "error"));
+        events.extend(act_call("new", "n3", Some("Bash"), "denied"));
+        // No row: cut off, a tool that changes nothing, a completion with no start.
+        events.extend(act_call("new", "n4", Some("Edit"), "cut_off"));
+        events.extend(act_call("new", "n5", Some("Read"), "ok"));
+        events.extend(act_call("new", "n6", None, "ok"));
+        // A thread from before ACT: STREAMED only, with the session, usage and rate-limit
+        // chunks such threads hold (no longer stored), which make no row.
+        for chunk in [
+            json!({"type": "session_started", "native_thread_id": "native-1"}),
+            json!({"type": "usage_updated", "input_tokens": 4, "output_tokens": 1}),
+            json!({"type": "rate_limit_observed", "status": "allowed", "window_id": "session"}),
+        ] {
+            events.push(stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": "old", "turnId": "t1", "event": chunk}),
+            ));
+        }
+        events.extend(streamed_call("old", "o1", "Edit", false));
+        events.extend(streamed_call("old", "o2", "Bash", true));
+        // The oldest chunks name no turn: the call id alone pairs them.
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_started", "call_id": "o3", "name": "Edit"}}),
+        ));
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_completed", "call_id": "o3", "is_error": false}}),
+        ));
+        // A thread from in between: both, ACT first, as a turn writes them.
+        let act = act_call("both", "b1", Some("Bash"), "ok");
+        let streamed = streamed_call("both", "b1", "Bash", false);
+        events.extend([
+            act[0].clone(),
+            streamed[0].clone(),
+            act[1].clone(),
+            streamed[1].clone(),
+        ]);
+        // Two turns reuse a call id: each completion finds its own turn's tool.
+        let reused = |ty: &str, turn: &str, extra: Value| {
+            let mut base = json!({"workflowId": "reuse", "turnId": turn, "toolCallId": "c1"});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stored(ty, base)
+        };
+        events.push(stored(
+            "WORKFLOW.RUN.STARTED",
+            json!({"project_id": "p1", "workflow_id": "reuse", "stage_id": "implement", "status": "running"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t1",
+            json!({"toolName": "Edit"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t2",
+            json!({"toolName": "Bash"}),
+        ));
+        events.push(reused("ACT.TOOL.COMPLETED", "t2", json!({"status": "ok"})));
+        events.push(reused("ACT.TOOL.COMPLETED", "t1", json!({"status": "ok"})));
+        append(&store, events);
+
+        let rows = |items: &Value, run: &str| -> Vec<(String, String, String)> {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["run_id"] == run && item["title"] != "Run started")
+                .map(|item| {
+                    (
+                        item["title"].as_str().unwrap().to_owned(),
+                        item["category"].as_str().unwrap().to_owned(),
+                        item["agent_id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let row = |title: &str, category: &str| {
+            (
+                title.to_owned(),
+                category.to_owned(),
+                "implementer".to_owned(),
+            )
+        };
+        let list = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        let mut new = rows(&list["items"], "new");
+        new.reverse();
+        assert_eq!(
+            new,
+            vec![
+                row("Edited project files", "change"),
+                row("Command failed", "error"),
+                row("Command failed", "error"),
+            ]
+        );
+        let mut old = rows(&list["items"], "old");
+        old.reverse();
+        assert_eq!(
+            old,
+            vec![
+                row("Edited project files", "change"),
+                row("Command failed", "error"),
+                row("Edited project files", "change"),
+            ]
+        );
+        let mut reuse = rows(&list["items"], "reuse");
+        reuse.reverse();
+        assert_eq!(
+            reuse,
+            vec![
+                row("Ran a command", "change"),
+                row("Edited project files", "change")
+            ]
+        );
+        // The same call is one row, whichever events recorded it.
+        assert_eq!(
+            rows(&list["items"], "both"),
+            vec![row("Ran a command", "change")]
+        );
+        assert!(!list.to_string().contains("not copied"));
+
+        // Errors filter, live updates and replay show the same rows.
+        let errors = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "kind": "errors", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        assert_eq!(rows(&errors["items"], "new").len(), 2);
+        assert_eq!(rows(&errors["items"], "old").len(), 1);
+        assert!(rows(&errors["items"], "reuse").is_empty());
+        let live = call(
+            &store,
+            "activity.updates",
+            Some(json!({"project_id": "p1", "after_seq": "0", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        for run in ["new", "old", "both"] {
+            let mut listed = rows(&list["items"], run);
+            listed.reverse();
+            assert_eq!(rows(&live["items"], run), listed, "{run}");
+            let replay = call(
+                &store,
+                "activity.replay",
+                Some(json!({"project_id": "p1", "run_id": run})),
+            )
+            .unwrap();
+            assert_eq!(rows(&replay["steps"], run), listed, "{run}");
         }
     }
 
@@ -3528,6 +4191,7 @@ mod tests {
             started: started_tx,
             release: Mutex::new(release_rx),
         });
+        crate::test_support::poison(&gate.release);
         let deep_store = store.clone();
         let deep = std::thread::spawn(move || {
             DEEP_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
@@ -3609,6 +4273,14 @@ mod tests {
                 case(
                     "PROVIDER_RUN.TURN.STREAMED",
                     json!({"event": {"type": "tool_call_completed", "call_id": bad}}),
+                ),
+                case(
+                    "ACT.TOOL.STARTED",
+                    json!({"toolCallId": bad, "toolName": "bash"}),
+                ),
+                case(
+                    "ACT.TOOL.COMPLETED",
+                    json!({"toolCallId": bad, "status": "ok"}),
                 ),
                 case(
                     "PROVIDER.QUOTA.UPDATED",
@@ -3783,6 +4455,8 @@ mod tests {
             "x%3Ask-12",
             "risk-assessment-for-release",
             "desk_lamp_controller",
+            "sk-adapter-cloudflare",
+            "sk-loading-skeleton",
             "0191e5a4-7b1c-7d3e-9f00-123456789abc",
         ]
         .into_iter()
@@ -3808,6 +4482,10 @@ mod tests {
             embedded("x%3A", "sk-"),
             embedded("q=a%2F", "sk_"),
             key("sk-", "abcdefgh12345678"),
+            key("sk-or-v1-", &"0a1b2c3d".repeat(8)),
+            key("sk-None-", "Ab12Cd34Ef56Gh78Ij90Kl12"),
+            key("sk-", "Ab3x-9KqZ_t7Lm2Np4Rs"),
+            key("sk-", "q-w-e-r-t9-y-u-i"),
             key("sk_", "test_FAKE_MARKER_XYZ"),
             ["key=", &key("sk_", "live_abcdefghijk")].concat(),
             key("ghp_", "0123456789abcdefghij"),
@@ -3937,6 +4615,91 @@ mod tests {
         assert_eq!(projection.state.lock().unwrap().project_order.len(), order);
     }
 
+    /// The benchmark below, cut down to a size every test run can afford and checking results
+    /// instead of timing them: past the point where history checkpoints are thinned, deep
+    /// pages, a long walk back and a run's replay still match a fold of the whole log.
+    #[test]
+    fn deep_pages_and_replays_match_a_full_fold_after_checkpoints_thin() {
+        let (_dir, store) = fixture();
+        let count = (MAX_HISTORY_CHECKPOINTS as u64 + 4) * HISTORY_CHECKPOINT_STRIDE;
+        append(&store, mixed_history(usize::try_from(count).unwrap()));
+        call(&store, "activity.list", Some(json!({"project_id": "pa"}))).unwrap();
+        let projection = projection_for(&store);
+        let (last, oldest, stride, checkpoints) = {
+            let state = projection.state.lock().unwrap();
+            (
+                state.last,
+                *state.projects["pa"].items.first_key_value().unwrap().0,
+                state.history.stride,
+                state.history.segments.len(),
+            )
+        };
+        assert!(
+            stride > HISTORY_CHECKPOINT_STRIDE,
+            "the checkpoints were never thinned ({checkpoints} of them)"
+        );
+        assert!(checkpoints <= MAX_HISTORY_CHECKPOINTS, "{checkpoints}");
+
+        // A page from the middle, with and without a kind filter.
+        let middle = Seq::new(last.get() / 2).unwrap();
+        for filters in [
+            json!({"project_id": "pa"}),
+            json!({"project_id": "pa", "kind": "decisions"}),
+        ] {
+            let mut params = filters.clone();
+            params["before_seq"] = json!(middle);
+            params["limit"] = json!(50);
+            let page = call(&store, "activity.list", Some(params)).unwrap();
+            let expected = full_fold(&store, filters.clone(), Some(middle));
+            assert!(expected.len() > 50, "{filters}");
+            assert_eq!(page["items"], json!(expected[..50]), "{filters}");
+            assert_eq!(page["has_more"], true, "{filters}");
+        }
+        // The unfiltered page starts at the checkpoint below it, not at the start of the log.
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "pa", "before_seq": middle, "limit": 50})),
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 50);
+        assert!(
+            last_deep_scan() <= 2 * stride,
+            "scanned {} of {} events",
+            last_deep_scan(),
+            last.get()
+        );
+
+        // Twenty pages in a row below the retained tail, each going on where the last stopped.
+        let expected = full_fold(&store, json!({"project_id": "pa"}), Some(oldest));
+        assert!(expected.len() >= 20 * 50, "{}", expected.len());
+        let mut before = json!(oldest);
+        let mut walked = Vec::new();
+        for _ in 0..20 {
+            let page = call(
+                &store,
+                "activity.list",
+                Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
+            )
+            .unwrap();
+            walked.extend(page["items"].as_array().unwrap().iter().cloned());
+            before = page["next_before_seq"].clone();
+        }
+        assert_eq!(walked.len(), 20 * 50);
+        assert_eq!(json!(walked), json!(expected[..walked.len()]));
+
+        // A run's replay, early and late in the log.
+        for run in ["run-0", "run-700"] {
+            let params = json!({"project_id": "pa", "run_id": run});
+            let replay = call(&store, "activity.replay", Some(params.clone())).unwrap();
+            let mut expected = full_fold(&store, params, None);
+            expected.reverse();
+            assert!(!expected.is_empty(), "{run}");
+            assert_eq!(replay["steps"], json!(expected), "{run}");
+            assert_eq!(replay["truncated"], false, "{run}");
+        }
+    }
+
     /// Timings for the PR: `cargo test -p tammad --lib activity_timings -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark; run by hand"]
@@ -4032,7 +4795,11 @@ mod tests {
                 Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
             )
             .unwrap();
-            before = page["next_before_seq"].clone();
+            let page_start: Seq = serde_json::from_value(before).unwrap();
+            let next: Seq = serde_json::from_value(page["next_before_seq"].clone()).unwrap();
+            assert!(next < page_start);
+            assert_eq!(page["items"].as_array().unwrap().len(), 50);
+            before = json!(next);
         }
         println!("20 consecutive deep pages: {:.1} ms total", ms(start));
 
@@ -4131,4 +4898,5 @@ mod tests {
             );
         }
     }
+    mod decision_records;
 }

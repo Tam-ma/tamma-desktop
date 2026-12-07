@@ -455,10 +455,35 @@ pub fn reads_secret_env(command: &str) -> bool {
         "gci env:",
         "ls env:",
     ];
-    if INTERPRETER.iter().any(|p| command.contains(p)) {
-        return true;
-    }
     let names = secret_env_names().lock().unwrap_or_else(|p| p.into_inner());
+    // Enumerating the environment, or reading one variable that Tamma injected or that is
+    // named like a credential, counts; reading an ordinary one (`process.env.TMPDIR`) does not.
+    let credential = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        names.contains(name)
+            || [
+                "KEY",
+                "TOKEN",
+                "SECRET",
+                "PASSWORD",
+                "PASSWD",
+                "CREDENTIAL",
+                "AUTH",
+                "COOKIE",
+                "SESSION",
+                "PRIVATE",
+            ]
+            .iter()
+            .any(|w| upper.contains(w))
+    };
+    for p in INTERPRETER {
+        for (i, _) in command.match_indices(p) {
+            match env_name_after(&command[i + p.len()..]) {
+                Some(name) if !credential(name) => {}
+                _ => return true,
+            }
+        }
+    }
     names.iter().any(|n| {
         command.contains(&format!("${n}"))
             || command.contains(&format!("${{{n}}}"))
@@ -468,6 +493,42 @@ pub fn reads_secret_env(command: &str) -> bool {
             || command.contains(&format!("environ[\"{n}\"]"))
             || command.contains(&format!("env.{n}"))
     })
+}
+
+/// The variable name an interpreter's environment access reads (`.NAME`, `["NAME"]`,
+/// `("NAME")`, `.get("NAME")`, `NAME` after `$env:`), or `None` when it reads the whole
+/// environment or a name that is computed.
+fn env_name_after(rest: &str) -> Option<&str> {
+    fn ident(s: &str) -> Option<usize> {
+        let n = s
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        (n > 0 && !s.as_bytes()[0].is_ascii_digit()).then_some(n)
+    }
+    fn quoted(s: &str) -> Option<&str> {
+        let q = s.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        let body = &s[1..];
+        let n = ident(body)?;
+        body[n..].starts_with(q).then(|| &body[..n])
+    }
+    let rest = rest.trim_start_matches(' ');
+    let opened = rest
+        .strip_prefix(".get(")
+        .or_else(|| rest.strip_prefix("::var("))
+        .or_else(|| rest.strip_prefix('('))
+        .or_else(|| rest.strip_prefix('['));
+    match opened {
+        Some(r) => quoted(r.trim_start()),
+        // The prefix already opened it (`ENV[`, `getenv(`).
+        None if quoted(rest).is_some() => quoted(rest),
+        None => {
+            // `.NAME` (not a method such as `.toObject()`), or a bare `NAME` (`$env:NAME`).
+            let r = rest.strip_prefix('.').unwrap_or(rest);
+            let n = ident(r)?;
+            (!r[n..].starts_with('(')).then(|| &r[..n])
+        }
+    }
 }
 
 /// Whether a shell command mentions a secret file anywhere (reads, copies, sourcing, git
@@ -764,13 +825,23 @@ mod tests {
         for c in [
             "python3 -c 'import os; print(os.environ)'",
             "node -e 'console.log(process.env)'",
-            "ruby -e 'p ENV[\"X\"]'",
+            "ruby -e 'p ENV[\"DEPLOY_TOKEN\"]'",
+            "python3 -c 'import os; print(os.environ.get(\"STRIPE_SECRET\"))'",
+            "node -e 'console.log(Object.keys(process.env))'",
+            "node -e 'const k=\"X\"; console.log(process.env[k])'",
             "java -cp . Main System.getenv",
             "pwsh -c 'Get-ChildItem env:'",
         ] {
             assert!(reads_secret_env(c), "{c}");
         }
-        for c in ["env FOO=1 cargo test", "cargo test", "echo $HOME"] {
+        for c in [
+            "env FOO=1 cargo test",
+            "cargo test",
+            "echo $HOME",
+            "node -e \"const p=process.env.TMPDIR+'/t.sock'\"",
+            "python3 -c 'import os; print(os.environ[\"HOME\"])'",
+            "ruby -e 'p ENV[\"PATH\"]'",
+        ] {
             assert!(!reads_secret_env(c), "{c}");
         }
     }

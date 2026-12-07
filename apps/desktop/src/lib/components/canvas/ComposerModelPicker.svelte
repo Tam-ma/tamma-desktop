@@ -10,13 +10,18 @@
   and travels with the next message through `daemon.sendOrc`.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { DropdownMenu, Popover } from "bits-ui";
   import { tick } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { findModel, groupedRows, pickerRows, searchRows, type ModelOption, type PickerRow } from "../../chat/model-picker";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { usage } from "../../stores/usage.svelte";
+  import { formatResetTime, onlyTryAgain, workResumesAt } from "../../usage/limits";
   import Icon from "../primitives/Icon.svelte";
+  import LimitBar from "../usage/LimitBar.svelte";
+  import TryAgainButton from "../usage/TryAgainButton.svelte";
 
   let {
     projectId,
@@ -45,6 +50,12 @@
     return resolved ? findModel(catalog, resolved.instance_id, resolved.model) : null;
   });
   const rows = $derived(pickerRows(catalog));
+  /** Each account's limits, by account id (shown under the account's name). */
+  const limitOf = (id: string) => usage.accounts.find((a) => a.id === id)?.limit ?? null;
+  /** Every account is out: when work resumes (null = not known yet). */
+  const resumes = $derived(workResumesAt(usage.accounts));
+  /** Out accounts only Try again can check (no quiet read, no reset time). */
+  const tryOnly = $derived(resumes === null ? onlyTryAgain(usage.accounts) : []);
   const shown = $derived(searchRows(rows, query));
   const groups = $derived(groupedRows(shown));
   const defaultLabel = $derived(
@@ -142,7 +153,7 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content side="top" align="start" sideOffset={8} class="z-50 w-80 pop-surface p-1 text-xs" data-testid="model-picker">
-      <input
+      <input {...plainText} data-testid="model-picker-search"
         bind:this={search}
         type="text"
         role="combobox"
@@ -162,6 +173,18 @@
       />
       {#if shown.length <= 1 && query.trim()}
         <p class="px-2.5 py-3 text-muted" data-testid="model-picker-empty">{i18n.t("chat.model.noMatch")}</p>
+      {/if}
+      {#if resumes !== undefined}
+        <p class="mb-1 rounded-control bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="status" data-testid="work-resumes">
+          {resumes !== null
+            ? i18n.t("limits.workResumes", { time: formatResetTime(resumes) })
+            : tryOnly.length
+              ? i18n.t("limits.cantTellNamed", { account: tryOnly.map((a) => a.label).join(", ") })
+              : i18n.t("limits.workResumesUnknown")}
+          {#each tryOnly as a (a.id)}
+            <span class="ms-1"><TryAgainButton id={a.id} label={a.label} /></span>
+          {/each}
+        </p>
       {/if}
       <div role="listbox" id={listId} aria-label={i18n.t("chat.model.groups")} class="max-h-72 overflow-y-auto">
         {#each groups as group (group.key)}
@@ -189,6 +212,7 @@
           {:else}
             <div role="group" aria-label={group.account.label} data-testid="model-picker-group">
               <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{group.account.label}</div>
+              <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
               {#each group.rows as row, j (row.key)}
                 {@const i = group.offset + j}
                 {@const selected = pick?.instance_id === group.account?.instance_id && pick.model === row.model?.id}
@@ -216,9 +240,6 @@
             </div>
           {/if}
         {/each}
-        {#if !rows.length}
-          <p class="px-2.5 py-3 text-muted" data-testid="model-picker-none">{i18n.t("chat.noProvider")}</p>
-        {/if}
       </div>
     </Popover.Content>
   </Popover.Portal>
@@ -237,7 +258,7 @@
       <Icon name="gauge" size={13} /><span class="truncate">{summary || i18n.t("chat.model.options")}</span>
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
+      <DropdownMenu.Content preventScroll={false} class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
         {#each options as option, index (option.id)}
           {#if index > 0}<DropdownMenu.Separator class="my-1 h-px bg-line" />{/if}
           <DropdownMenu.Group>

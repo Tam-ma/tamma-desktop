@@ -3,6 +3,9 @@
 //! Persists **only opaque run metadata**. There is deliberately no column for a compiled
 //! brief, acceptance checks, exact calls, watermark, prompt, graph or any other directive
 //! content: the schema itself makes leaking Brain IP to disk impossible through this store.
+//! The `github_seat*` tables hold the Tamma Desktop GitHub App's local state, keyed by seat
+//! (gateway, tenant and seat id): ids, the event cursor and which local project each repository
+//! belongs to (that mapping never leaves this computer).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,6 +13,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 
+use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::SeatTier;
 
@@ -24,7 +28,9 @@ CREATE TABLE IF NOT EXISTS brain_config (
     brain_url         TEXT    NOT NULL DEFAULT 'https://brain.tamma.dev',
     device_registered INTEGER NOT NULL DEFAULT 0,
     seat_tier         TEXT    NOT NULL DEFAULT 'free',
-    updated_at        TEXT    NOT NULL
+    updated_at        TEXT    NOT NULL,
+    engine            TEXT    NOT NULL DEFAULT 'full',
+    lite_device_registered INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS brain_runs (
     run_id             TEXT PRIMARY KEY,
@@ -46,12 +52,36 @@ CREATE TABLE IF NOT EXISTS brain_runs (
 );
 CREATE INDEX IF NOT EXISTS brain_runs_parent ON brain_runs(parent_run_id);
 CREATE INDEX IF NOT EXISTS brain_runs_created ON brain_runs(created_at);
+DROP TABLE IF EXISTS github_app;
+DROP TABLE IF EXISTS github_bindings;
+CREATE TABLE IF NOT EXISTS github_seat (
+    seat_key          TEXT PRIMARY KEY,
+    installation_id   INTEGER,
+    connected_at_ms   INTEGER,
+    cursor            TEXT NOT NULL DEFAULT '0',
+    last_event_at_ms  INTEGER,
+    last_sync_at_ms   INTEGER,
+    problem           TEXT
+);
+CREATE TABLE IF NOT EXISTS github_seat_bindings (
+    seat_key          TEXT NOT NULL,
+    project_id        TEXT NOT NULL,
+    project_name      TEXT NOT NULL,
+    repo              TEXT NOT NULL,
+    repo_id           INTEGER,
+    installation_id   INTEGER,
+    bound_at_ms       INTEGER,
+    problem           TEXT,
+    PRIMARY KEY (seat_key, project_id)
+);
 ";
 
 /// Run lifecycle states.
 pub mod status {
     pub const RUNNING: &str = "running";
     pub const AWAITING_CHILDREN: &str = "awaiting_children";
+    /// Paused on an `await_human` decision until the person answers (or the wait expires).
+    pub const AWAITING_HUMAN: &str = "awaiting_human";
     pub const COMPLETED: &str = "completed";
     pub const ESCALATED: &str = "escalated";
     pub const HALTED: &str = "halted";
@@ -67,7 +97,7 @@ pub mod status {
     pub const INTERRUPTED: &str = "interrupted";
 
     pub fn is_terminal(s: &str) -> bool {
-        !matches!(s, RUNNING | AWAITING_CHILDREN)
+        !matches!(s, RUNNING | AWAITING_CHILDREN | AWAITING_HUMAN)
     }
 }
 
@@ -79,6 +109,38 @@ pub struct BrainSettings {
     pub device_registered: bool,
     pub seat_tier: SeatTier,
     pub updated_at: String,
+    /// A paid seat's engine choice (`full` by default). A free seat always uses Lite.
+    pub engine: Engine,
+    /// Registered on Lite's own registry through `/v1/lite/devices/register` (a paid seat
+    /// that chose Lite). `device_registered` is the ordinary registration.
+    pub lite_device_registered: bool,
+}
+
+impl BrainSettings {
+    /// Where registration and run starts go with the stored tier and choice.
+    pub fn route(&self) -> Route {
+        Route::for_seat(self.seat_tier, self.engine)
+    }
+
+    /// Whether this device is registered for `route`.
+    pub fn registered_for(&self, route: Route) -> bool {
+        if route.is_chosen_lite() {
+            self.lite_device_registered
+        } else {
+            self.device_registered
+        }
+    }
+
+    /// Whether this device is registered with `engine`'s backend. The ordinary registration
+    /// reached Lite while the seat is free and the full Brain while it is paid (the store
+    /// clears it when the seat moves between the two, see [`BrainStore::set_seat_tier`]).
+    pub fn registered_on(&self, engine: Engine) -> bool {
+        let free = self.seat_tier == SeatTier::Free;
+        match engine {
+            Engine::Full => !free && self.device_registered,
+            Engine::Lite => self.lite_device_registered || (free && self.device_registered),
+        }
+    }
 }
 
 /// Opaque run metadata row.
@@ -130,9 +192,21 @@ pub struct RunUpdate<'a> {
     pub last_error_code: Option<&'a str>,
 }
 
-#[derive(Debug)]
+/// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
+pub type GhResetHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 pub struct BrainStore {
     conn: Mutex<Connection>,
+    /// Bumped by every GitHub App reset, under the connection lock. Writes carry the epoch they
+    /// started in and are dropped once it has moved on.
+    pub(crate) gh_epoch: std::sync::atomic::AtomicU64,
+    pub(crate) gh_hooks: Mutex<Vec<GhResetHook>>,
+}
+
+impl std::fmt::Debug for BrainStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainStore").finish_non_exhaustive()
+    }
 }
 
 fn now() -> String {
@@ -158,16 +232,19 @@ impl BrainStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO brain_config (id, updated_at) VALUES (1, ?1)",
             params![now()],
         )?;
         Ok(BrainStore {
             conn: Mutex::new(conn),
+            gh_epoch: std::sync::atomic::AtomicU64::new(0),
+            gh_hooks: Mutex::new(Vec::new()),
         })
     }
 
-    fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> BrainResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| BrainClientError::Local("brain store lock poisoned".into()))
@@ -190,7 +267,8 @@ impl BrainStore {
     pub fn settings(&self) -> BrainResult<BrainSettings> {
         let c = self.lock()?;
         let s = c.query_row(
-            "SELECT tamma_ai_enabled, brain_url, device_registered, seat_tier, updated_at
+            "SELECT tamma_ai_enabled, brain_url, device_registered, seat_tier, updated_at,
+                    engine, lite_device_registered
              FROM brain_config WHERE id = 1",
             [],
             |r| {
@@ -200,6 +278,8 @@ impl BrainStore {
                     device_registered: r.get::<_, i64>(2)? != 0,
                     seat_tier: SeatTier::parse(&r.get::<_, String>(3)?).unwrap_or_default(),
                     updated_at: r.get(4)?,
+                    engine: Engine::parse(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    lite_device_registered: r.get::<_, i64>(6)? != 0,
                 })
             },
         )?;
@@ -222,17 +302,49 @@ impl BrainStore {
         Ok(())
     }
 
+    /// The ordinary registration. Clearing it clears the Lite one too: every caller that
+    /// clears it (sign-out, another seat, another origin, a revoke) voids both.
     pub fn set_device_registered(&self, registered: bool) -> BrainResult<()> {
+        let sql = if registered {
+            "UPDATE brain_config SET device_registered = 1, updated_at = ?1 WHERE id = 1"
+        } else {
+            "UPDATE brain_config SET device_registered = 0, lite_device_registered = 0,
+                updated_at = ?1 WHERE id = 1"
+        };
+        self.lock()?.execute(sql, params![now()])?;
+        Ok(())
+    }
+
+    /// Records a registration made for `route` (the Lite path's apart from the ordinary one).
+    pub fn set_registered_for(&self, route: Route) -> BrainResult<()> {
+        if !route.is_chosen_lite() {
+            return self.set_device_registered(true);
+        }
         self.lock()?.execute(
-            "UPDATE brain_config SET device_registered = ?1, updated_at = ?2 WHERE id = 1",
-            params![i64::from(registered), now()],
+            "UPDATE brain_config SET lite_device_registered = 1, updated_at = ?1 WHERE id = 1",
+            params![now()],
         )?;
         Ok(())
     }
 
+    /// A paid seat's engine choice.
+    pub fn set_engine(&self, engine: Engine) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_config SET engine = ?1, updated_at = ?2 WHERE id = 1",
+            params![engine.as_str(), now()],
+        )?;
+        Ok(())
+    }
+
+    /// The seat's tier. A move between free and paid clears the ordinary registration: the
+    /// edge router sends a free seat's `devices/register` to Lite and a paid seat's to the
+    /// full Brain, so it was made with the other backend.
     pub fn set_seat_tier(&self, tier: SeatTier) -> BrainResult<()> {
         self.lock()?.execute(
-            "UPDATE brain_config SET seat_tier = ?1, updated_at = ?2 WHERE id = 1",
+            "UPDATE brain_config SET seat_tier = ?1,
+                device_registered = CASE WHEN (seat_tier = 'free') = (?1 = 'free')
+                    THEN device_registered ELSE 0 END,
+                updated_at = ?2 WHERE id = 1",
             params![tier.as_str(), now()],
         )?;
         Ok(())
@@ -332,12 +444,13 @@ impl BrainStore {
     /// Marks runs that were live when the process stopped as `interrupted` (restart recovery).
     pub fn interrupt_live_runs(&self) -> BrainResult<usize> {
         Ok(self.lock()?.execute(
-            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4)",
+            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4, ?5)",
             params![
                 status::INTERRUPTED,
                 now(),
                 status::RUNNING,
-                status::AWAITING_CHILDREN
+                status::AWAITING_CHILDREN,
+                status::AWAITING_HUMAN
             ],
         )?)
     }
@@ -368,9 +481,106 @@ fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
+/// Adds the columns later versions brought to an existing `brain_config`.
+fn migrate(conn: &Connection) -> BrainResult<()> {
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('brain_config')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for (name, ddl) in [
+        (
+            "engine",
+            "ALTER TABLE brain_config ADD COLUMN engine TEXT NOT NULL DEFAULT 'full'",
+        ),
+        (
+            "lite_device_registered",
+            "ALTER TABLE brain_config ADD COLUMN lite_device_registered INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/store_recovery.rs"]
+mod store_recovery;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_store_gains_the_engine_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let c = Connection::open(dir.path().join("brain.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE brain_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    tamma_ai_enabled INTEGER NOT NULL DEFAULT 0,
+                    brain_url TEXT NOT NULL DEFAULT 'https://brain.tamma.dev',
+                    device_registered INTEGER NOT NULL DEFAULT 0,
+                    seat_tier TEXT NOT NULL DEFAULT 'free',
+                    updated_at TEXT NOT NULL);
+                 INSERT INTO brain_config (id, device_registered, seat_tier, updated_at)
+                    VALUES (1, 1, 'pro', 'x');",
+            )
+            .unwrap();
+        }
+        let s = BrainStore::open(dir.path()).unwrap();
+        let cfg = s.settings().unwrap();
+        assert_eq!(cfg.engine, Engine::Full);
+        assert!(cfg.device_registered);
+        assert!(!cfg.lite_device_registered);
+        assert_eq!(cfg.route(), Route::Full);
+    }
+
+    #[test]
+    fn registrations_are_tracked_per_route_and_cleared_together() {
+        let s = BrainStore::open_in_memory().unwrap();
+        s.set_seat_tier(SeatTier::Pro).unwrap();
+        s.set_engine(Engine::Lite).unwrap();
+        let cfg = s.settings().unwrap();
+        assert_eq!(cfg.route(), Route::ChosenLite);
+        assert!(!cfg.registered_for(Route::ChosenLite));
+        s.set_registered_for(Route::ChosenLite).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(cfg.registered_for(Route::ChosenLite));
+        assert!(!cfg.registered_for(Route::Full));
+        s.set_registered_for(Route::Full).unwrap();
+        assert!(s.settings().unwrap().registered_for(Route::Full));
+        s.set_device_registered(false).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.device_registered && !cfg.lite_device_registered);
+    }
+
+    #[test]
+    fn a_move_between_free_and_paid_voids_the_ordinary_registration() {
+        let s = BrainStore::open_in_memory().unwrap();
+        s.set_device_registered(true).unwrap();
+        assert!(s.settings().unwrap().registered_on(Engine::Lite));
+        assert!(!s.settings().unwrap().registered_on(Engine::Full));
+        // Free → pro: the ordinary registration was made with Lite.
+        s.set_seat_tier(SeatTier::Pro).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.device_registered);
+        assert!(!cfg.registered_on(Engine::Full) && !cfg.registered_on(Engine::Lite));
+        s.set_device_registered(true).unwrap();
+        s.set_registered_for(Route::ChosenLite).unwrap();
+        // Pro → team keeps it (both reach the full Brain).
+        s.set_seat_tier(SeatTier::Team).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(cfg.registered_on(Engine::Full) && cfg.registered_on(Engine::Lite));
+        // Paid → free: the full-Brain registration no longer counts; Lite's does.
+        s.set_seat_tier(SeatTier::Free).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.device_registered && cfg.lite_device_registered);
+        assert!(!cfg.registered_on(Engine::Full) && cfg.registered_on(Engine::Lite));
+        assert!(!cfg.registered_for(Route::FreeSeat));
+    }
 
     #[test]
     fn defaults_are_free_mode() {

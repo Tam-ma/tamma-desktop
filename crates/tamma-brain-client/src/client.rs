@@ -14,19 +14,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::auth_flow::SeatAuth;
-use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
+use crate::device::{now_ms, unverified_seat_tier, AuthorizeClaim, DeviceIdentity};
+use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    limits, paths, ApiErrorBody, EvaluateRequest, EvaluateResponse, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RegisterDeviceRequest,
-    RegisterDeviceResponse, RevokeDeviceRequest, RevokeDeviceResponse, StartRunRequest,
-    StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
+    EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
+    RegisterDeviceResponse, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER,
+    DPOP_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 /// Largest response body accepted from the Brain.
@@ -53,7 +56,14 @@ impl Default for HttpSettings {
 
 /// Builds the shared pooled client.
 pub fn build_http(settings: &HttpSettings) -> BrainResult<reqwest::Client> {
-    reqwest::Client::builder()
+    build_http_with(reqwest::Client::builder(), settings)
+}
+
+fn build_http_with(
+    builder: reqwest::ClientBuilder,
+    settings: &HttpSettings,
+) -> BrainResult<reqwest::Client> {
+    builder
         .connect_timeout(settings.connect_timeout)
         .timeout(settings.request_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -137,6 +147,8 @@ pub struct RemoteWorkflowBrain {
     device: Arc<DeviceIdentity>,
     bearer: Option<Bearer>,
     store: Arc<crate::store::BrainStore>,
+    /// Seat requests made with this view go out only as this seat (a GitHub App seat key).
+    pinned_seat: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -164,6 +176,7 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
+            pinned_seat: None,
         }
     }
 
@@ -182,7 +195,22 @@ impl RemoteWorkflowBrain {
             device,
             store,
             bearer: Some(Bearer::Managed(auth)),
+            pinned_seat: None,
         }
+    }
+
+    /// This view, sending seat requests only as the seat with key `seat` (see
+    /// [`crate::github_app::seat_key`]): any other bearer fails the request with `Cancelled`
+    /// before it is sent.
+    pub(crate) fn pinned_to(mut self, seat: String) -> Self {
+        self.pinned_seat = Some(seat);
+        self
+    }
+
+    fn seat_is_pinned_one(&self, bearer: &str) -> bool {
+        self.pinned_seat.as_deref().is_none_or(|p| {
+            crate::github_app::seat_key(&self.base_url, bearer).as_deref() == Some(p)
+        })
     }
 
     fn require_consent(&self) -> BrainResult<()> {
@@ -213,11 +241,31 @@ impl RemoteWorkflowBrain {
         Ok(resp.status().is_success())
     }
 
-    /// `POST /v1/devices/register` with a proof signed by this device's key (possession).
-    /// `authorizer` is an optional `x-tamma-dpop-authorizer` proof from an already-registered
-    /// device of the same seat.
+    /// Where this seat's registration and run starts go: its tier (read from the bearer, as
+    /// the edge router reads it, else the stored one) and the stored paid-seat choice.
+    pub async fn route(&self) -> BrainResult<Route> {
+        let settings = self.store.settings()?;
+        let bearer = self.bearer().await?;
+        let tier = unverified_seat_tier(bearer.as_str()).unwrap_or(settings.seat_tier);
+        Ok(Route::for_seat(tier, settings.engine))
+    }
+
+    /// `POST /v1/devices/register` (or `/v1/lite/devices/register`, see [`Self::route`]) with
+    /// a proof signed by this device's key (possession). `authorizer` is an optional
+    /// `x-tamma-dpop-authorizer` proof from an already-registered device of the same seat.
     pub async fn register_device(
         &self,
+        label: Option<String>,
+        authorizer: Option<String>,
+    ) -> BrainResult<RegisterDeviceResponse> {
+        let route = self.route().await?;
+        self.register_device_on(route, label, authorizer).await
+    }
+
+    /// Registration on `route`'s path (the body is the same on both).
+    pub async fn register_device_on(
+        &self,
+        route: Route,
         label: Option<String>,
         authorizer: Option<String>,
     ) -> BrainResult<RegisterDeviceResponse> {
@@ -226,7 +274,48 @@ impl RemoteWorkflowBrain {
             public_key: self.device.public_key_b64(),
             label,
         };
-        self.post(paths::REGISTER_DEVICE, &req, authorizer).await
+        self.post(route.register_path(), &req, authorizer).await
+    }
+
+    /// Registers this device on `route`'s path and records it. A paid seat that chose Lite is
+    /// registered with the full Brain too when it isn't yet (best effort): GitHub updates and
+    /// the runs only the full Brain serves (`desktop-requirements`) keep working.
+    pub async fn register_and_record(
+        &self,
+        route: Route,
+        label: Option<String>,
+    ) -> BrainResult<RegisterDeviceResponse> {
+        let resp = self.register_device_on(route, label.clone(), None).await?;
+        self.check_ack(&resp)?;
+        self.store.set_registered_for(route)?;
+        let settings = self.store.settings()?;
+        if route.is_chosen_lite()
+            && settings.tamma_ai_enabled
+            && !settings.registered_on(Engine::Full)
+        {
+            match self.register_device_on(Route::Full, label, None).await {
+                Ok(full) if self.check_ack(&full).is_ok() => {
+                    self.store.set_registered_for(Route::Full)?;
+                }
+                Ok(_) => tracing::warn!("full-brain registration acknowledged another device key"),
+                Err(e) => tracing::info!(
+                    code = %e.stable_code(),
+                    "full-brain registration of a seat that chose lite failed"
+                ),
+            }
+        }
+        Ok(resp)
+    }
+
+    fn check_ack(&self, resp: &RegisterDeviceResponse) -> BrainResult<()> {
+        if resp.device_id != self.device.device_id()
+            || resp.key_thumbprint != self.device.thumbprint()
+        {
+            return Err(BrainClientError::Protocol(
+                "registration acknowledged a different device key".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Builds an authorizer proof approving `new_device_id` with `new_thumbprint` (sent by the
@@ -259,25 +348,85 @@ impl RemoteWorkflowBrain {
         self.post(paths::REVOKE_DEVICE, &req, None).await
     }
 
-    /// `POST /v1/workflows/start` (server-side playbooks only).
+    /// `POST /v1/workflows/start` (or `/v1/lite/workflows/start`, see [`Self::route`]),
+    /// server-side playbooks only.
     pub async fn start_run(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+        let route = self.route().await?;
+        self.start_run_on(route, req).await
+    }
+
+    /// A start on `route`'s path. Every later call of the run uses the ordinary paths: the
+    /// edge router keeps it on the engine that sealed its token.
+    ///
+    /// For `desktop-triage`, issue titles, bodies and human labels are stripped before
+    /// serialization so only closed `tamma:` eligibility labels reach the cell.
+    pub async fn start_run_on(
+        &self,
+        route: Route,
+        req: &StartRunRequest,
+    ) -> BrainResult<StartRunResponse> {
+        let path = route.start_path();
+        if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+            let safe = StartRunRequest {
+                workflow_id: req.workflow_id.clone(),
+                issue: crate::triage::sanitize_desktop_triage_issue(&req.issue),
+                client_request_id: req.client_request_id.clone(),
+                protocol_version: req.protocol_version.clone(),
+                run_context: req.run_context.clone(),
+            };
+            validate_start(&safe)?;
+            return self.post(path, &safe, None).await;
+        }
         validate_start(req)?;
-        self.post(paths::START, req, None).await
+        self.post(path, req, None).await
     }
 
     /// `POST /v1/workflows/next-step`.
+    ///
+    /// For `desktop-triage` stages, receipts are filtered through the field and label allowlist
+    /// as defense in depth before leaving this machine.
     pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
+        if crate::triage::is_desktop_triage_stage(&req.stage_id) {
+            let safe = NextStepRequest {
+                run_token: req.run_token.clone(),
+                step_seq: req.step_seq,
+                stage_id: req.stage_id.clone(),
+                receipt: crate::triage::sanitize_desktop_triage_receipt(
+                    &req.stage_id,
+                    &req.receipt,
+                ),
+            };
+            return self.post(paths::NEXT_STEP, &safe, None).await;
+        }
         self.post(paths::NEXT_STEP, req, None).await
+    }
+
+    /// `POST /v1/workflows/respond`: answers an `await_human` wait. The answer text is sent
+    /// here and nowhere else.
+    pub async fn respond(&self, req: &RespondRequest) -> BrainResult<NextStepResponse> {
+        validate_respond(req)?;
+        self.post(paths::RESPOND, req, None).await
+    }
+
+    /// `POST /v1/workflows/events`: the run's events after `after_seq` (ids and codes only).
+    pub async fn run_events(&self, req: &RunEventsRequest) -> BrainResult<RunEventsResponse> {
+        self.post(paths::EVENTS, req, None).await
+    }
+
+    /// `POST /v1/workflows/active`: the seat's unfinished root runs (no tokens).
+    pub async fn active_runs(&self, req: &ActiveRunsRequest) -> BrainResult<ActiveRunsResponse> {
+        self.post(paths::ACTIVE, req, None).await
+    }
+
+    /// `POST /v1/workflows/cancel`: ends a root or a child run (`halt: cancelled`). Idempotent: a
+    /// run that already ended answers with how it ended.
+    pub async fn cancel_run(&self, req: &CancelRunRequest) -> BrainResult<NextStepResponse> {
+        self.post(paths::CANCEL, req, None).await
     }
 
     /// `POST /v1/workflows/evaluate`.
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
         self.post(paths::EVALUATE, req, None).await
-    }
-
-    /// `POST /v1/orc/decide`.
-    pub async fn orc_decide(&self, req: &OrcDecideRequest) -> BrainResult<OrcDecideResponse> {
-        self.post(paths::ORC_DECIDE, req, None).await
     }
 
     async fn bearer(&self) -> BrainResult<Arc<Zeroizing<String>>> {
@@ -315,6 +464,15 @@ impl RemoteWorkflowBrain {
                 // The seat may have expired server-side: refresh once and retry with a fresh
                 // proof. A failed refresh reports the original rejection.
                 match auth.after_unauthorized(bearer.as_str()).await {
+                    // The refreshed seat moved between free and paid: the edge router would
+                    // send this start or registration to the other engine than the one the
+                    // path was chosen for. The caller picks the path again.
+                    Ok(Some(fresh))
+                        if is_routed(path)
+                            && free_seat(fresh.as_str()) != free_seat(bearer.as_str()) =>
+                    {
+                        Err(e)
+                    }
                     Ok(Some(fresh)) => {
                         self.post_once(path, &payload, &fresh, authorizer.as_deref())
                             .await
@@ -345,9 +503,7 @@ impl RemoteWorkflowBrain {
             BrainClientError::Invalid("seat sign-in value is not a valid header".into())
         })?;
         auth.set_sensitive(true);
-        let mut dpop = HeaderValue::from_str(&proof)
-            .map_err(|_| BrainClientError::Protocol("proof is not a valid header".into()))?;
-        dpop.set_sensitive(true);
+        let dpop = dpop_header(&proof);
         let mut req = self
             .http
             .post(format!("{}{}", self.base_url, path))
@@ -362,6 +518,11 @@ impl RemoteWorkflowBrain {
             v.set_sensitive(true);
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
+        if path == paths::START || path == paths::LITE_START {
+            // Ask for protocol v2 in the header only: a v1-only server ignores it (Lite serves
+            // v2 only).
+            req = req.header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2);
+        }
         let resp = req
             .send()
             .await
@@ -374,6 +535,135 @@ impl RemoteWorkflowBrain {
         }
         Err(api_error(status.as_u16(), &bytes))
     }
+}
+
+/// A seat request other than the v1 `POST`s: any method, an optional query string and an
+/// optional JSON body. The DPoP proof covers the method and the path without the query, as
+/// the gateway expects. `timeout` overrides the client's per-request limit (long-polls).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeatRequest<'a> {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub query: &'a str,
+    pub timeout: Option<Duration>,
+}
+
+impl RemoteWorkflowBrain {
+    /// Sends one seat request and decodes the JSON answer. A `401` is retried once after a
+    /// silent seat refresh, exactly like [`Self::post`]. Neither the bearer nor the proof is
+    /// ever logged.
+    pub(crate) async fn seat_json<Resp: DeserializeOwned>(
+        &self,
+        req: SeatRequest<'_>,
+        body: Option<&Value>,
+    ) -> BrainResult<Resp> {
+        self.require_consent()?;
+        let bearer = self.bearer().await?;
+        if !self.seat_is_pinned_one(&bearer) {
+            return Err(BrainClientError::Cancelled);
+        }
+        // `Value`'s `Display` is its compact JSON encoding: the same bytes as `to_vec`.
+        let payload = body.map(|b| b.to_string().into_bytes());
+        match self.seat_once(req, payload.as_deref(), &bearer).await {
+            Err(e) if e.is_unauthorized() => {
+                let Some(Bearer::Managed(auth)) = &self.bearer else {
+                    return Err(e);
+                };
+                match auth.after_unauthorized(bearer.as_str()).await {
+                    // The request was made for one seat (an events request carries that
+                    // seat's cursor): it is never sent again as another seat.
+                    Ok(Some(fresh))
+                        if !self.seat_is_pinned_one(&fresh)
+                            || crate::github_app::seat_key(&self.base_url, &bearer)
+                                != crate::github_app::seat_key(&self.base_url, &fresh) =>
+                    {
+                        Err(BrainClientError::Cancelled)
+                    }
+                    Ok(Some(fresh)) => self.seat_once(req, payload.as_deref(), &fresh).await,
+                    Ok(None) => Err(e),
+                    Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
+                    Err(re) => {
+                        tracing::debug!(code = %re.stable_code(), "seat refresh after 401 failed");
+                        Err(e)
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn seat_once<Resp: DeserializeOwned>(
+        &self,
+        req: SeatRequest<'_>,
+        payload: Option<&[u8]>,
+        bearer: &Zeroizing<String>,
+    ) -> BrainResult<Resp> {
+        let proof = self
+            .device
+            .sign_dpop(req.method, req.path, bearer.as_str(), now_ms(), None)?;
+        let auth_line = zeroize::Zeroizing::new(["Bearer ", bearer.as_str()].concat());
+        let mut auth = HeaderValue::from_str(auth_line.as_str()).map_err(|_| {
+            BrainClientError::Invalid("seat sign-in value is not a valid header".into())
+        })?;
+        auth.set_sensitive(true);
+        let dpop = dpop_header(&proof);
+        let method = reqwest::Method::from_bytes(req.method.as_bytes())
+            .map_err(|_| BrainClientError::Invalid("unsupported method".into()))?;
+        let mut url = format!("{}{}", self.base_url, req.path);
+        if !req.query.is_empty() {
+            url.push('?');
+            url.push_str(req.query);
+        }
+        let mut builder = self
+            .http
+            .request(method, url)
+            .header(AUTHORIZATION, auth)
+            .header(DPOP_HEADER, dpop)
+            .header(ACCEPT, HeaderValue::from_static("application/json"));
+        if let Some(t) = req.timeout {
+            builder = builder.timeout(t);
+        }
+        if let Some(p) = payload {
+            builder = builder
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(p.to_vec());
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| BrainClientError::Protocol(format!("{}: {e}", req.path)));
+        }
+        Err(api_error(status.as_u16(), &bytes))
+    }
+}
+
+/// A DPoP proof as a sensitive header value. `DeviceIdentity::sign_claims` joins two URL-safe
+/// Base64 strings with `.`, and every one of those characters is allowed in a header.
+fn dpop_header(proof: &str) -> HeaderValue {
+    let mut v = HeaderValue::from_str(proof).expect("a DPoP proof is URL-safe Base64 and `.`");
+    v.set_sensitive(true);
+    v
+}
+
+/// The paths whose engine the seat's tier picks (see [`Route`]).
+fn is_routed(path: &str) -> bool {
+    [
+        paths::START,
+        paths::LITE_START,
+        paths::REGISTER_DEVICE,
+        paths::LITE_REGISTER_DEVICE,
+    ]
+    .contains(&path)
+}
+
+/// Whether `bearer` is a free seat, as the edge router reads it (`None` when it can't tell).
+fn free_seat(bearer: &str) -> Option<bool> {
+    unverified_seat_tier(bearer).map(|t| t == crate::protocol::SeatTier::Free)
 }
 
 pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
@@ -417,13 +707,27 @@ pub(crate) fn api_error(status: u16, bytes: &[u8]) -> BrainClientError {
             message: clip(&body.message, 300),
             retry_after_ms: body.retry_after_ms,
         },
+        // The identity portal answers `{ "error": "<closed code>" }`: keep the code only.
         Err(_) => BrainClientError::Api {
             status,
             code: None,
-            message: format!("HTTP {status}"),
+            message: closed_error_code(bytes).unwrap_or_else(|| format!("HTTP {status}")),
             retry_after_ms: None,
         },
     }
+}
+
+/// A short snake_case `error` code from a JSON body, never free text.
+fn closed_error_code(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: String,
+    }
+    let code = serde_json::from_slice::<Body>(bytes).ok()?.error;
+    (!code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then_some(code)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -431,6 +735,36 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Client-side pre-validation mirroring the server's bounds.
+/// Client-side bounds for `respond` (the server enforces the same).
+pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
+    let id_ok = |v: &Option<String>| {
+        v.as_deref()
+            .is_none_or(|s| !s.is_empty() && s.chars().count() <= limits::MAX_ID_CHARS)
+    };
+    if !id_ok(&req.wait_id) || !id_ok(&req.choice) || !id_ok(&req.client_request_id) {
+        return Err(BrainClientError::Invalid(format!(
+            "wait_id, choice and client_request_id must be 1-{} characters",
+            limits::MAX_ID_CHARS
+        )));
+    }
+    if req
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "the answer must be at most {} characters",
+            limits::MAX_ANSWER_CHARS
+        )));
+    }
+    if req.resume_state.is_none() && (req.wait_id.is_none() || req.choice.is_none()) {
+        return Err(BrainClientError::Invalid(
+            "answering a wait needs its wait_id and a choice".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
     let id_ok = |s: &str| {
         !s.is_empty()
@@ -483,12 +817,38 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
             ));
         }
     }
+    if let Some(ctx) = &req.run_context {
+        if !ctx.is_bounded() {
+            return Err(BrainClientError::Invalid(format!(
+                "run_context fields must be 1-{} characters",
+                limits::MAX_RUN_CONTEXT_FIELD_CHARS
+            )));
+        }
+        if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
+            return Err(BrainClientError::Invalid(
+                "a run_context needs protocol_version v2".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_signed_proof_is_a_valid_sensitive_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        for i in 0..64u64 {
+            let bearer = format!("seat-{i}");
+            let proof = id.sign_dpop("post", "/v1/runs", &bearer, i, None).unwrap();
+            let header = dpop_header(&proof);
+            assert!(header.is_sensitive());
+            assert_eq!(header.to_str().unwrap(), proof);
+        }
+    }
 
     #[test]
     fn brain_urls_require_tls_except_loopback() {
@@ -526,3 +886,7 @@ mod tests {
         assert!(e.is_unauthorized());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/request_encoding.rs"]
+mod request_encoding;

@@ -118,7 +118,7 @@ export function relativizeProjectPath(rawPath: string, opts: RelativizeOptions =
 
   // Last resort: basename only so absolute machine/worktree paths never leak.
   const segments = norm.split("/").filter(Boolean);
-  return segments.at(-1) ?? norm;
+  return segments.at(-1) ?? "";
 }
 
 function splitLines(text: string): string[] {
@@ -355,13 +355,13 @@ function parseUnifiedPatch(patch: string, opts: RelativizeOptions): EditFilePrev
       continue;
     }
     if (rawLine.startsWith("--- ")) {
-      const pathPart = rawLine.slice(4).split("\t")[0] ?? "";
+      const pathPart = rawLine.slice(4).split("\t")[0]!;
       pendingOldPath = pathPart.trim();
       continue;
     }
     if (rawLine.startsWith("+++ ")) {
       flush();
-      const newPath = (rawLine.slice(4).split("\t")[0] ?? "").trim();
+      const newPath = rawLine.slice(4).split("\t")[0]!.trim();
       const isDelete = newPath === "/dev/null";
       const isAdd = pendingOldPath === "/dev/null";
       const chosen = isDelete ? (pendingOldPath ?? newPath) : newPath;

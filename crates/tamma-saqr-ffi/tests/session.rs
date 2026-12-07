@@ -1,5 +1,6 @@
 //! End-to-end: the bridge's pairing and Noise sessions against the host-side Noise responder
 //! from `tamma-saqr` (the same primitives the daemon gateway runs).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -325,3 +326,6 @@ fn offline_commands_seal_for_the_host_and_receipts_open_on_the_phone() {
     let r: Value = serde_json::from_str(&session.open_receipt(receipt, NOW).unwrap()).unwrap();
     assert_eq!(r["receiptId"], "r9");
 }
+
+#[path = "session/restored_identity.rs"]
+mod restored_identity;

@@ -10,7 +10,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import {
+  DECISION_POINT_IDS,
   FAST_DECISIONS_CONSENT_TEXT,
+  FAST_DECISIONS_CONSENT_VERSION,
   defaultFastDecisionSettings,
   explainDecision,
   extractFastDecisionSettings,
@@ -120,11 +122,16 @@ class DecisionsTestTransport implements Transport {
           return this.resolveOverride as CommandResult<K>;
         }
         const defaultPoint = () => ({ mode: "off", thresholds: {}, deadline_ms: 1500, retry_budget: 1 });
+        const consent = this.persistedLocal.get("decisions.consent") ?? false;
         const decisions: Record<string, unknown> = {
-          consent: this.persistedLocal.get("decisions.consent") ?? false,
+          consent,
+          // The daemon stamps the current consent text version when consent is given.
+          consent_version:
+            this.persistedLocal.get("decisions.consent_version") ?? (consent === true ? FAST_DECISIONS_CONSENT_VERSION : 0),
+          context_mode: this.persistedLocal.get("decisions.context_mode") ?? "full",
           act_enabled: this.persistedLocal.get("decisions.act_enabled") ?? false,
         };
-        for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
+        for (const id of DECISION_POINT_IDS) {
           decisions[id] = this.persistedLocal.get(`decisions.${id}`) ?? defaultPoint();
         }
         return {
@@ -138,6 +145,9 @@ class DecisionsTestTransport implements Transport {
       }
       if (op.op === "config_set_local") {
         this.persistedLocal.set(op.path, op.value);
+        if (op.path === "decisions.consent" && op.value === true) {
+          this.persistedLocal.set("decisions.consent_version", FAST_DECISIONS_CONSENT_VERSION);
+        }
         this.generation += 1;
         return {
           applied: true,
@@ -239,22 +249,27 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     transport.seedKey(true);
     render(FastDecisionsPanel);
 
-    // Exact abstract-only consent text is shown before acceptance.
+    // The consent says plainly that real code and text go to TypeSafe under its data terms.
     expect(await screen.findByTestId("fast-decisions-consent-text")).toHaveTextContent(
-      "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.",
+      "Fast decisions sends TypeSafe the real code and text each decision you turn on needs, such as parts of files, commands, issue and review text, and log lines, under TypeSafe's published data terms. Known keys and tokens are removed first, and secret files such as .env or SSH keys are never sent.",
     );
+    expect(screen.getByTestId("fast-decisions-consent-text").textContent).not.toMatch(/never code|abstract counts/i);
     expect(screen.getByTestId("fast-decisions-consent-text")).toHaveTextContent(
       FAST_DECISIONS_CONSENT_TEXT,
     );
     const acceptBtn = screen.getByTestId("fast-decisions-consent-accept");
     expect(acceptBtn).toBeDisabled();
 
-    // Points tab disables all 5 active switches while consent is false; P1 and P2 are permanently hidden.
+    // Points tab disables all 7 switches while consent is false; P1 and P2 say they need full context.
     await userEvent.click(screen.getByTestId("fast-decisions-tab-points"));
     expect(screen.getByTestId("fast-decisions-consent-gate-notice")).toBeInTheDocument();
-    expect(screen.queryByTestId("fast-decision-point-P1")).toBeNull();
-    expect(screen.queryByTestId("fast-decision-point-P2")).toBeNull();
-    for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
+    for (const id of ["P1", "P2"]) {
+      expect(screen.getByTestId(`fast-decision-full-only-${id}`)).toHaveTextContent(
+        "Asked only with full context. In privacy mode it stays on your device and sends nothing.",
+      );
+    }
+    expect(screen.queryByTestId("fast-decision-full-only-P3")).toBeNull();
+    for (const id of DECISION_POINT_IDS) {
       const row = screen.getByTestId(`fast-decision-point-${id}`);
       expect(within(row).getByRole("switch")).toBeDisabled();
       expect(screen.getByTestId(`fast-decision-mode-${id}`)).toBeDisabled();
@@ -296,6 +311,48 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
       op: "config_set_local",
       payload: { op: "config_set_local", path: "decisions.consent", value: false },
     });
+  });
+
+  it("does not count a consent given under the old consent text until it is given again", async () => {
+    transport.seedKey(true);
+    transport.seedLocal("decisions.consent", true);
+    transport.seedLocal("decisions.consent_version", 1);
+    render(FastDecisionsPanel);
+
+    expect(await screen.findByTestId("fast-decisions-consent-renew")).toBeInTheDocument();
+    expect(screen.getByTestId("fast-decisions-consent-pill")).toHaveTextContent("Consent required");
+    expect(daemon.state.fastDecisions.consent).toBe(false);
+    expect(
+      extractFastDecisionSettings({ value: { decisions: { consent: true } } }).consent,
+    ).toBe(false);
+    expect(
+      extractFastDecisionSettings({
+        value: { decisions: { consent: true, consent_version: FAST_DECISIONS_CONSENT_VERSION } },
+      }).consent,
+    ).toBe(true);
+
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-checkbox"));
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-accept"));
+    await waitFor(() =>
+      expect(screen.getByTestId("fast-decisions-consent-pill")).toHaveTextContent("Consent accepted"),
+    );
+    expect(screen.queryByTestId("fast-decisions-consent-renew")).not.toBeInTheDocument();
+  });
+
+  it("sends full context by default and offers abstract as an opt-in privacy mode", async () => {
+    render(FastDecisionsPanel);
+    const privacy = (await screen.findByTestId("fast-decisions-privacy-mode")) as HTMLInputElement;
+    expect(daemon.state.fastDecisions.contextMode).toBe("full");
+    expect(privacy.checked).toBe(false);
+
+    await userEvent.click(privacy);
+    await waitFor(() => expect(daemon.state.fastDecisions.contextMode).toBe("abstract"));
+    expect(transport.calls).toContainEqual({
+      op: "config_set_local",
+      payload: { op: "config_set_local", path: "decisions.context_mode", value: "abstract" },
+    });
+    await userEvent.click(privacy);
+    await waitFor(() => expect(daemon.state.fastDecisions.contextMode).toBe("full"));
   });
 
   it("supports save, last-4 display, check key, replace, confirmed remove, get-a-key link, platform labels, and never echoes the secret", async () => {
@@ -516,7 +573,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     const parsed = extractFastDecisionSettings({ value: { agents: { messaging: { enabled: true } } } });
     expect(parsed.consent).toBe(false);
     expect(parsed.actEnabled).toBe(false);
-    for (const id of ["P3", "P4", "P5", "P6", "P7"] as const) {
+    for (const id of DECISION_POINT_IDS) {
       expect(parsed.points[id]).toEqual({
         mode: "off",
         thresholds: {},
@@ -648,10 +705,40 @@ describe("D12-8: Plain-English decision explanations", () => {
     ]);
     daemon.flushNow();
 
+    // A selection is not the model that ran: the card says what was selected and that the
+    // model that ran is unknown until the tool reports it.
     expect(await screen.findByTestId("fast-decision-explanation-ev-p3-applied")).toHaveTextContent(
-      "Tamma judged this a small change (92%), so it used Claude Haiku.",
+      "Tamma judged this a small change (92%), so it selected Claude Haiku; the model that ran was not reported.",
     );
     expect(screen.getByTestId("fast-decision-badge-ev-p3-applied")).toHaveTextContent("Applied");
+
+    // The turn's completion reports the model that ran.
+    transport.emitEvents([
+      {
+        seq: "102",
+        event_id: "ev-p3-finish",
+        type: "PROVIDER_RUN.FINISH.SUCCEEDED",
+        schema_version: 1,
+        recorded_at: "2026-11-30T15:00:02Z",
+        correlation_id: "corr-p3-1",
+        causation_id: "",
+        tags: [],
+        payload: {
+          accountId: "claude:work",
+          model: "anthropic/claude-haiku-4-5",
+          actualModel: "claude-haiku-4-5-20251001",
+          resolvedModel: "claude-haiku-4-5-20251001",
+          modelSource: "reported",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    ]);
+    daemon.flushNow();
+    await waitFor(() =>
+      expect(screen.getByTestId("fast-decision-explanation-ev-p3-applied")).toHaveTextContent(
+        "Tamma judged this a small change (92%), so it used Claude Haiku.",
+      ),
+    );
 
     // 3. Shadow (observe), recommendation, blocked P4 suggestion, and fallback records.
     const extra: DecisionEvaluationRecord[] = [

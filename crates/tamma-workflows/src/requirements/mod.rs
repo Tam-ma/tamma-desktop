@@ -1,0 +1,320 @@
+//! The requirements stage every work request goes through before planning.
+//!
+//! A chat message to Tamma, an issue or a connector item that starts work first gathers its
+//! requirements: Tamma asks the person plain questions (only what changes the work), folds the
+//! answers in, asks again only when a real new question came up (at most `max_rounds` rounds),
+//! then writes a requirements document (what is built, acceptance criteria, out of scope,
+//! assumptions) for the person to approve. Planning reads the approved document and the final
+//! review checks the result against it.
+//!
+//! **One policy, two places.** Signed in with a Tamma AI seat, the server workflow
+//! `desktop-requirements` holds the policy ([`BRAIN_WORKFLOW_ID`]); without one, the same
+//! [`policy`] runs here as `adl.requirements` ([`LOCAL_WORKFLOW_ID`]). Either way every stage
+//! runs on this computer ([`stages`]), the run is recorded in the same local store and shown
+//! by the same UI. The driver talks to a [`RequirementsBackend`]: [`LocalBackend`] or the
+//! daemon's Brain backend.
+//!
+//! **What stays here.** The request text, the answers, the clarified requirement and the
+//! document never leave this computer and never go into events. The server keeps only the
+//! questions and the document's hash; events carry ids, stages and counts.
+
+pub mod policy;
+pub mod stages;
+
+pub(crate) mod driver;
+mod routing;
+pub(crate) mod store;
+
+use serde::{Deserialize, Serialize};
+
+pub use driver::{
+    RequirementsConfig, RequirementsGate, RequirementsHandoff, RequirementsOrigin,
+    RequirementsSource, ROUTES,
+};
+pub use routing::{classify_chat, route_chat, ChatRoute, ChatTarget};
+pub use store::RequirementsRunRow;
+
+use crate::error::Result;
+
+/// The local engine's requirements workflow (no seat).
+pub const LOCAL_WORKFLOW_ID: &str = "adl.requirements";
+/// The server workflow (signed in, Desktop pool).
+pub const BRAIN_WORKFLOW_ID: &str = "desktop-requirements";
+/// What the server names as the next workflow; Desktop starts it itself.
+pub const NEXT_WORKFLOW_ID: &str = "desktop-issue-cycle";
+
+/// One question with its suggested answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReqQuestion {
+    #[serde(default)]
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// One choice of a wait (`answer`, `proceed`, `escalate`, `approve`, `change`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl WaitChoice {
+    pub fn new(id: &str, label: &str) -> Self {
+        WaitChoice {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// What a run waits on from the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReqWait {
+    pub wait_id: String,
+    pub stage_id: String,
+    /// `question` (the questions) or `plan_decision` (approve the document).
+    pub kind: String,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<WaitChoice>,
+    #[serde(default)]
+    pub questions: Vec<ReqQuestion>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// The document's digest: the only part of it that leaves this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocRef {
+    pub sha256: String,
+    pub byte_len: u64,
+}
+
+/// What the client does next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReqDecision {
+    Execute {
+        stage_id: String,
+        step_seq: u32,
+    },
+    Await(ReqWait),
+    Complete {
+        document: Option<DocRef>,
+        assumed: bool,
+        next_workflow_id: Option<String>,
+    },
+    Escalate {
+        stage_id: String,
+        reason_code: String,
+        message: String,
+    },
+    Halt {
+        code: String,
+        message: String,
+    },
+}
+
+impl ReqDecision {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            ReqDecision::Complete { .. } | ReqDecision::Escalate { .. } | ReqDecision::Halt { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Proceed,
+    Clarify,
+    Escalate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptStatus {
+    Succeeded,
+    Failed,
+    NeedsRevision,
+    Blocked,
+}
+
+/// One stage's result: the fixed fields the policy reads. No request text, answers or document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReqReceipt {
+    pub status: ReceiptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ReqQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_questions: Option<bool>,
+    /// `assess`: a bug whose cause is not known (the debug workflow will route on it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_unknown: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocRef>,
+}
+
+impl ReqReceipt {
+    pub fn succeeded() -> Self {
+        ReqReceipt {
+            status: ReceiptStatus::Succeeded,
+            verdict: None,
+            questions: Vec::new(),
+            new_questions: None,
+            cause_unknown: None,
+            document: None,
+        }
+    }
+
+    pub fn with_status(status: ReceiptStatus) -> Self {
+        ReqReceipt {
+            status,
+            ..ReqReceipt::succeeded()
+        }
+    }
+}
+
+/// Where a run comes from on this computer (`run_context`). Only opaque ids: the thread and
+/// project ids sent to the server are salted hashes of the local ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunContext {
+    pub device_id: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub origin: String,
+}
+
+/// A backend's answer: the run token to send next time and what to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advance {
+    pub token: String,
+    pub decision: ReqDecision,
+    /// The server's run id (`start` only).
+    pub remote_run_id: Option<String>,
+}
+
+/// A run the server still has open (`POST /v1/workflows/active`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRun {
+    pub remote_run_id: String,
+    pub workflow_id: String,
+    pub stage_id: String,
+    pub stage_label: String,
+    /// `human`, `step` or `children`.
+    pub waiting_for: String,
+    #[serde(default)]
+    pub wait: Option<ReqWait>,
+    pub round: u32,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Where the policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain backend).
+/// Every call is idempotent for the same arguments (retries replay).
+pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
+    /// `adl.requirements` or `desktop-requirements`.
+    fn workflow_id(&self) -> &'static str;
+    /// `local` or `brain`.
+    fn engine(&self) -> &'static str;
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &RunContext,
+        max_rounds: u32,
+        now_ms: i64,
+    ) -> Result<Advance>;
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &ReqReceipt,
+        now_ms: i64,
+    ) -> Result<Advance>;
+    fn respond(&self, token: &str, wait_id: &str, choice: &str, now_ms: i64) -> Result<Advance>;
+    fn cancel(&self, token: &str) -> Result<Advance>;
+    /// Whether new runs can start here now (the Brain backend: signed in with a seat).
+    fn available(&self) -> bool {
+        true
+    }
+    /// Unfinished runs the server holds for this device and thread (`None`: not supported).
+    fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        Ok(None)
+    }
+}
+
+/// The policy on this computer. The token is the policy state itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalBackend {
+    pub wait_secs: u64,
+}
+
+impl LocalBackend {
+    fn load(token: &str) -> Result<policy::State> {
+        serde_json::from_str(token).map_err(|_| {
+            crate::WorkflowError::internal("the local requirements state is unreadable")
+        })
+    }
+
+    fn advance(state: policy::State) -> Result<Advance> {
+        Ok(Advance {
+            decision: state.decision(),
+            token: serde_json::to_string(&state)?,
+            remote_run_id: None,
+        })
+    }
+}
+
+impl RequirementsBackend for LocalBackend {
+    fn workflow_id(&self) -> &'static str {
+        LOCAL_WORKFLOW_ID
+    }
+
+    fn engine(&self) -> &'static str {
+        "local"
+    }
+
+    fn start(&self, _: &str, _: &RunContext, max_rounds: u32, _: i64) -> Result<Advance> {
+        Self::advance(policy::State::initial(max_rounds, self.wait_secs))
+    }
+
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &ReqReceipt,
+        now_ms: i64,
+    ) -> Result<Advance> {
+        let state = Self::load(token)?;
+        // A stale delivery (the step already advanced) replays the current state.
+        if state.stage != stage_id || state.steps + 1 != step_seq || state.pending.is_some() {
+            return Self::advance(state);
+        }
+        Self::advance(state.advance(receipt, now_ms))
+    }
+
+    fn respond(&self, token: &str, wait_id: &str, choice: &str, _now_ms: i64) -> Result<Advance> {
+        let state = Self::load(token)?;
+        match &state.pending {
+            Some(w) if w.wait_id == wait_id => Self::advance(state.apply_human(Some(choice))),
+            _ => Self::advance(state),
+        }
+    }
+
+    fn cancel(&self, token: &str) -> Result<Advance> {
+        Self::advance(Self::load(token)?.cancel())
+    }
+}

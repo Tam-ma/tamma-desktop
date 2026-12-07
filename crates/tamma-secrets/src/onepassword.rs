@@ -5,10 +5,8 @@
 //! code, never output. Adapted from T3 Code's `packages/secret-provider-onepassword`.
 
 use std::fmt;
-use std::io::Read;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -35,51 +33,11 @@ impl fmt::Debug for CommandOutput {
     }
 }
 
-/// Runs `op`. Swappable so tests never need a real 1Password.
+/// Runs `op`. Swappable so tests never need a real 1Password; the daemon supplies the real
+/// runner, which starts `op` through `tamma_core::process::Cmd` so the run is recorded.
 pub trait CommandRunner: Send + Sync + fmt::Debug {
     /// `Err(NotFound)` when the program is not installed.
     fn run(&self, args: &[String], timeout: Duration) -> std::io::Result<CommandOutput>;
-}
-
-/// The real `op` binary on `PATH`.
-#[derive(Debug, Default)]
-pub struct SystemOp;
-
-impl CommandRunner for SystemOp {
-    fn run(&self, args: &[String], timeout: Duration) -> std::io::Result<CommandOutput> {
-        let mut child = Command::new("op")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("no stdout"))?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Zeroizing::new(Vec::new());
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        let stdout = reader.join().unwrap_or_default();
-        Ok(CommandOutput {
-            success: status.is_some_and(|s| s.success()),
-            stdout,
-        })
-    }
 }
 
 /// Whether `reference` is 1Password syntax: `op://vault/item[/section]/field[?attribute=x]`.
@@ -130,17 +88,6 @@ pub struct OnePasswordProvider {
 impl OnePasswordProvider {
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
         Self { runner }
-    }
-    /// The real `op`. In test builds, a scripted `op` that is not installed.
-    pub fn system() -> Self {
-        #[cfg(any(test, feature = "test-fixtures"))]
-        {
-            Self::new(Arc::new(ScriptedOp::default()))
-        }
-        #[cfg(not(any(test, feature = "test-fixtures")))]
-        {
-            Self::new(Arc::new(SystemOp))
-        }
     }
     // `--cache=false` skips the `op` daemon, which can hang on prompts a background process
     // cannot show.
@@ -203,8 +150,8 @@ impl SecretProvider for OnePasswordProvider {
     }
 }
 
-/// Scripted `op` for tests: `whoami` answers `signed_in`; `read` answers from `items`.
-#[cfg(any(test, feature = "test-fixtures"))]
+/// Scripted `op` for tests: `whoami` answers `signed_in`; `read` answers from `items`. The
+/// default is an `op` that is not installed (what a daemon under a test harness uses).
 #[derive(Debug, Default)]
 pub struct ScriptedOp {
     pub installed: bool,
@@ -213,7 +160,6 @@ pub struct ScriptedOp {
     pub calls: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
 impl CommandRunner for ScriptedOp {
     fn run(&self, args: &[String], _timeout: Duration) -> std::io::Result<CommandOutput> {
         self.calls

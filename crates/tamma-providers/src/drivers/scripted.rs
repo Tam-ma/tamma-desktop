@@ -34,6 +34,17 @@ pub struct InteractiveTurn {
     pub wait_for_steer: bool,
     /// Streamed last.
     pub text_after: String,
+    /// The approved tool's input (default: a fixed `echo` command).
+    pub approval_input: Option<serde_json::Value>,
+    /// Usage streamed right after the session starts, as running totals (each one the turn's
+    /// tokens so far, as Codex's `thread/tokenUsage/updated` adds up to).
+    pub usage_so_far: Vec<TokenUsage>,
+    /// Fail with this error after the approval (and any steer) instead of finishing.
+    pub fail: Option<ErrorKind>,
+    /// Make `fail`'s error one whose outcome is unknown (the session ended without a result).
+    pub fail_uncertain: bool,
+    /// The harness whose tool the approval names (`None`: a tool of Tamma's own shapes).
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +69,8 @@ pub struct Counters {
     pub turns: u32,
     pub sessions_started: u32,
     pub probes: u32,
+    /// Probes the person asked for (Try again), which skip any cached reading.
+    pub fresh_probes: u32,
     pub health_checks: u32,
     pub redeem_dispatches: u32,
     pub credits_spent: u32,
@@ -65,10 +78,22 @@ pub struct Counters {
     pub discoveries: u32,
 }
 
+/// A queued turn: a fixed outcome, or one built from the request it answers.
+enum Queued {
+    Fixed(Result<TurnOutcome, ProviderError>),
+    From(Box<dyn FnOnce(&TurnRequest) -> TurnOutcome + Send>),
+}
+
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Queued")
+    }
+}
+
 #[derive(Debug)]
 struct Script {
     capabilities: Capabilities,
-    turn_queue: VecDeque<Result<TurnOutcome, ProviderError>>,
+    turn_queue: VecDeque<Queued>,
     probe: Option<Result<UsageSnapshot, ProviderError>>,
     credits: BTreeSet<String>,
     spent: BTreeSet<String>,
@@ -84,8 +109,33 @@ struct Script {
     steers: Vec<String>,
     login: Option<LoginScript>,
     models: Option<Result<Vec<String>, ProviderError>>,
+    probe_runs_model: bool,
     auth: Option<AuthStatus>,
     mcp_seen: Vec<Vec<String>>,
+}
+
+/// Something to run in the middle of the next driver call of one kind (e.g. remove the account),
+/// so tests can change the world while that call is out.
+#[derive(Default)]
+struct DuringCall(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for DuringCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DuringCall")
+    }
+}
+
+impl DuringCall {
+    fn set(&self, f: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
+    }
+
+    fn run(&self) {
+        let next = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(f) = next {
+            f();
+        }
+    }
 }
 
 /// One scripted account.
@@ -93,6 +143,14 @@ struct Script {
 pub struct ScriptedAccount {
     instance_id: String,
     script: Mutex<Script>,
+    // One hook per kind of call. Registering an account starts model discovery on its own
+    // thread, so a hook shared across kinds could fire in that discovery instead of the call a
+    // test meant.
+    during_turn: DuringCall,
+    during_probe: DuringCall,
+    during_discovery: DuringCall,
+    during_redeem: DuringCall,
+    during_auth: DuringCall,
 }
 
 fn default_caps() -> Capabilities {
@@ -112,6 +170,7 @@ fn default_caps() -> Capabilities {
         enforces_tool_allowlist: true,
         tool_allowlist_empty_only: false,
         enforces_max_turns: true,
+        supports_command_sandbox: false,
         notes: vec!["deterministic scripted shim".into()],
     }
 }
@@ -120,6 +179,11 @@ impl ScriptedAccount {
     fn new(instance_id: &str) -> Self {
         ScriptedAccount {
             instance_id: instance_id.to_owned(),
+            during_turn: DuringCall::default(),
+            during_probe: DuringCall::default(),
+            during_discovery: DuringCall::default(),
+            during_redeem: DuringCall::default(),
+            during_auth: DuringCall::default(),
             script: Mutex::new(Script {
                 capabilities: default_caps(),
                 turn_queue: VecDeque::new(),
@@ -138,6 +202,7 @@ impl ScriptedAccount {
                 steers: Vec::new(),
                 login: None,
                 models: None,
+                probe_runs_model: false,
                 auth: None,
                 mcp_seen: Vec::new(),
             }),
@@ -148,19 +213,56 @@ impl ScriptedAccount {
         self.script.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Runs `f` inside the next turn, before it answers. Never in a probe, discovery or
+    /// redemption.
+    pub fn during_next_turn(&self, f: impl FnOnce() + Send + 'static) {
+        self.during_turn.set(f);
+    }
+
+    /// Runs `f` while the next usage probe is out (before it answers).
+    pub fn during_next_probe(&self, f: impl FnOnce() + Send + 'static) {
+        self.during_probe.set(f);
+    }
+
+    /// Runs `f` while the next model discovery is out (before it answers).
+    pub fn during_next_discovery(&self, f: impl FnOnce() + Send + 'static) {
+        self.during_discovery.set(f);
+    }
+
+    /// Runs `f` while the next credit redemption is out (before it answers).
+    pub fn during_next_redeem(&self, f: impl FnOnce() + Send + 'static) {
+        self.during_redeem.set(f);
+    }
+
+    /// Runs `f` while the next sign-in check is out (before it answers).
+    pub fn during_next_auth_check(&self, f: impl FnOnce() + Send + 'static) {
+        self.during_auth.set(f);
+    }
+
     /// Queues an error for the next turn.
     pub fn fail_next_turn(&self, error: ProviderError) {
-        self.lock().turn_queue.push_back(Err(error));
+        self.lock().turn_queue.push_back(Queued::Fixed(Err(error)));
     }
 
     /// Queues an explicit outcome for the next turn.
     pub fn next_turn(&self, outcome: TurnOutcome) {
-        self.lock().turn_queue.push_back(Ok(outcome));
+        self.lock().turn_queue.push_back(Queued::Fixed(Ok(outcome)));
+    }
+
+    /// Queues the next turn's outcome, built from that turn's request (an answer that names
+    /// what the request names, such as a review's subject).
+    pub fn next_turn_from(&self, f: impl FnOnce(&TurnRequest) -> TurnOutcome + Send + 'static) {
+        self.lock().turn_queue.push_back(Queued::From(Box::new(f)));
     }
 
     /// Sets what quiet usage probes return.
     pub fn set_probe(&self, result: Result<UsageSnapshot, ProviderError>) {
         self.lock().probe = Some(result);
+    }
+
+    /// Makes the usage probe count as starting the model (as Claude Code's does).
+    pub fn set_probe_runs_model(&self, runs_model: bool) {
+        self.lock().probe_runs_model = runs_model;
     }
 
     pub fn set_capabilities(&self, caps: Capabilities) {
@@ -322,6 +424,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+        self.account.during_discovery.run();
         let mut s = self.account.lock();
         s.counters.discoveries += 1;
         s.env_seen.push(ctx.env.vars().clone());
@@ -331,6 +434,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn auth_status(&self, _ctx: &DriverContext) -> AuthStatus {
+        self.account.during_auth.run();
         self.account
             .lock()
             .auth
@@ -412,7 +516,17 @@ impl ProviderDriver for ScriptedDriver {
         result
     }
 
+    fn probe_runs_model(&self) -> bool {
+        self.account.lock().probe_runs_model
+    }
+
+    fn probe_usage_fresh(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.account.lock().counters.fresh_probes += 1;
+        self.probe_usage(ctx)
+    }
+
     fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.account.during_probe.run();
         let mut s = self.account.lock();
         s.counters.probes += 1;
         s.env_seen.push(ctx.env.vars().clone());
@@ -435,6 +549,7 @@ impl ProviderDriver for ScriptedDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
+        self.account.during_turn.run();
         let mut s = self.account.lock();
         s.requests.push(req.clone());
         check_restrictions(&s.capabilities, req)?;
@@ -446,6 +561,10 @@ impl ProviderDriver for ScriptedDriver {
             ));
         }
         if let Some(next) = s.turn_queue.pop_front() {
+            let next = match next {
+                Queued::Fixed(outcome) => outcome,
+                Queued::From(answer) => Ok(answer(req)),
+            };
             if next.is_ok() {
                 s.counters.sessions_started += 1;
             }
@@ -485,6 +604,7 @@ impl ProviderDriver for ScriptedDriver {
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,
+            tool_activity: false,
         })
     }
 
@@ -494,6 +614,7 @@ impl ProviderDriver for ScriptedDriver {
         credit_id: &str,
         _window_id: Option<&str>,
     ) -> Result<RedeemOutcome, ProviderError> {
+        self.account.during_redeem.run();
         let mut s = self.account.lock();
         s.counters.redeem_dispatches += 1;
         if s.spent.contains(credit_id) {
@@ -549,6 +670,9 @@ impl ScriptedDriver {
         sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread.clone(),
         });
+        for usage in &script.usage_so_far {
+            sink.on_event(TurnEvent::UsageUpdated(*usage));
+        }
         let mut output = script.text_before.clone();
         if !script.text_before.is_empty() {
             sink.on_event(TurnEvent::TextDelta {
@@ -557,11 +681,15 @@ impl ScriptedDriver {
         }
         if let Some(tool) = &script.approval_tool {
             let call_id = format!("call-{}", req.attempt_id);
-            let input = serde_json::json!({"command": "echo scripted"});
+            let input = script
+                .approval_input
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"command": "echo scripted"}));
             sink.on_event(TurnEvent::ToolCallStarted {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
+                tool_set: script.tool_set,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
@@ -569,6 +697,7 @@ impl ScriptedDriver {
                 input,
                 tool_use_id: Some(call_id.clone()),
                 suggestions: None,
+                tool_set: script.tool_set,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
             let decision = if req.tool_permitted(tool) {
@@ -587,6 +716,7 @@ impl ScriptedDriver {
                 call_id,
                 output: out,
                 is_error,
+                exit_code: None,
             });
         }
         if exec.cancel.is_cancelled() {
@@ -601,6 +731,14 @@ impl ScriptedDriver {
             let text = format!(" [steered: {steer}]");
             output.push_str(&text);
             sink.on_event(TurnEvent::TextDelta { text });
+        }
+        if let Some(kind) = script.fail {
+            let err = ProviderError::new(kind, "scripted: the turn failed");
+            return Err(if script.fail_uncertain {
+                err.uncertain()
+            } else {
+                err
+            });
         }
         if !script.text_after.is_empty() {
             output.push_str(&script.text_after);
@@ -631,6 +769,7 @@ impl ScriptedDriver {
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,
+            tool_activity: exec.saw_tool_activity(),
         };
         sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
         Ok(outcome)

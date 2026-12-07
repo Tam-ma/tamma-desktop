@@ -250,6 +250,7 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
       { reason: "device_key_conflict", expected: "key conflicted", isBrowserDecline: false },
       { reason: "device_limit_reached", expected: "limit of connected computers", isBrowserDecline: false },
       { reason: "account_disabled", expected: "account isn't active", isBrowserDecline: false },
+      { reason: "email_in_use", expected: "already belongs to another Tamma account", isBrowserDecline: false },
       { reason: null, expected: "Sign-in wasn't approved", isBrowserDecline: false },
     ];
 
@@ -341,7 +342,7 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
     expect(spy).not.toHaveBeenCalledWith("focus_main_window", expect.anything());
     expect(ui.notice).toBeNull();
 
-    // Completed sign-in focuses the window and shows "Signed in to Tamma AI as <email>".
+    // Completed sign-in focuses the window and shows a notice that matches the page.
     await userEvent.click(screen.getByTestId("tamma-ai-sign-in"));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-user-code")).toBeInTheDocument());
     spy.mockClear();
@@ -353,8 +354,18 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
       tamma_ai_enabled: true,
       device_registered: false,
     }) as never);
+    // tammad now reports the new session (Tamma AI off, so not linked).
+    spy.mockImplementationOnce(async () => ({
+      signed_in: true,
+      email: "ada@example.com",
+      seat_tier: "pro",
+      tamma_ai_entitled: true,
+      tamma_ai_enabled: false,
+      device_registered: false,
+    }) as never);
     await tammaAi.pollLogin();
     await waitFor(() => expect(spy).toHaveBeenCalledWith("focus_main_window", {}));
-    expect(ui.notice).toEqual({ level: "info", message: "Signed in to Tamma AI as ada@example.com" });
+    // Tamma AI is off in the demo, so the computer wasn't linked: the toast says exactly that.
+    expect(ui.notice).toEqual({ level: "info", message: "Signed in to Tamma AI, but this computer isn't linked yet." });
   });
 });

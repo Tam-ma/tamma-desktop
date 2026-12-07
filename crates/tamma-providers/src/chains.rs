@@ -220,6 +220,29 @@ pub struct ChainConfig {
     /// the person saves their roles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_setup_unused_projects: Vec<String>,
+    /// For each work role with a saved ranking, the accounts (fold keys) it has been offered:
+    /// a signed-in account is appended to a role once, and one the person took out is never
+    /// added again ([`crate::roles::offer_accounts`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_offers: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// `role_offers` was seeded from the rankings saved before it existed (once).
+    #[serde(default)]
+    pub role_offers_seeded: bool,
+    /// Recent appends (newest last, a few kept) for the app's one-time notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_appended: Vec<RolesAppended>,
+}
+
+/// An account appended as the last fallback of some roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolesAppended {
+    pub instance_id: String,
+    /// The account's name as the app shows it.
+    pub account: String,
+    /// Work role ids it was appended to.
+    pub work_roles: Vec<String>,
+    /// The chains revision the append produced.
+    pub revision: u64,
 }
 
 /// The switching settings people choose under "When one runs out". They apply to every chain
@@ -243,6 +266,14 @@ pub struct RoutingRequest {
     pub task_type: Option<String>,
     #[serde(default)]
     pub phase: Option<String>,
+    /// Long work (an agent's task rather than a quick reply): an account that is nearly used
+    /// up ([`crate::limits::NEAR_PCT`]) is avoided when another account can run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_task: bool,
+    /// The work this routing is for (a run's workflow id or a thread id): a Try again pass
+    /// is used only by the work it was given to.
+    #[serde(skip)]
+    pub work_id: Option<String>,
 }
 
 /// Two role names of the same kind of work (see [`crate::roles::canonical_role`]).
@@ -486,6 +517,20 @@ pub enum Exclusion {
     },
     /// The turn carries a tool allowlist / turn budget this account's driver cannot enforce.
     RestrictionsUnenforced,
+    /// The account cannot run with its tool as installed; `code` says why.
+    CannotRun {
+        code: String,
+    },
+    /// The turn's prompt and reply do not fit this model's context window
+    /// ([`crate::suggestions::context_tokens`]; an unknown size counts as small).
+    ContextTooSmall {
+        needed_tokens: u64,
+        window_tokens: u64,
+    },
+    /// The account said it cannot serve this model; it is set aside until `until_ms`.
+    ModelUnavailable {
+        until_ms: i64,
+    },
 }
 
 impl Exclusion {
@@ -530,6 +575,12 @@ pub trait Oracle {
     fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
         true
     }
+    /// Tokens the turn needs from `entry`'s context window: its prompt and room for the reply.
+    /// `None` when the selection is not for a turn (nothing to fit), or when the person chose
+    /// this entry themselves (by name in the ranking, a pick or a pin): their choice stands.
+    fn context_needed(&self, _entry: &ChainEntry) -> Option<u64> {
+        None
+    }
 }
 
 pub(crate) fn sibling_subscriptions(a: &ProviderInstance, b: &ProviderInstance) -> bool {
@@ -545,6 +596,9 @@ pub struct SwitchContext<'a> {
     pub from: &'a ProviderInstance,
     pub from_tier: Option<String>,
     pub exhausted: bool,
+    /// `from` is past its usage threshold: its sibling subscriptions may take the work (each
+    /// still under its own threshold, which `exhausted` alone sets aside).
+    pub past_threshold: bool,
 }
 
 /// Evaluates every chain entry (pure).
@@ -587,8 +641,23 @@ pub fn evaluate(
                     if !inst.driver.is_known() {
                         ex.push(Exclusion::UnknownDriver);
                     }
+                    if let Some(code) = oracle
+                        .usage(&e.instance_id)
+                        .and_then(|u| u.cannot_run.clone())
+                    {
+                        ex.push(Exclusion::CannotRun { code });
+                    }
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
+                    }
+                    if let Some(needed) = oracle.context_needed(e) {
+                        let window = crate::suggestions::context_tokens(inst, &e.model);
+                        if needed > window {
+                            ex.push(Exclusion::ContextTooSmall {
+                                needed_tokens: needed,
+                                window_tokens: window,
+                            });
+                        }
                     }
                     // A built-in catalog is a suggestion, not an account entitlement list.
                     if !inst.catalog_builtin
@@ -625,7 +694,7 @@ pub fn evaluate(
                         }
                         let same_vendor_subs = sibling_subscriptions(sw.from, inst);
                         ignore_threshold = same_vendor_subs && sw.exhausted;
-                        if same_vendor_subs && !sw.exhausted {
+                        if same_vendor_subs && !sw.exhausted && !sw.past_threshold {
                             ex.push(Exclusion::ActiveSubscriptionHasQuota {
                                 vendor: inst.driver.vendor(),
                             });
@@ -633,10 +702,17 @@ pub fn evaluate(
                     }
                     if let Some(u) = oracle.usage(&e.instance_id) {
                         if let Some(b) = u.blocks(Some(&e.model)) {
-                            let reset_passed = b.resets_at_ms.is_some_and(|r| r <= now);
-                            let can_trial = reset_passed
-                                && u.probe_supported == Some(false)
-                                && !b.recovery_trial_used;
+                            // With no quiet usage read, the account is tried again once its reset
+                            // time has passed: one turn per reset time, recorded when it is sent.
+                            // With no reset time known it waits (never repeated blind turns). A
+                            // reset time the provider gave exactly ends the block at that time
+                            // for every account; a quiet usage read may confirm it sooner, and a
+                            // read after the reset that still shows it used up wins. Or the
+                            // person pressed Try again: the next piece of work tries it.
+                            let can_trial = b.recovery_trial_due(u.probe_supported, now)
+                                || b.manual_pass_for.as_deref().is_some_and(|p| {
+                                    p == crate::usage::ANY_WORK || req.work_id.as_deref() == Some(p)
+                                });
                             if can_trial {
                                 trial = true;
                             } else {
@@ -646,6 +722,18 @@ pub fn evaluate(
                                 });
                                 next = b.resets_at_ms.filter(|r| *r > now);
                             }
+                        } else if let Some(w) = u.group_out(Some(&e.model), now) {
+                            // This model's group is used up; the account's other groups may
+                            // still have room.
+                            ex.push(Exclusion::QuotaExhausted {
+                                window: Some(w.id.clone()),
+                                resets_at_ms: w.resets_at_ms,
+                            });
+                            next = w.resets_at_ms.filter(|r| *r > now);
+                        }
+                        if let Some(until) = u.model_unavailable(&e.model, now) {
+                            ex.push(Exclusion::ModelUnavailable { until_ms: until });
+                            next = Some(next.map_or(until, |n: i64| n.max(until)));
                         }
                         if let Some(until) = u.circuit_open_until(now) {
                             ex.push(Exclusion::CircuitOpen { until_ms: until });
@@ -654,13 +742,19 @@ pub fn evaluate(
                         if let Some(pct) =
                             u.max_pct(oracle.limits(&e.instance_id), Some(&e.model), now)
                         {
+                            let threshold = if req.long_task {
+                                policy.preemptive_threshold_pct.min(crate::limits::NEAR_PCT)
+                            } else {
+                                policy.preemptive_threshold_pct
+                            };
                             if !ignore_threshold
-                                && pct >= policy.preemptive_threshold_pct
+                                && pct >= threshold
                                 && u.blocks(Some(&e.model)).is_none()
+                                && u.group_out(Some(&e.model), now).is_none()
                             {
                                 ex.push(Exclusion::OverThreshold {
                                     used_pct: pct,
-                                    threshold_pct: policy.preemptive_threshold_pct,
+                                    threshold_pct: threshold,
                                 });
                             }
                         }
@@ -810,6 +904,38 @@ mod tests {
             entries,
             policy: SwitchPolicy::default(),
         }
+    }
+
+    #[test]
+    fn an_account_that_cannot_run_is_left_out_with_its_reason() {
+        let r = reg();
+        let mut cfg = ChainConfig::default();
+        let c = chain(
+            "c",
+            ChainScope::default(),
+            vec![entry("claude-work", "opus"), entry("codex-work", "gpt")],
+        );
+        cfg.upsert(c.clone(), None, None, &r).unwrap();
+        let mut blocked = UsageState::new(0);
+        blocked.cannot_run = Some("agy_sign_in_unconfirmed".into());
+        let o = O {
+            reg: &r,
+            usage: BTreeMap::from([("claude-work".to_owned(), blocked)]),
+            budget_denied: Vec::new(),
+        };
+        let d = evaluate(&cfg, &c, &RoutingRequest::default(), &o, None);
+        assert!(!d[0].eligible);
+        assert_eq!(
+            d[0].exclusions,
+            vec![Exclusion::CannotRun {
+                code: "agy_sign_in_unconfirmed".into()
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&d[0].exclusions[0]).unwrap(),
+            serde_json::json!({"reason": "cannot_run", "code": "agy_sign_in_unconfirmed"})
+        );
+        assert!(d[1].eligible, "the next account takes the work");
     }
 
     #[test]
@@ -980,6 +1106,7 @@ mod tests {
             from,
             from_tier: Some("frontier".into()),
             exhausted: false,
+            past_threshold: false,
         };
         let req = RoutingRequest {
             task_type: Some("coding".into()),
@@ -988,6 +1115,15 @@ mod tests {
         let d = evaluate(&cfg, &c, &req, &o, Some(&sw));
         // Another subscription requires exhaustion on the active account.
         assert!(d[1]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
+        // ...or the active account past its threshold: then a sibling may take the work.
+        let past = SwitchContext {
+            past_threshold: true,
+            ..sw.clone()
+        };
+        assert!(!evaluate(&cfg, &c, &req, &o, Some(&past))[1]
             .exclusions
             .iter()
             .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));

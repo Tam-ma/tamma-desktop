@@ -12,7 +12,9 @@
 //! Reviews add one rule ([`ReviewerIndependence`]): the reviewer is the first entry from a
 //! different provider than the author, else a different model from the same provider, else
 //! the same model in a fresh session that sees none of the author's conversation. A review
-//! never blocks because a second provider is missing.
+//! never blocks because a second provider is missing. A review that ran on a weak model
+//! records [`ReviewerIndependence::WeakFallback`] whatever its company: independence is never
+//! bought with a weak model.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,11 +23,12 @@ use crate::registry::{ProviderInstance, Registry};
 
 /// Stable code (in `data.code`) when work needs a role that has no saved ranking. Nothing is
 /// ever routed to an account the person did not put in order: the caller asks instead (the
-/// app opens Settings → Providers → Roles; the command line says where to choose).
+/// app opens Settings → Agents → Roles; the command line says where to choose).
 pub const NEEDS_RANKING: &str = "ROLES.NEEDS_RANKING";
 
 /// What a person reads when a role has no ranking yet.
-pub const NEEDS_RANKING_MESSAGE: &str = "Choose which accounts do each kind of work first: in Tamma, open Settings → Providers → Roles.";
+pub const NEEDS_RANKING_MESSAGE: &str =
+    "Choose which accounts do each kind of work first: in Tamma, open Settings → Agents → Roles.";
 
 /// The [`NEEDS_RANKING`] error for these work roles (ids from [`WORK_ROLES`]).
 pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubError {
@@ -311,6 +314,200 @@ pub fn ranking_chains(
         .collect()
 }
 
+/// The global ranking chains of one kind of work (one per routing role that has one), primary
+/// step first. Empty when the kind of work has no saved ranking.
+fn role_chain_ids(chains: &ChainConfig, work: &WorkRole) -> Vec<String> {
+    let of = |routing: &str| {
+        chains
+            .chains
+            .values()
+            .filter(|c| {
+                c.scope.project.is_none()
+                    && c.scope.task_type.is_none()
+                    && c.scope.phase.is_none()
+                    && c.scope
+                        .role
+                        .as_deref()
+                        .is_some_and(|r| canonical_role(r) == routing)
+            })
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|c| c.id.clone())
+    };
+    match of(work.routing_roles[0]) {
+        None => Vec::new(),
+        Some(primary) => std::iter::once(primary)
+            .chain(work.routing_roles[1..].iter().filter_map(|r| of(r)))
+            .collect(),
+    }
+}
+
+/// Once, when this version first opens someone's rankings: every saved kind of work counts as
+/// already offered each account that appears in any of them. An account in no role yet (the
+/// one-time backfill) and any account added from now on are then appended by
+/// [`offer_accounts`]. Returns whether anything changed.
+pub fn seed_role_offers(chains: &mut ChainConfig) -> bool {
+    if chains.role_offers_seeded {
+        return false;
+    }
+    chains.role_offers_seeded = true;
+    let in_any: std::collections::BTreeSet<String> = WORK_ROLES
+        .iter()
+        .flat_map(|w| role_chain_ids(chains, w))
+        .filter_map(|id| chains.chains.get(&id))
+        .flat_map(|c| c.entries.iter().map(|e| e.instance_id.to_ascii_lowercase()))
+        .collect();
+    for work in WORK_ROLES {
+        if !role_chain_ids(chains, work).is_empty() {
+            chains
+                .role_offers
+                .entry(work.id.to_owned())
+                .or_default()
+                .extend(in_any.iter().cloned());
+        }
+    }
+    true
+}
+
+/// The model a newly offered account joins a role on: the model this role already uses with
+/// the account's vendor (when the account lists it), else the account's default model. `None`
+/// when it has neither (an API-key account without a default model).
+fn offered_model(
+    chain: &ProviderChain,
+    known: &[ProviderInstance],
+    inst: &ProviderInstance,
+) -> Option<String> {
+    let vendor = inst.driver.vendor();
+    let lists = |m: &str| {
+        inst.catalog_builtin || inst.models.is_empty() || inst.models.iter().any(|x| x == m)
+    };
+    let subscription = inst.billing == crate::ids::Billing::Subscription;
+    let same_vendor = chain.entries.iter().find_map(|e| {
+        known
+            .iter()
+            .find(|k| k.instance_id.as_str().eq_ignore_ascii_case(&e.instance_id))
+            .filter(|k| k.driver.vendor() == vendor)
+            .map(|_| e.model.clone())
+    });
+    match same_vendor {
+        Some(m) if m.is_empty() && subscription => Some(m),
+        Some(m) if !m.is_empty() && lists(&m) => Some(m),
+        _ if subscription => Some(String::new()),
+        _ => inst.default_model.clone().filter(|m| !m.trim().is_empty()),
+    }
+}
+
+/// Whether `inst` on `model` would review as the developer's first entry, `developer_model`
+/// on the same account: an empty model is the account's default, aliases are the model they
+/// name, and the review-identity rule ([`class_of`]) decides what counts as the same model.
+fn is_developers_own(
+    pricing: &crate::pricing::Pricing,
+    inst: &ProviderInstance,
+    model: &str,
+    developer_model: &str,
+) -> bool {
+    let author = [Author {
+        account: inst,
+        model: crate::suggestions::canonical(pricing, inst, developer_model),
+    }];
+    crate::suggestions::canonical(pricing, inst, model) == author[0].model
+        || class_of(inst, model, &author) == ReviewerIndependence::FreshSession
+}
+
+/// Appends each signed-in account to the END of every saved kind of work that was never
+/// offered it, on [`offered_model`]. A role whose allow / deny rules exclude it is skipped; the
+/// reviewer never gets the developer's first account and model. Either way the role now
+/// counts as offered the account, so one the person takes out is never added again.
+///
+/// A role seen for the first time (saved some other way) counts as offered every account that
+/// exists now. Nothing else in a ranking changes. Returns what was appended (also kept in
+/// `chains.roles_appended` for the app's notice); the revision is bumped when anything was.
+pub fn offer_accounts(
+    chains: &mut ChainConfig,
+    known: &[ProviderInstance],
+    signed_in: &[ProviderInstance],
+    pricing: &crate::pricing::Pricing,
+    label: impl Fn(&ProviderInstance) -> String,
+) -> Vec<crate::chains::RolesAppended> {
+    let mut appended = Vec::new();
+    for inst in signed_in {
+        let key = inst.instance_id.fold_key();
+        let mut roles = Vec::new();
+        for work in WORK_ROLES {
+            let ids = role_chain_ids(chains, work);
+            let Some(primary) = ids.first().and_then(|id| chains.chains.get(id)).cloned() else {
+                continue;
+            };
+            let offered = chains
+                .role_offers
+                .entry(work.id.to_owned())
+                .or_insert_with(|| known.iter().map(|k| k.instance_id.fold_key()).collect());
+            if !offered.insert(key.clone()) {
+                continue;
+            }
+            if primary.entries.iter().any(|e| {
+                e.instance_id
+                    .eq_ignore_ascii_case(inst.instance_id.as_str())
+            }) {
+                continue;
+            }
+            let Some(model) = offered_model(&primary, known, inst) else {
+                continue;
+            };
+            if primary
+                .policy
+                .role_models
+                .as_ref()
+                .is_some_and(|rules| !rules.permits(inst, &model))
+            {
+                continue;
+            }
+            if work.id == "reviewer" {
+                let developer = work_role("developer")
+                    .and_then(|w| role_chain_ids(chains, w).into_iter().next())
+                    .and_then(|id| chains.chains.get(&id))
+                    .and_then(|c| c.entries.first());
+                if developer.is_some_and(|d| {
+                    d.instance_id
+                        .eq_ignore_ascii_case(inst.instance_id.as_str())
+                        && is_developers_own(pricing, inst, &model, &d.model)
+                }) {
+                    continue;
+                }
+            }
+            for id in &ids {
+                if let Some(chain) = chains.chains.get_mut(id) {
+                    chain.entries.push(ChainEntry {
+                        instance_id: inst.instance_id.to_string(),
+                        model: model.clone(),
+                        tier: None,
+                        allow_roles: Vec::new(),
+                        deny_roles: Vec::new(),
+                    });
+                }
+            }
+            roles.push(work.id.to_owned());
+        }
+        if !roles.is_empty() {
+            appended.push(crate::chains::RolesAppended {
+                instance_id: inst.instance_id.to_string(),
+                account: label(inst),
+                work_roles: roles,
+                revision: 0,
+            });
+        }
+    }
+    if !appended.is_empty() {
+        chains.revision += 1;
+        for a in &mut appended {
+            a.revision = chains.revision;
+        }
+        chains.roles_appended.extend(appended.iter().cloned());
+        let excess = chains.roles_appended.len().saturating_sub(8);
+        chains.roles_appended.drain(..excess);
+    }
+    appended
+}
+
 /// How independent a reviewer is from the work's author. The wire names match the Tamma AI
 /// decision service (`cross_provider_unavailable` there means the run fell back past
 /// [`ReviewerIndependence::CrossProvider`]).
@@ -323,6 +520,9 @@ pub enum ReviewerIndependence {
     CrossModel,
     /// The same model, in a fresh session holding none of the author's conversation.
     FreshSession,
+    /// The reviewer's entry stands [`Standing::Weak`]: a small or local model nobody ranked by
+    /// name. Recorded whatever the company, so it never counts as independent review.
+    WeakFallback,
 }
 
 impl ReviewerIndependence {
@@ -331,6 +531,7 @@ impl ReviewerIndependence {
             ReviewerIndependence::CrossProvider => "cross_provider",
             ReviewerIndependence::CrossModel => "cross_model",
             ReviewerIndependence::FreshSession => "fresh_session",
+            ReviewerIndependence::WeakFallback => "weak_fallback",
         }
     }
 }
@@ -351,7 +552,8 @@ fn same_model(a: &str, b: &str) -> bool {
     a.is_empty() || b.is_empty() || a == b || a.contains(&b) || b.contains(&a)
 }
 
-/// An author of the work under review: the account and the model it actually used.
+/// An author of the work under review: the account and the model compared (one kind for all
+/// authors and the reviewer; see [`check_independence`]).
 #[derive(Debug, Clone)]
 pub struct Author<'a> {
     pub account: &'a ProviderInstance,
@@ -368,8 +570,10 @@ pub struct Authors<'a> {
 }
 
 impl<'a> Authors<'a> {
-    /// Authors from parallel lists of account ids and models (a missing model is the
-    /// account's default).
+    /// Authors from parallel lists of account ids and models. A missing or empty model is not
+    /// known and is never filled with the account's default: it matches every model, so the
+    /// author caps a same-provider reviewer at a fresh session. (A resolved model already
+    /// names the default when that is what Tamma asked for.)
     pub fn resolve(registry: &'a Registry, accounts: &[String], models: &[String]) -> Self {
         let mut out = Authors::default();
         for (i, id) in accounts.iter().enumerate() {
@@ -379,9 +583,7 @@ impl<'a> Authors<'a> {
             };
             let model = models
                 .get(i)
-                .filter(|m| !m.trim().is_empty())
-                .cloned()
-                .or_else(|| account.default_model.clone())
+                .map(|m| m.trim().to_owned())
                 .unwrap_or_default();
             out.known.push(Author { account, model });
         }
@@ -396,7 +598,7 @@ impl<'a> Authors<'a> {
 }
 
 /// How independent `account` running `model` is from the known authors (ordering only).
-fn class_of(
+pub(crate) fn class_of(
     account: &ProviderInstance,
     model: &str,
     authors: &[Author<'_>],
@@ -433,15 +635,154 @@ pub fn classify(
     class_of(account, model, &authors.known)
 }
 
-/// The reviewer order for a ranking: different provider first, then a different model from
-/// the same provider, then the same model in a fresh session — each group in ranking order,
-/// another account before the author's own. When the ranking names no different model, each
-/// ranked account's first other model that the role's rules allow (`permits`) is added, so a
-/// single-provider setup still gets a second opinion. Never empty when `entries` is not.
+/// How a ranked entry's model stands when Tamma falls back down a ranking. Ordered best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// The person ranked this model by name, or it is one Tamma suggests
+    /// ([`crate::suggestions::listed_model`]).
+    Known,
+    /// Nobody chose it by name and Tamma does not know it: an account's unnamed default, or a
+    /// model Tamma added (a reviewer's second opinion).
+    Unknown,
+    /// Nobody chose it by name and it is a small or local model
+    /// ([`crate::suggestions::weak_model`]), or the account's unnamed default may be one. It
+    /// never runs without the person: Tamma asks first.
+    Weak,
+}
+
+/// Where `account` on `model` stands; `named` is whether the person's ranking names this
+/// model for this account. A named model keeps its place whatever it is.
+pub fn standing(account: &ProviderInstance, model: &str, named: bool) -> Standing {
+    if named || crate::suggestions::listed_model(account, model) {
+        Standing::Known
+    } else if crate::suggestions::weak_model(account, model) {
+        Standing::Weak
+    } else {
+        Standing::Unknown
+    }
+}
+
+/// Every role's fallback order: [`Standing::Known`] entries, then unknown ones, then weak ones,
+/// each group in ranking order. A ranked model the person named keeps its place; only a model
+/// nobody chose gives way, so a suggested model on another signed-in account is tried before
+/// an account's unknown default or a local model. `then` orders within a group (the reviewer
+/// rule); the sort is stable. `named` says which entries the person ranked by name.
+fn order_by_standing<K: Ord>(
+    registry: &Registry,
+    entries: &mut [ChainEntry],
+    named: impl Fn(&ChainEntry) -> bool,
+    then: impl Fn(&ChainEntry) -> K,
+) {
+    entries.sort_by_cached_key(|e| (entry_standing(registry, e, named(e)), then(e)));
+}
+
+/// Where a ranked entry stands ([`standing`]); an entry whose account is gone is unknown.
+pub fn entry_standing(registry: &Registry, entry: &ChainEntry, named: bool) -> Standing {
+    registry
+        .get(&entry.instance_id)
+        .map_or(Standing::Unknown, |account| {
+            standing(account, &entry.model, named)
+        })
+}
+
+/// The fallback order of a ranking for work other than a review: see [`order_by_standing`].
+pub fn fallback_order(
+    registry: &Registry,
+    mut entries: Vec<ChainEntry>,
+    named: impl Fn(&ChainEntry) -> bool,
+) -> Vec<ChainEntry> {
+    order_by_standing(registry, &mut entries, named, |_| ());
+    entries
+}
+
+/// Which kind of model ([`crate::model_kinds`]) a review's independence was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceBasis {
+    /// The reviewer and every author reported the model that ran.
+    Reported,
+    /// Nobody reported a model: the models Tamma asked the tools for.
+    Resolved,
+    /// Some sides reported and some did not: each side's reported model where known, its
+    /// resolved model otherwise.
+    Mixed,
+}
+
+/// A finished review's independence and what it was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndependenceCheck {
+    pub independence: ReviewerIndependence,
+    pub basis: IndependenceBasis,
+    /// The reported models show less independence than the resolved ones alone claimed: the
+    /// reviewer ran on an author's model after all. A failure to surface, never hidden behind
+    /// the resolved value.
+    pub failed: bool,
+}
+
+/// A model entry, when it names one.
+fn known(m: Option<&String>) -> Option<&str> {
+    m.map(|m| m.trim()).filter(|m| !m.is_empty())
+}
+
+/// How independent a finished review was. Each side is judged on its reported model where it
+/// has one and its resolved model otherwise, so a report from either side counts as evidence.
+/// `author_*` are parallel to `author_accounts`; an empty entry is not known.
+pub fn check_independence(
+    registry: &Registry,
+    account: &ProviderInstance,
+    resolved: &str,
+    reported: Option<&str>,
+    author_accounts: &[String],
+    author_resolved: &[String],
+    author_reported: &[String],
+) -> IndependenceCheck {
+    let reported = reported.map(str::trim).filter(|m| !m.is_empty());
+    let authors_reported: Vec<bool> = (0..author_accounts.len())
+        .map(|i| known(author_reported.get(i)).is_some())
+        .collect();
+    let author_models: Vec<String> = (0..author_accounts.len())
+        .map(|i| {
+            known(author_reported.get(i))
+                .or(known(author_resolved.get(i)))
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let on = |model: &str, models: &[String]| {
+        classify(
+            account,
+            model,
+            &Authors::resolve(registry, author_accounts, models),
+        )
+    };
+    let on_resolved = on(resolved, author_resolved);
+    let independence = on(reported.unwrap_or(resolved), &author_models);
+    let basis = match (reported.is_some(), authors_reported.iter().all(|r| *r)) {
+        (true, true) => IndependenceBasis::Reported,
+        (false, _) if !authors_reported.contains(&true) => IndependenceBasis::Resolved,
+        _ => IndependenceBasis::Mixed,
+    };
+    IndependenceCheck {
+        independence,
+        basis,
+        failed: independence > on_resolved,
+    }
+}
+
+/// The reviewer order for a ranking: the fallback order ([`order_by_standing`]), and within each
+/// standing a different provider first, then a different model from the same provider, then
+/// the same model in a fresh session — each in ranking order, another account before the
+/// author's own. Being independent of the author never earns a model nobody chose the review
+/// over a known one. When the ranking names no listed different model, each ranked account's
+/// first other model that the role's rules allow (`permits`) is added, a listed one before any
+/// other, so a single-provider setup still gets a second opinion; an added model is never
+/// named. Never empty when `entries` is not.
 pub fn reviewer_order(
     registry: &Registry,
     entries: Vec<ChainEntry>,
     authors: &Authors<'_>,
+    named: impl Fn(&ChainEntry) -> bool,
     permits: impl Fn(&ProviderInstance, &str) -> bool,
 ) -> Vec<ChainEntry> {
     let class = |e: &ChainEntry| {
@@ -451,28 +792,41 @@ pub fn reviewer_order(
                 class_of(account, &e.model, &authors.known)
             })
     };
+    let listed = |e: &ChainEntry| {
+        registry
+            .get(&e.instance_id)
+            .is_some_and(|account| crate::suggestions::listed_model(account, &e.model))
+    };
     let mut out = entries;
     if !out
         .iter()
-        .any(|e| class(e) == ReviewerIndependence::CrossModel)
+        .any(|e| class(e) == ReviewerIndependence::CrossModel && listed(e))
     {
         let mut extra: Vec<ChainEntry> = Vec::new();
         for e in &out {
             let Some(account) = registry.get(&e.instance_id) else {
                 continue;
             };
-            let other = account.models.iter().find(|m| {
-                !m.trim().is_empty()
-                    && permits(account, m)
-                    && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
-                    && !out.iter().chain(&extra).any(|x| {
-                        x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
-                    })
-            });
+            let others: Vec<&String> = account
+                .models
+                .iter()
+                .filter(|m| {
+                    !m.trim().is_empty()
+                        && permits(account, m)
+                        && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
+                        && !out.iter().chain(&extra).any(|x| {
+                            x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
+                        })
+                })
+                .collect();
+            let other = others
+                .iter()
+                .find(|m| crate::suggestions::listed_model(account, m))
+                .or(others.first());
             if let Some(model) = other {
                 extra.push(ChainEntry {
                     instance_id: e.instance_id.clone(),
-                    model: model.clone(),
+                    model: (*model).clone(),
                     tier: None,
                     allow_roles: e.allow_roles.clone(),
                     deny_roles: e.deny_roles.clone(),
@@ -481,9 +835,10 @@ pub fn reviewer_order(
         }
         out.extend(extra);
     }
-    // Stable: ranking order is kept within each group. Within a group another signed-in
-    // account goes before the author's own (its sessions and history are separate).
-    out.sort_by_key(|e| (class(e), authors.wrote_with(&e.instance_id)));
+    // An added model is one the ranking does not hold, so the ranking never names it.
+    order_by_standing(registry, &mut out, named, |e| {
+        (class(e), authors.wrote_with(&e.instance_id))
+    });
     out
 }
 
@@ -755,6 +1110,119 @@ mod tests {
         assert!(
             same_model("", "claude-opus-5-5"),
             "unknown is never independent"
+        );
+    }
+
+    fn signed_in(registry: &mut Registry, id: &str, driver: &str, login_hash: &str) {
+        let spec = crate::registry::InstanceSpec {
+            instance_id: id.into(),
+            driver: driver.into(),
+            models: vec![format!("{driver}-model")],
+            ..Default::default()
+        };
+        registry.create(spec, 1).unwrap();
+        registry.live_mut(id).unwrap().auth_identity = Some(crate::registry::AuthIdentity {
+            hash: login_hash.into(),
+            credential_generation: 1,
+        });
+    }
+
+    /// Every role falls back to a known model before an unknown default, and to that before a
+    /// weak one; a model the person named keeps its place, and an account that is gone is
+    /// unknown.
+    #[test]
+    fn the_fallback_order_puts_known_models_first_and_weak_ones_last() {
+        let mut registry = Registry::default();
+        for (id, driver) in [
+            ("claude", "claudeAgent"),
+            ("opencode", "opencode"),
+            ("kimi", "acpRegistry:kimi-code"),
+        ] {
+            registry
+                .create(
+                    crate::registry::InstanceSpec {
+                        instance_id: id.into(),
+                        driver: driver.into(),
+                        ..crate::registry::InstanceSpec::default()
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        registry.live_mut("claude").unwrap().models = vec!["claude-opus-5-5".into()];
+        registry.live_mut("opencode").unwrap().models = vec!["ollama/qwen2.5:7b".into()];
+        let entry = |id: &str, model: &str| ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        };
+        let order = fallback_order(
+            &registry,
+            vec![
+                entry("opencode", ""),
+                entry("gone", ""),
+                entry("kimi", ""),
+                entry("opencode", "ollama/llama3.2:3b"),
+                entry("claude", ""),
+            ],
+            |e| e.model == "ollama/llama3.2:3b",
+        );
+        let ids: Vec<(&str, &str)> = order
+            .iter()
+            .map(|e| (e.instance_id.as_str(), e.model.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("opencode", "ollama/llama3.2:3b"),
+                ("claude", ""),
+                ("gone", ""),
+                ("kimi", ""),
+                ("opencode", ""),
+            ]
+        );
+    }
+
+    /// The same email signed in to Claude and to Codex: the login never blocks a review by
+    /// another company.
+    #[test]
+    fn the_same_login_at_another_company_is_still_cross_provider() {
+        let mut registry = Registry::default();
+        signed_in(&mut registry, "claude", "claudeAgent", "same-email-hash");
+        signed_in(&mut registry, "codex", "codex", "same-email-hash");
+        signed_in(&mut registry, "claude-2", "claudeAgent", "same-email-hash");
+        let authors =
+            Authors::resolve(&registry, &["claude".into()], &["claudeAgent-model".into()]);
+        let codex = registry.get("codex").unwrap();
+        assert_eq!(
+            classify(codex, "codex-model", &authors),
+            ReviewerIndependence::CrossProvider
+        );
+        let entry = |id: &str, model: &str| ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        };
+        let order = reviewer_order(
+            &registry,
+            vec![
+                entry("claude-2", "claudeAgent-model"),
+                entry("codex", "codex-model"),
+            ],
+            &authors,
+            |e| !e.model.is_empty(),
+            |_, _| true,
+        );
+        assert_eq!(order[0].instance_id, "codex");
+        // Two Claude accounts with the same login are never cross-provider.
+        let claude_2 = registry.get("claude-2").unwrap();
+        assert_ne!(
+            classify(claude_2, "claudeAgent-model", &authors),
+            ReviewerIndependence::CrossProvider
         );
     }
 }

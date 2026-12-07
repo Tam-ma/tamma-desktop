@@ -1,5 +1,6 @@
 //! D2-2 AC3/AC4/AC5: 128-event cursor paging, delta-vs-snapshot sync, historical replay
 //! parity, blob caps/eviction/recovery, and consistent online export.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -495,4 +496,54 @@ fn backup_while_writing_restores_identical_state() {
         store.backup_to(&dest).is_err(),
         "never overwrites an existing export"
     );
+}
+
+#[test]
+fn a_provider_account_registered_again_starts_a_new_row() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    let first = append_one(
+        &store,
+        ev(
+            "PROVIDER.ACCOUNT.REGISTERED",
+            json!({"provider_instance_id": "claude", "status": "active", "account": "old", "limits": {"left": 0}}),
+            &[],
+        ),
+    );
+    append_one(
+        &store,
+        ev(
+            "PROVIDER.ACCOUNT.REMOVED",
+            json!({"provider_instance_id": "claude", "status": "removed", "pendingCleanup": false}),
+            &[],
+        ),
+    );
+    let again = append_one(
+        &store,
+        ev(
+            "PROVIDER.ACCOUNT.REGISTERED",
+            json!({"provider_instance_id": "claude", "status": "active", "account": "new"}),
+            &[],
+        ),
+    );
+    let (snapshot, _) = store.state_at(store.head().unwrap()).unwrap();
+    let rows = &snapshot
+        .tables
+        .iter()
+        .find(|t| t.name == "provider_instances")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.state["account"], "new");
+    assert!(
+        row.state.get("limits").is_none(),
+        "nothing of the removed account is merged in"
+    );
+    assert!(row.state.get("pendingCleanup").is_none());
+    assert_eq!(row.created_seq, again);
+    assert_ne!(row.created_seq, first);
+    // Live rows still match a replay of history.
+    let (_, replay) = store.state_at(store.head().unwrap()).unwrap();
+    assert_eq!(replay, store.projection_digest().unwrap());
 }

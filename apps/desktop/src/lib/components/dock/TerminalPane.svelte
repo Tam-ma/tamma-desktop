@@ -7,10 +7,11 @@
   hands it back. A held lease is renewed at half its TTL.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { decodeB64 } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
-  import { heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, stripAnsi, type LeaseGrant, type RingLine, type TerminalInfo } from "../../terminal/session";
+  import { heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, type LeaseGrant, type RingLine, type TerminalInfo } from "../../terminal/session";
   import Icon from "../primitives/Icon.svelte";
 
   const POLL_MS = 500;
@@ -24,17 +25,23 @@
   let now = $state(Date.now());
   let listError = $state<string | null>(null);
 
-  const rings = new Map<string, { ring: ScrollbackRing; cursor: { epoch: string; offset: number } | null }>();
+  const rings = new Map<string, {
+    ring: ScrollbackRing;
+    cursor: { epoch: string; offset: number } | null;
+    polling: Promise<void> | null;
+    queued: boolean;
+  }>();
   const active = $derived(terminals.find((t) => t.id === activeId) ?? null);
   const grant = $derived(activeId ? (grants[activeId] ?? null) : null);
   const lease = $derived(active ? leaseState(active, grant, now) : "free");
   let frame = 0;
+  let disposed = false;
   let viewport = $state<HTMLElement | null>(null);
 
   function ringFor(id: string) {
     let r = rings.get(id);
     if (!r) {
-      r = { ring: new ScrollbackRing(), cursor: null };
+      r = { ring: new ScrollbackRing(), cursor: null, polling: null, queued: false };
       rings.set(id, r);
     }
     return r;
@@ -50,37 +57,63 @@
     }
   }
 
-  async function poll(): Promise<void> {
-    now = Date.now();
-    const id = activeId;
-    if (!id) return;
+  async function pollTerminal(id: string): Promise<void> {
     const r = ringFor(id);
+    if (r.polling) {
+      r.queued = true;
+      await r.polling;
+      return;
+    }
+    const run = (async () => {
+      do {
+        r.queued = false;
+        try {
+          for (let i = 0; i < 4; i++) {
+            if (disposed || id !== activeId) break;
+            const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
+            if (disposed) return;
+            const page = normalizeOutput(raw, decodeB64);
+            if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
+            if (page.data) r.ring.append(page.data);
+            r.cursor = { epoch: page.epoch, offset: page.next };
+            if (!page.more || id !== activeId) break;
+          }
+          if (!disposed && id === activeId) {
+            const atBottom = !viewport || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
+            lines = r.ring.view();
+            dropped = r.ring.dropped;
+            if (atBottom) queueMicrotask(() => viewport && (viewport.scrollTop = viewport.scrollHeight));
+          }
+          const g = grants[id];
+          if (!disposed && id === activeId && g && shouldRenew(g, now)) await acquire(false, true, id);
+        } catch (e) {
+          if (!disposed && id === activeId) error = e instanceof Error ? e.message : String(e);
+        }
+      } while (r.queued && !disposed && id === activeId);
+    })();
+    r.polling = run;
     try {
-      for (let i = 0; i < 4; i++) {
-        const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
-        const page = normalizeOutput(raw, decodeB64);
-        if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
-        if (page.data) r.ring.append(stripAnsi(page.data));
-        r.cursor = { epoch: page.epoch, offset: page.next };
-        if (!page.more) break;
-      }
-      if (id === activeId) {
-        const atBottom = !viewport || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
-        lines = r.ring.view();
-        dropped = r.ring.dropped;
-        if (atBottom) queueMicrotask(() => viewport && (viewport.scrollTop = viewport.scrollHeight));
-      }
-      const g = grants[id];
-      if (g && shouldRenew(g, now)) await acquire(false, true);
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      await run;
+    } finally {
+      if (r.polling === run) r.polling = null;
     }
   }
 
+  async function poll(): Promise<void> {
+    now = Date.now();
+    const id = activeId;
+    if (!id || disposed) return;
+    await pollTerminal(id);
+  }
+
   $effect(() => {
+    disposed = false;
     untrack(() => void refreshList());
     const t = setInterval(() => void poll(), POLL_MS);
-    return () => clearInterval(t);
+    return () => {
+      disposed = true;
+      clearInterval(t);
+    };
   });
   $effect(() => {
     // Switching terminals shows that terminal's ring immediately.
@@ -94,8 +127,8 @@
     });
   });
 
-  async function acquire(takeover: boolean, quiet = false): Promise<void> {
-    const id = activeId;
+  async function acquire(takeover: boolean, quiet = false, targetId: string | null = activeId): Promise<void> {
+    const id = targetId;
     if (!id) return;
     if (!quiet) error = null;
     try {
@@ -162,20 +195,20 @@
 <div class="flex h-full min-h-0 flex-col" data-testid="terminal-pane">
   <div class="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2" role="tablist" aria-label="Terminals">
     {#each terminals as t (t.id)}
-      <button type="button" role="tab" aria-selected={activeId === t.id} class="flex h-7 max-w-48 items-center gap-1.5 rounded-md px-2 text-xs {activeId === t.id ? 'bg-raised text-fg' : 'text-muted hover:bg-hover'}" onclick={() => (activeId = t.id)} title="{t.program} · {t.cwdLabel}">
+      <button data-testid="terminal-tab-{t.id}" type="button" role="tab" aria-selected={activeId === t.id} class="flex h-7 max-w-48 items-center gap-1.5 rounded-md px-2 text-xs {activeId === t.id ? 'bg-raised text-fg' : 'text-muted hover:bg-hover'}" onclick={() => (activeId = t.id)} title="{t.program} · {t.cwdLabel}">
         <Icon name="terminal" size={13} /><span class="truncate">{t.program}</span>
         {#if t.exited}<span class="text-2xs text-faint">exited</span>{/if}
       </button>
     {/each}
-    <button type="button" class="icon-btn" aria-label="New terminal" title="New terminal" onclick={() => void spawn()}><Icon name="plus" size={15} /></button>
+    <button data-testid="terminal-new" type="button" class="icon-btn" aria-label="New terminal" title="New terminal" onclick={() => void spawn()}><Icon name="plus" size={15} /></button>
     {#if active}
       <span class="chip ml-auto !h-6 text-2xs {BADGE[lease]?.cls}" data-testid="lease-badge" data-lease={lease}><Icon name="key" size={11} />{BADGE[lease]?.label}</span>
       {#if lease === "mine"}
-        <button type="button" class="btn btn-sm btn-ghost" onclick={() => void release()}>Release</button>
+        <button data-testid="terminal-release" type="button" class="btn btn-sm btn-ghost" onclick={() => void release()}>Release</button>
       {:else if lease === "other"}
-        <button type="button" class="btn btn-sm" onclick={() => void acquire(true)}>Take Over</button>
+        <button data-testid="terminal-take-over" type="button" class="btn btn-sm" onclick={() => void acquire(true)}>Take Over</button>
       {:else}
-        <button type="button" class="btn btn-sm" onclick={() => void acquire(false)}>Acquire</button>
+        <button data-testid="terminal-acquire" type="button" class="btn btn-sm" onclick={() => void acquire(false)}>Acquire</button>
       {/if}
     {/if}
   </div>
@@ -190,7 +223,7 @@
     </div>
     <form class="flex shrink-0 items-center gap-2 border-t border-line px-2 py-1.5" onsubmit={send}>
       <span class="font-mono text-2xs text-faint">{active.cwdLabel}</span>
-      <input class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" spellcheck="false" autocomplete="off" />
+      <input {...plainText} data-testid="terminal-input" class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" autocomplete="off" />
     </form>
   {:else if !listError}
     <div class="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />No terminals yet. Start one with +.</div>

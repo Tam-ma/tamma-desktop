@@ -320,6 +320,17 @@ pub(super) fn handle_rest(
         return err_resp(404, "Not Found");
     };
     let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 2 && method == "GET" {
+        // `GET /repos/{owner}/{name}`: a stable numeric id derived from the name.
+        let repo = format!("{}/{}", parts[0], parts[1]);
+        if !gh.repos.contains_key(&repo) {
+            return err_resp(404, "Not Found");
+        }
+        let id = repo.bytes().fold(1_000u64, |h, b| {
+            h.wrapping_mul(31).wrapping_add(u64::from(b))
+        }) % 1_000_000_000;
+        return json_resp(200, &json!({"id": id, "full_name": repo, "name": parts[1]}));
+    }
     if parts.len() < 3 {
         return err_resp(404, "Not Found");
     }
@@ -453,11 +464,7 @@ pub(super) fn handle_rest(
         ("GET", ["issues"]) => {
             let state = query_param(query, "state").unwrap_or_else(|| "open".into());
             let want: Vec<String> = query_param(query, "labels")
-                .map(|l| {
-                    l.split(',')
-                        .map(|x| x.replace("%20", " ").replace("%2D", "-"))
-                        .collect()
-                })
+                .map(|l| l.split(',').map(percent_decode).collect())
                 .unwrap_or_default();
             let Some(r) = gh.repos.get(&repo) else {
                 return json_resp(200, &json!([]));
@@ -747,4 +754,28 @@ pub(super) fn handle_graphql(gh: &mut GitHub, body: &Value, now: &str) -> HttpRe
             &json!({"data": null, "errors": [{"message": format!("unknown operation {other}")}]}),
         ),
     }
+}
+
+/// A query value with its `%XX` escapes decoded, as GitHub reads it.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

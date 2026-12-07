@@ -470,8 +470,60 @@ impl Workflows {
         })
     }
 
+    /// GitHub reported a change in `project_id`'s repository (the event type only, never its
+    /// content): the project's GitHub issue watchers look again on the next tick instead of
+    /// waiting out their interval. What they find, and whether that wakes Tamma or takes on an
+    /// issue, still follows each watcher's own rules. Returns how many watchers were moved up.
+    pub fn github_nudge(&self, project_id: &str) -> Result<usize> {
+        stable_id("project_id", project_id)?;
+        // Clean up any stale `tamma:triaging` markers Desktop set for expired cell runs before
+        // watchers re-scan the project, so those issues return to untriaged without starting work.
+        if let Err(e) = self.reconcile_project_triage_markers(
+            project_id,
+            crate::triage_markers::TriageReconcileTrigger::Nudge,
+        ) {
+            tracing::warn!(error = %e, "triage marker reconciliation on nudge failed");
+        }
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT watch_id, spec FROM watchers
+                     WHERE project_id = ?1 AND state = 'active' AND kind = 'alert'",
+                )?;
+                let rows = stmt
+                    .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
+            };
+            let mut moved = 0;
+            for (watch_id, spec) in rows {
+                let Ok(WatchSpec::Alert { query, .. }) = serde_json::from_str::<WatchSpec>(&spec)
+                else {
+                    continue;
+                };
+                if query.source != crate::issues::AlertSource::Issues
+                    || query.tracker == Some(crate::issues::Tracker::Linear)
+                {
+                    continue;
+                }
+                moved += tx.execute(
+                    "UPDATE watchers SET next_at_ms = ?2
+                     WHERE watch_id = ?1 AND (next_at_ms IS NULL OR next_at_ms > ?2)",
+                    params![watch_id, now_ms],
+                )?;
+            }
+            Ok(moved)
+        })
+    }
+
     /// Evaluates every active watcher once. Fires wake only the watcher's own project.
     pub fn watch_tick(&self) -> Result<Value> {
+        // Until the automation tutorial is finished, no watcher fires or polls anything: wake-ups
+        // stay due and fire (once, late) after it is finished.
+        if !self.unprompted_work_allowed()? {
+            return Ok(json!({"fired": [], "held": "tutorial"}));
+        }
         let now_ms = self.now_ms();
         let watchers = self.read(|c| {
             let mut stmt = c.prepare(&format!(
@@ -500,6 +552,22 @@ impl Workflows {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(watch = %w.watch_id, error = %e, "watcher check failed"),
             }
+        }
+        // Wake-ups that could not reach a model earlier are retried once their backoff elapses.
+        let retries: Vec<(String, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT message_id, project_id FROM orc_messages
+                 WHERE channel = 'trigger' AND state = 'retry'
+                   AND COALESCE(CAST(json_extract(body, '$.next_retry_at_ms') AS INTEGER), 0) <= ?1
+                 ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        for (message_id, project_id) in &retries {
+            self.dispatch_wake(project_id, message_id);
         }
         Ok(json!({"fired": fired}))
     }
@@ -597,10 +665,11 @@ impl Workflows {
         let interval_ms =
             i64::try_from(interval_minutes.saturating_mul(60_000)).unwrap_or(i64::MAX);
         let next = Some(now_ms.saturating_add(interval_ms));
-        let tracker = self.issue_tracker();
+        let tracker = self.issue_sources();
         let ctx = IssueContext {
             project_id: w.project_id.clone(),
             repo_path: self.known_project_folder(&w.project_id)?,
+            tracked_repos: Vec::new(),
         };
         let items = match tracker.search(&ctx, query) {
             Ok(items) => items,
@@ -815,7 +884,7 @@ impl Workflows {
 
     /// Hands the trigger to the host, which runs it in the background ([`Self::orc_wake`]):
     /// the ticker never waits for a model turn or for intake's tracker calls.
-    fn dispatch_wake(&self, project_id: &str, message_id: &str) {
+    pub(crate) fn dispatch_wake(&self, project_id: &str, message_id: &str) {
         let waker = crate::service::lock(&self.waker).clone();
         if let Some(waker) = waker {
             waker(project_id.to_owned(), message_id.to_owned());
@@ -848,7 +917,33 @@ impl Workflows {
                 .emit(tx)?;
             }
             let mut stmt = tx.prepare(
-                "SELECT message_id, project_id FROM orc_messages WHERE channel = 'trigger' AND state = 'recorded' ORDER BY seq",
+                "SELECT message_id, project_id FROM orc_messages
+                 WHERE channel = 'trigger' AND state IN ('recorded', 'retry') ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        // Recorded triggers wait for the automation tutorial; finishing it starts them.
+        if !self.unprompted_work_allowed()? {
+            return Ok(0);
+        }
+        for (message_id, project_id) in &pending {
+            self.dispatch_wake(project_id, message_id);
+        }
+        Ok(pending.len())
+    }
+
+    /// Starts the wake-ups that were recorded while the automation tutorial was unfinished.
+    pub(crate) fn redeliver_recorded_triggers(&self) -> Result<usize> {
+        if !self.unprompted_work_allowed()? {
+            return Ok(0);
+        }
+        let pending: Vec<(String, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT message_id, project_id FROM orc_messages
+                 WHERE channel = 'trigger' AND state IN ('recorded', 'retry') ORDER BY seq",
             )?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -872,8 +967,11 @@ pub(crate) fn one_off_at(at: Option<&str>, in_minutes: Option<u64>, now_ms: i64)
                         "`at` must be an RFC 3339 time such as 2026-12-02T09:00:00Z",
                     )
                 })?;
-            let ms = i64::try_from(t.unix_timestamp_nanos() / 1_000_000)
-                .map_err(|_| WorkflowError::invalid("`at` is out of range"))?;
+            // RFC 3339 years have four digits, so this never saturates.
+            let ms = t
+                .unix_timestamp()
+                .saturating_mul(1000)
+                .saturating_add(i64::from(t.millisecond()));
             if ms <= now_ms {
                 return Err(WorkflowError::invalid("`at` must be in the future"));
             }
