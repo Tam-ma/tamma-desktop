@@ -1598,6 +1598,20 @@ fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
 }
 
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
+/// The handoff as it may be kept on disk or shown in an event. A Tamma AI step (`ephemeral`)
+/// keeps nothing of what it was handed: no summary, no supplied context, and only runs the
+/// lineage itself keeps (`head`), never the attempts carried to it from memory.
+fn kept_handoff(h: &ContextHandoff, ephemeral: bool, head: u64) -> ContextHandoff {
+    let mut kept = h.clone();
+    if ephemeral {
+        kept.summary.clear();
+        kept.supplied_context = None;
+        kept.covered_runs.retain(|o| *o <= head);
+        kept.through_ordinal = kept.through_ordinal.min(head);
+    }
+    kept
+}
+
 /// An attempt that stopped partway, as a run of the request's lineage: what it did, for the
 /// account that takes the request next.
 fn interruption_run(
@@ -8018,6 +8032,9 @@ impl ProviderHub {
                     Lineage::new(&spec.workflow_id)
                 };
                 let mut lineage = lineage;
+                // What the lineage keeps on disk ends here: anything after it was carried from
+                // memory for a Tamma AI step and never appears in a record or an event.
+                let kept_head = lineage.head();
                 for run in &carried {
                     lineage.record_run(run.clone(), inst.credential_generation, None);
                 }
@@ -8054,16 +8071,23 @@ impl ProviderHub {
                         .with_data(json!({"reason":"report_session_unavailable"})));
                 }
                 if handoff.has_prompt() {
+                    // A Tamma AI step's event names no step detail and no carried run.
+                    let shown = kept_handoff(&handoff, spec.ephemeral, kept_head);
+                    let continues = if spec.ephemeral {
+                        Value::Null
+                    } else {
+                        continued_run(&lineage, &handoff.covered_runs)
+                    };
                     events.push(
                         ProviderEvent::new(
                             ev::HANDOFF_PREPARED,
                             json!({
-                                "workflowId": spec.workflow_id, "handoffId": handoff.handoff_id,
-                                "targetInstanceId": handoff.target_instance_id, "strategy": handoff.strategy,
-                                "coveredRuns": handoff.covered_runs, "throughOrdinal": handoff.through_ordinal,
-                                "checkpointId": handoff.checkpoint_id, "resumesNativeThread": handoff.target_native_thread_id.is_some(),
-                                "summaryBytes": handoff.summary.len(), "generator": handoff.generator,
-                                "continues": continued_run(&lineage, &handoff.covered_runs),
+                                "workflowId": spec.workflow_id, "handoffId": shown.handoff_id,
+                                "targetInstanceId": shown.target_instance_id, "strategy": shown.strategy,
+                                "coveredRuns": shown.covered_runs, "throughOrdinal": shown.through_ordinal,
+                                "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
+                                "summaryBytes": handoff.summary.len(), "generator": shown.generator,
+                                "continues": continues,
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
@@ -8616,27 +8640,16 @@ impl ProviderHub {
         } else {
             spec.workflow_id.clone()
         };
-        // A Tamma AI step keeps nothing of what it was handed: the handoff is kept only as a
-        // record that one was applied, and covers only runs the lineage keeps.
-        let applied = d.request.handoff.as_ref().map(|h| {
-            if !spec.ephemeral {
-                return h.clone();
-            }
-            let mut kept = h.clone();
-            kept.summary.clear();
-            kept.supplied_context = None;
-            kept
-        });
         let lineage = inner
             .state
             .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?;
-        let applied = applied.map(|mut h| {
-            if spec.ephemeral {
-                let head = lineage.head();
-                h.covered_runs.retain(|o| *o <= head);
-            }
-            h
-        });
+        // A Tamma AI step keeps nothing of what it was handed (see [`kept_handoff`]).
+        let head = lineage.head();
+        let applied = d
+            .request
+            .handoff
+            .as_ref()
+            .map(|h| kept_handoff(h, spec.ephemeral, head));
         let ordinal = lineage.record_run(run, d.credential_generation, applied.as_ref());
         if inst.driver == DriverKind::ClaudeAgent {
             outcome.reported_cost_micros =
@@ -8865,7 +8878,7 @@ impl ProviderHub {
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
             "usage": outcome.usage,
-            "handoff": d.request.handoff,
+            "handoff": applied,
             "model_requested": models.requested,
             "model_resolved": models.resolved,
             "model_reported": models.reported,
@@ -9012,7 +9025,8 @@ impl ProviderHub {
                 .state
                 .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
             {
-                lineage.record_unconsumed(h, status);
+                let head = lineage.head();
+                lineage.record_unconsumed(&kept_handoff(h, spec.ephemeral, head), status);
             }
         }
         let policy = inner

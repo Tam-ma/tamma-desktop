@@ -477,6 +477,146 @@ fn a_tamma_ai_step_hands_over_mid_work_without_keeping_anything() {
     }
 }
 
+/// Builds the error an account stops with.
+type MakeError = fn() -> ProviderError;
+
+/// Every file the hub keeps on disk, as text.
+fn on_disk(rig: &Rig) -> String {
+    fn walk(dir: &Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                out.push_str(&text);
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(rig._dir.path(), &mut out);
+    out
+}
+
+/// A Tamma AI step's details never reach disk or an event, even when the account that took
+/// it over fails too (its handoff is then kept as unconsumed), whatever it failed with.
+#[test]
+fn a_tamma_ai_step_keeps_nothing_when_the_next_account_fails_too() {
+    let secrets = [
+        "Secret brief",
+        "cargo test",
+        "lib.rs",
+        "b.rs",
+        "step-2",
+        "3 passed",
+    ];
+    let b_failures: [(&str, MakeError); 4] = [
+        ("quota", out_of_usage),
+        ("model", model_gone_cli),
+        ("unknown", || ProviderError::new(ErrorKind::Unknown, "boom")),
+        ("uncertain", || {
+            ProviderError::new(ErrorKind::Unavailable, "session ended").uncertain()
+        }),
+    ];
+    for (case, b_error) in b_failures {
+        let rig = Rig::new("codex");
+        let (_dir, root) = checkout();
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        a_stops_after(
+            &rig,
+            &exec,
+            &root,
+            calls(Progress::Edits, &root),
+            out_of_usage(),
+        );
+        rig.factory.account("b").fail_next_turn(b_error());
+        let mut step = coder_turn("brain-run-3", &root, "Secret brief: implement step 2.");
+        step.ephemeral = true;
+        // As Tamma AI labels its steps: the hub would otherwise name the turn by its brief.
+        step.task = Some("tamma-ai coder step 1".into());
+        let r = rig.hub.run_turn_streaming(step, &exec).unwrap();
+        assert_ne!(r["status"], "completed", "{case}: {r}");
+        // `b` was told what `a` did…
+        let (_, prompt) = rig.last_prompt("b");
+        assert!(prompt.unwrap().contains("M lib.rs"), "{case}");
+        // …and none of it was kept or shown.
+        let lineage = rig.hub.lineage("brain-run-3").unwrap();
+        assert!(lineage.runs.is_empty(), "{case}: {lineage:?}");
+        for h in &lineage.handoffs {
+            assert!(h.summary.is_empty(), "{case}: {h:?}");
+            assert!(h.supplied_context.is_none(), "{case}: {h:?}");
+            assert!(h.covered_runs.is_empty(), "{case}: {h:?}");
+        }
+        let disk = on_disk(&rig);
+        let events = serde_json::to_string(
+            &rig.events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.payload.clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for secret in secrets {
+            assert!(!disk.contains(secret), "{case}: {secret:?} on disk");
+            assert!(!events.contains(secret), "{case}: {secret:?} in an event");
+        }
+        for prepared in rig.of("CONTEXT_HANDOFF.PREPARE.SUCCEEDED") {
+            assert_eq!(prepared["continues"], Value::Null, "{case}: {prepared}");
+            assert_eq!(prepared["coveredRuns"], json!([]), "{case}: {prepared}");
+            assert_eq!(prepared["throughOrdinal"], 0, "{case}: {prepared}");
+        }
+    }
+}
+
+/// A mutating MCP tool reaches outside the worktree: the attempt stops for a person. A
+/// read-only one does not: the task moves on.
+#[test]
+fn an_mcp_tool_that_changes_something_stops_and_one_that_reads_moves_on() {
+    for (tool, hands_over) in [
+        ("mcp__github__create_pull_request", false),
+        ("mcp__tamma__tamma_thread_send", false),
+        ("mcp__linear__save_issue", false),
+        ("RemoteTrigger", false),
+        ("mcp__github__get_pull_request", true),
+        ("mcp__tamma__tamma_issue_read", true),
+    ] {
+        let rig = Rig::new("codex");
+        let (_dir, root) = checkout();
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let sink = exec.sink.clone();
+        let name = tool.to_owned();
+        rig.factory.account("a").during_next_turn(move || {
+            sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: "1".into(),
+                name,
+                input: json!({"owner": "o", "repo": "r"}),
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+            });
+            sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: "1".into(),
+                output: "ok".into(),
+                is_error: false,
+                exit_code: None,
+            });
+        });
+        rig.factory.account("a").fail_next_turn(out_of_usage());
+        let r = rig
+            .hub
+            .run_turn_streaming(coder_turn("wf-mcp", &root, "Ship it."), &exec)
+            .unwrap();
+        if hands_over {
+            assert_eq!(r["status"], "completed", "{tool}: {r}");
+            assert_eq!(r["selected"]["instance_id"], "b", "{tool}: {r}");
+        } else {
+            assert_eq!(r["status"], "failed", "{tool}: {r}");
+            assert_eq!(r["reached_outside"], true, "{tool}: {r}");
+            assert_eq!(r["reconcile_required"], true, "{tool}: {r}");
+            assert_eq!(rig.turns("b"), 0, "{tool}");
+        }
+    }
+}
+
 /// An earlier Tamma AI step keeps nothing, so a later step on another account is handed no
 /// empty digest.
 #[test]

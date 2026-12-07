@@ -1561,10 +1561,10 @@ impl TurnEventSink for RateLimitTap {
                 call_id,
                 name,
                 input,
-                ..
+                tool_set,
             } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
-                if crate::outside_effects::reaches_outside(input) {
+                if crate::outside_effects::reaches_outside(name, *tool_set, input) {
                     self.reached_outside.store(true, Ordering::Relaxed);
                 }
                 if let Ok(mut log) = self.tool_log.lock() {
