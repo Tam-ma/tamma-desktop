@@ -10,7 +10,7 @@
  * current grant generation. Every failure is the same 404.
  */
 
-import { contentHeaders, fetchDestAllowed, parseVersionPath, verifyVersionUrl } from "@tamma/lawh-viewer";
+import { contentHeaders, DESKTOP_FRAME_ANCESTORS, fetchDestAllowed, parseVersionPath, verifyVersionUrl } from "@tamma/lawh-viewer";
 
 import { contentNotFound } from "./http.js";
 import { contentKey } from "./keys.js";
@@ -62,7 +62,8 @@ export async function handleContent(request: Request, env: LawhEnv, options: Con
     throw e;
   }
   if (!object) return contentNotFound();
-  const headers = contentHeaders({ frameAncestors: [env.APP_ORIGIN], mime: access.mime });
+  // Framed by the web app pages and by the Tamma Desktop Decisions tab (exact shell origins).
+  const headers = contentHeaders({ frameAncestors: [env.APP_ORIGIN, ...DESKTOP_FRAME_ANCESTORS], mime: access.mime });
   return new Response(request.method === "HEAD" ? null : await object.arrayBuffer(), { status: 200, headers });
 }
 

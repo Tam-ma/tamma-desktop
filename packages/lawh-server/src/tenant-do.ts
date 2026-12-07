@@ -53,7 +53,54 @@ const SCHEMA = [
   `CREATE TRIGGER IF NOT EXISTS answers_no_delete BEFORE DELETE ON answers BEGIN SELECT RAISE(ABORT, 'append-only'); END`,
   `CREATE TABLE IF NOT EXISTS comments (comment_id TEXT PRIMARY KEY, page_id TEXT NOT NULL, section_id TEXT, account TEXT NOT NULL,
      body TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  // Hosted sync (Desktop <-> web): a monotonic per-tenant change feed. AUTOINCREMENT never
+  // reuses a sequence number, so a cursor can never skip or repeat a change.
+  `CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, project TEXT NOT NULL,
+     page TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  // Idempotency receipts for API writes (Desktop retries after a lost reply never duplicate).
+  `CREATE TABLE IF NOT EXISTS receipts (account TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL,
+     response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (account, op, key))`,
+  // One-time browser sign-in handoffs (only the SHA-256 of the code is stored).
+  `CREATE TABLE IF NOT EXISTS handoffs (code_hash TEXT PRIMARY KEY, account TEXT NOT NULL, next TEXT NOT NULL,
+     expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)`,
+  // Seen DPoP proof ids (replay fence) until their acceptance window closes.
+  `CREATE TABLE IF NOT EXISTS dpop_jtis (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`,
+  // Seat accounts an admin removed: verified seats of the workspace never silently rejoin.
+  `CREATE TABLE IF NOT EXISTS removed_accounts (account TEXT PRIMARY KEY, removed_at INTEGER NOT NULL)`,
 ];
+
+/** Role a verified seat of the same Tamma workspace gets on first sign-in (the first one owns it). */
+export const SEAT_DEFAULT_ROLE: Role = "manager";
+const HANDOFF_TTL_MS = 2 * 60 * 1000;
+const MAX_EVENTS_PAGE = 200;
+
+interface DecisionWording {
+  readonly question: string;
+  readonly context: string;
+  readonly options: { readonly id: string; readonly label: string; readonly detail: string }[];
+}
+
+/** One manifest decision: options are ids or `{id, label, detail}` objects (labels for the web UI). */
+function parseDecision(d: unknown): (DecisionWording & { key: string }) | null {
+  if (typeof d !== "object" || d === null) return null;
+  const spec = d as Record<string, unknown>;
+  const key = text(spec["key"], 64);
+  const question = text(spec["question"], 500);
+  const context = typeof spec["context"] === "string" ? spec["context"].slice(0, 4000) : "";
+  const options: DecisionWording["options"] = [];
+  const seen = new Set<string>();
+  for (const o of Array.isArray(spec["options"]) ? spec["options"] : []) {
+    const rec = typeof o === "string" ? { id: o } : typeof o === "object" && o !== null ? (o as Record<string, unknown>) : null;
+    const id = rec?.["id"];
+    if (typeof id !== "string" || !ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof rec?.["label"] === "string" && rec["label"].length > 0 ? rec["label"].slice(0, 200) : id;
+    const detail = typeof rec?.["detail"] === "string" ? rec["detail"].slice(0, 2000) : "";
+    options.push({ id, label, detail });
+  }
+  if (!key || !question || options.length === 0) return null;
+  return { key, question, context, options };
+}
 
 export interface TenantDeps {
   readonly now: () => number;
@@ -82,6 +129,19 @@ export class TenantDO {
     this.deps = { now: deps.now ?? (() => Date.now()) };
     for (const s of SCHEMA) this.sql(s);
     this.migratePendingBlobDeletes();
+    this.migrateSync();
+  }
+
+  /** Columns added for hosted sync on tenants created before it. */
+  private migrateSync(): void {
+    const has = (table: string) => new Set(this.sql(`SELECT name FROM pragma_table_info('${table}')`).map((r) => str(r["name"])));
+    const decisions = has("decisions");
+    if (!decisions.has("wording")) this.sql(`ALTER TABLE decisions ADD COLUMN wording TEXT`);
+    const answers = has("answers");
+    if (!answers.has("notes")) this.sql(`ALTER TABLE answers ADD COLUMN notes TEXT NOT NULL DEFAULT ''`);
+    const comments = has("comments");
+    if (!comments.has("client_id")) this.sql(`ALTER TABLE comments ADD COLUMN client_id TEXT`);
+    this.sql(`CREATE UNIQUE INDEX IF NOT EXISTS comments_client ON comments(account, client_id) WHERE client_id IS NOT NULL`);
   }
 
   private migratePendingBlobDeletes(): void {
@@ -136,6 +196,7 @@ export class TenantDO {
     const body = await readJson(request, 512 * 1024);
     if (!body) return fail("BAD_REQUEST");
     const op = body["op"];
+    if (op === "seat_login") return this.seatLogin(tenant, bound, body);
     if (op === "provision") {
       if (bound !== null) return fail("CONFLICT");
       const owner = text(body["owner"], 64);
@@ -178,6 +239,18 @@ export class TenantDO {
         return this.liveAccess(role, body);
       case "content_access":
         return this.contentAccess(body);
+      case "events":
+        return this.events(role, body);
+      case "feed_access":
+        return rank(role) < rank("viewer") ? fail("NOT_FOUND") : json({ grantGeneration: this.grantGeneration });
+      case "inbox":
+        return this.inbox(role, String(account));
+      case "web_page":
+        return this.webPage(role, String(account), body);
+      case "handoff_create":
+        return this.handoffCreate(role, String(account), body);
+      case "handoff_redeem":
+        return this.handoffRedeem(body);
       default:
         return fail("BAD_REQUEST");
     }
@@ -189,8 +262,13 @@ export class TenantDO {
     if (rank(role) < rank("admin")) return fail("NOT_FOUND");
     if (!target || (newRole !== null && rank(String(newRole)) < 0)) return fail("BAD_REQUEST");
     const generation = this.state.storage.transactionSync(() => {
-      if (newRole === null) this.sql(`DELETE FROM members WHERE account = ?`, target);
-      else this.sql(`INSERT INTO members (account, role) VALUES (?, ?) ON CONFLICT(account) DO UPDATE SET role = excluded.role`, target, newRole);
+      if (newRole === null) {
+        this.sql(`DELETE FROM members WHERE account = ?`, target);
+        this.sql(`INSERT INTO removed_accounts (account, removed_at) VALUES (?, ?) ON CONFLICT(account) DO NOTHING`, target, this.deps.now());
+      } else {
+        this.sql(`INSERT INTO members (account, role) VALUES (?, ?) ON CONFLICT(account) DO UPDATE SET role = excluded.role`, target, newRole);
+        this.sql(`DELETE FROM removed_accounts WHERE account = ?`, target);
+      }
       const g = this.grantGeneration + 1;
       this.setMeta("grant_generation", String(g));
       return g;
@@ -215,6 +293,16 @@ export class TenantDO {
       stagedKeys = parsed;
     }
     const now = this.deps.now();
+    const idem = body["idempotencyKey"] === undefined ? null : text(body["idempotencyKey"], 128);
+    if (body["idempotencyKey"] !== undefined && !idem) return fail("BAD_REQUEST");
+    if (idem !== null) {
+      // A retried publish that already committed replays before any byte reaches R2.
+      const project = text(body["project"], 64) ?? "";
+      const page = text(body["page"], 64) ?? "";
+      const prior = this.receipt(String(body["account"]), "publish", idem, JSON.stringify(["publish", project, page, body["requestDigest"] ?? null]));
+      if (prior === "reused") return fail("CONFLICT", { reason: "RECEIPT_REUSED" });
+      if (prior !== null) return json({ ok: true, replay: { ...prior, replayed: true } });
+    }
     const out = this.state.storage.transactionSync(() => {
       if (publishId !== null) {
         const aborted = this.sql(`SELECT 1 FROM aborted_publishes WHERE publish_id = ?`, publishId)[0];
@@ -258,11 +346,24 @@ export class TenantDO {
       if (publishId !== null) this.state.storage.transactionSync(() => this.markPublishAborted(publishId, now));
       return fail("BAD_REQUEST");
     }
+    const account = String(body["account"]);
+    const idem = body["idempotencyKey"] === undefined ? null : text(body["idempotencyKey"], 128);
+    if (body["idempotencyKey"] !== undefined && !idem) return fail("BAD_REQUEST");
+    const digest = idem === null ? "" : JSON.stringify(["publish", project, pageSlug, body["requestDigest"] ?? null]);
     const expected = body["expectedBaseVersion"];
     const out = this.state.storage.transactionSync(() => {
       if (publishId !== null) {
         const aborted = this.sql(`SELECT 1 FROM aborted_publishes WHERE publish_id = ?`, publishId)[0];
         if (aborted) return { aborted: true as const };
+      }
+      if (idem !== null) {
+        const prior = this.receipt(account, "publish", idem, digest);
+        if (prior === "reused") return { reused: true as const };
+        if (prior !== null) {
+          // A retried publish whose first attempt committed: release this attempt's blobs.
+          if (publishId !== null) this.markPublishAborted(publishId, now);
+          return { replay: prior };
+        }
       }
       let projectId = this.sql(`SELECT project_id FROM projects WHERE slug = ?`, project)[0]?.["project_id"];
       if (projectId === undefined) {
@@ -290,17 +391,14 @@ export class TenantDO {
         this.sql(`DELETE FROM pending_blob_deletes WHERE publish_id = ?`, publishId);
       }
       this.deletePendingBlobRows(committedKeys);
-      const resolvedDecisions = new Map<string, { key: string; question: string; options: string[] }>();
+      const resolvedDecisions = new Map<string, DecisionWording & { key: string }>();
       for (const d of decisions) {
-        if (typeof d !== "object" || d === null) continue;
-        const spec = d as Record<string, unknown>;
-        const key = text(spec["key"], 64);
-        const question = text(spec["question"], 500);
-        const options = Array.isArray(spec["options"]) ? spec["options"].filter((o): o is string => typeof o === "string" && ID.test(o)) : [];
-        if (!key || !question || options.length === 0) continue;
-        resolvedDecisions.set(key, { key, question, options });
+        const parsed = parseDecision(d);
+        if (parsed) resolvedDecisions.set(parsed.key, parsed);
       }
-      for (const { key, question, options } of resolvedDecisions.values()) {
+      for (const { key, question, context, options } of resolvedDecisions.values()) {
+        const ids = options.map((o) => o.id);
+        const wording = JSON.stringify({ question, context, options });
         const existingDecision = this.sql(
           `SELECT decision_id, settled_option FROM decisions WHERE page_id = ? AND key = ?`,
           pageId,
@@ -308,43 +406,87 @@ export class TenantDO {
         )[0];
         if (existingDecision) {
           const settled = existingDecision["settled_option"] === null ? null : str(existingDecision["settled_option"]);
-          const nextSettled = settled !== null && options.includes(settled) ? settled : null;
+          const nextSettled = settled !== null && ids.includes(settled) ? settled : null;
           this.sql(
-            `UPDATE decisions SET question = ?, options = ?, settled_option = ? WHERE decision_id = ?`,
+            `UPDATE decisions SET question = ?, options = ?, settled_option = ?, wording = ? WHERE decision_id = ?`,
             question,
-            JSON.stringify(options),
+            JSON.stringify(ids),
             nextSettled,
+            wording,
             existingDecision["decision_id"],
           );
         } else {
           this.sql(
-            `INSERT INTO decisions (decision_id, page_id, key, question, options) VALUES (?, ?, ?, ?, ?)`,
+            `INSERT INTO decisions (decision_id, page_id, key, question, options, wording) VALUES (?, ?, ?, ?, ?, ?)`,
             newId("dc", now),
             pageId,
             key,
             question,
-            JSON.stringify(options),
+            JSON.stringify(ids),
+            wording,
           );
         }
       }
-      return { pageId, projectId: str(projectId), version };
+      const response = { pageId, projectId: str(projectId), version };
+      const seq = this.emit("version", project, pageSlug, { version, account }, now);
+      const withSeq = { ...response, seq };
+      if (idem !== null) this.storeReceipt(account, "publish", idem, digest, withSeq, now);
+      return withSeq;
     });
     if ("aborted" in out) return fail("CONFLICT", { reason: "PUBLISH_ABORTED" });
+    if ("reused" in out) return fail("CONFLICT", { reason: "RECEIPT_REUSED" });
     if ("conflict" in out) return fail("CONFLICT", { currentVersion: out.conflict });
+    if ("replay" in out) return json({ ...out.replay, replayed: true });
     return json(out);
   }
 
-  private decisionsFor(pageId: string, account: string): unknown[] {
-    return this.sql(`SELECT decision_id, key, question, options, answer_seq, settled_option FROM decisions WHERE page_id = ? ORDER BY key`, pageId).map((r) => {
+  /** `null` when unseen, the stored response when replayed, `"reused"` for another request. */
+  private receipt(account: string, op: string, key: string, digest: string): Record<string, unknown> | "reused" | null {
+    const row = this.sql(`SELECT digest, response FROM receipts WHERE account = ? AND op = ? AND key = ?`, account, op, key)[0];
+    if (!row) return null;
+    if (str(row["digest"]) !== digest) return "reused";
+    return JSON.parse(str(row["response"])) as Record<string, unknown>;
+  }
+
+  private storeReceipt(account: string, op: string, key: string, digest: string, response: unknown, now: number): void {
+    this.sql(`INSERT INTO receipts (account, op, key, digest, response, created_at) VALUES (?, ?, ?, ?, ?, ?)`, account, op, key, digest, JSON.stringify(response), now);
+  }
+
+  /** Appends one change to the tenant feed and returns its sequence number. */
+  private emit(kind: "version" | "answer" | "comment", project: string, page: string, data: Record<string, unknown>, now: number): number {
+    this.sql(`INSERT INTO events (kind, project, page, data, created_at) VALUES (?, ?, ?, ?, ?)`, kind, project, page, JSON.stringify(data), now);
+    return num(this.sql(`SELECT last_insert_rowid() AS seq`)[0]?.["seq"]);
+  }
+
+  private slugs(pageId: string): { project: string; page: string } {
+    const r = this.sql(`SELECT j.slug AS project, p.slug AS page FROM pages p JOIN projects j ON j.project_id = p.project_id WHERE p.page_id = ?`, pageId)[0];
+    return { project: str(r?.["project"]), page: str(r?.["page"]) };
+  }
+
+  private wordingOf(r: SqlRow, options: string[]): { context: string; labels: DecisionWording["options"] } {
+    try {
+      const w = JSON.parse(str(r["wording"])) as Partial<DecisionWording>;
+      const labels = Array.isArray(w.options) ? w.options.filter((o) => options.includes(o.id)) : [];
+      return { context: typeof w.context === "string" ? w.context : "", labels: labels.length ? labels : options.map((id) => ({ id, label: id, detail: "" })) };
+    } catch {
+      return { context: "", labels: options.map((id) => ({ id, label: id, detail: "" })) };
+    }
+  }
+
+  private decisionsFor(pageId: string, account: string): Record<string, unknown>[] {
+    return this.sql(`SELECT decision_id, key, question, options, answer_seq, settled_option, wording FROM decisions WHERE page_id = ? ORDER BY key`, pageId).map((r) => {
       const options = JSON.parse(str(r["options"])) as string[];
       const mine = this.sql(`SELECT option_id FROM answers WHERE decision_id = ? AND account = ? ORDER BY seq DESC LIMIT 1`, r["decision_id"], account)[0];
       const settled = r["settled_option"] === null ? null : str(r["settled_option"]);
       const vote = mine ? str(mine["option_id"]) : null;
+      const { context, labels } = this.wordingOf(r, options);
       return {
         decisionId: str(r["decision_id"]),
         key: str(r["key"]),
         question: str(r["question"]),
         options,
+        optionLabels: labels,
+        context,
         answerSeq: num(r["answer_seq"]),
         settledOption: settled !== null && options.includes(settled) ? settled : null,
         myVote: vote !== null && options.includes(vote) ? vote : null,
@@ -370,22 +512,46 @@ export class TenantDO {
   private answer(role: string | null, account: string, body: Record<string, unknown>): Response {
     const p = this.page(body["project"], body["page"]);
     if (rank(role) < rank("decider") || !p) return fail("NOT_FOUND");
-    const decisionId = body["decisionId"];
+    const decisionRef = body["decisionId"];
+    const decisionKey = body["decisionKey"];
     const option = body["optionId"];
     const expectedSeq = body["expectedSeq"];
-    const d = this.sql(`SELECT options, answer_seq FROM decisions WHERE decision_id = ? AND page_id = ?`, decisionId, p.pageId)[0];
+    const d = (typeof decisionKey === "string"
+      ? this.sql(`SELECT decision_id, key, options, answer_seq FROM decisions WHERE key = ? AND page_id = ?`, decisionKey, p.pageId)
+      : this.sql(`SELECT decision_id, key, options, answer_seq FROM decisions WHERE decision_id = ? AND page_id = ?`, decisionRef, p.pageId))[0];
     if (!d) return fail("NOT_FOUND");
     if (typeof option !== "string" || !(JSON.parse(str(d["options"])) as string[]).includes(option) || typeof expectedSeq !== "number") return fail("BAD_REQUEST");
+    const notes = body["notes"] === undefined ? "" : body["notes"];
+    if (typeof notes !== "string" || notes.length > 4000) return fail("BAD_REQUEST");
+    const idem = body["idempotencyKey"] === undefined ? null : text(body["idempotencyKey"], 128);
+    if (body["idempotencyKey"] !== undefined && !idem) return fail("BAD_REQUEST");
+    const decisionId = str(d["decision_id"]);
+    const key = str(d["key"]);
+    const digest = JSON.stringify(["answer", decisionId, option, expectedSeq, notes]);
+    const surface = body["surface"] === "web" ? "web" : "api";
     const now = this.deps.now();
+    const slugs = this.slugs(p.pageId);
     const out = this.state.storage.transactionSync(() => {
+      if (idem !== null) {
+        const prior = this.receipt(account, "answer", idem, digest);
+        if (prior === "reused") return { reused: true as const };
+        if (prior !== null) return { replay: prior };
+      }
       const seq = num(this.sql(`SELECT answer_seq FROM decisions WHERE decision_id = ?`, decisionId)[0]?.["answer_seq"]);
       if (seq !== expectedSeq) return { conflict: seq };
-      this.sql(`INSERT INTO answers (answer_id, decision_id, account, option_id, seq, created_at) VALUES (?, ?, ?, ?, ?, ?)`, newId("an", now), decisionId, account, option, seq + 1, now);
+      this.sql(`INSERT INTO answers (answer_id, decision_id, account, option_id, seq, created_at, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`, newId("an", now), decisionId, account, option, seq + 1, now, notes);
       this.sql(`UPDATE decisions SET answer_seq = ?, settled_option = ? WHERE decision_id = ?`, seq + 1, option, decisionId);
-      return { answerSeq: seq + 1 };
+      const eventSeq = this.emit("answer", slugs.project, slugs.page, {
+        decisionKey: key, optionId: option, answerSeq: seq + 1, account, notes, surface, ...(idem === null ? {} : { idempotencyKey: idem }),
+      }, now);
+      const response = { decisionId, settledOption: option, answerSeq: seq + 1, seq: eventSeq };
+      if (idem !== null) this.storeReceipt(account, "answer", idem, digest, response, now);
+      return response;
     });
+    if ("reused" in out) return fail("CONFLICT", { reason: "RECEIPT_REUSED" });
     if ("conflict" in out) return fail("CONFLICT", { answerSeq: out.conflict });
-    return json({ decisionId, settledOption: option, answerSeq: out.answerSeq });
+    if ("replay" in out) return json({ ...out.replay, replayed: true });
+    return json(out);
   }
 
   private comment(role: string | null, account: string, body: Record<string, unknown>): Response {
@@ -394,9 +560,156 @@ export class TenantDO {
     const text4k = text(body["body"], 4000);
     const section = body["sectionId"];
     if (!text4k || (section !== undefined && (typeof section !== "string" || !ID.test(section)))) return fail("BAD_REQUEST");
-    const id = newId("cm", this.deps.now());
-    this.sql(`INSERT INTO comments (comment_id, page_id, section_id, account, body, created_at) VALUES (?, ?, ?, ?, ?, ?)`, id, p.pageId, section ?? null, account, text4k, this.deps.now());
-    return json({ commentId: id });
+    const clientId = body["clientId"] === undefined ? null : text(body["clientId"], 128);
+    if (body["clientId"] !== undefined && !clientId) return fail("BAD_REQUEST");
+    const now = this.deps.now();
+    const slugs = this.slugs(p.pageId);
+    const out = this.state.storage.transactionSync(() => {
+      if (clientId !== null) {
+        const prior = this.sql(`SELECT comment_id FROM comments WHERE account = ? AND client_id = ?`, account, clientId)[0];
+        if (prior) return { commentId: str(prior["comment_id"]), replayed: true };
+      }
+      const id = newId("cm", now);
+      this.sql(`INSERT INTO comments (comment_id, page_id, section_id, account, body, created_at, client_id) VALUES (?, ?, ?, ?, ?, ?, ?)`, id, p.pageId, section ?? null, account, text4k, now, clientId);
+      const seq = this.emit("comment", slugs.project, slugs.page, {
+        commentId: id, sectionId: section ?? null, account, body: text4k, ...(clientId === null ? {} : { clientId }),
+      }, now);
+      return { commentId: id, seq };
+    });
+    return json(out);
+  }
+
+  /** Monotonic change feed after a cursor (viewer+). */
+  private events(role: string | null, body: Record<string, unknown>): Response {
+    if (rank(role) < rank("viewer")) return fail("NOT_FOUND");
+    const after = body["after"] ?? 0;
+    const limitRaw = body["limit"] ?? 100;
+    if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) return fail("BAD_REQUEST");
+    if (typeof limitRaw !== "number" || !Number.isSafeInteger(limitRaw)) return fail("BAD_REQUEST");
+    const limit = Math.max(1, Math.min(MAX_EVENTS_PAGE, limitRaw));
+    const rows = this.sql(`SELECT seq, kind, project, page, data, created_at FROM events WHERE seq > ? ORDER BY seq LIMIT ?`, after, limit + 1);
+    const more = rows.length > limit;
+    const events = rows.slice(0, limit).map((r) => ({
+      seq: num(r["seq"]),
+      kind: str(r["kind"]),
+      project: str(r["project"]),
+      page: str(r["page"]),
+      at: num(r["created_at"]),
+      ...(JSON.parse(str(r["data"])) as Record<string, unknown>),
+    }));
+    const head = num(this.sql(`SELECT COALESCE(MAX(seq), 0) AS head FROM events`)[0]?.["head"]);
+    return json({ events, next: events.length ? events[events.length - 1]!.seq : after, more, head });
+  }
+
+  /** Pages with their open decisions, for the web inbox (viewer+). */
+  private inbox(role: string | null, account: string): Response {
+    if (rank(role) < rank("viewer")) return fail("NOT_FOUND");
+    const pages = this.sql(
+      `SELECT p.page_id, p.slug AS page, j.slug AS project, p.current_version,
+         (SELECT COUNT(*) FROM decisions d WHERE d.page_id = p.page_id) AS total,
+         (SELECT COUNT(*) FROM decisions d WHERE d.page_id = p.page_id AND d.settled_option IS NULL) AS open,
+         (SELECT COUNT(*) FROM comments c WHERE c.page_id = p.page_id) AS comments,
+         (SELECT COALESCE(MAX(e.seq), 0) FROM events e WHERE e.project = j.slug AND e.page = p.slug) AS last_seq
+       FROM pages p JOIN projects j ON j.project_id = p.project_id ORDER BY last_seq DESC, p.page_id LIMIT 200`,
+    );
+    return json({
+      account,
+      role,
+      pages: pages.map((r) => ({
+        project: str(r["project"]),
+        page: str(r["page"]),
+        version: num(r["current_version"]),
+        decisions: num(r["total"]),
+        open: num(r["open"]),
+        comments: num(r["comments"]),
+        questions: this.sql(`SELECT question FROM decisions WHERE page_id = ? AND settled_option IS NULL ORDER BY key LIMIT 3`, r["page_id"]).map((q) => str(q["question"])),
+      })),
+    });
+  }
+
+  /** Page read model for the web UI: decisions with labels, answer history and comment times. */
+  private webPage(role: string | null, account: string, body: Record<string, unknown>): Response {
+    const p = this.page(body["project"], body["page"]);
+    if (rank(role) < rank("viewer") || !p) return fail("NOT_FOUND");
+    const decisions = this.decisionsFor(p.pageId, account).map((d) => ({
+      ...d,
+      history: this.sql(`SELECT account, option_id, seq, notes, created_at FROM answers WHERE decision_id = ? ORDER BY seq DESC LIMIT 10`, d["decisionId"]).map((a) => ({
+        account: str(a["account"]), optionId: str(a["option_id"]), seq: num(a["seq"]), notes: str(a["notes"]), at: num(a["created_at"]),
+      })),
+    }));
+    const comments = this.sql(`SELECT comment_id, section_id, account, body, created_at FROM comments WHERE page_id = ? ORDER BY created_at, comment_id LIMIT 500`, p.pageId);
+    return json({
+      ...p,
+      role,
+      account,
+      decisions,
+      comments: comments.map((c) => ({ commentId: str(c["comment_id"]), sectionId: c["section_id"] === null ? null : str(c["section_id"]), author: str(c["account"]), body: str(c["body"]), at: num(c["created_at"]), untrusted: true })),
+    });
+  }
+
+  /** Stores a one-time browser sign-in code (only its hash) for a member. */
+  private handoffCreate(role: string | null, account: string, body: Record<string, unknown>): Response {
+    if (rank(role) < rank("viewer")) return fail("NOT_FOUND");
+    const codeHash = text(body["codeHash"], 64);
+    const next = text(body["next"], 512);
+    if (!codeHash || !/^[0-9a-f]{64}$/.test(codeHash) || !next) return fail("BAD_REQUEST");
+    const now = this.deps.now();
+    this.state.storage.transactionSync(() => {
+      this.sql(`DELETE FROM handoffs WHERE expires_at < ?`, now);
+      this.sql(`INSERT INTO handoffs (code_hash, account, next, expires_at) VALUES (?, ?, ?, ?)`, codeHash, account, next, now + HANDOFF_TTL_MS);
+    });
+    return json({ expiresAt: now + HANDOFF_TTL_MS });
+  }
+
+  /** Redeems a handoff code exactly once, while unexpired and the account is still a member. */
+  private handoffRedeem(body: Record<string, unknown>): Response {
+    const codeHash = text(body["codeHash"], 64);
+    if (!codeHash) return fail("NOT_FOUND");
+    const now = this.deps.now();
+    const out = this.state.storage.transactionSync(() => {
+      const row = this.sql(`SELECT account, next, expires_at, used FROM handoffs WHERE code_hash = ?`, codeHash)[0];
+      if (!row || num(row["used"]) !== 0 || num(row["expires_at"]) <= now) return null;
+      this.sql(`UPDATE handoffs SET used = 1 WHERE code_hash = ? AND used = 0`, codeHash);
+      if (this.role(str(row["account"])) === null) return null;
+      return { account: str(row["account"]), next: str(row["next"]) };
+    });
+    return out ? json(out) : fail("NOT_FOUND");
+  }
+
+  /**
+   * First request of a verified Tamma seat: provisions the workspace on first use (the first
+   * seat owns it), joins later seats of the same workspace at the default role unless an admin
+   * removed them, and fences the DPoP proof id against replay.
+   */
+  private seatLogin(tenant: string, bound: string | null, body: Record<string, unknown>): Response {
+    const account = text(body["account"], 64);
+    const jti = body["jti"] === undefined ? null : text(body["jti"], 128);
+    const jtiExpiresAt = body["jtiExpiresAt"];
+    if (!account || !/^[a-z0-9_.-]{1,64}$/.test(account)) return fail("BAD_REQUEST");
+    if (jti !== null && (typeof jtiExpiresAt !== "number" || !Number.isSafeInteger(jtiExpiresAt))) return fail("BAD_REQUEST");
+    const now = this.deps.now();
+    const out = this.state.storage.transactionSync(() => {
+      if (jti !== null) {
+        this.sql(`DELETE FROM dpop_jtis WHERE expires_at < ?`, now);
+        if (this.sql(`SELECT 1 FROM dpop_jtis WHERE jti = ?`, jti)[0]) return { replay: true as const };
+        this.sql(`INSERT INTO dpop_jtis (jti, expires_at) VALUES (?, ?)`, jti, jtiExpiresAt);
+      }
+      let provisioned = false;
+      if (bound === null) {
+        this.setMeta("tenant_id", tenant);
+        this.setMeta("grant_generation", "1");
+        this.setMeta("key_epoch", "1");
+        this.sql(`INSERT INTO members (account, role) VALUES (?, 'owner')`, account);
+        provisioned = true;
+      } else if (this.role(account) === null) {
+        if (this.sql(`SELECT 1 FROM removed_accounts WHERE account = ?`, account)[0]) return { removed: true as const };
+        this.sql(`INSERT INTO members (account, role) VALUES (?, ?)`, account, SEAT_DEFAULT_ROLE);
+      }
+      return { role: this.role(account), provisioned };
+    });
+    if ("replay" in out) return fail("UNAUTHENTICATED");
+    if ("removed" in out) return fail("NOT_FOUND");
+    return json({ tenantId: tenant, account, role: out.role, provisioned: out.provisioned });
   }
 
   private liveAccess(role: string | null, body: Record<string, unknown>): Response {

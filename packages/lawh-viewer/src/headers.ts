@@ -12,8 +12,19 @@ export interface ContentHeaderOptions {
 
 const ORIGIN = /^https:\/\/[a-z0-9.-]+(?::\d{1,5})?$/;
 
+/**
+ * The Tamma Desktop shell's own document origins (Tauri: `tauri://localhost` on macOS/Linux,
+ * `http(s)://tauri.localhost` on Windows). They are exact, fixed values, so hosted content can
+ * render in the Desktop Decisions tab without allowing any other non-https ancestor.
+ */
+export const DESKTOP_FRAME_ANCESTORS = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"] as const;
+
+function allowedAncestor(origin: string): boolean {
+  return ORIGIN.test(origin) || (DESKTOP_FRAME_ANCESTORS as readonly string[]).includes(origin);
+}
+
 export function contentSecurityPolicy(frameAncestors: readonly string[]): string {
-  if (frameAncestors.length === 0 || frameAncestors.some((o) => !ORIGIN.test(o))) {
+  if (frameAncestors.length === 0 || frameAncestors.some((o) => !allowedAncestor(o))) {
     throw new RangeError("frame-ancestors must list exact https origins");
   }
   return [

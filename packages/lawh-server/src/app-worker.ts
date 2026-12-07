@@ -10,12 +10,25 @@
  *   POST /api/t/:tenant/p/:project/pages/:page/content-url           signed content URL (≤ 4 h)
  *   POST /api/t/:tenant/members                                      grant change (admin+) → fence
  *   GET  /api/t/:tenant/p/:project/live                              live socket (viewer+)
+ *   GET  /api/me                                                     Seat sign-in: workspace tenant (auto-provisioned)
+ *   GET  /api/t/:tenant/events?after=N                               monotonic change feed (viewer+)
+ *   GET  /api/t/:tenant/live                                         tenant feed socket: `{type:"hint",seq}`
+ *   POST /api/t/:tenant/handoff                                      one-time browser sign-in link (Seat only)
+ *
+ * Web UI (server-rendered, no script; HttpOnly `__Host-` session cookie):
+ *   GET  /  ·  /auth/handoff?code=  ·  POST /auth/sign-out
+ *   GET  /t/:tenant/inbox  ·  GET /t/:tenant/p/:project/pages/:page
+ *   POST /t/:tenant/p/:project/pages/:page/answer | /comment          (exact Origin + CSRF form token)
+ *
+ * Callers sign in with their Tamma account: Tamma Desktop sends its Seat JWT plus a DPoP proof
+ * (`seat-auth.ts`); the first verified seat of a workspace provisions its tenant. Browsers get
+ * a 12-hour cookie session from a one-time handoff code minted by Desktop.
  *
  * Unknown and unauthorized resources share one 404. Human writes need the exact app Origin
  * plus same-origin fetch metadata.
  */
 
-import { MAX_TTL_MS, signVersionUrl } from "@tamma/lawh-viewer";
+import { b64url, MAX_TTL_MS, signVersionUrl } from "@tamma/lawh-viewer";
 
 import { contentNotFound, fail, json, readJson } from "./http.js";
 import { ID, newId, ulid } from "./ids.js";
@@ -25,7 +38,9 @@ import { checkManifest, type IncomingFile } from "./manifest.js";
 import { humanWriteAllowed, isWrite } from "./origin.js";
 import { blobKey, ScopedBucket } from "./r2-paths.js";
 import type { LawhEnv } from "./runtime.js";
-import { bearer, verifySession } from "./session.js";
+import { DPOP_WINDOW_MS, looksLikeJwt, seatKeys, verifySeat, type FetchLike } from "./seat-auth.js";
+import { bearer, clearSessionCookie, csrfToken, issueSession, readCookie, SESSION_COOKIE, sessionCookie, verifySession, WEB_SESSION_TTL_MS } from "./session.js";
+import { CSS, CSS_PATH, htmlResponse, inboxPage, noticeText, pageHref, pageView, readForm, signInPage, type InboxPage, type WebComment, type WebDecision } from "./web.js";
 import { INTERNAL_TENANT, TenantDO } from "./tenant-do.js";
 
 export { LiveDO, TenantDO };
@@ -35,6 +50,8 @@ const MAX_PUBLISH_BODY = 140 * 1024 * 1024;
 
 export interface AppOptions {
   readonly now: number;
+  /** Fetches the Tamma seat key set (tests inject a fake; production uses `fetch`). */
+  readonly fetchKeys?: FetchLike;
 }
 
 async function tenantCall(env: LawhEnv, tenantId: string, body: Record<string, unknown>): Promise<Response> {
@@ -200,19 +217,246 @@ export async function drainPendingBlobDeletes(
   return { deleted, failed };
 }
 
+/** The tenant-wide live object that carries change-feed hints (`seq` only, never content). */
+export const FEED_PROJECT = "_feed";
+
+interface Principal {
+  readonly account: string;
+  readonly tenantId: string;
+  /** `seat`: Tamma Desktop (Seat JWT + DPoP); `bearer`: hosted session token; `cookie`: browser. */
+  readonly via: "seat" | "bearer" | "cookie";
+  readonly token: string;
+}
+
+type AuthResult = Principal | { readonly error: "UNAUTHENTICATED" | "NOT_FOUND" };
+
+async function seatLogin(env: LawhEnv, tenantId: string, account: string, jti: string, now: number): Promise<Response> {
+  return tenantCall(env, tenantId, { op: "seat_login", account, jti, jtiExpiresAt: now + 2 * DPOP_WINDOW_MS });
+}
+
+/** Resolves the caller: a Seat JWT (+ DPoP) first, then a hosted session bearer, then the cookie. */
+async function authenticate(request: Request, env: LawhEnv, url: URL, options: AppOptions): Promise<AuthResult> {
+  const token = bearer(request);
+  if (token && looksLikeJwt(token)) {
+    const keys = await seatKeys(env.TAMMA_SEAT_KEYS_URL, options.now, options.fetchKeys ?? defaultFetch);
+    const id = await verifySeat(
+      { method: request.method, path: url.pathname, bearer: token, dpop: request.headers.get("dpop"), deviceKey: request.headers.get("x-tamma-device-key") },
+      keys,
+      options.now,
+    );
+    if (!id) return { error: "UNAUTHENTICATED" };
+    const r = await seatLogin(env, id.tenantId, id.account, id.jti, options.now);
+    if (r.status === 401) return { error: "UNAUTHENTICATED" };
+    if (!r.ok) return { error: "NOT_FOUND" };
+    return { account: id.account, tenantId: id.tenantId, via: "seat", token };
+  }
+  const query = url.searchParams.get("session");
+  const raw = token ?? query;
+  if (raw) {
+    const s = await verifySession(env.LAWH_SEED_HEX, raw, options.now);
+    return s ? { account: s.account, tenantId: s.tenantId, via: "bearer", token: raw } : { error: "UNAUTHENTICATED" };
+  }
+  const cookie = readCookie(request, SESSION_COOKIE);
+  const s = await verifySession(env.LAWH_SEED_HEX, cookie, options.now);
+  return s && cookie ? { account: s.account, tenantId: s.tenantId, via: "cookie", token: cookie } : { error: "UNAUTHENTICATED" };
+}
+
+const defaultFetch: FetchLike = (u) => fetch(u, { headers: { accept: "application/json" } });
+
+/** Writes from Tamma Desktop are sender-constrained (DPoP); a browser write needs the exact app origin. */
+function writeAllowed(request: Request, p: Principal, appOrigin: string): boolean {
+  if (!isWrite(request.method)) return true;
+  if (p.via === "seat") {
+    const origin = request.headers.get("origin");
+    return origin === null || origin === appOrigin;
+  }
+  return humanWriteAllowed(request, appOrigin);
+}
+
+async function feedHint(env: LawhEnv, tenantId: string, seq: unknown): Promise<void> {
+  if (typeof seq !== "number") return;
+  try {
+    await liveCall(env, tenantId, FEED_PROJECT, "/hint", { method: "POST", body: JSON.stringify({ seq }), headers: { "content-type": "application/json" } });
+  } catch {
+    // Best-effort push: Desktop's cursor sync never depends on the hint arriving.
+  }
+}
+
+async function signedContentUrl(env: LawhEnv, tenantId: string, p: { pageId: string; projectId: string; version: number; grantGeneration: number; keyEpoch: number }, now: number) {
+  const signed = await signVersionUrl(
+    await contentKey(env.LAWH_SEED_HEX, tenantId, p.keyEpoch),
+    { tenantId, projectId: p.projectId, pageId: p.pageId, version: p.version },
+    { now, ttlMs: MAX_TTL_MS, keyEpoch: p.keyEpoch, audience: env.CONTENT_AUDIENCE, grantGeneration: p.grantGeneration },
+  );
+  return { url: `${env.CONTENT_ORIGIN}/s/${signed.token}${signed.path}`, expiresAt: signed.expiresAt };
+}
+
+function sha256Hex(text: string): Promise<string> {
+  return crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)).then((d) => Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join(""));
+}
+
+const HANDOFF_CODE = /^([a-z0-9_-]{1,64})\.([A-Za-z0-9_-]{43})$/;
+const WEB_PAGE = /^\/t\/([a-z0-9_-]{1,64})\/p\/([a-z0-9_-]{1,64})\/pages\/([a-z0-9_-]{1,64})(?:\/(answer|comment))?$/;
+const WEB_INBOX = /^\/t\/([a-z0-9_-]{1,64})(?:\/inbox)?\/?$/;
+const TENANT_API = /^\/api\/t\/([a-z0-9_-]{1,64})\/(events|handoff|live)$/;
+
+/** A same-origin path inside the tenant (never another origin, scheme or tenant). */
+function safeNext(tenantId: string, next: unknown): string | null {
+  if (typeof next !== "string" || next.length > 512) return null;
+  if (next === `/t/${tenantId}/inbox` || WEB_PAGE.exec(next)?.[1] === tenantId) return next;
+  return null;
+}
+
+function redirect(location: string, extra: Record<string, string> = {}): Response {
+  return new Response(null, { status: 303, headers: { location, "cache-control": "no-store", "referrer-policy": "no-referrer", ...extra } });
+}
+
+async function handleWeb(request: Request, env: LawhEnv, url: URL, options: AppOptions): Promise<Response> {
+  const path = url.pathname;
+  const html = (body: string, status = 200, extra: Record<string, string> = {}) => htmlResponse(body, env.CONTENT_ORIGIN, status, extra);
+  if (path === CSS_PATH) {
+    return new Response(CSS, { headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" } });
+  }
+  if (path === "/auth/handoff") {
+    if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+    const code = url.searchParams.get("code") ?? "";
+    const m = HANDOFF_CODE.exec(code);
+    if (!m) return html(signInPage("That sign-in link is not valid. Open the page from Tamma Desktop again."), 401);
+    const tenantId = m[1] ?? "";
+    const r = await tenantCall(env, tenantId, { op: "handoff_redeem", codeHash: await sha256Hex(code) });
+    if (!r.ok) return html(signInPage("That sign-in link expired or was already used. Open the page from Tamma Desktop again."), 401);
+    const out = (await r.json()) as { account: string; next: string };
+    const token = await issueSession(env.LAWH_SEED_HEX, { account: out.account, tenantId, expiresAt: options.now + WEB_SESSION_TTL_MS });
+    return redirect(safeNext(tenantId, out.next) ?? `/t/${tenantId}/inbox`, { "set-cookie": sessionCookie(token, WEB_SESSION_TTL_MS) });
+  }
+  if (path === "/auth/sign-out") {
+    if (request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
+    if (!humanWriteAllowed(request, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
+    return redirect("/", { "set-cookie": clearSessionCookie() });
+  }
+
+  const cookie = readCookie(request, SESSION_COOKIE);
+  const session = await verifySession(env.LAWH_SEED_HEX, cookie, options.now);
+  if (path === "/" || path === "") {
+    return session ? redirect(`/t/${session.tenantId}/inbox`) : html(signInPage());
+  }
+  const page = WEB_PAGE.exec(path);
+  const inbox = page ? null : WEB_INBOX.exec(path);
+  if (!page && !inbox) return html(signInPage("Page not found."), 404);
+  const tenantId = (page ?? inbox)?.[1] ?? "";
+  if (!session || !cookie) return html(signInPage(), 401);
+  // A session never crosses tenants: answer exactly like an unknown page.
+  if (session.tenantId !== tenantId) return html(signInPage("Page not found."), 404);
+  const account = session.account;
+
+  if (inbox) {
+    if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+    const r = await tenantCall(env, tenantId, { op: "inbox", account });
+    if (!r.ok) return html(signInPage("Page not found."), 404);
+    const data = (await r.json()) as { pages: InboxPage[] };
+    return html(inboxPage(tenantId, data.pages));
+  }
+
+  const [, , project = "", pageSlug = "", action] = page ?? [];
+  const base = pageHref(tenantId, project, pageSlug);
+  if (action) {
+    if (request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
+    if (!humanWriteAllowed(request, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
+    const form = await readForm(request, 16_384);
+    if (!form || form.get("csrf") !== (await csrfToken(cookie))) return fail("FORBIDDEN_ORIGIN");
+    if (action === "answer") {
+      const expectedSeq = Number(form.get("expectedSeq"));
+      const notes = (form.get("notes") ?? "").trim();
+      const r = await tenantCall(env, tenantId, {
+        op: "answer", account, project, page: pageSlug, surface: "web",
+        decisionId: form.get("decisionId"), optionId: form.get("optionId"),
+        expectedSeq: Number.isSafeInteger(expectedSeq) ? expectedSeq : -1,
+        ...(notes ? { notes } : {}),
+      });
+      if (r.ok) await feedHint(env, tenantId, ((await r.json()) as { seq?: unknown }).seq);
+      return redirect(`${base}?m=${r.ok ? "answered" : r.status === 409 ? "conflict" : "invalid"}`);
+    }
+    const body = (form.get("body") ?? "").trim();
+    const r = await tenantCall(env, tenantId, { op: "comment", account, project, page: pageSlug, body });
+    if (r.ok) await feedHint(env, tenantId, ((await r.json()) as { seq?: unknown }).seq);
+    return redirect(`${base}?m=${r.ok ? "commented" : "invalid"}`);
+  }
+  if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+  const r = await tenantCall(env, tenantId, { op: "web_page", account, project, page: pageSlug });
+  if (!r.ok) return html(signInPage("Page not found."), 404);
+  const view = (await r.json()) as { pageId: string; projectId: string; version: number; role: string; decisions: WebDecision[]; comments: WebComment[] };
+  const meta = (await (await tenantCall(env, tenantId, { op: "page", account, project, page: pageSlug })).json()) as { grantGeneration: number; keyEpoch: number };
+  const signed = await signedContentUrl(env, tenantId, { ...view, ...meta }, options.now);
+  const notice = noticeText(url.searchParams.get("m"));
+  return html(
+    pageView({
+      tenant: tenantId, project, page: pageSlug, version: view.version, account, role: view.role,
+      contentUrl: signed.url, csrf: await csrfToken(cookie), decisions: view.decisions, comments: view.comments,
+      ...(notice ? { notice } : {}),
+    }),
+  );
+}
+
 export async function handleApp(request: Request, env: LawhEnv, options: AppOptions): Promise<Response> {
   const url = new URL(request.url);
   if (url.origin !== env.APP_ORIGIN) return fail("NOT_FOUND");
   if (url.pathname === "/healthz") return json({ ok: true });
-  const m = ROUTE.exec(url.pathname);
-  if (!m) return fail("NOT_FOUND");
-  const [, tenantId = "", project, live, page, action, members] = m;
-  if (isWrite(request.method) && !humanWriteAllowed(request, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
-  const session = await verifySession(env.LAWH_SEED_HEX, bearer(request) ?? url.searchParams.get("session"), options.now);
-  if (!session) return fail("UNAUTHENTICATED");
+  if (!url.pathname.startsWith("/api/")) return handleWeb(request, env, url, options);
+
+  const isSeat = (bearer(request) ?? "").split(".").length === 3;
+  if (isWrite(request.method) && !isSeat && !humanWriteAllowed(request, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
+
+  if (url.pathname === "/api/me") {
+    if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+    const p = await authenticate(request, env, url, options);
+    if ("error" in p) return fail(p.error);
+    const r = await tenantCall(env, p.tenantId, { op: "inbox", account: p.account });
+    if (!r.ok) return fail("NOT_FOUND");
+    const data = (await r.json()) as { role: string };
+    return json({ tenantId: p.tenantId, account: p.account, role: data.role, appOrigin: env.APP_ORIGIN, contentOrigin: env.CONTENT_ORIGIN });
+  }
+
+  const tenantRoute = TENANT_API.exec(url.pathname);
+  const m = tenantRoute ? null : ROUTE.exec(url.pathname);
+  if (!tenantRoute && !m) return fail("NOT_FOUND");
+  const auth = await authenticate(request, env, url, options);
+  if ("error" in auth) return fail(auth.error === "NOT_FOUND" ? "NOT_FOUND" : "UNAUTHENTICATED");
+  if (!writeAllowed(request, auth, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
+  const account = auth.account;
+
+  if (tenantRoute) {
+    const [, tenantId = "", what] = tenantRoute;
+    if (auth.tenantId !== tenantId) return fail("NOT_FOUND");
+    if (what === "events") {
+      if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+      const after = Number(url.searchParams.get("after") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      return tenantCall(env, tenantId, { op: "events", account, after, limit });
+    }
+    if (what === "handoff") {
+      if (request.method !== "POST" || auth.via !== "seat") return fail("METHOD_NOT_ALLOWED");
+      const body = await readJson(request, 2048);
+      const next = safeNext(tenantId, body?.["next"]) ?? `/t/${tenantId}/inbox`;
+      const code = `${tenantId}.${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+      const r = await tenantCall(env, tenantId, { op: "handoff_create", account, codeHash: await sha256Hex(code), next });
+      if (!r.ok) return r;
+      const out = (await r.json()) as { expiresAt: number };
+      return json({ url: `${env.APP_ORIGIN}/auth/handoff?code=${code}`, expiresAt: out.expiresAt });
+    }
+    // Tenant-wide live feed: content-free `{type: "hint", seq}` pushes for Desktop sync.
+    if (request.method !== "GET" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return fail("BAD_REQUEST");
+    const r = await tenantCall(env, tenantId, { op: "feed_access", account });
+    if (!r.ok) return fail("NOT_FOUND");
+    const access = (await r.json()) as { grantGeneration: number };
+    return liveCall(env, tenantId, FEED_PROJECT, "/connect", {
+      method: "GET",
+      headers: { upgrade: "websocket", [INTERNAL.subject]: account, [INTERNAL.generation]: String(access.grantGeneration) },
+    });
+  }
+
+  const [, tenantId = "", project, live, page, action, members] = m ?? [];
   // A session never crosses tenants: answer exactly like an unknown tenant.
-  if (session.tenantId !== tenantId) return fail("NOT_FOUND");
-  const account = session.account;
+  if (auth.tenantId !== tenantId) return fail("NOT_FOUND");
 
   if (members && !project) {
     if (request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
@@ -221,7 +465,7 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
     const r = await tenantCall(env, tenantId, { op: "member_set", account, target: body["account"], role: body["role"] ?? null });
     if (!r.ok) return r;
     const out = (await r.json()) as { grantGeneration: number; projectIds: string[] };
-    for (const pid of out.projectIds) {
+    for (const pid of [...out.projectIds, FEED_PROJECT]) {
       await liveCall(env, tenantId, pid, "/fence", { method: "POST", body: JSON.stringify({ grantGeneration: out.grantGeneration }), headers: { "content-type": "application/json" } });
     }
     return json({ grantGeneration: out.grantGeneration });
@@ -257,6 +501,10 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
       }
       const checked = await checkManifest(incoming);
       if (!checked.ok) return fail(checked.code, { reason: checked.reason });
+      const idem = typeof body["idempotencyKey"] === "string" ? body["idempotencyKey"] : undefined;
+      // Binds an idempotency key to exactly these bytes and decisions (a reused key with other content is a 409).
+      const requestDigest = idem === undefined ? undefined : await sha256Hex(JSON.stringify([checked.files.map((f) => [f.path, f.sha256]), body["decisions"] ?? []]));
+      const idemFields = idem === undefined ? {} : { idempotencyKey: idem, requestDigest, project, page };
       const publishId = newId("pb", options.now);
       const staged = checked.files.map((f) => ({
         ...f,
@@ -265,9 +513,12 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
       const plannedKeys = staged.map((f) => f.r2Key);
       // Authorize and durably pre-register staged keys before touching R2 so an outsider cannot
       // fill a tenant's bucket and aborted/failed uploads are never orphaned even if the DO drops.
-      const probe = await tenantCall(env, tenantId, { op: "can_publish", account, publishId, stagedKeys: plannedKeys });
+      const probe = await tenantCall(env, tenantId, { op: "can_publish", account, publishId, stagedKeys: plannedKeys, ...idemFields });
+      if (probe.status === 409) return probe;
       if (!probe.ok) return fail("NOT_FOUND");
-      const probeBody = (await probe.json()) as { hasPendingBlobDeletes?: unknown };
+      const probeBody = (await probe.json()) as { hasPendingBlobDeletes?: unknown; replay?: unknown };
+      // The same publish already committed (a retry after a lost reply): nothing is uploaded again.
+      if (probeBody.replay) return json(probeBody.replay);
       if (probeBody.hasPendingBlobDeletes === true) {
         try {
           await drainPendingBlobDeletes(env, tenantId);
@@ -302,6 +553,7 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
           files,
           decisions: body["decisions"] ?? [],
           expectedBaseVersion: body["expectedBaseVersion"],
+          ...idemFields,
         });
       } catch (error) {
         // Ambiguous outcome: TenantDO may have rolled back, committed before the reply was lost,
@@ -317,30 +569,49 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
         await deleteUncommittedBlobs(env, tenantId, bucket, uncommitted);
         return r;
       }
-      const out = (await r.json()) as { pageId: string; projectId: string; version: number };
+      const out = (await r.json()) as { pageId: string; projectId: string; version: number; seq?: number; replayed?: boolean };
+      if (out.replayed) {
+        // Lost the race to an identical retry: this attempt's staged blobs are not referenced.
+        await deleteUncommittedBlobs(env, tenantId, bucket, written);
+        return json(out);
+      }
       await liveCall(env, tenantId, out.projectId, "/hint", { method: "POST", body: JSON.stringify({ seq: out.version }), headers: { "content-type": "application/json" } });
+      await feedHint(env, tenantId, out.seq);
       return json(out);
     }
     case "answers": {
       const body = await readJson(request, 8192);
       if (!body) return fail("BAD_REQUEST");
-      return tenantCall(env, tenantId, { op: "answer", account, project, page, decisionId: body["decisionId"], optionId: body["optionId"], expectedSeq: body["expectedSeq"] });
+      const r = await tenantCall(env, tenantId, {
+        op: "answer", account, project, page,
+        decisionId: body["decisionId"], decisionKey: body["decisionKey"], optionId: body["optionId"], expectedSeq: body["expectedSeq"],
+        notes: body["notes"], idempotencyKey: body["idempotencyKey"],
+      });
+      if (!r.ok) return r;
+      const out = (await r.json()) as { seq?: number; replayed?: boolean };
+      if (!out.replayed) await feedHint(env, tenantId, out.seq);
+      return json(out);
     }
     case "comments": {
       const body = await readJson(request, 16_384);
       if (!body) return fail("BAD_REQUEST");
-      return tenantCall(env, tenantId, { op: "comment", account, project, page, body: body["body"], sectionId: body["sectionId"] });
+      const r = await tenantCall(env, tenantId, { op: "comment", account, project, page, body: body["body"], sectionId: body["sectionId"], clientId: body["clientId"] });
+      if (!r.ok) return r;
+      const out = (await r.json()) as { seq?: number; replayed?: boolean };
+      if (!out.replayed) await feedHint(env, tenantId, out.seq);
+      return json(out);
     }
     case "content-url": {
       const r = await tenantCall(env, tenantId, { op: "page", account, project, page });
       if (!r.ok) return fail("NOT_FOUND");
       const p = (await r.json()) as { pageId: string; projectId: string; version: number; grantGeneration: number; keyEpoch: number };
-      const signed = await signVersionUrl(
-        await contentKey(env.LAWH_SEED_HEX, tenantId, p.keyEpoch),
-        { tenantId, projectId: p.projectId, pageId: p.pageId, version: p.version },
-        { now: options.now, ttlMs: MAX_TTL_MS, keyEpoch: p.keyEpoch, audience: env.CONTENT_AUDIENCE, grantGeneration: p.grantGeneration },
-      );
-      return json({ url: `${env.CONTENT_ORIGIN}/s/${signed.token}${signed.path}`, expiresAt: signed.expiresAt });
+      const signed = await signedContentUrl(env, tenantId, p, options.now);
+      return json({
+        ...signed,
+        contentOrigin: env.CONTENT_ORIGIN,
+        webUrl: `${env.APP_ORIGIN}${pageHref(tenantId, project ?? "", page)}`,
+        version: p.version,
+      });
     }
     default:
       return contentNotFound();

@@ -6,7 +6,10 @@ name: Deploy Cloudflare Workers (Relay & Lawh)
 # - tamma-relay: zero-knowledge Saqr relay. Staging first, then production.
 # - tamma-lawh-app + tamma-lawh-content: hosted Reading Room. Deployed only when the
 #   repo/org variables LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN are set; the two
-#   origins must be different registrable hosts.
+#   origins must be different registrable hosts. Tamma account sign-in (Seat JWT + DPoP from
+#   Tamma Desktop, browser handoff into an HttpOnly session cookie) is on when the variable
+#   LAWH_SEAT_KEYS_URL points at tamma-desktop-web's /.well-known/tamma-seat-keys.json (https);
+#   without it the Workers fail closed for seat callers.
 
 on:
   push:
@@ -64,6 +67,8 @@ jobs:
           pnpm --filter @tamma/relay opacity:check
       - name: Lawh gates
         run: |
+          pnpm --filter @tamma/lawh-viewer typecheck
+          pnpm --filter @tamma/lawh-viewer test
           pnpm --filter @tamma/lawh-server typecheck
           pnpm --filter @tamma/lawh-server test
 
@@ -121,6 +126,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       APP_ORIGIN: ${{ vars.LAWH_APP_ORIGIN }}
       CONTENT_ORIGIN: ${{ vars.LAWH_CONTENT_ORIGIN }}
+      SEAT_KEYS_URL: ${{ vars.LAWH_SEAT_KEYS_URL }}
     steps:
       - name: Check configuration
         id: cfg
@@ -131,7 +137,13 @@ jobs:
           elif [ "$APP_ORIGIN" = "$CONTENT_ORIGIN" ]; then
             echo "::error::LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN must differ."
             exit 1
+          elif [ -n "$SEAT_KEYS_URL" ] && [ "${SEAT_KEYS_URL#https://}" = "$SEAT_KEYS_URL" ]; then
+            echo "::error::LAWH_SEAT_KEYS_URL must be an https:// URL."
+            exit 1
           else
+            if [ -z "$SEAT_KEYS_URL" ]; then
+              echo "::warning::LAWH_SEAT_KEYS_URL is not set; Tamma account sign-in to hosted Lawh stays off."
+            fi
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v4
@@ -156,11 +168,11 @@ jobs:
       - name: Deploy app Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+        run: $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" --var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"
       - name: Deploy content Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+        run: $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" --var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"
       - name: Ensure shared LAWH_SEED_HEX
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server

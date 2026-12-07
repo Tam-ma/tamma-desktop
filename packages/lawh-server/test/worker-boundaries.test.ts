@@ -38,7 +38,7 @@ it("stores base64 uploads byte-for-byte and serves the same metadata for a HEAD 
 });
 
 it.each([
-  ["/unknown", "GET", undefined, 404], ["/api/t/work", "GET", undefined, 404],
+  ["/api/unknown", "GET", undefined, 404], ["/api/t/work", "GET", undefined, 404],
   ["/api/t/work/members", "GET", undefined, 405], ["/api/t/work/members", "POST", "{", 400],
   ["/api/t/work/p/project/live", "GET", undefined, 400], [page, "POST", "{}", 405],
   [page + "/versions", "POST", "{}", 400], [page + "/versions", "POST", '{"files":[null]}', 400],

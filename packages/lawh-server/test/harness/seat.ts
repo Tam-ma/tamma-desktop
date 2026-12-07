@@ -1,0 +1,93 @@
+/**
+ * Test-only Tamma seat issuer and Desktop device: mints Ed25519 Seat JWTs in the exact
+ * tamma-desktop-web shape and DPoP proofs in the exact tamma-brain-client shape. Keys are
+ * generated per run; nothing here is a real credential.
+ */
+import { b64url, utf8 } from "@tamma/lawh-viewer";
+
+import type { FetchLike, SeatKeySet } from "../../src/seat-auth.js";
+
+export const KEYS_URL = "https://id.tamma.example/.well-known/tamma-seat-keys.json";
+export const ISSUER = "tamma-desktop-id";
+
+async function keyPair(): Promise<CryptoKeyPair> {
+  return (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+}
+
+async function rawPublic(k: CryptoKey): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.exportKey("raw", k));
+}
+
+async function sign(k: CryptoKey, text: string): Promise<string> {
+  return b64url(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, k, utf8(text))));
+}
+
+async function sha(text: Uint8Array): Promise<string> {
+  return b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(text))));
+}
+
+export interface Issuer {
+  readonly keySet: SeatKeySet;
+  readonly fetchKeys: FetchLike;
+  /** Count of key-set fetches (cache behaviour). */
+  fetches: number;
+  mint(o: { sub: string; tid: string; jkt: string; nowMs: number; ttlS?: number; iss?: string; aud?: string; kid?: string }): Promise<string>;
+}
+
+export async function issuer(): Promise<Issuer> {
+  const pair = await keyPair();
+  const pub = b64url(await rawPublic(pair.publicKey));
+  const keySet: SeatKeySet = { issuer: ISSUER, audience: "tamma-brain", keys: [{ kid: "seat-1", public_key_b64url: pub }] };
+  const out: Issuer = {
+    keySet,
+    fetches: 0,
+    fetchKeys: async (url: string) => {
+      out.fetches += 1;
+      if (url !== KEYS_URL) return { ok: false, json: async () => ({}) };
+      return { ok: true, json: async () => ({ ...keySet, active_kid: "seat-1", keys: keySet.keys.map((k) => ({ ...k, alg: "EdDSA" })) }) };
+    },
+    async mint(o) {
+      const iat = Math.floor(o.nowMs / 1000);
+      const header = b64url(utf8(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: o.kid ?? "seat-1" })));
+      const claims = b64url(
+        utf8(
+          JSON.stringify({
+            iss: o.iss ?? ISSUER, aud: o.aud ?? "tamma-brain", sub: o.sub, tid: o.tid, iat, nbf: iat, exp: iat + (o.ttlS ?? 900),
+            seat_tier: "pro", tamma_ai_enabled: true, surface: "desktop", cnf: { jkt: o.jkt },
+          }),
+        ),
+      );
+      return `${header}.${claims}.${await sign(pair.privateKey, `${header}.${claims}`)}`;
+    },
+  };
+  return out;
+}
+
+export interface Device {
+  readonly publicKey: string;
+  readonly jkt: string;
+  proof(o: { method: string; path: string; bearer: string; nowMs: number; jti?: string }): Promise<string>;
+}
+
+let counter = 0;
+
+export async function device(): Promise<Device> {
+  const pair = await keyPair();
+  const raw = await rawPublic(pair.publicKey);
+  return {
+    publicKey: b64url(raw),
+    jkt: await sha(raw),
+    async proof(o) {
+      counter += 1;
+      const body = b64url(
+        utf8(
+          JSON.stringify({
+            htm: o.method.toUpperCase(), htu: o.path, iat_ms: o.nowMs, jti: o.jti ?? `jti${String(counter).padStart(8, "0")}${Math.random().toString(16).slice(2, 10)}`,
+            device_id: "dev_test", ath: await sha(utf8(o.bearer)),
+          }),
+        ),
+      );
+      return `${body}.${await sign(pair.privateKey, body)}`;
+    },
+  };
+}

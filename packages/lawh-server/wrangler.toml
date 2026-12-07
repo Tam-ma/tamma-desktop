@@ -31,6 +31,8 @@ bucket_name = "tamma-lawh-blobs"
 [vars]
 APP_ORIGIN = "https://app.lawh.example.invalid"
 CONTENT_ORIGIN = "https://content.lawh.example.invalid"
+# Tamma seat key set (tamma-desktop-web /.well-known/tamma-seat-keys.json). Empty = Tamma sign-in off.
+TAMMA_SEAT_KEYS_URL = ""
 CONTENT_AUDIENCE = "lawh-content"
 
 [observability]

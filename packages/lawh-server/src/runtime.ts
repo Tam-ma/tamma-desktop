@@ -72,6 +72,11 @@ export interface LawhEnv {
   readonly CONTENT_AUDIENCE: string;
   /** Secret (`wrangler secret put LAWH_SEED_HEX`): 32-byte deployment seed, hex. Never committed. */
   readonly LAWH_SEED_HEX: string;
+  /**
+   * Tamma account seat keys (tamma-desktop-web `/.well-known/tamma-seat-keys.json`, https).
+   * Unset: Tamma Desktop sign-in is off (fails closed with 401).
+   */
+  readonly TAMMA_SEAT_KEYS_URL?: string;
 }
 
 export const WS_OPEN = 1;
