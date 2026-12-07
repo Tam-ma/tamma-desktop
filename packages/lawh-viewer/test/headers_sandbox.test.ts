@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { contentHeaders, contentSecurityPolicy, fetchDestAllowed, notFoundHeaders } from "../src/headers.js";
+import { contentHeaders, contentSecurityPolicy, DESKTOP_FRAME_ANCESTORS, fetchDestAllowed, notFoundHeaders } from "../src/headers.js";
 import { applyFrameAttributes, assertSandbox, frameAttributes } from "../src/sandbox.js";
 
 describe("content headers", () => {
@@ -20,6 +20,14 @@ describe("content headers", () => {
 
   it("refuses wildcard or non-https ancestors", () => {
     for (const bad of [[], ["*"], ["http://app.example"], ["https://*.example"], ["https://app.example/path"]]) {
+      expect(() => contentSecurityPolicy(bad)).toThrow(RangeError);
+    }
+  });
+
+  it("allows exactly the Tamma Desktop shell origins besides https app origins", () => {
+    const csp = contentSecurityPolicy(["https://app.lawh.example", ...DESKTOP_FRAME_ANCESTORS]);
+    expect(csp).toContain("frame-ancestors https://app.lawh.example tauri://localhost http://tauri.localhost https://tauri.localhost");
+    for (const bad of [["tauri://evil"], ["http://tauri.localhost.evil"], ["tauri://localhost:1"], ["file://"]]) {
       expect(() => contentSecurityPolicy(bad)).toThrow(RangeError);
     }
   });

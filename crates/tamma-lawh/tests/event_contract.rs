@@ -132,6 +132,20 @@ fn exercise(h: &H) {
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(orphan.join(tamma_lawh::ids::ulid(5)), b"x").unwrap();
     h.call("alice", "lawh.gc", json!({"workspace": ws}));
+    // Hosted opt-in, export and erasure records (counts only).
+    let account_key = "ab".repeat(20);
+    h.lawh
+        .set_hosted_consent("alice", &account_key, true)
+        .unwrap();
+    h.lawh.hosted_record_export("alice", 3, 4096).unwrap();
+    h.lawh
+        .hosted_forget(
+            "alice",
+            &account_key,
+            "workspace",
+            &json!({"pages": 3, "answers": 1, "comments": 2}),
+        )
+        .unwrap();
 }
 
 #[test]

@@ -9,6 +9,7 @@ import { handleApp, provisionTenant } from "../src/app-worker.js";
 import { handleContent } from "../src/content-worker.js";
 import { liveObjectName, REVOKED_CLOSE } from "../src/live-do.js";
 import { blobKey, isTenantBlobKey, R2PathError, ScopedBucket } from "../src/r2-paths.js";
+import { euStub } from "../src/runtime.js";
 import { issueSession } from "../src/session.js";
 import { APP, CONTENT, harness, SEED, type Harness } from "./harness/runtime.js";
 
@@ -255,7 +256,7 @@ describe("live objects", () => {
     expect(sa?.closed?.code).toBe(REVOKED_CLOSE);
     expect(sb?.closed).toBeNull();
     // A live object refuses a request routed under another tenant's name.
-    const stub = h.env.LIVE_DO.get(h.env.LIVE_DO.idFromName(liveObjectName("tn_a", a.projectId)));
+    const stub = euStub(h.env.LIVE_DO, liveObjectName("tn_a", a.projectId));
     const cross = await stub.fetch(new Request("https://live.internal/hint", { method: "POST", headers: { "x-lawh-internal-tenant": "tn_b", "x-lawh-internal-project": b.projectId }, body: JSON.stringify({ seq: 9 }) }));
     expect(cross.status).toBe(404);
   });

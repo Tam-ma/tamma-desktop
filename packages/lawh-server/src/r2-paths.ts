@@ -62,9 +62,16 @@ export class ScopedBucket {
     await this.bucket.delete(this.check(key));
   }
 
+  /** Every blob key of the tenant (follows the list cursor until the listing is complete). */
   async list(): Promise<string[]> {
     const prefix = `tenants/${this.tenantId}/blobs/`;
-    const out = await this.bucket.list({ prefix });
-    return out.objects.map((o) => o.key).filter((k) => isTenantBlobKey(this.tenantId, k));
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const out = await this.bucket.list(cursor === undefined ? { prefix } : { prefix, cursor });
+      for (const o of out.objects) if (isTenantBlobKey(this.tenantId, o.key)) keys.push(o.key);
+      if (!out.truncated || !out.cursor) return keys;
+      cursor = out.cursor;
+    }
   }
 }

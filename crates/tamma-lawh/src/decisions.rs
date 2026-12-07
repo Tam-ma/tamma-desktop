@@ -586,6 +586,7 @@ impl Lawh {
             if changed != 1 {
                 return Err(LawhError::conflict("LAWH.DECISION.SEQ_CONFLICT", "another answer was recorded first"));
             }
+            crate::hosted::enqueue_answer(tx, ctx.tid(), &d.page_id, &d.decision_id, &answer_id, p.idempotency_key.as_deref(), now)?;
             let eligible = eligible_deciders(tx, ctx.tid(), &project)?;
             let votes = newest_votes(tx, ctx.tid(), &d.decision_id, d.current_revision, &eligible)?;
             let counts = tally(&votes);
