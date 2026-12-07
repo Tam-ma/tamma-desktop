@@ -2974,8 +2974,8 @@ fn shell_reads_only(cls: &Classification) -> bool {
         })
 }
 
-/// Actions that only read local files, as a plain shell read may be made of. Not `git`
-/// (a repository's config and hooks can run programs) and not a database client.
+/// The local file reads a shell part may be labelled with in a plain shell read. A label alone
+/// never makes a part a read (see [`plain_shell_reads`]).
 const LOCAL_FILE_READS: &[&str] = &[
     "fs.read",
     "fs.read.toolchain",
@@ -2985,37 +2985,53 @@ const LOCAL_FILE_READS: &[&str] = &[
 
 /// The local file reads that name nothing outside the turn's root and its read roots: a read
 /// in the run (`fs.read`, which covers the read roots) or of a fixed toolchain location or
-/// version (`fs.read.toolchain`, such as `node --version`).
+/// version (`fs.read.toolchain`, such as `node --version`). The matcher only ever raises a
+/// part, so a part left at one of these low levels was not raised over a write, delete, run
+/// or unread part.
 const RUN_READS: &[&str] = &["fs.read", "fs.read.toolchain"];
 
-/// The actions of a shell command that only reads local files, or `None`. Strict: the command
-/// is plain words as #315's read check takes them ([`command_list`]: nothing that expands, no
-/// redirection but `2>&1`, `2>/dev/null` or `>/dev/null`), each simple command is the program
-/// its part was classified as (so no `eval`, `sh -c`, `xargs` or `find -exec` hides another
-/// one), no part has a variable or wrapper in front, and every part is a [`LOCAL_FILE_READS`]
-/// action. Anything that writes, deletes or runs a program, or can't be read, is not a read.
+/// The actions of a shell command that only reads local files, or `None`. Strict:
+///
+/// - the command is plain words as #315's read check takes them ([`command_list`]: nothing
+///   that expands, no redirection but `2>&1`, `2>/dev/null` or `>/dev/null`);
+/// - each simple command is the program its part was classified as (so no `eval`, `sh -c`,
+///   `xargs` or `find -exec` hides another one), with no variable or wrapper in front;
+/// - each part is a [`RUN_READS`] action, or a [`LOCAL_FILE_READS`] action whose words pass
+///   #315's positive read grammar ([`plain_read_stage`]) with only the paths left unchecked.
+///
+/// The matcher raises a part to the highest action it sees, so `fs.read.outside` (90) or
+/// `fs.read.secrets` (101) can stand over a write, delete or run that names a path outside
+/// the project or a secret (`cp <state>/tamma.db .`, `rm <state>/.env`): those labels alone
+/// never make a part a read. Anything that writes, deletes or runs a program, `git` (its
+/// config and hooks run programs), or a command that can't be read, is not a read.
 fn plain_shell_reads(cls: &Classification, command: &str) -> Option<Vec<String>> {
     if cls.action_missing() || cls.opaque_wrapper || cls.part_decisions.is_empty() {
         return None;
     }
-    let programs: Vec<String> = command_list(command, true)?
-        .into_iter()
-        .flat_map(|(_, stages)| stages)
-        .map(|stage| stage.split_whitespace().next().unwrap_or("").to_owned())
-        .collect();
-    if programs.len() != cls.part_decisions.len() {
+    let mut stages = Vec::new();
+    for (_, pipeline) in command_list(command, true)? {
+        let piped = pipeline.len() > 1;
+        for stage in pipeline {
+            stages.push((shlex::split(&stage)?, piped));
+        }
+    }
+    if stages.len() != cls.part_decisions.len() {
         return None;
     }
-    let each_reads = programs
+    let each_reads = stages
         .iter()
         .zip(&cls.part_decisions)
-        .all(|(program, p)| {
-            let name = program.rsplit('/').next().unwrap_or(program);
-            !name.is_empty()
-                && name == p.command
+        .all(|((argv, piped), p)| {
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let Some(&program) = words.first() else {
+                return false;
+            };
+            let id = p.action_id.as_str();
+            program == p.command
                 && !p.prefixed
                 && p.reason != SHELL_OPAQUE
-                && LOCAL_FILE_READS.contains(&p.action_id.as_str())
+                && (RUN_READS.contains(&id)
+                    || (LOCAL_FILE_READS.contains(&id) && plain_read_stage(&words, *piped)))
         });
     each_reads.then(|| {
         cls.part_decisions
@@ -3023,6 +3039,20 @@ fn plain_shell_reads(cls: &Classification, command: &str) -> Option<Vec<String>>
             .map(|p| p.action_id.clone())
             .collect()
     })
+}
+
+/// One simple command of a plain shell read, by #315's positive grammar with only the paths
+/// left unchecked: a `cd` to one folder, a stdin filter in a pipeline ([`pipeline_filter`]),
+/// or a read program with only the options it lists ([`read_operands`]). Never `git`.
+fn plain_read_stage(words: &[&str], piped: bool) -> bool {
+    match words {
+        ["cd", path] => !path.is_empty() && !path.starts_with('-'),
+        _ if piped && pipeline_filter(words) => true,
+        _ => read_operands(words).is_some_and(|(args, flags)| {
+            args.iter()
+                .all(|a| flags.contains(a) || !a.starts_with('-'))
+        }),
+    }
 }
 
 /// Every part is a known action that lands only in the run folder: no `ACTION.MISSING`,
@@ -5332,6 +5362,21 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
     let Some((&program, args)) = words.split_first() else {
         return false;
     };
+    if program != "git" {
+        return read_operands(words).is_some_and(|(args, flags)| {
+            args.iter()
+                .all(|a| flags.contains(a) || (!a.starts_with('-') && extra.path(root, cwd, a)))
+        });
+    }
+    git_read_command(args, root, cwd, extra)
+}
+
+/// #315's positive grammar for one read program other than `git` (`cat`, `ls`, `head`,
+/// `tail`, `find`, `grep`, `rg`): the words left to check (the paths it opens, and the flags
+/// it may still carry), with those flags, or `None` for any other program, option or shape.
+/// It says nothing about where the paths are: the caller checks them.
+fn read_operands<'w, 's>(words: &'w [&'s str]) -> Option<(&'w [&'s str], &'static [&'static str])> {
+    let (&program, args) = words.split_first()?;
     let (args, flags): (&[&str], &[&str]) = match program {
         "cat" => (args, &["-n", "-b"]),
         "ls" => (args, &["-a", "-l", "-la", "-al", "-lh"]),
@@ -5354,12 +5399,12 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
                     "-name" if predicates.next().is_some_and(|s| !s.contains('/')) => {}
                     "-maxdepth" if predicates.next().is_some_and(|s| s.parse::<u32>().is_ok()) => {}
                     "-print" => {}
-                    _ => return false,
+                    _ => return None,
                 }
             }
             (&args[..first], &[])
         }
-        "rg" if args == ["--files"] => return true,
+        "rg" if args == ["--files"] => (&[], &[]),
         "grep" | "rg" => {
             // rg reads some of grep's letters differently (`-E` names an encoding there, `-r`
             // takes a replacement, `-A` and friends are not parsed here): only plain flags.
@@ -5371,123 +5416,115 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
                     .count(),
             };
             let args = &args[skip..];
-            let Some((pattern, paths)) = args.split_first() else {
-                return false;
-            };
+            let (pattern, paths) = args.split_first()?;
             if pattern.starts_with('-') {
-                return false;
+                return None;
             }
             (paths, &[])
         }
-        "git" => {
-            let mut eff_cwd = cwd.to_path_buf();
-            let mut eff_root: &Path = root;
-            let mut in_read_root = false;
-            let mut no_optional_locks = false;
-            let mut fsmonitor_disabled = false;
-            let mut idx = 0;
-            while idx < args.len() {
-                match args[idx] {
-                    "--no-pager" | "-P" | "--literal-pathspecs" => {
-                        idx += 1;
-                    }
-                    "--no-optional-locks" => {
-                        no_optional_locks = true;
-                        idx += 1;
-                    }
-                    "-c" => {
-                        let Some(kv) = args.get(idx + 1).copied() else {
-                            return false;
-                        };
-                        if !is_fsmonitor_false(kv) {
-                            return false;
-                        }
-                        fsmonitor_disabled = true;
-                        idx += 2;
-                    }
-                    w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
-                        fsmonitor_disabled = true;
-                        idx += 1;
-                    }
-                    "-C" => {
-                        let Some(dir) = args.get(idx + 1).copied() else {
-                            return false;
-                        };
-                        let Some((next_cwd, next_root, is_rr)) =
-                            git_chdir_target(root, extra.roots, &eff_cwd, dir)
-                        else {
-                            return false;
-                        };
-                        eff_cwd = next_cwd;
-                        eff_root = next_root;
-                        in_read_root = is_rr;
-                        idx += 2;
-                    }
-                    w if w.starts_with('-') => return false,
-                    _ => break,
-                }
-            }
-            if in_read_root {
-                if !same_git_common_dir(root, &eff_cwd) {
-                    return false;
-                }
-                if extra.git_programs(&eff_cwd).fsmonitor_enabled && !fsmonitor_disabled {
-                    return false;
-                }
-            }
-            match &args[idx..] {
-                // Everyday reads of the worktree (or its original checkout), as before: no
-                // revision but `HEAD`, paths inside the target root. They run only while git
-                // here starts no external diff or text conversion program.
-                [sub @ ("show" | "log" | "diff"), rest @ ..]
-                    if plain_git(sub, rest, eff_root, &eff_cwd) =>
-                {
-                    if in_read_root
-                        && *sub == "diff"
-                        && !no_optional_locks
-                        && !diff_is_index_free(rest)
-                    {
-                        return false;
-                    }
-                    let programs = extra.git_programs(&eff_cwd);
-                    return !programs.other && (diff_programs_off(rest) || !programs.diff);
-                }
-                // The run's own commits: a reviewer reads the change against its base.
-                [sub @ ("show" | "log" | "diff"), rest @ ..] => {
-                    if in_read_root
-                        && *sub == "diff"
-                        && !no_optional_locks
-                        && !diff_is_index_free(rest)
-                    {
-                        return false;
-                    }
-                    return extra.git_read(sub, rest, eff_root, &eff_cwd);
-                }
-                ["status", ..] if extra.git_programs(&eff_cwd).other => return false,
-                ["status", ..] if in_read_root && !no_optional_locks => return false,
-                ["status", rest @ ..] => {
-                    let status_flags = [
-                        "--short",
-                        "--stat",
-                        "--oneline",
-                        "--name-only",
-                        "--porcelain",
-                        "--cached",
-                        "--staged",
-                        "--",
-                    ];
-                    return rest.iter().all(|a| {
-                        status_flags.contains(a)
-                            || (!a.starts_with('-') && contained(eff_root, &eff_cwd, a))
-                    });
-                }
-                _ => return false,
-            }
-        }
-        _ => return false,
+        _ => return None,
     };
-    args.iter()
-        .all(|a| flags.contains(a) || (!a.starts_with('-') && extra.path(root, cwd, a)))
+    Some((args, flags))
+}
+
+/// #315's read grammar for `git` (its arguments after `git`), with the paths it names
+/// checked against the turn's root and read roots.
+fn git_read_command(args: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
+    let mut eff_cwd = cwd.to_path_buf();
+    let mut eff_root: &Path = root;
+    let mut in_read_root = false;
+    let mut no_optional_locks = false;
+    let mut fsmonitor_disabled = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx] {
+            "--no-pager" | "-P" | "--literal-pathspecs" => {
+                idx += 1;
+            }
+            "--no-optional-locks" => {
+                no_optional_locks = true;
+                idx += 1;
+            }
+            "-c" => {
+                let Some(kv) = args.get(idx + 1).copied() else {
+                    return false;
+                };
+                if !is_fsmonitor_false(kv) {
+                    return false;
+                }
+                fsmonitor_disabled = true;
+                idx += 2;
+            }
+            w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
+                fsmonitor_disabled = true;
+                idx += 1;
+            }
+            "-C" => {
+                let Some(dir) = args.get(idx + 1).copied() else {
+                    return false;
+                };
+                let Some((next_cwd, next_root, is_rr)) =
+                    git_chdir_target(root, extra.roots, &eff_cwd, dir)
+                else {
+                    return false;
+                };
+                eff_cwd = next_cwd;
+                eff_root = next_root;
+                in_read_root = is_rr;
+                idx += 2;
+            }
+            w if w.starts_with('-') => return false,
+            _ => break,
+        }
+    }
+    if in_read_root {
+        if !same_git_common_dir(root, &eff_cwd) {
+            return false;
+        }
+        if extra.git_programs(&eff_cwd).fsmonitor_enabled && !fsmonitor_disabled {
+            return false;
+        }
+    }
+    match &args[idx..] {
+        // Everyday reads of the worktree (or its original checkout), as before: no
+        // revision but `HEAD`, paths inside the target root. They run only while git
+        // here starts no external diff or text conversion program.
+        [sub @ ("show" | "log" | "diff"), rest @ ..]
+            if plain_git(sub, rest, eff_root, &eff_cwd) =>
+        {
+            if in_read_root && *sub == "diff" && !no_optional_locks && !diff_is_index_free(rest) {
+                return false;
+            }
+            let programs = extra.git_programs(&eff_cwd);
+            !programs.other && (diff_programs_off(rest) || !programs.diff)
+        }
+        // The run's own commits: a reviewer reads the change against its base.
+        [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+            if in_read_root && *sub == "diff" && !no_optional_locks && !diff_is_index_free(rest) {
+                return false;
+            }
+            extra.git_read(sub, rest, eff_root, &eff_cwd)
+        }
+        ["status", ..] if extra.git_programs(&eff_cwd).other => false,
+        ["status", ..] if in_read_root && !no_optional_locks => false,
+        ["status", rest @ ..] => {
+            let status_flags = [
+                "--short",
+                "--stat",
+                "--oneline",
+                "--name-only",
+                "--porcelain",
+                "--cached",
+                "--staged",
+                "--",
+            ];
+            rest.iter().all(|a| {
+                status_flags.contains(a)
+                    || (!a.starts_with('-') && contained(eff_root, &eff_cwd, a))
+            })
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]

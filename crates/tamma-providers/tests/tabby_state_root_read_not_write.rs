@@ -369,3 +369,84 @@ fn read_tools_on_state_root_are_refused_as_reads_and_write_tools_as_governance_c
         assert_refused_as(&req.tool_name, &decision_req, &outcome, "governance.change");
     }
 }
+
+/// Review of #608: the matcher raises a part to the highest action it sees, so a write, delete
+/// or run that names a secret (`.env`) or a path outside the project can come out as
+/// `fs.read.outside` or `fs.read.secrets`. Those labels never make a command a read: only a
+/// program and options #315's read grammar lists do. Each of these stays `governance.change`.
+#[test]
+fn writes_runs_and_copies_raised_to_read_labels_stay_governance_change() {
+    let (_proj_dir, project, wt, evidence) = make_run("tabby-item4-raised");
+    let policy = policy(&project, vec![project.clone(), evidence.clone()]);
+    let s = STATE.display();
+    let e = evidence.display();
+    let mut wrong = Vec::new();
+    for cmd in [
+        // A secret file named beside the state root.
+        format!("rm {s}/.env"),
+        format!("rm {s}/tamma.db .env"),
+        format!("find {s}/.env -delete"),
+        format!("touch {s}/.env"),
+        format!("sed -i '' 's/a/b/' {s}/.env"),
+        format!("sort -o {s}/.env src/money.js"),
+        format!("sqlite3 {s}/tamma.db .env"),
+        format!("python3 -c 'print(1)' .env {s}/tamma.db"),
+        format!("awk '{{system(\"rm -rf /\")}}' {s}/.env"),
+        format!("rg --pre 'touch foo' x {s}/.env"),
+        format!("unknown_tool .env {s}/tamma.db"),
+        // Copies and archives out of the state root.
+        format!("mv {s}/tamma.db ./stolen.db"),
+        format!("cp {s}/tamma.db ./stolen.db"),
+        format!("tar -cf ./out.tar {s}/tamma.db"),
+        format!("zip ./out.zip {s}/tamma.db"),
+        format!("rsync {s}/tamma.db ./out"),
+        format!("install {s}/tamma.db ./out"),
+        // Options or operands that write.
+        format!("sort -o ./out {s}/tamma.db"),
+        format!("uniq {s}/tamma.db ./out"),
+        format!("sed -i '' -e 'r {s}/tamma.db' src/money.js"),
+        format!("file -C -m {s}/tamma.db"),
+        format!("ls {e} && find {s} -delete"),
+        // git reads config and runs hooks: never a plain read.
+        format!("git config -f {s}/tamma.db user.name evil"),
+        format!("git commit -F {s}/tamma.db"),
+        format!("cd {s} && git status"),
+        format!("git diff --no-index {s}/tamma.db src/money.js"),
+        // Installers and fetches.
+        format!("pip install -r {s}/reqs.txt"),
+        format!("bundle install --gemfile {s}/Gemfile"),
+        format!("curl -o ./out \"file://{s}/tamma.db\""),
+    ] {
+        let (decision_req, outcome) = decide(&policy, &wt, &bash(cmd.clone()));
+        let checked = std::panic::catch_unwind(|| {
+            assert_refused_as(&cmd, &decision_req, &outcome, "governance.change");
+        });
+        if checked.is_err() {
+            wrong.push(cmd);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused as `governance.change`: {wrong:#?}"
+    );
+}
+
+/// The read grammar still takes the plain reads the ruling covers, outside the read roots.
+#[test]
+fn plain_reads_of_state_root_by_the_read_grammar_are_refused_as_reads() {
+    let (_proj_dir, project, wt, _evidence) = make_run("tabby-item4-grammar");
+    let policy = policy(&project, vec![project.clone()]);
+    let s = STATE.display();
+    for cmd in [
+        format!("cat -n {s}/tamma.db"),
+        format!("ls -la {s}"),
+        format!("head -n 5 {s}/tamma.db"),
+        format!("grep -rn x {s} 2>/dev/null | head -20"),
+        format!("find {s} -name '*.db' -maxdepth 2"),
+        format!("ls ; cd {s} && cat tamma.db"),
+        format!("cat {s}/.env"),
+    ] {
+        let (decision_req, outcome) = decide(&policy, &wt, &bash(cmd.clone()));
+        assert_refused_as(&cmd, &decision_req, &outcome, "fs.read.outside");
+    }
+}
