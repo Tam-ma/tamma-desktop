@@ -120,6 +120,8 @@ struct Gate {
     action_id: String,
     level: u8,
     decision: Decision,
+    /// `tamma` (the gate's rules or a person), or `orchestrator` (it answered an agent's ask).
+    by: &'static str,
 }
 
 /// A turn's act-event state (inside [`super::TurnState`]).
@@ -529,11 +531,13 @@ impl LiveTurn {
         action_id: &str,
         level: u8,
         decision: Decision,
+        by: &'static str,
     ) {
         let gate = Gate {
             action_id: action_id.to_owned(),
             level,
             decision,
+            by,
         };
         let key = gate_key(req).to_owned();
         let mut st = self.lock();
@@ -603,7 +607,7 @@ impl LiveTurn {
         let id = (!call_id.is_empty()).then_some(call_id);
         let gate = id.and_then(|id| self.lock().act.gates.get(id).cloned());
         let (decision, by) = match &gate {
-            Some(g) => (g.decision, "tamma"),
+            Some(g) => (g.decision, g.by),
             None => (Decision::Pending, "harness"),
         };
         let (aid, lvl) = gate.as_ref().map_or((action_id.clone(), level), |g| {
@@ -678,7 +682,7 @@ impl LiveTurn {
                 ((o.action_id.clone(), o.level), o.sandbox_off)
             });
         let (action_id, level, decision, by) = match &gate {
-            Some(g) => (g.action_id.clone(), g.level, g.decision, "tamma"),
+            Some(g) => (g.action_id.clone(), g.level, g.decision, g.by),
             None if evicted => (open_action.0, open_action.1, Decision::Unknown, "unknown"),
             None => (open_action.0, open_action.1, Decision::Auto, "harness"),
         };
