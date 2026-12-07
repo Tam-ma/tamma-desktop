@@ -1315,6 +1315,12 @@ impl ClaudeDriver {
                     // Tamma's approval.
                     args.push("--permission-mode=default".into());
                 }
+                if req.no_native_agents {
+                    // An Orchestrator turn's sub-agents run on threads of their own: Claude Code
+                    // starts none. Defense in depth alongside `NATIVE_AGENT_REFUSAL` on stdio.
+                    args.push("--disallowedTools".into());
+                    args.push("Task,Agent".into());
+                }
                 let mcp_file = if servers.is_empty() {
                     None
                 } else {

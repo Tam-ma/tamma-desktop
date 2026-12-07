@@ -5518,6 +5518,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_16",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_2",
       "kind": "durable_state",
       "site": "tx.execute_batch(&format!("
@@ -6926,7 +6934,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [
         "ORC.MESSAGE.APPENDED",
         "ORC.TOOL.APPROVAL_REQUIRED",
@@ -6940,7 +6948,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [
         "(event via helper)"
       ],
@@ -7046,6 +7054,16 @@
       "events": [],
       "file": "crates/tamma-workflows/src/orc/peer.rs",
       "function": "save_outbound",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/subthreads.rs",
+      "function": "finish_side_quest",
       "kind": "durable_state",
       "site": "tx.execute("
     },

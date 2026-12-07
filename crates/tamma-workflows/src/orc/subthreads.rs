@@ -232,7 +232,8 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
         fit(events, share(1)),
     );
 
-    // Each sub-agent: the project's runs, then its background threads.
+    // Each sub-agent: active workflow runs and running background threads take priority so a
+    // large finished background thread can never crowd live work out of the section.
     let mut stmt = conn.prepare(
         "SELECT workflow_id, definition_id,
            CASE WHEN json_extract(escalation, '$.code') = 'not_done'
@@ -244,7 +245,8 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
                 THEN 'unverified' ELSE status END,
            stage_index, graph, params, outputs, updated_at
          FROM workflows WHERE project_id = ?1
-         ORDER BY updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?2",
+         ORDER BY CASE WHEN status IN ('running', 'waiting') THEN 0 ELSE 1 END,
+                  updated_at DESC, created_at DESC, workflow_id DESC LIMIT ?2",
     )?;
     let runs = stmt
         .query_map(params![project, row_limit(share(1))], |r| {
@@ -260,22 +262,17 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut agents = Vec::new();
-    let mut tasks = Vec::new();
-    // Background threads first: they are what the Orchestrator started most recently.
-    for quest in side_quests(conn, project, row_limit(share(1)))? {
-        agents.push(format!(
-            "- background thread {} ({}, \"{}\"): {}; started by {}; result: {}",
-            quest.id, quest.tool, quest.title, quest.state, quest.parent, quest.result
-        ));
-        tasks.push(format!("- background thread {}: {}", quest.id, quest.task));
-    }
+    let mut active_agents = Vec::new();
+    let mut active_tasks = Vec::new();
+    let mut finished_agents = Vec::new();
+    let mut finished_tasks = Vec::new();
     for (id, def, status, stage_index, graph, params, outputs, updated_at) in runs {
         let graph: Vec<crate::engine::StageDef> = serde_json::from_str(&graph).unwrap_or_default();
         let stage = usize::try_from(stage_index)
             .ok()
             .and_then(|i| graph.get(i).map(|s| s.id().to_owned()))
             .unwrap_or_else(|| "-".into());
+        let is_active = matches!(status.as_str(), "running" | "waiting");
         let state = match status.as_str() {
             "running" | "waiting" => {
                 out.runs.push(id.clone());
@@ -289,12 +286,12 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
             "rejected" => "failed (rejected)".to_owned(),
             other => other.to_owned(),
         };
-        agents.push(format!(
+        let agent_line = format!(
             "- run {id} ({def}): {state}; stage {stage} ({} of {}); updated {updated_at}; latest results: {}",
             stage_index.saturating_add(1).min(i64::try_from(graph.len()).unwrap_or(i64::MAX)),
             graph.len(),
             outputs.map_or_else(|| "none yet".into(), |o| crate::issues::fence_untrusted(&o))
-        ));
+        );
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
         let task = [
             params["title"].as_str(),
@@ -305,8 +302,37 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
         .flatten()
         .collect::<Vec<_>>()
         .join(" | ");
-        tasks.push(format!("- run {id}: {task}"));
+        let task_line = format!("- run {id}: {task}");
+        if is_active {
+            active_agents.push(agent_line);
+            active_tasks.push(task_line);
+        } else {
+            finished_agents.push(agent_line);
+            finished_tasks.push(task_line);
+        }
     }
+    let mut finished_quest_agents = Vec::new();
+    let mut finished_quest_tasks = Vec::new();
+    for quest in side_quests(conn, project, row_limit(share(1)))? {
+        let agent_line = format!(
+            "- background thread {} ({}, \"{}\"): {}; started by {}; result: {}",
+            quest.id, quest.tool, quest.title, quest.state, quest.parent, quest.result
+        );
+        let task_line = format!("- background thread {}: {}", quest.id, quest.task);
+        if quest.running {
+            active_agents.push(agent_line);
+            active_tasks.push(task_line);
+        } else {
+            finished_quest_agents.push(agent_line);
+            finished_quest_tasks.push(task_line);
+        }
+    }
+    let mut agents = active_agents;
+    agents.extend(finished_quest_agents);
+    agents.extend(finished_agents);
+    let mut tasks = active_tasks;
+    tasks.extend(finished_quest_tasks);
+    tasks.extend(finished_tasks);
     section(
         &mut out,
         "sub_agents",
@@ -322,6 +348,20 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
     Ok(out)
 }
 
+/// Most characters of a finished background thread's result included inline in the Sub-agents
+/// snapshot (before fencing), so one huge result never crowds out other sub-agents.
+pub const MAX_QUEST_RESULT_SNIPPET_CHARS: usize = 2_000;
+
+fn snippet(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}… (truncated; {} chars total)", raw.chars().count())
+    } else {
+        prefix
+    }
+}
+
 /// One background thread, as its tagged events tell it.
 #[derive(Debug, Clone)]
 pub(crate) struct SideQuest {
@@ -330,6 +370,7 @@ pub(crate) struct SideQuest {
     pub title: String,
     pub task: String,
     pub parent: String,
+    pub running: bool,
     pub state: String,
     pub result: String,
 }
@@ -337,7 +378,10 @@ pub(crate) struct SideQuest {
 /// The project's `limit` newest background threads, built from the events carrying their tag.
 pub(crate) fn side_quests(conn: &Connection, project: &str, limit: i64) -> Result<Vec<SideQuest>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT payload FROM outbox WHERE event_type = '{SIDE_QUEST_STARTED}' AND {TAGGED_PROJECT}
+        "SELECT payload FROM outbox
+         WHERE event_type = '{SIDE_QUEST_STARTED}'
+           AND json_extract(payload, '$.projectId') = ?1
+           AND {TAGGED_PROJECT}
          ORDER BY id DESC LIMIT ?2"
     ))?;
     let started: Vec<Value> = stmt
@@ -358,13 +402,19 @@ pub(crate) fn side_quests(conn: &Connection, project: &str, limit: i64) -> Resul
                 str::to_owned,
             ),
             parent: s["parentThreadId"].as_str().unwrap_or_default().to_owned(),
+            running: finished.is_none(),
             state: finished.as_ref().map_or_else(
                 || "running".to_owned(),
                 |f| format!("finished ({})", f["status"].as_str().unwrap_or("unknown")),
             ),
             result: finished.as_ref().map_or_else(
                 || "not yet".to_owned(),
-                |f| crate::issues::fence_untrusted(&f["result"].to_string()),
+                |f| {
+                    crate::issues::fence_untrusted(&snippet(
+                        &f["result"].to_string(),
+                        MAX_QUEST_RESULT_SNIPPET_CHARS,
+                    ))
+                },
             ),
             id,
         });
@@ -376,6 +426,7 @@ fn quest_event(conn: &Connection, event_type: &str, id: &str) -> Result<Option<V
     let payload: Option<String> = conn
         .query_row(
             "SELECT payload FROM outbox WHERE event_type = ?1
+               AND json_extract(payload, '$.sideQuestId') = ?3
                AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
                            WHERE json_extract(t.value, '$[0]') = ?2 AND json_extract(t.value, '$[1]') = ?3)
              ORDER BY id DESC LIMIT 1",
@@ -394,24 +445,55 @@ fn finished(conn: &Connection, id: &str) -> Result<Option<Value>> {
 /// beyond this, the newest entries are kept and the Sub-agents section carries live store state.
 const MAX_COALESCED_WAKE_ITEMS: usize = 32;
 
-/// Records that background thread `id` finished as a wake-up for the project's Orchestrator.
-/// A side-quest wake-up still waiting to run takes the news as one more line, so a burst of
-/// finishing threads wakes the Orchestrator once, not once each. Returns the wake-up's id.
-fn coalesce_wake(
-    tx: &Connection,
-    project: &str,
-    id: &str,
-    parent_message: &str,
-    line: &str,
-    now: &str,
-) -> Result<String> {
+/// Inputs to [`finish_side_quest`].
+struct FinishQuest<'a> {
+    project: &'a str,
+    id: &'a str,
+    orc_id: &'a str,
+    tool: &'a str,
+    title: &'a str,
+    parent_message: &'a str,
+    status: &'a str,
+    result: Value,
+    answered: Value,
+    now: &'a str,
+}
+
+/// Records `ORC.SIDE_QUEST.FINISHED` and queues (or coalesces into) one pending wake-up for
+/// the project's Orchestrator. A burst of finishing threads wakes the Orchestrator once, not
+/// once each. Returns `Some(wake_message_id)` when finished now, or `None` if already finished.
+fn finish_side_quest(tx: &Connection, q: FinishQuest<'_>) -> Result<Option<String>> {
+    if finished(tx, q.id)?.is_some() {
+        return Ok(None);
+    }
+    ev(
+        SIDE_QUEST_FINISHED,
+        json!({
+            "sideQuestId": q.id,
+            "projectId": q.project,
+            "orcId": q.orc_id,
+            "tool": q.tool,
+            "status": q.status,
+            "result": q.result,
+            "answeredBy": q.answered,
+        }),
+    )
+    .tag("projectId", q.project)
+    .tag("orcId", q.orc_id)
+    .tag(SIDE_QUEST_TAG, q.id)
+    .emit(tx)?;
+    // The result itself is read, fenced and sized, from the Sub-agents section.
+    let line = format!(
+        "Background thread \"{}\" ({}) finished: {}. Its result is in the Sub-agents section.",
+        q.title, q.id, q.status
+    );
     let waiting: Option<(String, String)> = tx
         .query_row(
             "SELECT message_id, body FROM orc_messages
              WHERE project_id = ?1 AND channel = 'trigger' AND kind = 'side_quest'
                AND state IN ('recorded', 'retry')
              ORDER BY seq DESC LIMIT 1",
-            [project],
+            [q.project],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -423,7 +505,7 @@ fn coalesce_wake(
             .lines()
             .map(str::to_owned)
             .collect();
-        lines.push(line.to_owned());
+        lines.push(line);
         if lines.len() > MAX_COALESCED_WAKE_ITEMS {
             let drop_count = lines.len() - MAX_COALESCED_WAKE_ITEMS;
             lines.drain(..drop_count);
@@ -433,31 +515,36 @@ fn coalesce_wake(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        ids.push(Value::String(id.to_owned()));
+        ids.push(Value::String(q.id.to_owned()));
         if ids.len() > MAX_COALESCED_WAKE_ITEMS {
             let drop_count = ids.len() - MAX_COALESCED_WAKE_ITEMS;
             ids.drain(..drop_count);
         }
         body["side_quest_ids"] = Value::Array(ids);
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("retry_count");
+            obj.remove("next_retry_at_ms");
+        }
         tx.execute(
             "UPDATE orc_messages SET body = ?1, state = 'recorded' WHERE message_id = ?2",
             params![body.to_string(), message_id],
         )?;
-        return Ok(message_id);
+        return Ok(Some(message_id));
     }
-    record_message(
+    let message_id = record_message(
         tx,
         &OrcMessage {
             channel: "trigger",
             direction: "inbound",
-            project_id: project,
+            project_id: q.project,
             kind: "side_quest",
-            body: json!({"text": line, "side_quest_id": id, "side_quest_ids": [id]}),
-            correlation_id: Some(id),
-            causation_id: Some(parent_message),
+            body: json!({"text": line, "side_quest_id": q.id, "side_quest_ids": [q.id]}),
+            correlation_id: Some(q.id),
+            causation_id: Some(q.parent_message),
         },
-        now,
-    )
+        q.now,
+    )?;
+    Ok(Some(message_id))
 }
 
 /// Background threads that may run in one project at once; one more is refused with a tool
@@ -468,7 +555,8 @@ pub const MAX_LIVE_SIDE_QUESTS: usize = 4;
 fn live_side_quests(conn: &Connection, project: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
-         WHERE event_type = '{SIDE_QUEST_STARTED}' AND {TAGGED_PROJECT}
+         WHERE event_type = '{SIDE_QUEST_STARTED}'
+           AND json_extract(payload, '$.projectId') = ?1
            AND NOT EXISTS (SELECT 1 FROM outbox f WHERE f.event_type = '{SIDE_QUEST_FINISHED}'
                AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId'))"
     ))?;
@@ -651,10 +739,63 @@ impl Workflows {
         }
         let orc_id = started["orcId"].as_str().unwrap_or_default().to_owned();
         let tool = started["tool"].as_str().unwrap_or_default().to_owned();
+        let title = started["title"].as_str().unwrap_or(&tool).to_owned();
         let parent_message = started["parentMessageId"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        // Ensure any early `?` error or panic still records `SIDE_QUEST_FINISHED` (`failed`) so
+        // the project's live side-quest slot is never leaked until daemon restart.
+        struct FinishGuard<'a> {
+            wf: &'a Workflows,
+            project: String,
+            id: String,
+            orc_id: String,
+            tool: String,
+            title: String,
+            parent_message: String,
+            completed: bool,
+        }
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let now = self.wf.now();
+                let woke = self.wf.tx(|tx| {
+                    finish_side_quest(
+                        tx,
+                        FinishQuest {
+                            project: &self.project,
+                            id: &self.id,
+                            orc_id: &self.orc_id,
+                            tool: &self.tool,
+                            title: &self.title,
+                            parent_message: &self.parent_message,
+                            status: "failed",
+                            result: json!(
+                                "Background thread stopped unexpectedly before finishing."
+                            ),
+                            answered: Value::Null,
+                            now: &now,
+                        },
+                    )
+                });
+                if let Ok(Some(message_id)) = woke {
+                    self.wf.dispatch_wake(&self.project, &message_id);
+                }
+            }
+        }
+        let mut guard = FinishGuard {
+            wf: self,
+            project: project.to_owned(),
+            id: id.to_owned(),
+            orc_id: orc_id.clone(),
+            tool: tool.clone(),
+            title: title.clone(),
+            parent_message: parent_message.clone(),
+            completed: false,
+        };
         let root = self
             .known_project_folder(project)?
             .map(|path| (project.to_owned(), path.to_string_lossy().into_owned()));
@@ -699,34 +840,25 @@ impl Workflows {
             };
             (status, r, Value::Null)
         };
-        let title = started["title"].as_str().unwrap_or(&tool).to_owned();
-        // The result itself is read, fenced and sized, from the Sub-agents section.
-        let line = format!(
-            "Background thread \"{title}\" ({id}) finished: {status}. Its result is in the Sub-agents section."
-        );
         let now = self.now();
         let message_id = self.tx(|tx| {
-            if finished(tx, id)?.is_some() {
-                return Ok(None);
-            }
-            ev(
-                SIDE_QUEST_FINISHED,
-                json!({"sideQuestId": id, "projectId": project, "orcId": orc_id, "tool": tool,
-                       "status": status, "result": result, "answeredBy": answered}),
-            )
-            .tag("projectId", project)
-            .tag("orcId", &orc_id)
-            .tag(SIDE_QUEST_TAG, id)
-            .emit(tx)?;
-            Ok(Some(coalesce_wake(
+            finish_side_quest(
                 tx,
-                project,
-                id,
-                &parent_message,
-                &line,
-                &now,
-            )?))
+                FinishQuest {
+                    project,
+                    id,
+                    orc_id: &orc_id,
+                    tool: &tool,
+                    title: &title,
+                    parent_message: &parent_message,
+                    status,
+                    result,
+                    answered,
+                    now: &now,
+                },
+            )
         })?;
+        guard.completed = true;
         let Some(message_id) = message_id else {
             return Ok(json!({"side_quest_id": id, "state": "already_finished"}));
         };

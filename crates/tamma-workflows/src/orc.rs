@@ -2489,6 +2489,7 @@ impl Workflows {
             allow_cloud: true,
             wake: WakeRules::default(),
             turn_key: None,
+            suppress_unavailable_message: false,
         })?;
         self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
@@ -2700,6 +2701,7 @@ impl Workflows {
             allow_cloud: true,
             wake: WakeRules::default(),
             turn_key: None,
+            suppress_unavailable_message: false,
         })
     }
 
@@ -3220,7 +3222,12 @@ impl Workflows {
                     params![pin.instance_id, pin.model, project, last_route.0, last_route.1],
                 )?;
             }
-            let reply_id = if !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text {
+            let emit_reply = if failure.is_some() && t.suppress_unavailable_message {
+                false
+            } else {
+                !reply_text.trim().is_empty() || failure.is_some() || !emitted_step_text
+            };
+            let reply_id = if emit_reply {
                 let id = record_message(tx, &OrcMessage {
                     channel: "chat",
                     direction: "outbound",
@@ -3242,7 +3249,7 @@ impl Workflows {
                 missed.record(tx, &project, &orc_id, &message_id, command_id, &now)?;
             }
             let row = orc_row(tx, &project)?;
-            let response = json!({
+            let mut response = json!({
                 "message_id": message_id,
                 "reply_id": reply_id,
                 "reply": reply_text,
@@ -3250,6 +3257,9 @@ impl Workflows {
                 "orc": row,
                 "replayed": false,
             });
+            if failure.is_some() {
+                response["unavailable"] = json!(true);
+            }
             if let (Some(cid), Some(normalized)) = (command_id, t.normalized) {
                 let (digest, _) = receipt_lookup(tx, "orc.chat", cid, normalized)?;
                 receipt_store(tx, "orc.chat", cid, &digest, &response)?;
@@ -3314,12 +3324,23 @@ impl Workflows {
             if !matches!(state.as_str(), "recorded" | "retry") {
                 return Ok(None);
             }
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let retry_count = body["retry_count"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            if state == "retry" && retry_count >= MAX_WAKE_RETRIES {
+                tx.execute(
+                    "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
+                    [message_id],
+                )?;
+                return Ok(None);
+            }
             tx.execute(
                 "UPDATE orc_messages SET state = 'waking' WHERE message_id = ?1",
                 [message_id],
             )?;
             let orc_id = ensure_orc(tx, project_id, &now)?;
-            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             // A hand-off or report from another project's Tamma says who sent it.
             let speaker = body["from_title"].as_str().map(|from| {
                 format!(
@@ -3338,11 +3359,13 @@ impl Workflows {
             Ok(Some((
                 orc_id,
                 body["text"].as_str().unwrap_or("Wake-up.").to_owned(),
+                body,
                 speaker,
                 wake,
+                retry_count,
             )))
         })?;
-        let Some((orc_id, text, speaker, wake)) = claimed else {
+        let Some((orc_id, text, mut body, speaker, wake, retry_count)) = claimed else {
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
         let root = self
@@ -3367,29 +3390,43 @@ impl Workflows {
             allow_cloud: false,
             wake,
             turn_key: Some(format!("{}:wake:{message_id}", chat_route(project_id))),
+            // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
+            // until a model actually answers or retries are exhausted.
+            suppress_unavailable_message: retry_count > 0,
         });
-        // A wake-up whose turn could not reach a model is kept to retry (on the next tick, with
-        // the next background result for this project, or at restart), never lost.
-        let reply_id = out.as_ref().ok().and_then(|v| v["reply_id"].as_str());
-        let unanswered = match reply_id {
-            Some(reply_id) => self.read(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM orc_messages
-                     WHERE message_id = ?1 AND kind = 'orc.unavailable')",
-                    [reply_id],
-                    |r| r.get::<_, bool>(0),
-                )?)
-            })?,
-            None => false,
-        };
+        // A wake-up whose turn could not reach a model backs off and retries up to
+        // `MAX_WAKE_RETRIES` times before becoming terminal `failed`.
+        let unanswered = out.as_ref().ok().is_some_and(|v| v["unavailable"] == true);
+        let retry_now_ms = self.now_ms();
         let state = match (&out, unanswered) {
             (Ok(_), false) => "handled",
-            (Ok(_), true) | (Err(_), _) => "retry",
+            (Ok(_), true) | (Err(_), _) => {
+                let next_count = retry_count.saturating_add(1);
+                if !body.is_object() {
+                    body = json!({"text": text});
+                }
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("retry_count".into(), json!(next_count));
+                    if next_count >= MAX_WAKE_RETRIES {
+                        obj.remove("next_retry_at_ms");
+                    } else {
+                        obj.insert(
+                            "next_retry_at_ms".into(),
+                            json!(retry_now_ms.saturating_add(wake_retry_backoff_ms(next_count))),
+                        );
+                    }
+                }
+                if next_count >= MAX_WAKE_RETRIES {
+                    "failed"
+                } else {
+                    "retry"
+                }
+            }
         };
         self.tx(|tx| {
             tx.execute(
-                "UPDATE orc_messages SET state = ?2 WHERE message_id = ?1",
-                params![message_id, state],
+                "UPDATE orc_messages SET state = ?2, body = ?3 WHERE message_id = ?1",
+                params![message_id, state, body.to_string()],
             )?;
             Ok(())
         })?;
@@ -3433,6 +3470,19 @@ struct OrcTurn<'a> {
     wake: WakeRules,
     /// The turn's own key; `None` is the project's chat key.
     turn_key: Option<String>,
+    /// Suppress appending another `orc.unavailable` chat note if the model cannot be reached
+    /// (used on wake-up retries after the initial attempt already reported unavailability).
+    suppress_unavailable_message: bool,
+}
+
+/// Maximum failed attempts before a wake-up stops retrying and moves to terminal `failed`.
+pub const MAX_WAKE_RETRIES: u32 = 5;
+
+/// Exponential backoff before the `attempt`-th retry (1-indexed: 30s, 60s, 120s, 240s, 480s;
+/// capped at 15 minutes).
+fn wake_retry_backoff_ms(attempt: u32) -> i64 {
+    let shift = attempt.saturating_sub(1).min(5);
+    (30_000_i64 << shift).min(900_000)
 }
 
 /// What a Tamma turn's prompt is built from ([`Workflows::orc_prompt`]).

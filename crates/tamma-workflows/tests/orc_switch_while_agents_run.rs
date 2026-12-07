@@ -1441,11 +1441,12 @@ fn an_unanswered_wake_up_is_retried_and_not_lost() {
         .to_owned();
     wakes.lock().unwrap().clear();
 
-    // First attempt cannot reach the model: the wake-up stays pending for retry.
+    // First attempt cannot reach the model: the wake-up stays pending for retry with backoff.
     h.chat.push_failure();
     wf.orc_wake("proj", &trigger).unwrap();
 
-    // Next watcher tick re-dispatches the pending retry.
+    // Once the backoff elapses, the next watcher tick re-dispatches the pending retry.
+    h.clock.advance(30_000);
     wf.watch_tick().unwrap();
     assert_eq!(
         *wakes.lock().unwrap(),
@@ -1577,4 +1578,248 @@ fn the_reading_is_sized_to_the_resolved_route_not_the_last_pin() {
         chat.next_model(&chat_request("after removal", Some(("second", "m")))),
         pin("first", "m")
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review round 2 (#596): B1, B2, NB1 tests.
+// ---------------------------------------------------------------------------------------------
+
+/// B1: wake-up retries wait for their backoff window, stop at terminal `failed` after the retry
+/// cap, and never spam duplicate `orc.unavailable` chat messages across retry attempts.
+#[test]
+fn wake_up_retries_back_off_cap_at_failed_and_never_spam_unavailable_messages() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let (_, wakes) = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    h.chat
+        .push(reply("Looking.", &[("chat.history", json!({}))]));
+    h.chat.push(reply("Looking it up.", &[]));
+    let out = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Check history"}),
+            "local:test",
+            root,
+        )
+        .unwrap();
+    let quest = out["tool_results"][0]["result"]["side_quest_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let trigger = wf.run_side_quest("proj", &quest).unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wakes.lock().unwrap().clear();
+
+    // Initial attempt fails -> moves to `retry` with a backoff; one unavailable chat note written.
+    h.chat.push_failure();
+    wf.orc_wake("proj", &trigger).unwrap();
+
+    // Immediately ticking before backoff elapses must NOT re-dispatch the wake-up.
+    wf.watch_tick().unwrap();
+    assert!(
+        wakes.lock().unwrap().is_empty(),
+        "retry must wait for backoff before re-dispatching"
+    );
+
+    // Exhaust every remaining retry attempt, advancing past each backoff step.
+    for _ in 0..8 {
+        h.clock.advance(1_000_000);
+        wakes.lock().unwrap().clear();
+        wf.watch_tick().unwrap();
+        let queued = wakes.lock().unwrap().clone();
+        if queued.is_empty() {
+            break;
+        }
+        assert_eq!(queued, [("proj".to_owned(), trigger.clone())]);
+        h.chat.push_failure();
+        wf.orc_wake("proj", &trigger).unwrap();
+    }
+
+    // Once capped, advancing time and ticking again never retries again.
+    h.clock.advance(10_000_000);
+    wakes.lock().unwrap().clear();
+    wf.watch_tick().unwrap();
+    assert!(
+        wakes.lock().unwrap().is_empty(),
+        "capped wake-up must stop retrying"
+    );
+
+    // Terminal state in SQLite is `failed`, and at most one `orc.unavailable` message was written.
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM orc_messages WHERE message_id = ?1",
+            [&trigger],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        state, "failed",
+        "exhausted wake-up must transition to failed"
+    );
+    let unavailable_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orc_messages WHERE causation_id = ?1 AND kind = 'orc.unavailable'",
+            [&trigger],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unavailable_count, 1,
+        "retries must not spam duplicate orc.unavailable chat messages"
+    );
+}
+
+/// B2: a huge finished background thread result must never crowd active workflow runs out of
+/// the Sub-agents section (and its inline snippet stays bounded and properly fenced).
+#[test]
+fn a_huge_finished_background_thread_result_never_crowds_out_an_active_run() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let _ = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+
+    // Start an active workflow run first.
+    let run_id = wf
+        .workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-42", "project_id": "proj",
+                "repo_path": repo, "test_command": ["cargo", "test"], "title": "Critical fix",
+                "brief": "Keep this active run visible."}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start and finish a background agent returning a 60k-char payload (larger than gpt-4o's
+    // entire 25.6k Sub-agents budget).
+    h.chat.push(reply(
+        "Researching.",
+        &[(
+            "background_agent",
+            json!({"title": "Big dump", "task": "Dump everything"}),
+        )],
+    ));
+    h.chat.push(reply("Started research.", &[]));
+    let out = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Start research"}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    let quest_id = out["tool_results"][0]["result"]["side_quest_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let huge = "BIG_PAYLOAD_CHUNK ".repeat(3_500);
+    h.chat.push(reply(&huge, &[]));
+    wf.run_side_quest("proj", &quest_id).unwrap();
+
+    // Switch to a smaller-window model (`gpt-4o`, 128k context -> ~25.6k Sub-agents budget).
+    wf.orc_project_chat(
+        json!({"project_id": "proj", "text": "What is running right now?",
+               "model": {"instance_id": "second", "model": "gpt-4o"}}),
+        "local:test",
+        root,
+    )
+    .unwrap();
+    let prompt = h.chat.calls().last().unwrap().prompt.clone();
+    assert!(
+        prompt.contains(&format!("- run {run_id} (adl.issue-to-pr): active")),
+        "active run was crowded out of Sub-agents:\n{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!(
+            "- background thread {quest_id} (background_agent, \"Big dump\"): finished (completed)"
+        )),
+        "finished quest should still appear in Sub-agents with a bounded snippet:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("(truncated;") && !prompt.contains(&huge),
+        "finished quest inline result must be capped to a bounded snippet"
+    );
+    let after_note = prompt
+        .split_once(tamma_workflows::issues::UNTRUSTED_NOTE)
+        .expect("prompt includes untrusted note")
+        .1;
+    assert_eq!(
+        after_note.matches("<untrusted_issue_data>").count(),
+        after_note.matches("</untrusted_issue_data>").count(),
+        "all fences must remain balanced"
+    );
+}
+
+/// NB1: if `run_side_quest` fails early with `?` or panics before finishing, it still records
+/// `ORC.SIDE_QUEST.FINISHED` (`failed`) so the project's live side-quest slot is never leaked.
+#[test]
+fn an_erroring_or_panicking_side_quest_still_frees_its_live_slot() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    let _ = recording_host(&wf);
+    let root = Some(("proj".to_owned(), repo.to_string_lossy().into_owned()));
+    let cap = tamma_workflows::orc::subthreads::MAX_LIVE_SIDE_QUESTS;
+
+    // Fill all live slots.
+    let batch: Vec<(&str, Value)> = (0..cap)
+        .map(|i| {
+            (
+                "background_agent",
+                json!({"title": format!("Q{i}"), "task": format!("Work {i}")}),
+            )
+        })
+        .collect();
+    h.chat.push(reply("Starting.", &batch));
+    h.chat.push(reply("Started.", &[]));
+    let out = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Fill slots"}),
+            "local:test",
+            root.clone(),
+        )
+        .unwrap();
+    let quest_id = out["tool_results"][0]["result"]["side_quest_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Force `known_project_folder` to fail with an error inside `run_side_quest`.
+    wf.set_project_folder(Arc::new(|_| {
+        Err(tamma_workflows::WorkflowError::internal(
+            "simulated folder error",
+        ))
+    }));
+    assert!(wf.run_side_quest("proj", &quest_id).is_err());
+
+    // The failed run must have recorded `ORC.SIDE_QUEST.FINISHED` and freed its slot.
+    let finished = stored(&h, "ORC.SIDE_QUEST.FINISHED");
+    assert!(
+        finished
+            .iter()
+            .any(|(p, _)| p["sideQuestId"] == quest_id && p["status"] == "failed"),
+        "expected failed SIDE_QUEST_FINISHED event: {finished:?}"
+    );
+    // Restore the folder resolver before starting the replacement turn.
+    let repo_ok = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(repo_ok.clone()))));
+    h.chat.push(reply(
+        "Starting replacement.",
+        &[(
+            "background_agent",
+            json!({"title": "Replacement", "task": "Runs in freed slot"}),
+        )],
+    ));
+    h.chat.push(reply("Started replacement.", &[]));
+    let after = wf
+        .orc_project_chat(
+            json!({"project_id": "proj", "text": "Use freed slot"}),
+            "local:test",
+            root,
+        )
+        .unwrap();
+    assert_eq!(after["tool_results"][0]["status"], "completed", "{after}");
+    assert_eq!(after["tool_results"][0]["result"]["state"], "running");
 }

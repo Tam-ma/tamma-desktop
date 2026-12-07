@@ -553,14 +553,16 @@ impl Workflows {
                 Err(e) => tracing::warn!(watch = %w.watch_id, error = %e, "watcher check failed"),
             }
         }
-        // Wake-ups that could not reach a model earlier are retried on the ticker, never lost.
+        // Wake-ups that could not reach a model earlier are retried once their backoff elapses.
         let retries: Vec<(String, String)> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT message_id, project_id FROM orc_messages
-                 WHERE channel = 'trigger' AND state = 'retry' ORDER BY seq",
+                 WHERE channel = 'trigger' AND state = 'retry'
+                   AND COALESCE(CAST(json_extract(body, '$.next_retry_at_ms') AS INTEGER), 0) <= ?1
+                 ORDER BY seq",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
