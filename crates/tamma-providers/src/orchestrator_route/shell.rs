@@ -252,8 +252,15 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
             // runs a script file, which the engine reads. `-o`/`+o` (and `-O`/`+O`) take an
             // option name, and so do `--rcfile` and `--init-file`; other long flags (`--norc`)
             // take none, and are never `-c`.
+            // With `-c`, the command is the first word after the options, each `o`/`O` in a
+            // cluster taking a word of its own first (`-co errexit 'ssh host ls'`).
             let mut j = i + 1;
+            let mut command = false;
             while let Some(&f) = words.get(j).filter(|f| f.starts_with(['-', '+'])) {
+                if f == "--" {
+                    j += 1;
+                    break;
+                }
                 if let Some(long) = f.strip_prefix("--") {
                     j += if matches!(long, "rcfile" | "init-file") {
                         2
@@ -263,12 +270,10 @@ fn unwrap_at(words: &[&str], i: usize) -> Result<Option<usize>, Hidden> {
                     continue;
                 }
                 let letters = &f[1..];
-                if f.starts_with('-') && letters.contains('c') {
-                    return Ok(Some(j + 1));
-                }
-                j += if letters.contains(['o', 'O']) { 2 } else { 1 };
+                command |= f.starts_with('-') && letters.contains('c');
+                j += 1 + letters.chars().filter(|c| matches!(c, 'o' | 'O')).count();
             }
-            return Ok(None);
+            return Ok(command.then_some(j));
         }
         _ => return Ok(None),
     };

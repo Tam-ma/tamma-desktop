@@ -1065,14 +1065,16 @@ impl ReadPolicy {
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if cls.action_missing() {
-                    // B10: fails closed and asks at every dial; the fix is the map.
-                    Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
-                } else if shell_forces_human(req) {
+                // Extra grants are named before a missing action: the request asks for more
+                // access whatever the command is.
+                let forced = if shell_forces_human(req) {
                     Some((
                         Some(AskReason::ExtraPermissions),
                         ReasonCode::PolicyHumanRequired,
                     ))
+                } else if cls.action_missing() {
+                    // B10: fails closed and asks at every dial; the fix is the map.
+                    Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if mutates_protected_dep {
                     // Out of scope too, so its scope guard already names it.
                     Some((None, ReasonCode::PolicyHumanRequired))
@@ -1528,18 +1530,31 @@ impl ReadPolicy {
     }
 
     /// Whether a guard other than the rules not reading `req` holds it: extra network or
-    /// permission grants, a changed project check, or a call out of the turn's scope (no
-    /// checkout, a folder outside it, a shell that is not POSIX, a protected dependency; a
-    /// read-only step is the judge's to class). The engine decides a call it cannot read before
-    /// any of these, so its audit does not show them; the judge's list speaks only to what the
-    /// call does, so such a call is the person's ([`crate::orchestrator_route::route`]). The
-    /// environment floor is in the audit already (a call it holds is not unclear), and the
-    /// spend limit holds the actions the list names ([`crate::orchestrator_judge`]).
+    /// permission grants, a changed project check, a call out of the turn's scope (no checkout,
+    /// a folder outside it, a shell that is not POSIX, a protected dependency; a read-only step
+    /// is the judge's to class), or an entry beside the unread action that asks: an environment
+    /// floor, the spend limit, an out-of-scope or refused target. The engine decides a call it
+    /// cannot read before the first of these, and its audit keeps only the unread action when
+    /// the others are not refused; the judge's list speaks only to what the call does, so such
+    /// a call is the person's ([`crate::orchestrator_route::route`]). The floor's entry for
+    /// paths Tamma cannot resolve is the call being unread, not a guard: the list names every
+    /// path the call opens, and each is classed against the floor.
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let action = &request.action;
+        let holds = |e: &ActionEntry| {
+            !crate::env_access::is_unresolved(e)
+                && (e.refused
+                    || e.is_unknown()
+                    || e.is_always_human()
+                    || e.out_of_scope
+                    || e.force_human
+                    || e.level.is_some_and(|level| level > self.dial))
+        };
         shell_forces_human(&crate::tool_actions::canonical(req))
             || self.check_review(root, req).is_some()
-            || (request.action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
+            || (action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
+            || action.additional.iter().any(holds)
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.

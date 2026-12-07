@@ -255,13 +255,22 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             };
             let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
-            let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
-            // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`).
-            // (The engine gives `unknown` and `shell.opaque` a part, so they are never here.)
-            if parts.peek().is_none() {
-                audit.level > ask.rules.dial
-            } else {
-                parts.any(|p| !unread(p) && p.level > ask.rules.dial)
-            }
+            let parts = audit
+                .shape
+                .iter()
+                .flat_map(|s| s.parts.iter())
+                .collect::<Vec<_>>();
+            // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`),
+            // or one an entry besides its unread parts raised above the dial (an environment
+            // floor: `grep kubectl README`). (The engine gives `unknown` and `shell.opaque` a
+            // part, so neither is ever here alone.)
+            let unread_level = parts
+                .iter()
+                .filter(|p| unread(p))
+                .map(|p| p.level)
+                .max()
+                .unwrap_or(0);
+            parts.iter().any(|p| !unread(p) && p.level > ask.rules.dial)
+                || (audit.level > ask.rules.dial && audit.level > unread_level)
         })
 }

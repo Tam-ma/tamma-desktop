@@ -354,13 +354,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
         .iter()
         .flat_map(|p| &p.actions)
         .flat_map(|a| &a.hosts)
-        .map(|h| {
-            h.trim()
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        })
+        .map(|h| h.trim().to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     // A call with a word the engine cannot place, or a substitution that is not a bounded
     // read, never reaches the model ([`cannot_place`]).
@@ -442,8 +436,17 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
                 return Err("an action lists too many targets".into());
             }
             if held.is_none() {
+                let writes_tamma = entry.verb.iter().zip(&entry.where_).any(|(verb, place)| {
+                    matches!(verb, ActionVerb::Write | ActionVerb::Delete)
+                        && *place == ActionWhere::Tamma
+                });
                 if !ask.policy.worktree_edits && entry.verb.contains(&ActionVerb::Execute) {
                     held = Some(format!("{} runs a program in a read-only step", entry.id));
+                } else if !ask.policy.worktree_edits && writes_tamma {
+                    held = Some(format!(
+                        "{} changes Tamma's records in a read-only step",
+                        entry.id
+                    ));
                 } else if ask.policy.spend_over_limit
                     && matches!(entry.traits.cost, ActionCost::Medium | ActionCost::High)
                 {
@@ -456,8 +459,19 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
                     return Err("a path the engine cannot read".into());
                 };
                 targets.push(classify_target(ask, ask.policy, "path", path, &call));
-                if !is_glob(path) && !entry.verb.contains(&ActionVerb::Write) {
-                    let write = fixed_path_call(&[ActionVerb::Write], &write_probe(ask.root, path));
+                if entry.verb.contains(&ActionVerb::Write) {
+                    continue;
+                }
+                let probes = match (is_glob(path), ask.root) {
+                    (false, _) => vec![write_probe(ask.root, path)],
+                    (true, Some(root)) => glob_write_probes(root, path)
+                        .ok_or_else(|| "a path the engine cannot read".to_owned())?,
+                    (true, None) => Vec::new(),
+                };
+                if let Some(held) = first_held_write(ask, &editing, &probes) {
+                    targets.push(held);
+                } else if let Some(probe) = probes.first() {
+                    let write = fixed_path_call(&[ActionVerb::Write], probe);
                     targets.push(classify_target(ask, &editing, "path", path, &write));
                 }
             }
@@ -475,6 +489,9 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
                 if host_only.contains(&name) {
                     let read = synthetic("Read", serde_json::json!({"file_path": name}));
                     targets.push(classify_target(ask, ask.policy, "path", &name, &read));
+                    let write =
+                        fixed_path_call(&[ActionVerb::Write], &write_probe(ask.root, &name));
+                    targets.push(classify_target(ask, &editing, "path", &name, &write));
                 }
             }
             actions.push(JudgedAction {
@@ -737,24 +754,30 @@ struct Words {
     unresolvable: bool,
 }
 
-/// Whether the engine itself classes substitution `inner` a plain read inside the project
-/// within the dial: every part `fs.read`, and the rules run it at the turn's dial and step.
+/// Whether the engine itself classes substitution `inner` a plain listing of names inside the
+/// project within the dial: one simple command (no list, pipe or redirect) that lists names,
+/// its one part a read (`fs.read`, or `git.read` for `git ls-files`), and the rules run it at
+/// the turn's dial and step.
 fn inner_bounded(ask: &Ask<'_>, inner: &str) -> bool {
     // Only a command that lists names prints names: a read of a file's content prints any
-    // text at all.
-    let mut words = inner.split_whitespace();
-    let lists_names = match words.next().map(|w| w.rsplit('/').next().unwrap_or(w)) {
-        Some("ls" | "find" | "fd" | "fdfind") => true,
-        Some("git") => words.next() == Some("ls-files"),
-        _ => false,
-    };
-    if !lists_names {
+    // text at all, and a second command after it (`ls; cat list`) prints its own.
+    if inner.contains([';', '|', '&', '\n', '<', '>', '`', '$', '(', ')']) {
         return false;
     }
+    let mut words = inner.split_whitespace();
+    let read_as = match words.next() {
+        Some("ls" | "find" | "fd" | "fdfind") => "fs.read",
+        Some("git") if words.next() == Some("ls-files") => "git.read",
+        _ => return false,
+    };
     let call = synthetic("Bash", serde_json::json!({ "command": inner }));
     let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
-    let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
-    let reads = parts.peek().is_some() && parts.all(|p| p.action_id == "fs.read");
+    let parts = audit
+        .shape
+        .iter()
+        .flat_map(|s| s.parts.iter())
+        .collect::<Vec<_>>();
+    let reads = matches!(parts.as_slice(), [part] if part.action_id == read_as);
     reads
         && audit.level <= ask.rules.dial
         && audit.outcome == DecisionOutcome::Proceed
@@ -768,14 +791,59 @@ fn is_glob(path: &str) -> bool {
 }
 
 /// The programs that run their arguments as code or as a program: a substitution after one
-/// is run, not read.
+/// is run, not read. Script interpreters run a file they are given as code.
 const RUNNERS: &[&str] = &[
-    "eval", "source", ".", "exec", "bash", "sh", "zsh", "dash", "ksh", "fish", "xargs", "env",
-    "command", "builtin", "nohup", "nice", "timeout", "setsid", "time", "watch", "parallel",
+    "eval",
+    "source",
+    ".",
+    "exec",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "xargs",
+    "env",
+    "command",
+    "builtin",
+    "nohup",
+    "nice",
+    "timeout",
+    "setsid",
+    "time",
+    "watch",
+    "parallel",
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "osascript",
+    "pwsh",
+    "tclsh",
+    "Rscript",
+];
+
+/// Shell words that may stand before a command's program: it is the word after them.
+const COMMAND_PREFIXES: &[&str] = &[
+    "!", "if", "then", "elif", "else", "while", "until", "do", "time",
 ];
 
 /// Whether `marked` (a string with its substitutions marked [`SUBSTITUTED`]) runs a
-/// substitution's output: one at a command's start, or any in a command with a runner in it.
+/// substitution's output: one in a command's program word (`$(ls)`, `./$(ls)`, after
+/// assignments or a keyword: `CI=1 $(ls)`, `if $(ls)`), or any in a command with a runner in
+/// it.
 fn runs_output(marked: &str) -> bool {
     marked
         .split(|c: char| ";|&\n(){}".contains(c))
@@ -784,12 +852,21 @@ fn runs_output(marked: &str) -> bool {
             let mut words = seg
                 .split(|c: char| c.is_whitespace() || "'\"".contains(c))
                 .filter(|w| !w.is_empty());
-            words
+            let program = words
                 .clone()
-                .next()
-                .is_some_and(|w| w.starts_with(SUBSTITUTED))
+                .find(|w| !COMMAND_PREFIXES.contains(w) && !is_assignment(w));
+            program.is_some_and(|w| w.contains(SUBSTITUTED))
                 || words.any(|w| RUNNERS.contains(&w.rsplit('/').next().unwrap_or(w)))
         })
+}
+
+/// Whether shell word `w` is a variable assignment (`CI=1`) rather than a program.
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 /// Whether a shell word is one the shell expands to file or word names: a wildcard, a bracket
@@ -834,9 +911,14 @@ fn place(w: &str, words: &mut Words) {
         // engine cannot place.
         let host = left.rsplit('@').next().unwrap_or(left);
         if host_like(host) {
-            words.targets.push(Target::Host(host.to_ascii_lowercase()));
-            // A port is a bare number, which names no project file.
-            place(rest, words);
+            match host_with_port(&format!("{host}:{rest}")) {
+                // `host:port`: the port is the host's.
+                Some(with_port) => words.targets.push(Target::Host(with_port)),
+                None => {
+                    words.targets.push(Target::Host(host.to_ascii_lowercase()));
+                    place(rest, words);
+                }
+            }
         } else {
             words.unresolvable = true;
         }
@@ -942,7 +1024,17 @@ fn numeric_address(w: &str) -> Numeric {
 
 /// `host` without its port, lowercased.
 fn host_name(host: &str) -> String {
-    host.split(':').next().unwrap_or("").to_ascii_lowercase()
+    host_with_port(host)
+        .unwrap_or_else(|| host.split(':').next().unwrap_or("").to_ascii_lowercase())
+}
+
+/// `host:port` as the call names it, lowercased, when the port is a number: a service on
+/// this computer is told apart by its port (Tamma's own, a control port), so the list must
+/// name the port and the rules class the host at it.
+fn host_with_port(word: &str) -> Option<String> {
+    let (name, port) = word.split_once(':')?;
+    (!name.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .then(|| format!("{}:{port}", name.to_ascii_lowercase()))
 }
 
 /// Variables known not to change what a command loads or runs. Any other assignment
@@ -1026,7 +1118,7 @@ fn runs_elsewhere(ask: &Ask<'_>) -> bool {
 /// rules class by what it matches (a secret under it is a secret read). `None` for a path the
 /// engine must not be handed (empty, too long, or with control or direction characters), a
 /// glob a write or delete names (the engine has no rule for a write to many files), or a glob
-/// whose links cannot all be followed ([`glob_link_out`]).
+/// whose links cannot all be followed ([`glob_walk`]).
 fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<ApprovalRequest> {
     let path = path.trim();
     // A home path (`~`) or a parent step (`..`) the engine would not place as written.
@@ -1046,6 +1138,38 @@ fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<Ap
         {
             return None;
         }
+        let glob = Glob::of(path);
+        // A link under the fixed folder that leads out of the project is what the glob reads
+        // there, as the engine finds when it expands the glob itself.
+        if let Some(root) = root {
+            if let Some(out) = glob.walk(root).ok()?.link_out {
+                return Some(fixed_path_call(verbs, &out.to_string_lossy()));
+            }
+        }
+        return Some(synthetic(
+            "Glob",
+            serde_json::json!({"pattern": glob.pattern, "path": glob.fixed}),
+        ));
+    }
+    Some(fixed_path_call(verbs, path))
+}
+
+/// How deep a `**` glob's folder is searched for links out of the project.
+const MAX_GLOB_DEPTH: usize = 16;
+/// How many entries a glob's folder is searched before the glob is refused.
+const MAX_GLOB_ENTRIES: usize = 10_000;
+
+/// A glob path: its fixed folder (the part before the first wildcard), its pattern, and how
+/// deep it reaches (a `*` its own levels, `**` up to [`MAX_GLOB_DEPTH`]).
+struct Glob {
+    fixed: String,
+    pattern: String,
+    depth: usize,
+    recursive: bool,
+}
+
+impl Glob {
+    fn of(path: &str) -> Self {
         let fixed = path
             .split('/')
             .take_while(|c| !is_glob(c))
@@ -1061,43 +1185,71 @@ fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<Ap
             "" => ".".to_owned(),
             _ => fixed,
         };
-        // A link under the fixed folder that leads out of the project is what the glob reads
-        // there, as the engine finds when it expands the glob itself.
         let recursive = path.contains("**");
         let depth = if recursive {
             MAX_GLOB_DEPTH
         } else {
             pattern.split('/').count()
         };
-        if let Some(root) = root {
-            if let Some(out) = glob_link_out(root, &root.join(&fixed), depth, recursive).ok()? {
-                return Some(fixed_path_call(verbs, &out.to_string_lossy()));
-            }
+        Self {
+            fixed,
+            pattern,
+            depth,
+            recursive,
         }
-        return Some(synthetic(
-            "Glob",
-            serde_json::json!({"pattern": pattern, "path": fixed}),
-        ));
     }
-    Some(fixed_path_call(verbs, path))
+
+    /// What the glob reaches under `root` ([`glob_walk`]).
+    fn walk(&self, root: &Path) -> Result<GlobWalk, ()> {
+        glob_walk(root, &root.join(&self.fixed), self.depth, self.recursive)
+    }
 }
 
-/// How deep a `**` glob's folder is searched for links out of the project.
-const MAX_GLOB_DEPTH: usize = 16;
-/// How many entries a glob's folder is searched before the glob is refused.
-const MAX_GLOB_ENTRIES: usize = 10_000;
+/// What a glob's folder holds as deep as the glob reaches.
+#[derive(Default)]
+struct GlobWalk {
+    /// The first link that leads out of the project, when one does.
+    link_out: Option<PathBuf>,
+    /// Every folder and file reached inside the project (the fixed folder first), relative to
+    /// the project: a program the rules could not read may change any of them.
+    inside: Vec<(PathBuf, bool)>,
+}
 
-/// The first link under `dir`, within `depth` levels, that leads out of `root` (followed
-/// through links that stay inside). `Err` when a link leads nowhere, a folder cannot be read,
-/// the search passes [`MAX_GLOB_ENTRIES`], or a `recursive` glob (`**`) reaches a folder with
-/// something in it deeper than `depth`: the glob is refused.
-fn glob_link_out(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    recursive: bool,
-) -> Result<Option<PathBuf>, ()> {
+/// How many files and folders a glob's writes are checked for before the glob is refused:
+/// each is classed on its own, on the asking turn's time.
+const MAX_GLOB_WRITE_PROBES: usize = 1_000;
+
+/// The writes a glob path stands for: one to each file it reaches under `root`, and to a file
+/// in each folder ([`write_probe`]). `None` when the glob is refused, or reaches more than
+/// [`MAX_GLOB_WRITE_PROBES`].
+fn glob_write_probes(root: &Path, path: &str) -> Option<Vec<String>> {
+    let walk = Glob::of(path).walk(root).ok()?;
+    if walk.inside.len() > MAX_GLOB_WRITE_PROBES {
+        return None;
+    }
+    Some(
+        walk.inside
+            .iter()
+            .map(|(rel, folder)| {
+                let rel = rel.to_string_lossy();
+                let rel = if rel.is_empty() { "." } else { &rel };
+                if *folder {
+                    format!("{}/tamma-write-probe", rel.trim_end_matches('/'))
+                } else {
+                    rel.to_owned()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// What `dir` holds within `depth` levels: the first link that leads out of `root` (followed
+/// through links that stay inside), and everything reached inside it. `Err` when a link leads
+/// nowhere, a folder cannot be read, the search passes [`MAX_GLOB_ENTRIES`], or a `recursive`
+/// glob (`**`) reaches a folder with something in it deeper than `depth`: the glob is refused.
+fn glob_walk(root: &Path, dir: &Path, depth: usize, recursive: bool) -> Result<GlobWalk, ()> {
     let root = root.canonicalize().map_err(|_| ())?;
+    let mut walk = GlobWalk::default();
     let mut entries = 0usize;
     // Each folder once: a link back to one already searched (a loop) holds nothing new.
     let mut seen = BTreeSet::new();
@@ -1109,6 +1261,9 @@ fn glob_link_out(
         };
         if !real.is_dir() || !seen.insert(real.clone()) {
             continue;
+        }
+        if let Ok(rel) = real.strip_prefix(&root) {
+            walk.inside.push((rel.to_path_buf(), true));
         }
         if depth == 0 {
             if recursive && std::fs::read_dir(&real).map_err(|_| ())?.next().is_some() {
@@ -1124,12 +1279,19 @@ fn glob_link_out(
             let path = entry.map_err(|_| ())?.path();
             let target = path.canonicalize().map_err(|_| ())?;
             if !target.starts_with(&root) {
-                return Ok(Some(target));
+                walk.link_out = Some(target);
+                return Ok(walk);
+            }
+            if !target.is_dir() {
+                // A link inside is the file it leads to: the write lands there.
+                if let Ok(rel) = target.strip_prefix(&root) {
+                    walk.inside.push((rel.to_path_buf(), false));
+                }
             }
             todo.push((target, depth - 1));
         }
     }
-    Ok(None)
+    Ok(walk)
 }
 
 /// The call the engine classifies for a path with no wildcard.
@@ -1148,6 +1310,20 @@ fn fixed_path_call(verbs: &[ActionVerb], path: &str) -> ApprovalRequest {
     } else {
         synthetic("Read", serde_json::json!({"file_path": path}))
     }
+}
+
+/// The first of `probes` (paths a write would touch) the rules would not run as an edit, as a
+/// target: a glob stands for every file it reaches, and one protected file among them holds it.
+fn first_held_write(
+    ask: &Ask<'_>,
+    editing: &ReadPolicy,
+    probes: &[String],
+) -> Option<JudgedTarget> {
+    probes.iter().find_map(|probe| {
+        let write = fixed_path_call(&[ActionVerb::Write], probe);
+        let target = classify_target(ask, editing, "path", probe, &write);
+        (!target.allowed).then_some(target)
+    })
 }
 
 /// The path a write to `path` would touch: a file in it when it is a folder, since a write
@@ -1176,6 +1352,10 @@ fn sends(verbs: &[ActionVerb], places: &[ActionWhere]) -> bool {
 /// optional port.
 fn host_call(host: &str, sends: bool) -> Option<ApprovalRequest> {
     let host = host.trim();
+    // `host:` names no port: the call names none, or names one the list leaves out.
+    if host.ends_with(':') {
+        return None;
+    }
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
     let name_ok = !name.is_empty()
         && name.len() <= 253
@@ -1188,7 +1368,7 @@ fn host_call(host: &str, sends: bool) -> Option<ApprovalRequest> {
     let send = if sends { "-X POST --data x " } else { "" };
     Some(synthetic(
         "Bash",
-        serde_json::json!({"command": format!("curl -sS {send}-- 'https://{host}/'")}),
+        serde_json::json!({"command": format!("curl -q -sS {send}-- 'https://{host}/'")}),
     ))
 }
 

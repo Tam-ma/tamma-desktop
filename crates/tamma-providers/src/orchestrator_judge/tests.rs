@@ -765,7 +765,9 @@ fn a_dotted_name_given_only_as_a_host_is_also_classed_as_a_path() {
         .iter()
         .map(|t| t.kind.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(kinds, ["host", "path"], "{mapped:?}");
+    // The host, the read of the file, and the write a program might make to it.
+    assert_eq!(kinds, ["host", "path", "path"], "{mapped:?}");
+    assert_eq!(mapped.actions[1].targets[2].action, "fs.write");
 }
 
 /// A tool call the engine marked `unknown` for a reason of its own (a read through a link out
@@ -2065,11 +2067,13 @@ fn a_changed_project_check_keeps_an_unclear_call_from_the_judge() {
     assert_eq!(routed_in(&f, &req, Some(&root)), RouteTo::Person);
 }
 
-/// Round 2, finding 1. An environment floor or the spend limit beside a part the rules could
-/// not read is in the request's other entries, which the audit drops behind its unread primary:
-/// the person answers, and the model is not asked.
+/// Round 2, finding 1. An environment floor on a command beside a part the rules could not read
+/// (`xargs` peeled to `grep kubectl README`) is in the request's other entries, which the audit
+/// drops behind its unread primary: the person answers, and the model is not asked. (No shell
+/// command maps to a paid action, so the spend limit cannot ride beside an unread part; the
+/// judge holds a paid action the model names: [`a_paid_action_past_the_spend_limit_goes_to_the_person`].)
 #[test]
-fn a_floor_or_the_spend_limit_beside_an_unread_part_goes_to_the_person() {
+fn a_floor_beside_an_unread_part_goes_to_the_person() {
     let f = Fixture::new();
     let root = Some(f.root.path());
     for command in [
@@ -2082,16 +2086,6 @@ fn a_floor_or_the_spend_limit_beside_an_unread_part_goes_to_the_person() {
             "{command}"
         );
     }
-    let mut f = Fixture::new();
-    assert_eq!(
-        routed_in(&f, &bash(UNKNOWN_PROGRAM), Some(f.root.path())),
-        RouteTo::Judge
-    );
-    f.policy.spend_over_limit = true;
-    assert_eq!(
-        routed_in(&f, &bash(UNKNOWN_PROGRAM), Some(f.root.path())),
-        RouteTo::Person
-    );
 }
 
 /// Round 2, finding 2. A substitution is bounded only by one simple command that lists names,
@@ -2138,6 +2132,8 @@ fn a_bounded_substitution_is_one_lister_whose_output_is_read() {
 fn a_port_the_call_names_is_named_and_classed_with_its_host() {
     let mut f = Fixture::new();
     f.policy.dial = 90;
+    // The daemon registers its own port, as Tamma's service does.
+    let _tamma = tamma_decide::matrix::risky_services::register_tamma_port(4321);
     for (command, host) in [
         ("frobnicate http://127.0.0.1:4321/api", "127.0.0.1:4321"),
         ("frobnicate 127.0.0.1:2375", "127.0.0.1:2375"),
@@ -2190,7 +2186,11 @@ fn a_protected_file_named_as_a_host_or_under_a_glob_is_classed_as_a_write() {
         ("frobnicate $(ls)", "*"),
     ] {
         let mapped = f.map(&bash(command), &list(&[&[("fs.read", &[glob], &[])]]));
-        if mapped.outcome != JudgeOutcome::Escalated {
+        // Not shown the model (`ls .git/hooks` is no bounded listing) holds it as well.
+        if !matches!(
+            mapped.outcome,
+            JudgeOutcome::Escalated | JudgeOutcome::UnseeableValue
+        ) {
             bad.push((command, glob, mapped));
         }
     }
@@ -2223,4 +2223,22 @@ fn round_two_polish() {
     let probe = host_call("example.com", false).unwrap();
     let command = probe.input["command"].as_str().unwrap();
     assert!(command.starts_with("curl -q "), "{command}");
+}
+
+/// Round 2, finding 4. Each file a glob reaches is classed as a write, so a glob over more than
+/// [`MAX_GLOB_WRITE_PROBES`] files and folders is refused rather than checked at length.
+#[test]
+fn a_glob_too_large_to_check_for_writes_is_refused() {
+    let f = Fixture::new();
+    let dir = f.root.path().join("src/many");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..MAX_GLOB_WRITE_PROBES {
+        std::fs::write(dir.join(format!("{i}.txt")), "").unwrap();
+    }
+    assert!(glob_write_probes(f.root.path(), "src/**").is_none());
+    let mapped = f.map(
+        &bash("cat $(ls src)"),
+        &list(&[&[("fs.read", &["src/**"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
 }
