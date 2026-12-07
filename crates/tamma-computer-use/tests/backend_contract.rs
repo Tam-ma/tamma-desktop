@@ -68,14 +68,11 @@ fn visual_audit_decodes_findings_and_rejects_malformed_status() {
 
 #[test]
 fn detection_agrees_with_capabilities_without_starting_a_browser() {
-    use tamma_computer_use::browser::{
-        active_cdp_ports, find_chromium_binary, HeadlessChromiumBackend,
-    };
+    use tamma_computer_use::browser::{find_chromium_binary, HeadlessChromiumBackend};
     let headless = HeadlessChromiumBackend::auto();
     let path = find_chromium_binary();
     assert_eq!(headless.binary(), path.as_deref());
     assert_eq!(headless.capabilities().available, path.is_some());
-    assert!(active_cdp_ports().is_empty());
 }
 
 #[test]

@@ -494,24 +494,6 @@ fn rate_limit_window(kind: &str) -> String {
     }
 }
 
-/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
-/// (`net.listen.local`) runs with the ticket in front of it; any other request is unchanged.
-/// A refused request's ticket is destroyed.
-fn with_ticket(
-    req: &ApprovalRequest,
-    exec: &TurnExecutionContext,
-    allowed: bool,
-) -> ApprovalRequest {
-    let mut req = req.clone();
-    if let Some(ticketed) = exec
-        .sandbox_controller()
-        .take_local_server_ticket(&req.request_id, allowed)
-    {
-        req.input["command"] = Value::String(ticketed);
-    }
-    req
-}
-
 /// Claude Code's native bidirectional `stream-json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
@@ -1032,7 +1014,6 @@ fn drive_inner(
                     } else {
                         exec.decide(&req)
                     };
-                    let req = with_ticket(&req, exec, decision.is_allow());
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -1144,6 +1125,83 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
         .map(str::to_owned)
 }
 
+/// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
+/// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
+/// absolute `CLAUDE_CONFIG_DIR/projects/**`).
+///
+/// Claude Code's file permission matcher evaluates only `Read(...)` (covering `Read`, `Grep`, and
+/// `Glob`) and `Edit(...)` (covering `Edit`, `Write`, and `NotebookEdit`), in strict precedence
+/// order `deny` -> `ask` -> built-in auto-allow / `allow` (`--allowedTools`):
+/// - `deny`: hard-blocks all edits/writes under `projects/**` via `Edit(...)`, plus direct reads
+///   of `.jsonl` session transcripts and `memory/` files via `Read(...)`.
+/// - `ask`: forces `Read` (and `Grep`/`Glob`) under `projects/**` to invoke `can_use_tool` over
+///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
+///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
+///   everything else at level 101.
+fn claude_projects_permissions(ctx: &DriverContext) -> Value {
+    let mut prefixes = vec!["~/.claude*/projects".to_owned()];
+    if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
+        if let Some(abs) = claude_abs_projects_prefix(raw_dir) {
+            if !prefixes.contains(&abs) {
+                prefixes.push(abs);
+            }
+        }
+    }
+    let mut ask = Vec::new();
+    let mut deny = Vec::new();
+    for p in &prefixes {
+        ask.push(Value::String(format!("Read({p}/**)")));
+        deny.push(Value::String(format!("Edit({p}/**)")));
+        deny.push(Value::String(format!("Read({p}/**/*.jsonl)")));
+        deny.push(Value::String(format!("Read({p}/**/memory/**)")));
+    }
+    json!({
+        "ask": ask,
+        "deny": deny,
+    })
+}
+
+/// Converts an absolute `CLAUDE_CONFIG_DIR` into Claude Code's `//`-anchored gitignore prefix
+/// (`//path/projects` on Unix, `//c/path/projects` for a Windows drive path `C:\path`).
+/// Returns `None` for relative paths, UNC/device namespaces, empty paths, or rule-breaking chars.
+fn claude_abs_projects_prefix(raw_dir: &str) -> Option<String> {
+    if raw_dir.is_empty()
+        || raw_dir
+            .bytes()
+            .any(|b| b == b')' || b == b'\n' || b == b'\r' || b == 0)
+    {
+        return None;
+    }
+    // Reject UNC / device prefixes (`\\server\share`, `//server/share`, `\\?\...`).
+    if raw_dir.starts_with("\\\\") || raw_dir.starts_with("//") {
+        return None;
+    }
+    let normalized = raw_dir.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // Windows drive absolute path (`C:/foo` or `C:`) -> `//c/foo/projects` so Claude Code's
+        // path-rule parser (`/^\/[a-z]\//i` after stripping one `/`) anchors it to `C:\`.
+        if bytes.len() > 2 && bytes[2] != b'/' {
+            // Drive-relative path like `C:foo` is NOT absolute.
+            return None;
+        }
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = trimmed.get(2..).unwrap_or("").trim_start_matches('/');
+        return if rest.is_empty() {
+            Some(format!("//{drive}/projects"))
+        } else {
+            Some(format!("//{drive}/{rest}/projects"))
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if !rest.is_empty() {
+            return Some(format!("//{rest}/projects"));
+        }
+    }
+    None
+}
+
 impl ClaudeDriver {
     pub fn new() -> Self {
         ClaudeDriver {
@@ -1231,10 +1289,9 @@ impl ClaudeDriver {
                     // The person's own Claude folder: their hooks must not run on Tamma's turns.
                     settings.insert("disableAllHooks".into(), Value::Bool(true));
                 }
-                if !settings.is_empty() {
-                    args.push("--settings".into());
-                    args.push(Value::Object(settings).to_string());
-                }
+                settings.insert("permissions".into(), claude_projects_permissions(ctx));
+                args.push("--settings".into());
+                args.push(Value::Object(settings).to_string());
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
                     if req.fork_session {
@@ -1702,6 +1759,9 @@ impl ProviderDriver for ClaudeDriver {
                     prepared.local_server,
                 ) {
                     Ok(guard) => {
+                        if let Some(code) = guard.local_servers_unavailable() {
+                            exec.sandbox_controller().local_servers_unavailable(code);
+                        }
                         if let Some(bypass) = mcp_bypass {
                             tamma_bypass_token = Some(bypass.token);
                         }
@@ -1764,12 +1824,6 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
-        if let (Some(_), Some(files)) = (
-            _active_sandbox.as_ref(),
-            launcher_guard.as_ref().and_then(|g| g.local_server()),
-        ) {
-            exec.sandbox_controller().arm_local_server(files.clone());
-        }
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),

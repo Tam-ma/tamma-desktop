@@ -246,6 +246,7 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
             workflow_id: "wf-1".into(),
             project_id: "proj".into(),
             cwd: None,
+            approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
             prompt: "Assess the requirements.".into(),

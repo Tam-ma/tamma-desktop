@@ -978,14 +978,14 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
     ] {
         let (tmp, mut ctx) = context(json!({}));
         ctx.instance.account_home = home.clone();
-        // An unrestricted turn: hooks off, Tamma's approval kept.
+        // An unrestricted turn: hooks off, Tamma's approval kept, projects permission gate present.
         let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
         let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true})],
-            "{home:?}"
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert!(s[0].get("fastMode").is_none(), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         assert!(
             launch.args.iter().any(|a| a == "--permission-mode=default"),
             "{home:?}"
@@ -997,27 +997,33 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
             fast_mode: Some(true),
         });
         let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true, "fastMode": true})],
-            "{home:?}"
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert_eq!(s[0]["fastMode"], json!(true), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         // A restricted turn: the same, and the permission mode said once.
         ctx.cwd = Some(tmp.path().to_path_buf());
         let launch = ClaudeDriver::new()
             .prepare(&ctx, &restricted(Some(&["Read"]), Some(2)))
             .unwrap();
-        assert_eq!(
-            settings_of(&launch.args),
-            vec![json!({"disableAllHooks": true})]
-        );
+        let s = settings_of(&launch.args);
+        assert_eq!(s.len(), 1, "{home:?}");
+        assert_eq!(s[0]["disableAllHooks"], json!(true), "{home:?}");
+        assert!(s[0].get("fastMode").is_none(), "{home:?}");
+        assert!(s[0]["permissions"].is_object(), "{home:?}");
         assert_eq!(modes(&launch.args), 1);
     }
-    // A separate sign-in is Tamma's own folder: unchanged.
+    // A separate sign-in is Tamma's own folder: no disableAllHooks or forced permission mode,
+    // while the ~/.claude*/projects permission gate still rides in `--settings`.
     let (_tmp, ctx) = context(json!({}));
     let req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-    assert!(settings_of(&launch.args).is_empty());
+    let s = settings_of(&launch.args);
+    assert_eq!(s.len(), 1);
+    assert!(s[0].get("disableAllHooks").is_none());
+    assert!(s[0].get("fastMode").is_none());
+    assert!(s[0]["permissions"].is_object());
     assert_eq!(modes(&launch.args), 0);
 }
 
@@ -1095,6 +1101,169 @@ fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
         .unwrap();
     assert!(free.opening[0].get("allowedTools").is_none());
     assert!(free.opening[0].get("maxTurns").is_none());
+}
+
+/// Benchmark run v0.1.48 Tabby (wf-01a24dc3-f97f-74da-8a2e-f0aee46f0544), item 7 (a):
+/// At 00:14:17 (seq 1853/1854, `implement/write-tests`), Claude CLI executed a `Read` on
+/// `~/.claude_msd/projects/.../tool-results/...` without sending `can_use_tool` to Tamma's
+/// approval gate. `LiveTurn::act_tool_started` classified it as `fs.read.outside` level 101, yet
+/// it completed with `status: "ok"` in 21 ms and zero `DECISION.AUDIT.MADE` events because
+/// `ClaudeDriver::prepare` launches unrestricted turns with no `--settings` permission rule
+/// gating `Read` of `~/.claude*/projects` (Claude Code's own default mode auto-allows `Read`).
+#[test]
+fn tabby_unrestricted_claude_launch_does_not_leave_claude_projects_reads_ungated() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = Some(_tmp.path().to_path_buf());
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(None, None))
+        .unwrap();
+    let settings_val = launch
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .and_then(|i| launch.args.get(i + 1))
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let has_projects_permission_rule = settings_val.as_ref().is_some_and(|s| {
+        let perms = &s["permissions"];
+        ["deny", "ask"].iter().any(|k| {
+            perms[k].as_array().is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry
+                        .as_str()
+                        .is_some_and(|pat| pat.contains("Read(") && pat.contains(".claude"))
+                })
+            })
+        })
+    });
+    assert!(
+        has_projects_permission_rule,
+        "unrestricted Claude CLI launches must gate/deny `Read` under `~/.claude*/projects` in `--settings` permissions so level-101 reads cannot run through without asking Tamma; args={:?}",
+        launch.args
+    );
+}
+
+#[test]
+fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = Some(_tmp.path().to_path_buf());
+    ctx.instance.account_home =
+        crate::registry::AccountHome::Custom("/synthetic/claude_msd".into());
+
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
+    req.options = Some(TurnOptions {
+        reasoning_effort: Some("high".into()),
+        fast_mode: Some(true),
+    });
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let settings_indices: Vec<usize> = launch
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--settings")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        settings_indices.len(),
+        1,
+        "must emit a single merged --settings flag: {:?}",
+        launch.args
+    );
+    let settings: Value = serde_json::from_str(&launch.args[settings_indices[0] + 1]).unwrap();
+    assert_eq!(settings["fastMode"], json!(true));
+    assert_eq!(settings["disableAllHooks"], json!(true));
+
+    let ask: Vec<&str> = settings["permissions"]["ask"]
+        .as_array()
+        .expect("permissions.ask array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let deny: Vec<&str> = settings["permissions"]["deny"]
+        .as_array()
+        .expect("permissions.deny array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    // `Read(...)` covers Read/Grep/Glob in Claude Code and is forced to `ask` (calling
+    // `can_use_tool`) so Tamma's gate allows ONLY own-session `tool-results/` while refusing
+    // everything else; it must NOT be broadly denied or own-session `tool-results/` would break.
+    assert!(ask.contains(&"Read(~/.claude*/projects/**)"), "ask={ask:?}");
+    assert!(
+        !deny.contains(&"Read(~/.claude*/projects/**)"),
+        "broad Read deny would block own-session tool-results before can_use_tool: deny={deny:?}"
+    );
+    // `Edit(...)` (covers Edit/Write/NotebookEdit), `.jsonl` transcripts, and `memory/` are
+    // hard-denied directly. Dead Write/Grep/Glob path rules are not emitted.
+    assert!(
+        deny.contains(&"Edit(~/.claude*/projects/**)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        deny.contains(&"Read(~/.claude*/projects/**/*.jsonl)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        deny.contains(&"Read(~/.claude*/projects/**/memory/**)"),
+        "deny={deny:?}"
+    );
+    assert!(
+        ask.iter()
+            .chain(deny.iter())
+            .all(|r| r.starts_with("Read(") || r.starts_with("Edit(")),
+        "only Read(...) and Edit(...) rules are honored by Claude Code: ask={ask:?} deny={deny:?}"
+    );
+
+    // The active absolute `CLAUDE_CONFIG_DIR` (even when outside `~/.claude*`) is gated too.
+    let cfg_dir = ctx
+        .env
+        .get("CLAUDE_CONFIG_DIR")
+        .expect("isolated test context sets CLAUDE_CONFIG_DIR");
+    let expected_prefix =
+        super::claude_abs_projects_prefix(cfg_dir).expect("test CLAUDE_CONFIG_DIR is absolute");
+    assert!(
+        ask.contains(&format!("Read({expected_prefix}/**)").as_str()),
+        "ask={ask:?} expected={expected_prefix}"
+    );
+    assert!(
+        deny.contains(&format!("Edit({expected_prefix}/**)").as_str()),
+        "deny={deny:?} expected={expected_prefix}"
+    );
+
+    // `claude_abs_projects_prefix` accepts Unix and Windows absolute paths and rejects relative,
+    // drive-relative, UNC, or rule-breaking paths.
+    assert_eq!(
+        super::claude_abs_projects_prefix("/home/dev/.claude-work").as_deref(),
+        Some("//home/dev/.claude-work/projects")
+    );
+    assert_eq!(
+        super::claude_abs_projects_prefix(r"C:\work\dev\.claude-work\").as_deref(),
+        Some("//c/work/dev/.claude-work/projects")
+    );
+    assert_eq!(super::claude_abs_projects_prefix("relative/claude"), None);
+    assert_eq!(super::claude_abs_projects_prefix("C:relative"), None);
+    assert_eq!(super::claude_abs_projects_prefix(r"\\server\share"), None);
+    assert_eq!(super::claude_abs_projects_prefix("/bad)path"), None);
+
+    // Restricted turns with `--allowedTools Read` still carry `--settings` permissions so
+    // `ask`/`deny` override `--allowedTools` for `~/.claude*/projects/**`.
+    let restricted_launch = ClaudeDriver::new()
+        .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(2)))
+        .unwrap();
+    let restricted_settings: Value = restricted_launch
+        .args
+        .iter()
+        .position(|a| a == "--settings")
+        .and_then(|i| restricted_launch.args.get(i + 1))
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .expect("restricted launch carries --settings");
+    let r_ask: Vec<&str> = restricted_settings["permissions"]["ask"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(r_ask.contains(&"Read(~/.claude*/projects/**)"));
 }
 
 #[test]
@@ -1193,6 +1362,13 @@ fn builtin_catalog_lists_full_ids_and_each_reaches_the_model_flag() {
 
 #[test]
 fn options_reach_the_stream_json_argv_as_one_argument_each() {
+    let settings_of = |args: &[String]| -> Value {
+        let i = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("expected --settings");
+        serde_json::from_str(&args[i + 1]).unwrap()
+    };
     let (_tmp, ctx) = context(json!({}));
     let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
     req.options = Some(TurnOptions {
@@ -1201,7 +1377,9 @@ fn options_reach_the_stream_json_argv_as_one_argument_each() {
     });
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert!(launch.args.iter().any(|a| a == "--effort=xhigh"));
-    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":true}"#));
+    let s = settings_of(&launch.args);
+    assert_eq!(s["fastMode"], json!(true));
+    assert!(s["permissions"].is_object());
 
     // An explicit Off is sent too, so Claude Code does not keep a Fast setting of its own.
     req.options = Some(TurnOptions {
@@ -1210,12 +1388,17 @@ fn options_reach_the_stream_json_argv_as_one_argument_each() {
     });
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert!(!launch.args.iter().any(|a| a.starts_with("--effort")));
-    assert!(launch.args.iter().any(|a| a == r#"{"fastMode":false}"#));
+    let s = settings_of(&launch.args);
+    assert_eq!(s["fastMode"], json!(false));
+    assert!(s["permissions"].is_object());
 
-    // Nothing chosen: nothing said, Claude Code's own defaults apply.
+    // Nothing chosen: no fastMode key is sent, Claude Code's own fastMode default applies,
+    // while the projects permission gate stays present.
     req.options = None;
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
-    assert!(!launch.args.iter().any(|a| a == "--settings"));
+    let s = settings_of(&launch.args);
+    assert!(s.get("fastMode").is_none());
+    assert!(s["permissions"].is_object());
 
     // A level is a plain token: it can never split into another option.
     req.options = Some(TurnOptions {
@@ -1428,51 +1611,4 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
     // A deny carries no input at all.
     let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
     assert!(d.get("updatedInput").is_none());
-}
-
-/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
-/// runs with the ticket in front of it; a refused one loses its ticket; other requests are
-/// sent back as they came.
-#[test]
-fn an_allowed_ticketed_request_runs_with_its_ticket_and_others_unchanged() {
-    let tmp = tempfile::tempdir().unwrap();
-    let files = crate::sandbox::LocalServerFiles {
-        tickets_dir: tmp.path().join("tickets"),
-        refused_marker: tmp.path().join("refused"),
-    };
-    std::fs::create_dir(&files.tickets_dir).unwrap();
-    let (_sink, exec) = collecting();
-    exec.sandbox_controller().arm_for_tests(files.clone());
-    let req = |id: &str| ApprovalRequest {
-        request_id: id.into(),
-        tool_name: "Bash".into(),
-        input: json!({"command": "npm test", "description": "tests"}),
-        tool_use_id: None,
-        suggestions: None,
-        tool_set: None,
-    };
-    assert!(exec
-        .sandbox_controller()
-        .mint_local_server_ticket("t1", "npm test"));
-    let sent = with_ticket(&req("t1"), &exec, true);
-    let command = sent.input["command"].as_str().unwrap();
-    let ticket = command
-        .strip_prefix(&format!("{}=", crate::sandbox::LOCAL_SERVER_TICKET_ENV))
-        .and_then(|rest| rest.strip_suffix(" npm test"))
-        .unwrap();
-    assert!(files.tickets_dir.join(ticket).is_file());
-    assert_eq!(sent.input["description"], "tests");
-    let f = StreamJsonWire.approval_frame(&sent, &ApprovalDecision::AllowOnce);
-    assert_eq!(
-        f["response"]["response"]["updatedInput"]["command"],
-        command
-    );
-    // No ticket: unchanged.
-    assert_eq!(with_ticket(&req("t2"), &exec, true).input, req("t2").input);
-    // Refused: unchanged, and the ticket is gone.
-    assert!(exec
-        .sandbox_controller()
-        .mint_local_server_ticket("t3", "npm test"));
-    assert_eq!(with_ticket(&req("t3"), &exec, false).input, req("t3").input);
-    assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
 }

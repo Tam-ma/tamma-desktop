@@ -38,25 +38,25 @@ impl BackendKind {
     }
 }
 
-/// What a policy's local test server ([`crate::Network::local_server`]) reaches on a backend.
+/// What a policy's local servers ([`crate::Network::local_server`]) reach on a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalServerReach {
-    /// The command has its own network with its own loopback (Linux bwrap's network
-    /// namespace). A server and its client meet there; nothing outside can reach the server,
-    /// and the command still can't reach this computer's loopback. Every confined command can
-    /// already do this, so there is no allowance to give: a policy asking for one is refused,
-    /// as with [`LocalServerReach::Unsupported`]. Reported so Settings can say tests need
-    /// nothing here.
+    /// The turn has its own network with its own loopback (Linux bwrap's network namespace),
+    /// which every command of the turn joins ([`crate::Sandbox::start_run_network`]). A server
+    /// one command starts is reachable from the next; nothing outside can reach it, and the
+    /// commands still can't reach this computer's loopback, so the sentinel check runs as for
+    /// any other spawn. Without the turn's network each command has a private one of its own.
     Private,
-    /// The command shares this computer's network (macOS Seatbelt). With the allowance it may
-    /// listen on any port (Seatbelt can't name the port the kernel picks for `listen(0)`, and
-    /// checks only the port, never the address, so the server can be reached from the local
-    /// network while it is up) and connect to any port on this computer's loopback (so also
-    /// to other services listening there). The sentinel check, which proves loopback is out of
-    /// reach, is skipped for such a spawn; the file checks still run.
+    /// The command shares this computer's network (macOS Seatbelt). It may listen on any port
+    /// (Seatbelt can't name the port the kernel picks for `listen(0)`, and checks only the port,
+    /// never the address, so a server listening on all addresses can be reached from the local
+    /// network while it is up) and connect to any port on this computer's loopback (so also to
+    /// other services listening there), over TCP and UDP, and use Unix sockets in the run and
+    /// scratch folders. The sentinel check, which proves loopback is out of reach, is skipped
+    /// for such a spawn; the file checks still run.
     HostLoopback,
-    /// The backend can't give the allowance (Linux Landlock and seccomp alone, Windows
-    /// AppContainer). A policy that asks for it is refused, never run without its limits.
+    /// The backend can't give local servers (Linux Landlock and seccomp alone, Windows
+    /// AppContainer). A policy that asks for them is refused, never run without its limits.
     Unsupported,
 }
 
@@ -190,7 +190,7 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// stdout must reach the caller unchanged: the probe's report is its first line.
     fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable>;
 
-    /// What a local test server ([`crate::Network::local_server`]) reaches under this backend.
+    /// What local servers ([`crate::Network::local_server`]) reach under this backend.
     fn local_server(&self) -> LocalServerReach {
         LocalServerReach::Unsupported
     }

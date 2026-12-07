@@ -279,8 +279,9 @@ struct HubState {
     /// the account the work left.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_ran: BTreeMap<String, Selection>,
-    /// The person turned the local test server (`net.listen.local`) off: the confirmed test
-    /// command never gets one, and nothing asks or watches for a refused listen.
+    /// The person turned local servers (`net.listen.local`) off: agent commands get the sandbox
+    /// as it was before, with no listening and no loopback beyond the run's own ports. (The
+    /// name predates local servers for every command; it is kept so saved settings still load.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_test_server_off: bool,
 }
@@ -6883,20 +6884,13 @@ impl ProviderHub {
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
     }
 
-    /// `provider.sandbox.local_server`: whether the confirmed test command may be given a local
-    /// test server (`net.listen.local`) once the person allows it, and what one reaches on
-    /// this computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no
-    /// sandbox passed its self-test).
+    /// `provider.sandbox.local_server`: whether agent commands may run local servers and reach
+    /// them (`net.listen.local`, on by default, never asked), and what that reaches on this
+    /// computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no sandbox
+    /// passed its self-test).
     pub fn local_test_server(&self) -> Value {
         let reach = self.sandbox().map_or("none", |sb| sb.local_server().code());
         json!({"enabled": self.local_test_server_enabled(), "reach": reach})
-    }
-
-    /// Whether a turn whose sandbox reaches `reach` may give the confirmed test command a local
-    /// test server: the setting is on, and only where the allowance needs the person (in a
-    /// private network, bwrap, a test server already works confined).
-    fn turn_local_server(&self, reach: tamma_sandbox::LocalServerReach) -> bool {
-        self.local_test_server_enabled() && reach == tamma_sandbox::LocalServerReach::HostLoopback
     }
 
     fn local_test_server_enabled(&self) -> bool {
@@ -6905,9 +6899,9 @@ impl ProviderHub {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// `provider.sandbox.local_server.set`: turns the local test server on or off. Off restores
-    /// the sandbox as it was before `net.listen.local`: no ticket, no card, no listen watch.
-    /// Applies from the next turn.
+    /// `provider.sandbox.local_server.set`: turns local servers on or off. Off restores the
+    /// sandbox as it was before `net.listen.local`: no command listens, and none reaches this
+    /// computer's loopback beyond the run's own ports. Applies from the next turn.
     pub fn set_local_test_server(&self, enabled: bool) -> Result<Value, HubError> {
         let mut inner = self.lock();
         let previous = inner.state.local_test_server_off;
@@ -7777,6 +7771,7 @@ impl ProviderHub {
                 }
                 if let Some(e) = exec {
                     e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                    e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
@@ -8005,7 +8000,7 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
-                                let local_server = self.turn_local_server(sb.local_server());
+                                let local_server = self.local_test_server_enabled();
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
@@ -10552,17 +10547,16 @@ mod account_reuse_tests {
     }
 
     #[test]
-    fn a_turn_gets_a_local_test_server_only_with_the_setting_on_and_a_shared_network() {
-        use tamma_sandbox::LocalServerReach::{HostLoopback, Private, Unsupported};
+    fn turns_get_local_servers_unless_the_person_turned_them_off() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
-        assert!(hub.turn_local_server(HostLoopback));
-        assert!(!hub.turn_local_server(Private) && !hub.turn_local_server(Unsupported));
-        // The off switch: no turn is prepared with the files, so nothing changes from today.
+        // On by default: no ask, and nothing for the person to do.
+        assert!(hub.local_test_server_enabled());
+        // The off switch: turns are prepared without local servers, as before.
         hub.set_local_test_server(false).unwrap();
-        assert!(!hub.turn_local_server(HostLoopback));
+        assert!(!hub.local_test_server_enabled());
         hub.set_local_test_server(true).unwrap();
-        assert!(hub.turn_local_server(HostLoopback));
+        assert!(hub.local_test_server_enabled());
     }
 
     #[test]

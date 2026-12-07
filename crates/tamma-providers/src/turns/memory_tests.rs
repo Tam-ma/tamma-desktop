@@ -520,35 +520,6 @@ impl Turn {
     }
 }
 
-/// "Let the test command run a local test server" is a question about the run
-/// (`net.listen.local`), answered for the rest of that run: no remembered shape answers it, and
-/// its card offers nothing to remember.
-#[test]
-fn a_local_test_server_card_is_never_answered_from_memory() {
-    let memory = Arc::new(AllowsEverything::default());
-    let t = turn(
-        "p1",
-        ApprovalMemory::new(Some(memory.clone() as Arc<dyn ApprovalMemorySource>)),
-        always_allow,
-    );
-    let files = crate::sandbox::LocalServerFiles {
-        tickets_dir: t._root.path().join("tickets"),
-        refused_marker: t._root.path().join("refused"),
-    };
-    std::fs::create_dir(&files.tickets_dir).unwrap();
-    t.exec.sandbox_controller().arm_for_tests(files.clone());
-    std::fs::write(&files.refused_marker, b"1").unwrap();
-
-    assert!(ask(&t, &bash("server", "npm test")).is_allow());
-    let cards = t.cards.lock().unwrap().clone();
-    assert_eq!(cards.len(), 1, "{cards:#?}");
-    assert_eq!(cards[0]["local_server"], true);
-    assert!(cards[0].get("remember").is_none(), "{:#?}", cards[0]);
-    // "Always" was refused for it, and the memory was never read.
-    assert!(t.answers.lock().unwrap()[0].is_err());
-    assert_eq!(*memory.0.lock().unwrap(), 0);
-}
-
 /// A fast-decisions model standing in for the Orchestrator's: every call is counted, and while
 /// it is busy (not released) a call waits, up to 10 s.
 #[derive(Debug)]

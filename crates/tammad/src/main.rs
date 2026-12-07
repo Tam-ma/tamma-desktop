@@ -216,6 +216,13 @@ fn main() -> ExitCode {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln_scrubbed!("warning: logging disabled: {e}");
             }
+            // Before any listener opens: the soft limit on open files raised (macOS starts a
+            // process at 256), and what was got recorded with the listeners' share of it.
+            tracing::info!(
+                open_files = tamma_core::descriptors::open_files(),
+                listener_budget = tamma_core::descriptors::listeners().limit(),
+                "open file limit"
+            );
             #[cfg(unix)]
             match parent_pipe {
                 Some(Ok(pipe)) => tammad::parent_watch::adopt_pipe(pipe),
