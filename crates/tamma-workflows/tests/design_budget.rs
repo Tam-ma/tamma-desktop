@@ -933,7 +933,7 @@ fn a_spend_the_database_refused_stops_the_design_step_without_blaming_the_record
     let question = task["subject"]["evidence"]["question"].as_str().unwrap();
     assert!(
         question.contains("could not put this design's spend on record")
-            && question.contains("once Tamma can write to its database")
+            && question.contains("Check that Tamma can write to its database, then answer here")
             && !question.contains("budget records"),
         "{task}"
     );
@@ -1657,7 +1657,7 @@ fn allow_whose_spend_cannot_be_put_on_record_sends_nothing_and_says_so() {
     assert!(
         design_prompts(&f.h).iter().any(|p| p
             .contains("sent nothing to Juice and nothing was made or charged")
-            && p.contains("Tamma could not write to its database")
+            && p.contains("tell the person: Check that Tamma can write to its database.")
             && !p.contains("budget records")),
         "the designer was not told, or was told the wrong cause"
     );
@@ -1685,7 +1685,7 @@ fn allow_whose_stored_price_is_unreadable_sends_nothing_and_names_the_records() 
     assert!(
         design_prompts(&f.h).iter().any(|p| p
             .contains("sent nothing to Juice and nothing was made or charged")
-            && p.contains("the budget records need fixing")),
+            && p.contains("tell the person: Fix or remove the budget records.")),
         "the designer was not told the records need fixing"
     );
 }
@@ -1894,4 +1894,337 @@ fn r8_recovery_goes_on_when_the_pending_spends_cannot_be_read() {
     let report = f.wf.recover().unwrap();
     assert_eq!(report["design_spends_settled"], 0, "{report}");
     assert!(report.get("orc").is_some(), "{report}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R9.
+// ---------------------------------------------------------------------------------------------
+
+fn price_rows(f: &Fx) -> i64 {
+    f.db()
+        .query_row("SELECT COUNT(*) FROM design_price", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// R9-P2: a create the rules deny never reaches Juice and leaves nothing on record. Today the
+/// create reads the Juice account first (a call to Juice), and writes the price it names.
+#[test]
+fn r9_a_denied_create_makes_no_juice_call_and_writes_nothing() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.policy(|p| {
+        p.action_assignments
+            .push(tamma_workflows::governance::ActionAssignment {
+                action_key: "design.generation.create".into(),
+                min_autonomy: None,
+                enabled: Some(false),
+            });
+    });
+    let before = (f.fake.count("get_account"), price_rows(&f));
+    let out = f.design(1);
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert_eq!(
+        (f.fake.count("get_account"), price_rows(&f)),
+        before,
+        "a denied create called Juice and wrote a price"
+    );
+}
+
+/// R9-P3: the clock is outside the calendar. A person-confirmed create reads no budget
+/// records; its reserve cannot work out the month. The answer says the database refused the
+/// write, which is not what happened.
+#[test]
+fn r9_a_clock_outside_the_calendar_is_not_blamed_on_the_database() {
+    let f = fx();
+    f.h.clock.set(400_000_000_000_000);
+    let out = try_confirmed(&f, 1);
+    let said = format!("{out:?}");
+    assert_eq!(f.fake.count("create_generation"), 0, "{said}");
+    assert!(!said.contains("database refused"), "{said}");
+}
+
+/// R9-P4: DESIGN-BUDGET.md: a create whose records cannot be put on record "for any reason (an
+/// unreadable price, a missing table, a locked database)" is not sent and answers `needs_you`
+/// with `reason: "budget_unreadable"`, on every path. A designer's create with the budget table
+/// gone is not sent, but it answers an SQL error, not that answer.
+#[test]
+fn r9_a_missing_budget_table_stops_a_designers_create_with_a_needs_you_answer() {
+    let f = fx();
+    f.db().execute("DROP TABLE design_budgets", []).unwrap();
+    let out = try_design(&f, 1);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let out = out.unwrap_or_else(|e| panic!("an SQL error, not a needs_you answer: {e}"));
+    held(&out);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+}
+
+/// R9-P4b: the same, when the database refuses the price the account names (read before the
+/// budget is asked): the create is not sent, and the designer gets an SQL error instead of the
+/// `needs_you` answer DESIGN-BUDGET.md gives "for any reason (... a locked database)".
+#[test]
+fn r9_a_price_the_database_refuses_stops_a_designers_create_with_a_needs_you_answer() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_price BEFORE INSERT ON design_price
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let out = try_design(&f, 1);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let out = out.unwrap_or_else(|e| panic!("an SQL error, not a needs_you answer: {e}"));
+    held(&out);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+}
+
+/// What an answer for a create that never ran must not carry.
+fn claims_the_budget_ran_it(out: &Value) -> Option<String> {
+    (out.get("approved_by").is_some() || out["budget"].get("state").is_some()).then(|| {
+        format!(
+            "approved_by = {}, budget = {}",
+            out["approved_by"], out["budget"]
+        )
+    })
+}
+
+/// R9-P1 (passing): every path where a create is not sent answers without `approved_by` or the
+/// budget's `state`, sends nothing to Juice and counts no spend.
+#[test]
+fn r9_no_unsent_create_carries_approved_by_the_state_or_a_spend() {
+    let mut bad = Vec::new();
+    let mut check = |path: &str, f: &Fx, out: Result<Value, String>| {
+        let Ok(out) = out else { return };
+        // A held create (used up, unpriced, none) shows the budget state as its reason, but is
+        // never `approved_by`; a create stopped after the budget answered shows neither.
+        let held_for_the_person = ["used up", "unpriced", "no budget"].contains(&path);
+        if out.get("approved_by").is_some()
+            || (!held_for_the_person && out["budget"].get("state").is_some())
+        {
+            bad.push(format!(
+                "{path}: {}",
+                claims_the_budget_ran_it(&out).unwrap_or_default()
+            ));
+        }
+        let counted: i64 = f
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM design_spend WHERE outcome <> 'not_charged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if f.fake.count("create_generation") != 0 || counted != 0 || !f.spent().is_empty() {
+            bad.push(format!("{path}: sent or counted"));
+        }
+    };
+    // Budget answers, no Juice on this computer.
+    {
+        let h = Harness::new();
+        let wf = h.open();
+        let f = without_juice(h, wf);
+        f.h.clock.set(LATE_NOVEMBER);
+        dial(&f.wf, 75);
+        f.set_budget(json!(5));
+        f.db()
+            .execute("INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, 40000, 'account', 'x')", [])
+            .unwrap();
+        let out = try_design(&f, 1);
+        check("no juice, budget", &f, out);
+        let out = try_confirmed(&f, 1);
+        check("no juice, confirmed", &f, out);
+    }
+    // Budget answers, the spend row is refused.
+    {
+        let f = fx();
+        f.set_budget(json!(5));
+        f.db()
+            .execute_batch("CREATE TRIGGER t BEFORE INSERT ON design_spend BEGIN SELECT RAISE(ABORT,'database is locked'); END;")
+            .unwrap();
+        let out = try_design(&f, 1);
+        check("reserve refused", &f, out);
+        let out = try_confirmed(&f, 1);
+        check("reserve refused, confirmed", &f, out);
+    }
+    // Stored price unreadable, person-confirmed.
+    {
+        let f = fx();
+        f.fake.set_account_money(false, false);
+        f.db()
+            .execute("INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, 0, 'account', 'x')", [])
+            .unwrap();
+        let out = try_confirmed(&f, 1);
+        check("unreadable price, confirmed", &f, out);
+    }
+    // Used up, unpriced, none, count refused.
+    {
+        let f = fx();
+        f.set_budget(json!(0.01));
+        let out = try_design(&f, 1);
+        check("used up", &f, out);
+        let f = fx();
+        f.fake.set_account_money(true, false);
+        f.set_budget(json!(5));
+        let out = try_design(&f, 1);
+        check("unpriced", &f, out);
+        let f = fx();
+        let out = try_design(&f, 1);
+        check("no budget", &f, out);
+        let out = try_design(&f, 9);
+        assert!(out.is_err(), "count 9 is refused");
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// R9-P5 (passing): an escalation accept whose card names no Juice create runs nothing, even
+/// when a held create exists for the workflow.
+#[test]
+fn r9_accept_on_an_escalation_with_no_juice_card_runs_no_held_design() {
+    for strip in [
+        "json_remove(request, '$.evidence.designBudget')",
+        "json_set(request, '$.evidence.designBudget', 'x')",
+        "json_set(request, '$.evidence.designBudget', json('{}'))",
+        "json_remove(request, '$.evidence.designBudget.decision_id')",
+    ] {
+        let (f, out, run) = design_step(None, 0);
+        held(&out);
+        let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+        let card = pending_task(&f.wf, &workflow_id);
+        let changed = f
+            .db()
+            .execute(
+                &format!("UPDATE bookmarks SET request = {strip} WHERE workflow_id = ?1 AND closed_at IS NULL"),
+                [&workflow_id],
+            )
+            .unwrap();
+        assert!(changed >= 1, "{strip}");
+        f.h.agent.push_body(K::UxSpec, design_brief());
+        let _ = f.wf.task_respond(
+            json!({
+                "task_id": card["task_id"],
+                "expected_revision": card["revision"],
+                "command_id": "cmd-r9",
+                "response": "accept",
+            }),
+            "local:test",
+        );
+        assert_eq!(f.fake.count("create_generation"), 0, "{strip}");
+        assert!(
+            f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty(),
+            "{strip}"
+        );
+    }
+}
+
+// Round 9: every failure before a create is sent answers with its own cause.
+
+/// The person allows a held create on its card, and then the database refuses the price the
+/// Juice account names (read before the reserve). Nothing is sent; the designer is told the
+/// write failed, not handed an error.
+#[test]
+fn allow_whose_named_price_the_database_refuses_sends_nothing_and_says_so() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_price BEFORE INSERT ON design_price
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("its database refused the write")
+                && p.contains("tell the person: Check that Tamma can write to its database.")),
+        "the designer was not told the write failed"
+    );
+}
+
+/// Allow, and then the price table cannot be read at all while the account names no price:
+/// the reserve's read fails. Nothing is sent; the designer is told the read failed.
+#[test]
+fn allow_whose_price_cannot_be_read_sends_nothing_and_says_so() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.fake.set_account_money(false, false);
+    f.db().execute("DROP TABLE design_price", []).unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h)
+            .iter()
+            .any(|p| p.contains("its database refused the read")
+                && p.contains("tell the person: Check that Tamma can read its database.")),
+        "the designer was not told the read failed"
+    );
+}
+
+/// A designer's create when the budget table cannot be read: the answer names a failed read,
+/// not a stored value Tamma never writes, and not a failed write.
+#[test]
+fn a_budget_table_that_cannot_be_read_is_named_as_a_failed_read() {
+    let f = fx();
+    f.db().execute("DROP TABLE design_budgets", []).unwrap();
+    let out = try_design(&f, 1).unwrap();
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    let said = out["message"].as_str().unwrap_or_default();
+    assert!(said.contains("its database refused the read"), "{out}");
+}
+
+/// The clock is outside the calendar. A designer's create (which reads the month's budget)
+/// and a person-confirmed one (whose reserve needs the month) both answer with the clock as the
+/// cause; nothing is sent.
+#[test]
+fn a_clock_outside_the_calendar_is_named_on_both_paths() {
+    for confirmed in [false, true] {
+        let f = fx();
+        f.set_budget(json!(5));
+        f.h.clock.set(400_000_000_000_000);
+        let out = if confirmed {
+            try_confirmed(&f, 1)
+        } else {
+            try_design(&f, 1)
+        }
+        .unwrap_or_else(|e| panic!("confirmed {confirmed}: an error, not an answer: {e}"));
+        assert_eq!(f.fake.count("create_generation"), 0);
+        assert_eq!(out["reason"], "budget_unreadable", "{out}");
+        assert!(
+            out["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("this computer's clock reads a time outside the calendar"),
+            "confirmed {confirmed}: {out}"
+        );
+    }
+}
+
+/// Allow when the clock has left the calendar: the designer is told to check the date and
+/// time, and nothing is sent.
+#[test]
+fn allow_when_the_clock_is_outside_the_calendar_names_the_clock() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    f.h.clock.set(400_000_000_000_000);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        respond(&f.wf, &card, "accept", json!({}))
+    }));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h).iter().any(|p| p
+            .contains("this computer's clock reads a time outside the calendar")
+            && p.contains("tell the person: Check this computer's date and time.")),
+        "the designer was not told to check the clock"
+    );
 }

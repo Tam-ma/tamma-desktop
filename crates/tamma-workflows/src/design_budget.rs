@@ -226,6 +226,49 @@ pub const UNREADABLE: &str = "Tamma could not read this project's Juice budget r
 /// locked, full or damaged database): the budget records themselves are not at fault.
 pub const UNWRITTEN: &str = "Tamma could not put this design's spend on record: its database refused the write (it may be locked, full or damaged).";
 
+/// What they are told when the budget records could not be read at all (a locked or damaged
+/// database, a missing table): no stored value is at fault.
+pub const UNREAD: &str = "Tamma could not read this project's Juice budget records: its database refused the read (it may be locked or damaged).";
+
+/// What they are told when the clock gives no calendar month to count the spend in.
+pub const NO_MONTH: &str = "Tamma could not tell which month this design's spend belongs to: this computer's clock reads a time outside the calendar.";
+
+/// Why a create was not sent: its spend could not be put on record first. Every failure
+/// before the send is one of these, so the caller always gets an answer, never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotKept {
+    /// The budget records hold a value Tamma never writes. Only the person can fix them.
+    Unreadable,
+    /// The database refused to read the records (locked, damaged, a missing table).
+    Unread,
+    /// The records are fine but the database refused the write (locked, full or damaged).
+    Unwritten,
+    /// The clock is outside the calendar, so there is no month to count the spend in.
+    NoMonth,
+}
+
+impl NotKept {
+    /// What went wrong, in the person's words.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            NotKept::Unreadable => UNREADABLE,
+            NotKept::Unread => UNREAD,
+            NotKept::Unwritten => UNWRITTEN,
+            NotKept::NoMonth => NO_MONTH,
+        }
+    }
+
+    /// What the person can do about it.
+    pub(crate) fn remedy(self) -> &'static str {
+        match self {
+            NotKept::Unreadable => "Fix or remove the budget records",
+            NotKept::Unread => "Check that Tamma can read its database",
+            NotKept::Unwritten => "Check that Tamma can write to its database",
+            NotKept::NoMonth => "Check this computer's date and time",
+        }
+    }
+}
+
 /// A project's budget this month and the known per-design price, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -587,14 +630,21 @@ fn project_param(raw: &Value) -> Result<String> {
 }
 
 impl Workflows {
-    /// The project's budget this month and the known price, or unreadable records.
+    /// The project's budget this month and the known price, or why it could not be had.
     pub(crate) fn design_budget_state(
         &self,
         project_id: &str,
         now_ms: i64,
-    ) -> Result<std::result::Result<State, Unreadable>> {
-        let (key, _) = period(now_ms)?;
-        self.read(|c| state(c, project_id, &key))
+    ) -> std::result::Result<State, NotKept> {
+        let (key, _) = period(now_ms).map_err(|_| NotKept::NoMonth)?;
+        match self.read(|c| state(c, project_id, &key)) {
+            Ok(Ok(state)) => Ok(state),
+            Ok(Err(Unreadable)) => Err(NotKept::Unreadable),
+            Err(error) => {
+                tracing::warn!(error = %error, "a Juice project's budget records could not be read");
+                Err(NotKept::Unread)
+            }
+        }
     }
 
     /// Remembers a per-design price Juice told Tamma (`source` says where it came from).
@@ -605,21 +655,25 @@ impl Workflows {
 
     /// Puts a create on record before it is sent: a `pending` spend at its estimate, which
     /// counts toward the month until it is settled. A create whose record cannot be written
-    /// must not be sent: `Ok(Err(Unreadable))` when the stored price is a value Tamma never
-    /// writes, `Err` when the write itself failed. The spend is in flight from the moment its
-    /// row is written until the returned [`InFlight`] is dropped.
+    /// must not be sent, and the error says why ([`NotKept`]). The spend is in flight from the
+    /// moment its row is written until the returned [`InFlight`] is dropped.
     pub(crate) fn reserve_design_spend(
         &self,
         r: &Reserve<'_>,
-    ) -> Result<std::result::Result<InFlight<'_>, Unreadable>> {
-        let (period, _) = period(self.now_ms())?;
+    ) -> std::result::Result<InFlight<'_>, NotKept> {
+        let (period, _) = period(self.now_ms()).map_err(|_| NotKept::NoMonth)?;
         let now = self.now();
         let spend_id = crate::service::new_id();
         // Held while the row is written, so recovery never sees it pending and not in flight.
         let mut in_flight = crate::service::lock(&self.design_in_flight);
-        Ok(self.tx(|tx| {
-            let Ok(price) = checked_price(tx)? else {
-                return Ok(Err(Unreadable));
+        let kept = self.tx(|tx| {
+            let price = match checked_price(tx) {
+                Ok(Ok(price)) => price,
+                Ok(Err(Unreadable)) => return Ok(Err(NotKept::Unreadable)),
+                Err(error) => {
+                    tracing::warn!(error = %error, "a Juice create's price could not be read");
+                    return Ok(Err(NotKept::Unread));
+                }
             };
             let (usd_micros, source) = estimate(r.designs, price);
             tx.execute(
@@ -638,14 +692,21 @@ impl Workflows {
                 ],
             )?;
             Ok(Ok(()))
-        })?
-        .map(|()| {
-            in_flight.insert(spend_id.clone());
-            InFlight {
-                workflows: self,
-                spend_id,
+        });
+        match kept {
+            Ok(Ok(())) => {
+                in_flight.insert(spend_id.clone());
+                Ok(InFlight {
+                    workflows: self,
+                    spend_id,
+                })
             }
-        }))
+            Ok(Err(cause)) => Err(cause),
+            Err(error) => {
+                tracing::warn!(error = %error, "a Juice create's spend could not be written");
+                Err(NotKept::Unwritten)
+            }
+        }
     }
 
     /// Settles a create put on record by [`Self::reserve_design_spend`]: the measured drop, or

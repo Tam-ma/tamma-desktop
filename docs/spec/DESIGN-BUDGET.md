@@ -28,18 +28,25 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   never learned: it would let every create fit, so the price stays unknown and the budget asks.
   Nor is a price above the largest budget ($10,000), so a create's estimate always fits what
   can be recorded.
+- **The rules decide first.** A create is decided before any work. One the rules refuse
+  calls no Juice (not even `get_account`), reads no budget and writes nothing; it answers
+  `denied`.
 - **Reserved before, settled after.** Every create is put on record before it is sent: a
   `design_spend` row with outcome `pending` at its estimate (designs × the known price, source
   `estimated`; $0 and `unknown` with no price). A pending row counts toward the month. If that
   row cannot be written, for any reason (an unreadable price, a missing table, a locked
   database), the create is not sent: the answer is `needs_you` with `reason:
-  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). The message
-  and the design step's card name the cause:
-  - **Records Tamma could not read** (a stored value Tamma never writes): the records are
-    named, and the card says to fix or remove them.
-  - **A spend Tamma could not write** (a missing table, a locked, full or damaged database):
-    the message says the database refused the write, and the card says to answer once Tamma
-    can write to its database. It never blames the budget records.
+  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). Every
+  failure before the send is such an answer, never an error. The message, the design step's
+  card and what the designer tells the person after Allow name the cause and what to do:
+  - **A stored value Tamma never writes:** "Fix or remove the budget records".
+  - **The database refused the read** (locked, damaged, a missing table): "Check that Tamma
+    can read its database".
+  - **The database refused a write** (the spend row, or the price the Juice account names,
+    read before the reserve): "Check that Tamma can write to its database". It never blames
+    the budget records.
+  - **The clock is outside the calendar,** so there is no month to count the spend in: "Check
+    this computer's date and time". It never blames the database.
 
   An answer for a create that did not run never carries `approved_by` or the budget's `state`.
   That covers a create that could not be put on record and one with no Juice on this computer

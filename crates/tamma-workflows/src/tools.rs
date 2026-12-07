@@ -1298,6 +1298,12 @@ impl Workflows {
         self.govern_tool_call_with(caller, tool, req, dial, &mut |_, _| Ok(false))
     }
 
+    /// Decides one tool call without recording anything, so a caller can see a refusal before
+    /// it does any work of its own. [`Self::record_tool_call`] records it.
+    pub(crate) fn decide_tool_call(req: &DecisionRequest, dial: u8) -> (Decision, AuditEvent) {
+        DecisionModule::with_rules(dial).decide_with_audit(req)
+    }
+
     /// [`Self::govern_tool_call`] where `answer` may answer an ask a person would otherwise
     /// get. It runs only for an ask (never for a refusal or a call that may run anyway), inside
     /// the transaction that records the ask, with that ask's decision id; it records its own
@@ -1310,8 +1316,19 @@ impl Workflows {
         dial: u8,
         answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
     ) -> Result<Governed> {
+        self.record_tool_call(caller, tool, Self::decide_tool_call(req, dial), answer)
+    }
+
+    /// Records a decision made by [`Self::decide_tool_call`] (see
+    /// [`Self::govern_tool_call_with`]).
+    pub(crate) fn record_tool_call(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        (decision, audit): (Decision, AuditEvent),
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
+    ) -> Result<Governed> {
         let project_id = caller.project_id();
-        let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(req);
         let confirmed = matches!(
             caller,
             ToolCaller::Person {
