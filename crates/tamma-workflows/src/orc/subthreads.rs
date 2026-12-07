@@ -489,22 +489,22 @@ fn finish_side_quest(tx: &Connection, q: FinishQuest<'_>) -> Result<Option<Strin
     if finished(tx, q.id)?.is_some() {
         return Ok(None);
     }
-    ev(
-        SIDE_QUEST_FINISHED,
-        json!({
-            "sideQuestId": q.id,
-            "projectId": q.project,
-            "orcId": q.orc_id,
-            "tool": q.tool,
-            "status": q.status,
-            "result": q.result,
-            "answeredBy": q.answered,
-        }),
-    )
-    .tag("projectId", q.project)
-    .tag("orcId", q.orc_id)
-    .tag(SIDE_QUEST_TAG, q.id)
-    .emit(tx)?;
+    let mut payload = json!({
+        "sideQuestId": q.id,
+        "projectId": q.project,
+        "orcId": q.orc_id,
+        "tool": q.tool,
+        "status": q.status,
+        "result": q.result,
+    });
+    if !q.answered.is_null() {
+        payload["answeredBy"] = q.answered;
+    }
+    ev(SIDE_QUEST_FINISHED, payload)
+        .tag("projectId", q.project)
+        .tag("orcId", q.orc_id)
+        .tag(SIDE_QUEST_TAG, q.id)
+        .emit(tx)?;
     // The result itself is read, fenced and sized, from the Sub-agents section.
     let line = format!(
         "Background thread \"{}\" ({}) finished: {}. Its result is in the Sub-agents section.",
@@ -667,20 +667,28 @@ impl Workflows {
             if live_side_quests(tx, q.project)?.len() >= MAX_LIVE_SIDE_QUESTS {
                 return Ok(false);
             }
-            ev(
-                SIDE_QUEST_STARTED,
-                json!({
-                    "sideQuestId": id, "projectId": q.project, "orcId": q.orc_id,
-                    "parentThreadId": chat_route(q.project), "parentMessageId": q.message_id,
-                    "reason": if q.call.tool == BACKGROUND_AGENT { "background_agent" } else { "side_quest" },
-                    "tool": q.call.tool, "args": q.call.args, "title": title, "task": task,
-                    "model": q.model,
-                }),
-            )
-            .tag("projectId", q.project)
-            .tag("orcId", q.orc_id)
-            .tag(SIDE_QUEST_TAG, &id)
-            .emit(tx)?;
+            let mut payload = json!({
+                "sideQuestId": id,
+                "projectId": q.project,
+                "orcId": q.orc_id,
+                "parentThreadId": chat_route(q.project),
+                "parentMessageId": q.message_id,
+                "reason": if q.call.tool == BACKGROUND_AGENT { "background_agent" } else { "side_quest" },
+                "tool": q.call.tool,
+                "args": q.call.args,
+                "title": title,
+            });
+            if let Some(ref task) = task {
+                payload["task"] = json!(task);
+            }
+            if let Some(ref model) = q.model {
+                payload["model"] = json!(model);
+            }
+            ev(SIDE_QUEST_STARTED, payload)
+                .tag("projectId", q.project)
+                .tag("orcId", q.orc_id)
+                .tag(SIDE_QUEST_TAG, &id)
+                .emit(tx)?;
             Ok(true)
         });
         match emitted {
@@ -741,11 +749,21 @@ impl Workflows {
         let reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);
         Ok(match reply {
-            Ok(r) => (
-                "completed",
-                json!(r.text),
-                json!({"instance_id": r.provider_instance_id, "model": r.models.resolved.or(r.models.reported)}),
-            ),
+            Ok(r) => {
+                let mut answered = serde_json::Map::new();
+                if let Some(id) = r.provider_instance_id {
+                    answered.insert("instance_id".into(), json!(id));
+                }
+                if let Some(model) = r.models.resolved.or(r.models.reported) {
+                    answered.insert("model".into(), json!(model));
+                }
+                let answered = if answered.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(answered)
+                };
+                ("completed", json!(r.text), answered)
+            }
             Err(e) => ("failed", json!(e.message), Value::Null),
         })
     }
