@@ -188,9 +188,39 @@ function approvalRouting(value: unknown): ApprovalRouting | null {
   return { rule, role: word(by["role"]), stage: word(by["stageId"]) ?? word(by["phase"]) };
 }
 
+/**
+ * The guards whose ask the card names in plain words (`reason_code`, as
+ * `DECISION.APPROVAL.REQUESTED` records it). `dial` and `always_asks` are not here: the
+ * route's own words already say them.
+ */
+export const APPROVAL_REASONS = [
+  "git_outside_run",
+  "shell_outside_checkout",
+  "outside_checkout",
+  "protected_dependency",
+  "check_changed",
+  "extra_permissions",
+  "non_posix_shell",
+  "no_checkout",
+  "read_only_step",
+  "write_then_read",
+  "access_floor",
+  "spend_over_limit",
+  "action_missing",
+  "unknown_tool",
+  "tool_input_unseen",
+] as const;
+export type ApprovalReason = (typeof APPROVAL_REASONS)[number];
+
+function approvalReason(value: unknown): ApprovalReason | null {
+  return APPROVAL_REASONS.find((r) => r === value) ?? null;
+}
+
 export interface PendingApproval {
   /** The Orchestrator passed this agent's ask to the person: who asked and why. */
   routing?: ApprovalRouting;
+  /** The guard that asked, when the card can name it in plain words. */
+  reasonCode?: ApprovalReason;
   hint?: { run: number; ask: number; refuse: number };
   /**
    * The request can be remembered for its project: `shape` is the value-free command shape
@@ -362,7 +392,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const grant = netGrant(p["net_grant"]);
       const shape = s(obj(p["remember"])["shape"]).trim();
       const routing = approvalRouting(p["routing"]);
-      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const reasonCode = approvalReason(p["reason_code"]);
+      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }
