@@ -2501,16 +2501,13 @@ impl State {
         if may_change_git(&text) {
             self.git_changed = true;
         }
-        let programs = may_redefine_programs(&text);
-        if programs {
+        if may_redefine_programs(&text) {
             self.programs_changed = true;
         }
-        let files = may_change_fs(&text);
-        if files {
+        // Every part that may change git or redefine a program is one that may change files.
+        if may_change_fs(&text) {
             self.fs_changed = true;
-        }
-        if self.listing_used && (files || programs || may_change_git(&text)) {
-            self.listing_invalidated = true;
+            self.listing_invalidated |= self.listing_used;
         }
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
@@ -3223,11 +3220,8 @@ impl State {
         let certain = ran
             && self.cond == 0
             && !matches!(toks.get(cmd_end), Some(Tok::Op("&&" | "||" | "|" | "&")));
-        match literal(name) {
-            Some(n) => {
-                self.defined_fns.insert(n);
-            }
-            None => self.programs_changed = true,
+        if let Some(n) = literal(name) {
+            self.defined_fns.insert(n);
         }
         self.fns.insert(name.clone(), (body.clone(), certain));
         self.cond += 1;

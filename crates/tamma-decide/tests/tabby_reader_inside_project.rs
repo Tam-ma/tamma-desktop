@@ -614,6 +614,11 @@ fn a_listing_of_names_is_not_known_once_files_may_change() {
         "printf '/etc/passwd\\0' > foo && rm package.json && mkdir package.json && touch package.json/--files0-from=foo && wc $(ls package.json)",
         "awk -F $(ls package.json) '{print}' 'BEGIN{system(\"id\")}'",
         "touch x; cat $(ls package.json)",
+        "echo hi > foo; cat $(ls package.json)",
+        "sort -o foo package.json; cat $(ls package.json)",
+        "sort -uo foo package.json; cat $(ls package.json)",
+        "uniq package.json foo; cat $(ls package.json)",
+        "git checkout -- package.json; cat $(ls package.json)",
         "cat $(ls package.json) | rm package.json",
         "cat $(ls package.json) & mv package.json x",
         "wc -l $(git ls-files) & git add -A",
@@ -626,6 +631,7 @@ fn a_listing_of_names_is_not_known_once_files_may_change() {
         "git status && cat $(ls package.json)",
         "cat $(ls package.json); echo done",
         "cat $(ls package.json | sort) 2>&1",
+        "sort -u package.json; uniq package.json; git diff; cat $(ls package.json)",
         "wc -l $(git ls-files); git status",
     ] {
         assert_inside(&ctx, cmd);
