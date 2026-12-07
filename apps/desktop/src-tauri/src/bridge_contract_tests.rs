@@ -459,6 +459,11 @@ fn settings_edit_errors_name_the_invalid_field_and_send_no_daemon_request() {
             "accent_color",
         ),
         (
+            "provider_account_update",
+            json!({"context_tokens": 10_000_001u64}),
+            "context_tokens",
+        ),
+        (
             "provider_account_credential_set",
             json!({"credential":{"source":"inline","value":" "}}),
             "credential value",
