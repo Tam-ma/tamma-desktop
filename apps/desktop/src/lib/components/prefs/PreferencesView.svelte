@@ -18,21 +18,24 @@
       loaded = true;
     }).catch(() => {});
   });
-  async function setBackground(value: boolean): Promise<void> {
+  async function setBackground(checkbox: HTMLInputElement): Promise<void> {
     loaded = false;
     try {
-      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "background" : "quit"}) === "background";
+      keepRunning = await daemon.request("set_close_behavior", {behavior: checkbox.checked ? "background" : "quit"}) === "background";
     } catch { ui.notice = {level: "error", message: i18n.t("app.settingError")}; }
-    finally { loaded = true; }
+    finally {
+      checkbox.checked = keepRunning;
+      loaded = true;
+    }
   }
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
-  // Settings shows this one page at a time; without `page` it keeps the older two-way split.
-  let { notifications = false, page = undefined }: { notifications?: boolean; page?: "theme" | "window" | "notifications" } = $props();
-  const showNotifications = $derived(page === undefined ? notifications : page === "notifications");
-  const showTheme = $derived(page === undefined ? !notifications : page === "theme");
-  const showWindow = $derived(page === undefined ? !notifications : page === "window");
+  // Settings shows this one page at a time.
+  let { page }: { page: "theme" | "window" | "notifications" } = $props();
+  const showNotifications = $derived(page === "notifications");
+  const showTheme = $derived(page === "theme");
+  const showWindow = $derived(page === "window");
 
   const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
     workflow: { name: "tamma-desktop", status: "running" },
@@ -68,11 +71,11 @@
   }
 </script>
 
-<div class="mx-auto flex max-w-[44rem] flex-col gap-4 {page === undefined ? 'p-6' : 'px-6 pb-6'}" data-testid="preferences">
+<div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="preferences">
   {#if !showNotifications}
   {#if showWindow && daemon.connection.native}
     <label class="card flex cursor-pointer items-center gap-3 p-4 text-[13px] font-medium">
-      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget)} />
       {i18n.t("app.keepOnClose")}
     </label>
   {/if}
@@ -93,7 +96,6 @@
         <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)} data-testid="prefs-theme-{th}">{i18n.t(`prefs.theme.${th}`)}</button>
       {/each}
     </div>
-    {#if page === undefined}<button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")} data-testid="prefs-rerun-welcome-footer"><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>{/if}
   </section>
 
   <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-lang">

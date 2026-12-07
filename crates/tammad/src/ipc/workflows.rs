@@ -11,14 +11,18 @@
 //! |---|---|
 //! | `document.register` / `validate` / `get` / `list` / `lineage` | D4-1 registry, validators, lineage |
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
+//! | `workflow.timing` | Where a run's time went, from the event store (served by `run_timing.rs`, not here) |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
 //! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |
 //! | `orc.tool.<name>` | Tamma's built-in tools (issues, watchers, wake-ups): an agent's token binds the call to its own project; a person calls from Tamma Desktop |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
+//! | `governance.design_budget.get` / `set` | The optional Juice budget: used and remaining this month; only the person sets it |
 //! | `governance.tutorial.status` / `tutorial.levels` / `tutorial.complete` | The automation tutorial: nothing runs by itself until it is finished |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
 //! | `repo.hygiene.status` / `run` / `proposal` / `keep` / `replaced` | The `repo-hygiene` check; only `proposal` names files, and only on this computer |
+//! | `repo.commit_push.status` | One `git-commit-push` run: enums and counts only |
+//! | `orc.tool.git.commit` / `orc.tool.git.push` | An agent's commit and push through `git-commit-push` (agent token only; the person approves) |
 //! | `requirements.list` / `get` / `resume` / `respond` / `route` / `cancel` | The requirements stage in front of work: ongoing runs, answers, restart, cancel (only the person answers) |
 //! | `devruns.list` / `get` / `resume` / `respond` / `cancel` | Debugging and test-first coding runs behind implement stages: the hunt or the change, the waits, restart, cancel (only the person answers) |
 
@@ -41,6 +45,7 @@ pub(crate) const PREFIXES: &[&str] = &[
     "task.",
     "schedule.",
     "repo.hygiene.",
+    "repo.commit_push.",
     "requirements.",
     "devruns.",
 ];
@@ -78,6 +83,7 @@ pub(super) fn call(
         "orc.chat" => wf.orc_chat(raw, principal),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
+        "orc.dismiss_start" => wf.orc_dismiss_start(raw),
         "orc.tools" => wf.orc_tools(),
         "orc.status" => wf.orc_status(raw),
         "orc.peer.send" => wf.orc_peer_send(raw, principal),
@@ -93,6 +99,18 @@ pub(super) fn call(
         "governance.tutorial.status" => wf.governance_tutorial_status(),
         "governance.tutorial.levels" => wf.governance_tutorial_levels(),
         "governance.tutorial.complete" => wf.governance_tutorial_complete(raw, principal),
+        // The secret scan's approved hosts and caller-info lists (H6): Desktop only, never an
+        // agent, an MCP tool or a remote device.
+        "governance.hosts.list" => wf.governance_hosts_list(raw),
+        "governance.hosts.grant" => wf.governance_hosts_grant(raw, principal),
+        "governance.hosts.revoke" => wf.governance_hosts_revoke(raw, principal),
+        "governance.hosts.clear" => wf.governance_hosts_clear(raw, principal),
+        "governance.memory.list" => wf.governance_memory_list(raw),
+        "governance.memory.remove" => wf.governance_memory_remove(raw, principal),
+        // The optional Juice budget (per project, per calendar month): anyone reads used and
+        // remaining; only the person sets it (see `governance::required_action`).
+        "governance.design_budget.get" => wf.design_budget_get(raw),
+        "governance.design_budget.set" => wf.design_budget_set(raw, principal),
         "task.inbox" => wf.task_inbox(raw),
         "task.respond" => wf.task_respond(raw, principal),
         "schedule.create" => wf.schedule_create(raw, principal),
@@ -108,6 +126,7 @@ pub(super) fn call(
         "repo.hygiene.proposal" => wf.repo_hygiene_proposal(raw),
         "repo.hygiene.keep" => wf.repo_hygiene_keep(raw),
         "repo.hygiene.replaced" => wf.repo_hygiene_replaced(raw, principal),
+        "repo.commit_push.status" => wf.git_commit_push_status(raw),
         "requirements.list" => wf.requirements_list(raw),
         "requirements.get" => wf.requirements_get(raw),
         "requirements.resume" => wf.requirements_resume(raw),
@@ -119,6 +138,7 @@ pub(super) fn call(
         "devruns.resume" => wf.devruns_resume(raw),
         "devruns.respond" => wf.devruns_respond(raw, principal),
         "devruns.cancel" => wf.devruns_cancel(raw, principal),
+        "devruns.retry" => wf.devruns_retry(raw, principal),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -126,28 +146,134 @@ pub(super) fn call(
     }
 }
 
-/// `orc.agent.*`: only a **running** provider turn may ask, and only for itself. The workflow,
-/// project and role come from the daemon's own record of that turn; caller-supplied ids are
+fn thread_session(
+    threads: Option<&tamma_threads::Threads>,
+    token: &str,
+) -> Result<tamma_threads::AgentSessionInfo, WorkflowError> {
+    let refused = |msg: &str| WorkflowError::new(ErrorCode::InvalidRequest, msg.to_owned());
+    threads
+        .ok_or_else(|| refused("agent threads are unavailable"))?
+        .agent_session_info(token)
+        .map_err(|_| refused("invalid or expired agent token"))
+}
+
+fn check_session_binding(
+    turn: &tamma_providers::turns::TurnIdentity,
+    session: &tamma_threads::AgentSessionInfo,
+) -> Result<(), WorkflowError> {
+    if turn.sub_thread_id.as_deref() != Some(session.thread_id.as_str())
+        || turn
+            .project_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| p != session.project_id)
+    {
+        return Err(WorkflowError::new(
+            ErrorCode::InvalidRequest,
+            "agent token does not match the running turn",
+        ));
+    }
+    Ok(())
+}
+
+/// `orc.agent.*` and `orc.tool.orc.ask*`: only a **running** provider turn or a live
+/// agent-token attempt may ask, and only for itself. The workflow/thread, project and role
+/// come from the daemon's own record of that turn or attempt; caller-supplied ids are
 /// cross-checked, never trusted. Answers to a Needs-you question still go only through
 /// `task.respond` (Desktop session gate).
 fn agent_call(
     wf: &Workflows,
     turns: &tamma_providers::turns::ActiveTurnRegistry,
+    threads: Option<&tamma_threads::Threads>,
     principal: &str,
     method: &str,
-    raw: Value,
+    mut raw: Value,
 ) -> Result<Value, WorkflowError> {
-    let turn_id = raw["turn_id"].as_str().unwrap_or_default();
-    let Some(identity) = turns.running_identity(turn_id) else {
-        return Err(WorkflowError::new(
-            ErrorCode::InvalidRequest,
+    let refused = |msg: &str| WorkflowError::new(ErrorCode::InvalidRequest, msg.to_owned());
+    let turn_id = raw["turn_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let turn_token = raw["turn_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let token = raw["agent_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let session = if let Some(tid) = turn_id.as_deref() {
+        let identity = match (turn_token.as_deref(), token.as_deref()) {
+            (Some(ttok), Some(tok)) => {
+                let id_by_turn = turns
+                    .authenticate_running_turn(tid, ttok)
+                    .ok_or_else(|| {
+                        refused(
+                            "only a running agent can ask its project's Tamma, and only for its own turn",
+                        )
+                    })?;
+                // Both checks look up the same turn, so passing both binds the two tokens
+                // to it.
+                turns
+                    .authenticate_running_agent(tid, tok)
+                    .ok_or_else(|| refused("agent token does not match the running turn"))?;
+                check_session_binding(&id_by_turn, &thread_session(threads, tok)?)?;
+                id_by_turn
+            }
+            (Some(ttok), None) => turns.authenticate_running_turn(tid, ttok).ok_or_else(|| {
+                refused(
+                    "only a running agent can ask its project's Tamma, and only for its own turn",
+                )
+            })?,
+            (None, Some(tok)) => {
+                let id_by_agent = turns
+                    .authenticate_running_agent(tid, tok)
+                    .ok_or_else(|| refused("agent token does not match the running turn"))?;
+                check_session_binding(&id_by_agent, &thread_session(threads, tok)?)?;
+                id_by_agent
+            }
+            (None, None) => {
+                return Err(refused(
+                    "only a running agent can ask its project's Tamma, and only for its own turn",
+                ));
+            }
+        };
+        tamma_workflows::orc::agent::AgentSession::from(identity)
+    } else if let Some(tok) = token.as_deref() {
+        let info = thread_session(threads, tok)?;
+        let bound_turn_id = format!("attempt:{}", info.attempt_id);
+        let workflow_id = info
+            .root_workflow_id
+            .unwrap_or_else(|| info.thread_id.clone());
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("turn_id".into(), Value::String(bound_turn_id.clone()));
+        }
+        tamma_workflows::orc::agent::AgentSession {
+            turn_id: bound_turn_id,
+            workflow_id,
+            project_id: Some(info.project_id),
+            role: Some(info.role_id),
+            thread_id: Some(info.thread_id),
+        }
+    } else {
+        return Err(refused(
             "only a running agent can ask its project's Tamma, and only for its own turn",
         ));
     };
-    let session = tamma_workflows::orc::agent::AgentSession::from(identity);
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("agent_token");
+        obj.remove("turn_token");
+        if method == "orc.tool.orc.ask" {
+            obj.entry("kind".to_owned())
+                .or_insert_with(|| Value::String("help".into()));
+            obj.entry("wants_reply".to_owned())
+                .or_insert(Value::Bool(true));
+        }
+    }
     match method {
-        "orc.agent.request" => wf.orc_agent_request(raw, principal, &session),
-        "orc.agent.reply" => wf.orc_agent_reply(raw, &session),
+        "orc.agent.request" | "orc.tool.orc.ask" => wf.orc_agent_request(raw, principal, &session),
+        "orc.agent.reply" | "orc.tool.orc.ask.reply" => wf.orc_agent_reply(raw, &session),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -168,11 +294,9 @@ fn tool_caller(
     let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
     if let Some(token) = raw["agent_token"].as_str().filter(|t| !t.is_empty()) {
         let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-        let (thread_id, project) = threads
+        let (thread_id, project_id) = threads
             .agent_identity(token)
             .map_err(|_| refused("invalid or expired agent token"))?;
-        let project_id =
-            project.ok_or_else(|| refused("this agent is not working in a project"))?;
         if let Some(claimed) = raw["project_id"].as_str() {
             if claimed != project_id {
                 return Err(refused("agents can only use tools for their own project"));
@@ -200,6 +324,211 @@ fn tool_caller(
     })
 }
 
+/// `orc.tool.git.commit` / `orc.tool.git.push`: an agent commits (and pushes) its own checkout
+/// through the `git-commit-push` workflow. Only an agent's token may call them, the checkout
+/// is the token's thread's, and the approval is the person's (`task.respond` needs Tamma
+/// Desktop's session), so an agent never answers its own question. The answer has enums only,
+/// plus the output of a commit or push that failed (a hook said no), as a developer would see
+/// it in their terminal: it goes to this agent and nowhere else.
+fn git_tool_call(
+    wf: &Workflows,
+    threads: Option<&tamma_threads::Threads>,
+    method: &str,
+    raw: &Value,
+) -> Result<Value, WorkflowError> {
+    let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
+    let token = raw["agent_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| refused("Only an agent commits through this tool, with its token."))?;
+    let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+    let (thread_id, project_id) = threads
+        .agent_identity(token)
+        .map_err(|_| refused("invalid or expired agent token"))?;
+    if raw["project_id"]
+        .as_str()
+        .is_some_and(|claimed| claimed != project_id)
+    {
+        return Err(refused("agents can only use tools for their own project"));
+    }
+    let checkout = threads
+        .agent_checkout(token)
+        .map_err(|_| refused("invalid or expired agent token"))?
+        .ok_or_else(|| refused("This agent is not working in a repository."))?;
+    let push_only = method == "orc.tool.git.push";
+    let started = wf.git_commit_push_start(
+        serde_json::json!({
+            "project_id": project_id,
+            "repo_path": checkout.path.to_string_lossy(),
+            "original_path": checkout.original.as_ref().map(|o| o.to_string_lossy().into_owned()),
+            "hook_baseline": checkout.hook_baseline,
+            "trigger": if push_only { "agent-push" } else { "agent-commit" },
+            "source": "agent-tool",
+            "message": raw["message"],
+            "push": push_only || raw["push"].as_bool() == Some(true),
+            "wait": true,
+        }),
+        &format!("agent:{thread_id}"),
+    )?;
+    let outcome = started["outcome"].as_str().unwrap_or("failed");
+    let note = match outcome {
+        "committed" => "Committed.",
+        "pushed" => "Pushed.",
+        "nothing-to-commit" => "Nothing is staged. Stage your changes with `git add`, then try again.",
+        "blocked-secret" => "Stopped: a file whose name marks it as a secret is staged or in the commits to push, so nothing was committed or pushed. Unstage it, add it to .gitignore, and try again. Tamma never opens it.",
+        "waiting-approval" => "Waiting for the person's OK in Tamma Desktop. Check later with tamma_workflow_status; you cannot answer it yourself.",
+        "declined" => "The person said no. Nothing was committed or pushed.",
+        "running" => "Still running. Check later with tamma_workflow_status.",
+        _ => "It did not go through. Nothing secret was sent.",
+    };
+    let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
+    let output = wf.git_commit_push_take_output(workflow_id);
+    let note = match (&output, outcome, started["reason"].as_str()) {
+        (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+        (None, "failed", Some("unsafe-config")) => "Stopped: this checkout's git folder, or its own git settings, now name a program for git to run (an SSH command, credential helper, signing program, filter, include, hooks path, or another git folder) that wasn't there when your checkout was made. Nothing was committed or pushed. Undo that change, or ask the person.",
+        (None, "failed", Some("changed")) => "Stopped: the branch changed while the commit was being made (a hook or another command moved it), so the commit was taken back or left alone. Nothing was pushed.",
+        (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
+        _ => note,
+    };
+    let mut answer = serde_json::json!({
+        "tool": method.strip_prefix("orc.tool.").unwrap_or(method),
+        "status": match outcome {
+            "waiting-approval" => "needs_you",
+            "declined" | "blocked-secret" => "denied",
+            "failed" => "failed",
+            _ => "completed",
+        },
+        "workflow_id": started["workflow_id"],
+        "outcome": outcome,
+        "push": started["push"],
+        "steps": started["steps"],
+        "reason": started["reason"],
+        "note": note,
+    });
+    if let Some(output) = output {
+        answer["output"] = Value::String(output);
+    }
+    Ok(answer)
+}
+
+/// How the daemon looks up who a Juice tool call comes from: its own records, never the
+/// caller's word.
+struct DesignAuth<'a> {
+    /// The live agent attempt a token belongs to.
+    session: &'a dyn Fn(&str) -> Option<tamma_threads::AgentSessionInfo>,
+    /// The running turn a turn id and its credential belong to.
+    turn: &'a dyn Fn(&str, &str) -> Option<tamma_providers::turns::TurnIdentity>,
+    /// Whether a role's configuration gives it the design tool.
+    has_tool: &'a dyn Fn(&str) -> bool,
+}
+
+/// Who is calling a Juice tool, and what the daemon knows about them. An agent is bound to
+/// its own project and role by its token; a workflow's design step by its running turn. Only
+/// a verified Tamma Desktop session may act as the person.
+fn design_caller(
+    auth: &DesignAuth<'_>,
+    desktop: bool,
+    principal: &str,
+    raw: &Value,
+) -> Result<
+    (
+        tamma_workflows::tools::ToolCaller,
+        tamma_workflows::design_tools::DesignAccess,
+    ),
+    WorkflowError,
+> {
+    use tamma_workflows::design_tools::DesignAccess;
+    use tamma_workflows::tools::ToolCaller;
+    let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
+    let text = |key: &str| {
+        raw[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(token) = text("agent_token") {
+        let info =
+            (auth.session)(&token).ok_or_else(|| refused("invalid or expired agent token"))?;
+        if info.project_id.is_empty() {
+            return Err(refused("this agent is not working in a project"));
+        }
+        let access = DesignAccess {
+            role_allowed: (auth.has_tool)(&info.role_id),
+            workflow_id: info.root_workflow_id,
+        };
+        let caller = ToolCaller::Agent {
+            project_id: info.project_id,
+            thread_id: info.thread_id,
+        };
+        return Ok((caller, access));
+    }
+    if let (Some(turn_id), Some(turn_token)) = (text("turn_id"), text("turn_token")) {
+        let turn = (auth.turn)(&turn_id, &turn_token)
+            .ok_or_else(|| refused("only a running turn can use Juice, and only as itself"))?;
+        let project_id = turn
+            .project_id
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| refused("this turn is not working in a project"))?;
+        let access = DesignAccess {
+            role_allowed: turn.role.as_deref().is_some_and(auth.has_tool),
+            workflow_id: Some(turn.workflow_id),
+        };
+        let caller = ToolCaller::Agent {
+            project_id,
+            thread_id: turn.sub_thread_id.unwrap_or(turn.turn_id),
+        };
+        return Ok((caller, access));
+    }
+    if !desktop {
+        return Err(refused(
+            "Juice is available to the designer (with its own credential) and to Tamma Desktop",
+        ));
+    }
+    let caller = ToolCaller::Person {
+        project_id: text("project_id").unwrap_or_else(|| "default".to_owned()),
+        principal: principal.to_owned(),
+        confirmed: raw["confirmed"].as_bool() == Some(true),
+    };
+    Ok((caller, DesignAccess::default()))
+}
+
+/// `orc.tool.juice.<operation>`: one of the designer's Juice tools, through the role check
+/// and the project's governance gate.
+fn design_call(
+    wf: &Workflows,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    threads: Option<&tamma_threads::Threads>,
+    desktop: bool,
+    principal: &str,
+    method: &str,
+    raw: Value,
+) -> Result<Value, WorkflowError> {
+    let auth = DesignAuth {
+        session: &|token| threads.and_then(|t| t.agent_session_info(token).ok()),
+        turn: &|turn_id, turn_token| turns.authenticate_running_turn(turn_id, turn_token),
+        has_tool: &|role| {
+            threads
+                .is_some_and(|t| t.role_allows_tool(role, tamma_workflows::design_tools::ROLE_TOOL))
+        },
+    };
+    let (caller, access) = design_caller(&auth, desktop, principal, &raw)?;
+    let name = method.strip_prefix("orc.tool.").unwrap_or(method);
+    let mut args = raw;
+    if let Some(o) = args.as_object_mut() {
+        for k in [
+            "agent_token",
+            "turn_id",
+            "turn_token",
+            "project_id",
+            "confirmed",
+        ] {
+            o.remove(k);
+        }
+    }
+    wf.design_tool_call(&caller, &access, name, args)
+}
+
 /// `orc.tool.<name>`: one built-in tool call through the project's governance gate.
 fn tool_call(
     wf: &Workflows,
@@ -209,6 +538,9 @@ fn tool_call(
     method: &str,
     raw: Value,
 ) -> Result<Value, WorkflowError> {
+    if matches!(method, "orc.tool.git.commit" | "orc.tool.git.push") {
+        return git_tool_call(wf, threads, method, &raw);
+    }
     let name = method.strip_prefix("orc.tool.").unwrap_or(method);
     let caller = tool_caller(threads, desktop, principal, &raw)?;
     let mut args = raw;
@@ -264,8 +596,26 @@ pub(crate) async fn dispatch(
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
-        if method.starts_with("orc.agent.") {
-            return agent_call(&wf, &turns, &principal, &method, raw).map_err(rpc_error);
+        if method.starts_with("orc.agent.")
+            || matches!(
+                method.as_str(),
+                "orc.tool.orc.ask" | "orc.tool.orc.ask.reply"
+            )
+        {
+            return agent_call(&wf, &turns, threads.as_deref(), &principal, &method, raw)
+                .map_err(rpc_error);
+        }
+        if method.starts_with("orc.tool.juice.") {
+            return design_call(
+                &wf,
+                &turns,
+                threads.as_deref(),
+                desktop,
+                &principal,
+                &method,
+                raw,
+            )
+            .map_err(rpc_error);
         }
         if method.starts_with("orc.tool.") {
             return tool_call(&wf, threads.as_deref(), desktop, &principal, &method, raw)
@@ -277,6 +627,10 @@ pub(crate) async fn dispatch(
             return wf
                 .task_respond_from(raw, &principal, desktop)
                 .map_err(rpc_error);
+        }
+        if method == "task.inbox" && desktop {
+            // Only Tamma Desktop on this computer sees the names on a hooks question.
+            return wf.task_inbox_local(raw).map_err(rpc_error);
         }
         if method == "governance.dial.request" {
             return wf
@@ -360,5 +714,311 @@ mod tool_gate_tests {
             Some(&json!({}))
         )
         .is_none());
+    }
+    #[test]
+    fn unavailable_or_expired_agent_sessions_leave_project_work_and_tool_requests_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let cfg = crate::DaemonConfig::new(root);
+        let wf = Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap();
+        let threads =
+            tamma_threads::Threads::open(cfg.threads, tamma_threads::null_sink()).unwrap();
+        let turns =
+            tamma_providers::turns::ActiveTurnRegistry::new(tamma_providers::events::null_sink());
+        for (service, why) in [
+            (None, "agent threads are unavailable"),
+            (Some(&threads), "invalid or expired agent token"),
+        ] {
+            let params = json!({"agent_token":"expired"});
+            for error in [
+                agent_call(
+                    &wf,
+                    &turns,
+                    service,
+                    "fixture",
+                    "orc.agent.request",
+                    params.clone(),
+                )
+                .unwrap_err(),
+                git_tool_call(&wf, service, "orc.tool.git.commit", &params).unwrap_err(),
+                tool_caller(service, true, "fixture", &params).unwrap_err(),
+            ] {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, why);
+            }
+        }
+        for creds in [
+            json!({"turn_token":"expired"}),
+            json!({"turn_token":"expired","agent_token":"expired"}),
+            json!({"agent_token":"expired"}),
+        ] {
+            let mut args = creds;
+            args["turn_id"] = json!("never-started");
+            let err = agent_call(
+                &wf,
+                &turns,
+                Some(&threads),
+                "fixture",
+                "orc.agent.request",
+                args,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidRequest);
+        }
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+        assert_eq!(threads.running_attempts().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_running_turn_inherits_only_its_own_threads_session() {
+        let mut turn = tamma_providers::turns::TurnIdentity {
+            turn_id: "turn".into(),
+            workflow_id: "run".into(),
+            project_id: None,
+            role: None,
+            sub_thread_id: Some("child".into()),
+            agent_token_hash: None,
+        };
+        let session = tamma_threads::AgentSessionInfo {
+            thread_id: "child".into(),
+            attempt_id: "attempt".into(),
+            project_id: "billing".into(),
+            role_id: "developer".into(),
+            root_workflow_id: Some("run".into()),
+            provider_instance_id: None,
+            model_id: None,
+        };
+        for project in [None, Some(""), Some("billing")] {
+            turn.project_id = project.map(str::to_owned);
+            check_session_binding(&turn, &session).unwrap();
+        }
+        turn.project_id = Some("shipping".into());
+        assert_eq!(
+            check_session_binding(&turn, &session).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        turn.project_id = Some("billing".into());
+        turn.sub_thread_id = Some("another-child".into());
+        assert_eq!(
+            check_session_binding(&turn, &session).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+    }
+}
+
+#[cfg(test)]
+mod design_caller_tests {
+    use super::*;
+    use serde_json::json;
+    use tamma_providers::turns::TurnIdentity;
+    use tamma_threads::AgentSessionInfo;
+    use tamma_workflows::tools::ToolCaller;
+
+    fn session(token: &str) -> Option<AgentSessionInfo> {
+        let (role, project, workflow) = match token {
+            "designer" => ("ux-designer", "proj-a", Some("wf-1")),
+            "reviewer" => ("reviewer", "proj-a", None),
+            "homeless" => ("ux-designer", "", None),
+            _ => return None,
+        };
+        Some(AgentSessionInfo {
+            thread_id: format!("th-{token}"),
+            attempt_id: "att-1".into(),
+            project_id: project.into(),
+            role_id: role.into(),
+            root_workflow_id: workflow.map(str::to_owned),
+            provider_instance_id: None,
+            model_id: None,
+        })
+    }
+
+    fn turn(turn_id: &str, turn_token: &str) -> Option<TurnIdentity> {
+        if turn_token != "live" {
+            return None;
+        }
+        let (role, project, thread) = match turn_id {
+            "turn-design" => (Some("ux_designer"), Some("proj-a"), None),
+            "turn-plan" => (Some("planner"), Some("proj-a"), Some("sub-1")),
+            "turn-roleless" => (None, Some("proj-a"), None),
+            "turn-homeless" => (Some("ux_designer"), Some(""), None),
+            "turn-no-project" => (Some("ux_designer"), None, None),
+            _ => return None,
+        };
+        Some(TurnIdentity {
+            turn_id: turn_id.into(),
+            workflow_id: "wf-9".into(),
+            project_id: project.map(str::to_owned),
+            role: role.map(str::to_owned),
+            sub_thread_id: thread.map(str::to_owned),
+            agent_token_hash: None,
+        })
+    }
+
+    fn has_tool(role: &str) -> bool {
+        matches!(role, "ux-designer" | "ux_designer")
+    }
+
+    fn resolve(
+        desktop: bool,
+        raw: Value,
+    ) -> Result<(ToolCaller, tamma_workflows::design_tools::DesignAccess), WorkflowError> {
+        let auth = DesignAuth {
+            session: &session,
+            turn: &turn,
+            has_tool: &has_tool,
+        };
+        design_caller(&auth, desktop, "local:test", &raw)
+    }
+
+    #[test]
+    fn an_agent_is_its_tokens_project_thread_and_role() {
+        let (caller, access) = resolve(false, json!({"agent_token": "designer"})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Agent {
+                project_id: "proj-a".into(),
+                thread_id: "th-designer".into()
+            }
+        );
+        assert!(access.role_allowed);
+        assert_eq!(access.workflow_id.as_deref(), Some("wf-1"));
+
+        // Another role's agent is recognised and has no design tool.
+        let (_, access) = resolve(false, json!({"agent_token": "reviewer"})).unwrap();
+        assert!(!access.role_allowed);
+        assert_eq!(access.workflow_id, None);
+
+        // What the caller says about itself changes nothing, even from Desktop.
+        let claims = json!({
+            "agent_token": "reviewer", "project_id": "proj-b", "confirmed": true,
+            "role": "ux-designer", "turn_id": "turn-design", "turn_token": "live",
+        });
+        let (caller, access) = resolve(true, claims).unwrap();
+        assert_eq!(caller.project_id(), "proj-a");
+        assert!(matches!(caller, ToolCaller::Agent { .. }));
+        assert!(!access.role_allowed);
+
+        for (token, message) in [
+            ("forged", "invalid or expired"),
+            ("homeless", "not working in a project"),
+        ] {
+            let error = resolve(true, json!({"agent_token": token})).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_workflow_step_is_its_running_turns_project_and_role() {
+        let (caller, access) = resolve(
+            false,
+            json!({"turn_id": "turn-design", "turn_token": "live"}),
+        )
+        .unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Agent {
+                project_id: "proj-a".into(),
+                thread_id: "turn-design".into()
+            }
+        );
+        assert!(access.role_allowed);
+        assert_eq!(access.workflow_id.as_deref(), Some("wf-9"));
+
+        let (caller, access) =
+            resolve(false, json!({"turn_id": "turn-plan", "turn_token": "live"})).unwrap();
+        assert!(matches!(caller, ToolCaller::Agent { thread_id, .. } if thread_id == "sub-1"));
+        assert!(!access.role_allowed, "the planner has no design tool");
+        let (_, access) = resolve(
+            false,
+            json!({"turn_id": "turn-roleless", "turn_token": "live"}),
+        )
+        .unwrap();
+        assert!(
+            !access.role_allowed,
+            "a turn without a role has no design tool"
+        );
+
+        for (raw, message) in [
+            (
+                json!({"turn_id": "turn-design", "turn_token": "stale"}),
+                "only a running turn",
+            ),
+            (
+                json!({"turn_id": "turn-gone", "turn_token": "live"}),
+                "only a running turn",
+            ),
+            (
+                json!({"turn_id": "turn-homeless", "turn_token": "live"}),
+                "not working in a project",
+            ),
+            (
+                json!({"turn_id": "turn-no-project", "turn_token": "live"}),
+                "not working in a project",
+            ),
+        ] {
+            let error = resolve(true, raw).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+        // Half a turn credential is no credential.
+        for raw in [
+            json!({"turn_id": "turn-design"}),
+            json!({"turn_token": "live"}),
+            json!({"turn_id": " ", "turn_token": "live"}),
+        ] {
+            let error = resolve(false, raw).unwrap_err();
+            assert!(error.message.contains("Tamma Desktop"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn only_tamma_desktop_may_act_as_the_person() {
+        let error = resolve(false, json!({"project_id": "proj-a", "confirmed": true})).unwrap_err();
+        assert!(error.message.contains("Tamma Desktop"), "{}", error.message);
+        let (caller, access) =
+            resolve(true, json!({"project_id": "proj-a", "confirmed": true})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Person {
+                project_id: "proj-a".into(),
+                principal: "local:test".into(),
+                confirmed: true
+            }
+        );
+        assert_eq!(
+            access,
+            tamma_workflows::design_tools::DesignAccess::default()
+        );
+        let (caller, _) = resolve(true, json!({"confirmed": "yes"})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Person {
+                project_id: "default".into(),
+                principal: "local:test".into(),
+                confirmed: false
+            }
+        );
+        // Confirming, and every sign-in method, needs the Desktop session.
+        use super::super::governance::required_action;
+        assert!(required_action(
+            "orc.tool.juice.delete_generation",
+            Some(&json!({"confirmed": true}))
+        )
+        .is_some());
+        assert!(required_action(
+            "orc.tool.juice.delete_generation",
+            Some(&json!({"id": "gen_1"}))
+        )
+        .is_none());
+        for method in tamma_connectors::METHODS
+            .iter()
+            .filter(|m| m.starts_with("connector.juice."))
+        {
+            assert_eq!(
+                required_action(method, None),
+                Some("manage the Juice sign-in"),
+                "{method}"
+            );
+        }
     }
 }

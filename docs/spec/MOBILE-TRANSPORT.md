@@ -66,4 +66,5 @@ For server-pushed updates, set `subscribe:true` in the encrypted events.resume p
 | DEVICE.REVOKED, DEVICE.GENERATION_FENCED, DEVICE.REPAIR_REQUIRED | End the session and return to the pairing flow. |
 | DPOP.STALE, DPOP.REPLAY | Check the device clock, then create a fresh session and proof. |
 | REMOTE.COMMAND_FAILED | Refresh domain data before deciding whether to retry the command. |
+| COMMAND.ID_REUSED | The command id was already used for a different method or params (or for a receipt recorded before request digests existed); nothing ran. Send the command again under a new id. |
 | HOST_OFFLINE, ALLOWLIST_STALE, PAIRING_UNAVAILABLE (relay) | Retry with backoff and fresh ingress proof, bounded by the invitation deadline when pairing. |

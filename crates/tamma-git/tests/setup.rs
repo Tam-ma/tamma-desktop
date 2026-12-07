@@ -1,4 +1,5 @@
 //! Per-project worktree setup: runs once on create, in the background, with a clean env.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
@@ -239,4 +240,22 @@ fn removing_a_worktree_stops_its_running_setup() {
     std::thread::sleep(Duration::from_millis(600));
     assert!(!fx.ws.setup_log_path(&rec.worktree_id).exists());
     assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::Started]);
+}
+
+#[test]
+fn stacked_worktree_resolves_setup_in_the_original_project() {
+    let fx = fx(SetupPlan::Skip);
+    let parent = fx.create("parent");
+    let req = CreateRequest {
+        repo_path: parent.worktree_path,
+        workflow_id: "child".into(),
+        base_ref: "HEAD".into(),
+        mode: CheckoutMode::Branch,
+        start_from_origin: false,
+    };
+    let child = fx.ws.create_with_setup_root(&req, &fx.repo).unwrap();
+    assert_eq!(
+        fx.ws.get(&child.worktree_id).unwrap().setup,
+        Some(SetupStatus::Skipped)
+    );
 }

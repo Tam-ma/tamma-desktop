@@ -300,6 +300,8 @@ pub enum ToolOperation {
     GitLog,
     GitShow,
     GitReset,
+    /// Makes a commit: `git commit`, `commit-tree`, `update-ref`, `rebase --continue`, ….
+    GitCommit,
     GitPush,
     GitClean,
     GitOther,

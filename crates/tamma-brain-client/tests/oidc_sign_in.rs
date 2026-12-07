@@ -2,6 +2,7 @@
 //! the mock issuer, the access-token exchange at the mock portal, the refresh token kept only
 //! in the vault (rotation, reuse and revocation send the person back to sign-in), and today's
 //! portal sign-in when no service is configured.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -360,7 +361,7 @@ async fn the_mock_issuer_rotates_refresh_tokens_and_revokes_a_family_on_reuse() 
     let issuer = MockIssuer::start(DESKTOP_CLIENT).await.unwrap();
     let cfg = OidcClientConfig {
         issuer: issuer.url(),
-        client_id: Some(DESKTOP_CLIENT.into()),
+        client_id: Some(issuer.client_id().into()),
         display_name: None,
         loopback: false,
     };

@@ -1,8 +1,8 @@
 //! Tests for per-run private temp folder (`scratch_root`) and sandboxed `/tmp` classification.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
 };
@@ -142,10 +142,11 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         );
     }
 
-    // S1 invariant: `test.run` is NOT in `S1_IN_RUN_ACTIONS` (a test runner executes project code
-    // and can create symlinks before a later file-opening read), so chaining `npm test > ...; grep`
-    // MUST stay guarded at `shell.run` (85) while standalone `npm test > ...` and in-run
-    // `echo ... > ...; cat ...` stay inside the run.
+    // S1 invariant without a sandbox: a test runner executes project code and can create
+    // symlinks before a later file-opening read, so chaining `npm test > ...; grep` MUST stay
+    // guarded at `shell.run` (85) when the line is not sandboxed, while standalone
+    // `npm test > ...` and in-run `echo ... > ...; cat ...` stay inside the run. The sandboxed
+    // twin is in `a_sandboxed_check_redirect_then_read_stays_in_the_run`.
     let (id, level) = classify_bash(
         &ctx,
         "echo ok > \"$TMPDIR/out.txt\"; cat \"$TMPDIR/out.txt\"",
@@ -162,7 +163,204 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         assert_eq!(
             (id.as_str(), level),
             ("shell.run", 85),
-            "test.run + read must remain S1-guarded for `{cmd}`"
+            "test.run + read must remain S1-guarded when not sandboxed, for `{cmd}`"
+        );
+    }
+}
+
+/// The same chain inside the verified OS sandbox (secret paths unreadable, writes only in the
+/// run and its scratch folder): a link the check's code makes cannot lead the later read to a
+/// secret, so the check's redirect is a write in the run and the line stays in the run. A
+/// redirect out of the run, or code that is not the check, keeps the floor.
+#[test]
+fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
+    let f = Fixture::new();
+    let ctx = f.ctx(true, false);
+    // Joined with the OS's own separator: on Windows the scratch path is verbatim (`\\?\…`),
+    // where `/` is not a separator (see the next test).
+    let log = f.scratch.join("test.log");
+    let log = log.display();
+    for cmd in [
+        "npm test > \"$TMPDIR/test.log\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
+        format!("npm test > '{log}' 2>&1; echo exit=$?; grep -E '^ok' '{log}'"),
+    ] {
+        let got = classify_bash(&ctx, &cmd);
+        // Only where the sandbox is proven to confine the check's reads (macOS, Linux).
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(got.1 <= 75, "sandboxed `{cmd}`: got {got:?}");
+        } else {
+            assert_eq!(got, ("shell.run".to_owned(), 85), "sandboxed `{cmd}`");
+        }
+    }
+    let outside = f.outside.join("test.log");
+    let outside = outside.display();
+    for cmd in [
+        // Code the person did not confirm as the check still floors the read after it.
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
+        // The check writing outside the run is not a write in the run.
+        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"".to_owned(),
+        format!("npm test > '{outside}' 2>&1; grep -E '^ok' '{outside}'"),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
+    }
+}
+
+/// Review of PR #579: the check must not run what the line writes, and a write after it in the
+/// text still reaches it in a loop, in the background, or across a pipe. Any other change in the
+/// line, before or after the check, keeps the floor on the read after the check.
+#[test]
+fn a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read() {
+    let f = Fixture::new();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            "npm test > \"$TMPDIR/o\" 2>&1 & printf '{\"scripts\":{\"test\":\"id\"}}' > package.json; wait; cat \"$TMPDIR/o\"",
+            "npm test > \"$TMPDIR/o\" 2>&1 | printf x > package.json; cat \"$TMPDIR/o\"",
+            "while true; do npm test > \"$TMPDIR/o\" 2>&1; printf x > package.json; done; cat \"$TMPDIR/o\"",
+            "until false; do npm test > \"$TMPDIR/o\" 2>&1; printf x > package.json; done; cat \"$TMPDIR/o\"",
+            "for i in 1 2; do npm test > \"$TMPDIR/o\" 2>&1; rm -f index.js; done; cat \"$TMPDIR/o\"",
+            "npm test > \"$TMPDIR/o\" 2>&1; echo x > \"$TMPDIR/y\"; cat \"$TMPDIR/o\"",
+        ] {
+            let (id, level) = classify_bash(&ctx, cmd);
+            assert!(level >= 85, "mounted={mounted} `{cmd}`: ran without asking: {id} ({level})");
+        }
+        // A part after the check that names no file, or runs code the sandbox confines, is not
+        // a read the floor is for, other change or not.
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            for cmd in [
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1; echo done",
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1 | wc -l",
+                "echo x > \"$TMPDIR/y\"; npm test > \"$TMPDIR/o\" 2>&1; node index.js",
+            ] {
+                let (id, level) = classify_bash(&ctx, cmd);
+                assert!(level <= 75, "mounted={mounted} `{cmd}`: {id} ({level})");
+            }
+        }
+    }
+}
+
+/// Recorded on Windows CI (PR #579): the scratch path joined with `/`. On Windows that path is
+/// verbatim (`\\?\C:\…\scratch\wt-1/test.log`), where `/` is part of the name, so the write
+/// can't be placed and is judged as outside the run. It was locked as a write to Tamma's own
+/// state (`fs.write.agent_permissions`, 101) because a spelling rebuilt by `PathBuf::push` put it
+/// in the state root. On macOS and Linux the same text is a plain file in the scratch folder.
+#[test]
+fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state() {
+    let f = Fixture::new();
+    let scratch = f.scratch.display();
+    for verified in [false, true] {
+        let ctx = f.ctx(verified, false);
+        let cmd = format!("npm test > '{scratch}/test.log' 2>&1");
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_ne!(id, "fs.write.agent_permissions", "`{cmd}` ({level})");
+        if cfg!(windows) {
+            assert_eq!((id.as_str(), level), ("fs.write.outside", 101), "`{cmd}`");
+        } else {
+            assert_eq!((id.as_str(), level), ("test.run", 30), "`{cmd}`");
+        }
+    }
+}
+
+/// "Scratch" in the sandboxed check-redirect rule is only the private folder Tamma made for
+/// this run (the sandbox's `$TMPDIR`). The shared temp folders (`/tmp`, `/var/tmp`, the
+/// person's own `TMPDIR`), another run's scratch folder, and a `TMPDIR` the command sets itself
+/// never count, so the read after the check still asks. Supervisor's ruling on PR #579.
+#[test]
+fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
+    let f = Fixture::new();
+    let other = f.state_root.join("worktrees/scratch/wt-2");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = other.display();
+    let shared = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let shared = shared.display();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            "npm test > /tmp/test.log 2>&1; grep ok /tmp/test.log".to_owned(),
+            "npm test > /var/tmp/test.log 2>&1; grep ok /var/tmp/test.log".to_owned(),
+            format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'"),
+            format!("npm test > '{other}/test.log' 2>&1; grep ok '{other}/test.log'"),
+            format!("npm test > {other}/../wt-1/../wt-2/t.log 2>&1; grep ok {other}/t.log"),
+            "TMPDIR=/tmp npm test > \"$TMPDIR/out\" 2>&1; grep ok \"$TMPDIR/out\"".to_owned(),
+            "export TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "env TMPDIR=/tmp sh -c 'npm test > \"$TMPDIR/x\" 2>&1'; grep ok /tmp/x".to_owned(),
+            "env TMPDIR=/tmp npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "T=/tmp; npm test > \"$T/x\" 2>&1; grep ok \"$T/x\"".to_owned(),
+            "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
+        ] {
+            let (id, level) = classify_bash(&ctx, &cmd);
+            assert!(level >= 85, "mounted={mounted} `{cmd}`: got {id} ({level})");
+        }
+    }
+}
+
+/// The `<script>` entry the floor adds: (reason, raised_by).
+fn script_floor(ctx: &MatchContext, command: &str) -> Option<(String, Option<String>)> {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    assert!(
+        cls.level >= 85,
+        "`{command}`: {} ({})",
+        cls.action_id,
+        cls.level
+    );
+    cls.part_decisions
+        .into_iter()
+        .find(|p| p.command == "<script>")
+        .map(|p| (p.reason, p.raised_by))
+}
+
+/// Without a verified sandbox the check's redirect floors the read after it, and the audit says
+/// why: `s1_sandbox_unverified`, raised by `no_sandbox`, only when that is the sole reason (on
+/// macOS and Linux, where a verified sandbox would lift it). When
+/// anything else changed or ran before the read, the floor never carries that reason.
+#[test]
+fn an_unverified_sandbox_floors_the_check_redirect_and_says_so() {
+    let f = Fixture::new();
+    let ctx = f.ctx(false, false);
+    let line = "npm test > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"";
+    let floor = script_floor(&ctx, line);
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert_eq!(
+            floor,
+            Some((
+                "map.s1_sandbox_unverified".to_owned(),
+                Some("no_sandbox".to_owned())
+            ))
+        );
+    } else {
+        // Elsewhere a sandbox would not lift the floor, so the missing one is not the reason.
+        assert_eq!(
+            floor.map(|(reason, _)| reason).as_deref(),
+            Some("map.s1_write_then_read")
+        );
+    }
+    for cmd in [
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "sed -i s/a/b/ index.js; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+        "ln -s /etc/hosts \"$TMPDIR/l\"; npm test > \"$TMPDIR/test.log\" 2>&1; cat \"$TMPDIR/l\"",
+        // A move or a link in the run, which floors on its own, before the check.
+        "mv index.js main.js; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+        "ln -s index.js \"$TMPDIR/l\"; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+    ] {
+        let floor = script_floor(&ctx, cmd);
+        assert!(
+            floor
+                .as_ref()
+                .is_none_or(|(reason, _)| reason != "map.s1_sandbox_unverified"),
+            "{cmd}: {floor:?}"
         );
     }
 }
@@ -220,9 +418,6 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
     let unsandboxed = f.ctx(false, false);
     // macOS Seatbelt / non-mount-namespace sandbox: sandbox_verified=true, private_tmp_mounted=false.
     let sandboxed_no_mount = f.ctx(true, false);
-    // Linux mount-namespace sandbox with private /tmp bind: both true.
-    let sandboxed_mounted = f.ctx(true, true);
-
     // Without private_tmp_mounted, literal /tmp and /private/tmp MUST remain outside — even when
     // sandbox_verified is true!
     for (label, ctx) in [
@@ -254,6 +449,8 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
     // Sandboxed + private_tmp_mounted (Unix): literal /tmp and /private/tmp classify as in-run.
     #[cfg(not(windows))]
     {
+        // Linux mount-namespace sandbox with private /tmp bind: both true.
+        let sandboxed_mounted = f.ctx(true, true);
         for path in ["/tmp/tabby-red3.txt", "/private/tmp/tabby-red3.txt"] {
             let (id, level) = classify_read(&sandboxed_mounted, path);
             assert_eq!(
@@ -370,7 +567,7 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     {
         let link = f.scratch.join("mapped_escape");
         std::os::unix::fs::symlink(f.outside.join("secret.txt"), &link).unwrap();
-        assert!(Path::new(&link).symlink_metadata().is_ok());
+        assert!(link.symlink_metadata().is_ok());
         let (id, level) = classify_read(&sandboxed, "/tmp/mapped_escape");
         assert_eq!((id.as_str(), level), ("fs.read.outside", 90));
         let (id, level) = classify_edit(&sandboxed, "/tmp/mapped_escape");
@@ -380,4 +577,335 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     // Overriding TMPDIR in a shell script still blocks.
     let (id, level) = classify_bash(&sandboxed, "TMPDIR=/etc; cat \"$TMPDIR/hosts\"");
     assert!(level >= 85, "TMPDIR override must ask, got {id} ({level})");
+}
+
+#[test]
+fn state_root_carveout_accepts_managed_worktree_only() {
+    let f = Fixture::new();
+    let worktrees_dir = f.state_root.join("worktrees");
+    let workflows_dir = f.state_root.join("workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(worktrees_dir.join("registry.json"), "{}\n").unwrap();
+    std::fs::write(workflows_dir.join("workflows.sqlite"), "db\n").unwrap();
+
+    // Valid managed worktree `<state_root>/worktrees/wt-1`: edits inside it are ordinary writes.
+    let wt_ctx = f.ctx(false, false);
+    assert_eq!(
+        classify_edit(&wt_ctx, f.wt.join("index.js").to_str().unwrap()),
+        ("fs.write".into(), 25)
+    );
+    // Protected daemon state outside `wt-1` stays locked at 101.
+    assert_eq!(
+        classify_edit(&wt_ctx, f.state_root.join("tamma.db").to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101)
+    );
+
+    // Invalid `run_root` values (`state_root`, `state_root/worktrees`, `state_root/workflows`,
+    // `state_root/worktrees/setup-logs`, symlink aliases, and `..` spellings) MUST NOT carve out
+    // daemon state: writes stay locked at `fs.write.agent_permissions` (101).
+    let setup_logs = worktrees_dir.join("setup-logs");
+    std::fs::create_dir_all(&setup_logs).unwrap();
+    std::fs::write(setup_logs.join("wt.log"), "log\n").unwrap();
+    std::fs::create_dir_all(worktrees_dir.join("sub")).unwrap();
+    let dotdot_wt = tamma_core::paths::simplified(&worktrees_dir)
+        .join("sub")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_wt
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_wt must preserve `..` component on all platforms"
+    );
+
+    for (bad_root, target) in [
+        (f.state_root.clone(), f.state_root.join("tamma.db")),
+        (worktrees_dir.clone(), worktrees_dir.join("registry.json")),
+        (
+            workflows_dir.clone(),
+            workflows_dir.join("workflows.sqlite"),
+        ),
+        (setup_logs.clone(), setup_logs.join("wt.log")),
+        (dotdot_wt, f.wt.join("index.js")),
+    ] {
+        let bad_ctx = MatchContext::for_run(&bad_root)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&bad_ctx, target.to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "bad run_root {} must never exempt {}",
+            bad_root.display(),
+            target.display()
+        );
+    }
+
+    // `MatchContext::for_run` and `with_scratch_root` MUST validate raw pre-canonicalization
+    // root spellings so a symlink alias or `..` spelling cannot silently obtain a carve-out.
+    #[cfg(unix)]
+    {
+        let wt_alias = worktrees_dir.join("wt-alias");
+        std::os::unix::fs::symlink(&f.wt, &wt_alias).unwrap();
+        let alias_run_ctx = MatchContext::for_run(&wt_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&alias_run_ctx, f.wt.join("index.js").to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked run_root alias must never carve out state_root"
+        );
+
+        let scratch_alias = worktrees_dir.join("scratch").join("scratch-alias");
+        std::os::unix::fs::symlink(&f.scratch, &scratch_alias).unwrap();
+        let alias_scratch_ctx = MatchContext::for_run(&f.wt)
+            .with_scratch_root(&scratch_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(
+                &alias_scratch_ctx,
+                f.scratch.join("log.txt").to_str().unwrap()
+            ),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked scratch_root alias must never carve out state_root"
+        );
+    }
+
+    let dotdot_scratch = tamma_core::paths::simplified(&worktrees_dir)
+        .join("scratch")
+        .join("wt-1")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_scratch
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_scratch must preserve `..` component on all platforms"
+    );
+    let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
+        .with_scratch_root(&dotdot_scratch)
+        .with_state_root(&f.state_root)
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_edit(
+            &dotdot_scratch_ctx,
+            f.scratch.join("log.txt").to_str().unwrap()
+        ),
+        ("fs.write.agent_permissions".into(), 101),
+        "scratch_root containing .. must never carve out state_root"
+    );
+
+    // Direct `ToolCall::Read` and shell reads on a valid managed evidence folder
+    // `<state_root>/workflows/runs/<id>/evidence` succeed (`fs.read` 1), while writes, deletes,
+    // and Unix sockets targeting evidence stay locked at 101, and aliased / `..` / non-evidence
+    // `read_roots` under `state_root` fail closed (`fs.read.outside` 90).
+    let evidence_dir = workflows_dir.join("runs").join("run-1").join("evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let ev_file = evidence_dir.join("checks.txt");
+    std::fs::write(&ev_file, "ok\n").unwrap();
+    let ev_file_simplified = tamma_core::paths::simplified(&ev_file).to_path_buf();
+    let ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([evidence_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_read(&ev_ctx, ev_file_simplified.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read via simplified non-verbatim path should match canonicalized evidence read_root"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file.display())),
+        ("fs.read".into(), 1),
+        "shell read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file_simplified.display())),
+        ("fs.read".into(), 1),
+        "shell read via simplified non-verbatim path should match canonicalized evidence read_root"
+    );
+    assert_eq!(
+        classify_edit(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101),
+        "writes into evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("rm '{}'", ev_file.display())),
+        ("fs.write.agent_permissions".into(), 101),
+        "deletes inside evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(
+            &ev_ctx,
+            &format!(
+                "curl -s --unix-socket '{}' http://localhost/ping",
+                evidence_dir.join("app.sock").display()
+            )
+        ),
+        ("net.request.local.tamma".into(), 101),
+        "unix socket inside evidence folder must stay locked Tamma (101)"
+    );
+
+    // Non-evidence read_root under `state_root` and `..` evidence spelling must NOT get `fs.read` (1).
+    let bad_workflows_rr = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([workflows_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(
+            &bad_workflows_rr,
+            workflows_dir.join("workflows.sqlite").to_str().unwrap()
+        ),
+        ("fs.read.outside".into(), 90),
+        "non-evidence read_root under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    let dotdot_ev = tamma_core::paths::simplified(&workflows_dir)
+        .join("runs")
+        .join("run-1")
+        .join("evidence")
+        .join("..")
+        .join("evidence");
+    assert!(
+        dotdot_ev
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_ev must preserve `..` component on all platforms"
+    );
+    let dotdot_ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([dotdot_ev])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&dotdot_ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read.outside".into(), 90),
+        "read_root containing .. under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    #[cfg(unix)]
+    {
+        let ev_alias = workflows_dir.join("runs").join("run-1").join("ev-alias");
+        std::os::unix::fs::symlink(&evidence_dir, &ev_alias).unwrap();
+        let alias_ev_ctx = MatchContext::for_run(&f.wt)
+            .with_state_root(&f.state_root)
+            .with_read_roots([ev_alias])
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_read(&alias_ev_ctx, ev_file.to_str().unwrap()),
+            ("fs.read.outside".into(), 90),
+            "symlinked evidence read_root alias must not lower ToolCall::Read to fs.read"
+        );
+    }
+}
+
+// ---- Review of efb01b85: the write-after-check floor misses these (each must ask) ----
+
+/// Lines that must not run (level >= 85) with the sandbox verified, mounted or not.
+fn must_ask(lines: &[String]) {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in lines {
+            let (id, level) = classify_bash(&ctx, cmd);
+            if level < 85 {
+                bad.push(format!("mounted={mounted} {id} ({level}): {cmd}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ran without asking:\n{}", bad.join("\n"));
+}
+
+/// F1: code that is not a plain write (a script, a build, a formatter) runs after the check in the
+/// text, but in a loop or in the background it can run before it: the check then runs what the
+/// code wrote, exactly as with `printf x > package.json`. `other_change` counts only parts whose
+/// state role is `Mutates`, so these ran at `shell.run.local` 40. Controls: the same part before
+/// the check already asks.
+#[test]
+fn code_run_after_the_spared_read_in_a_loop_or_background_floors_it() {
+    let mut lines = Vec::new();
+    for x in [
+        "node gen.js",
+        "python3 gen.py",
+        "make",
+        "cargo fmt",
+        "npm run build",
+    ] {
+        lines.push(format!(
+            "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; {x}"
+        ));
+        lines.push(format!(
+            "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; {x}; done"
+        ));
+    }
+    must_ask(&lines);
+}
+
+/// F2: the check's own redirect into the RUN folder (not scratch) writes a file the check runs.
+/// `other_change` ignores a sandboxed check's redirect, so a second check after the read that
+/// writes `index.js`/`package.json` in the background or a loop, or a loop of one check writing
+/// `index.js`, ran at test.run 30; `echo x > index.js` in the same place asks (85).
+#[test]
+fn a_check_redirected_into_the_run_folder_feeds_the_check() {
+    must_ask(&[
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; npm test > index.js 2>&1".to_owned(),
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; npm run lint > package.json 2>&1"
+            .to_owned(),
+        "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; npm run lint > lint.out 2>&1; done"
+            .to_owned(),
+        "while true; do npm test > index.js 2>&1; cat index.js; done".to_owned(),
+    ]);
+}
+
+/// F3: `cd`/`pushd` with a file redirect truncates or creates the file but takes the `cd` branch
+/// of the loop, which `continue`s before `other_change` is set.
+#[test]
+fn a_cd_with_a_file_redirect_is_a_change_after_the_check() {
+    must_ask(&[
+        "npm test > \"$TMPDIR/o\" 2>&1 & cd . > package.json; wait; cat \"$TMPDIR/o\"".to_owned(),
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; cd . > package.json".to_owned(),
+        "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; pushd . > package.json; done"
+            .to_owned(),
+    ]);
+}
+
+/// F2, by a link: a link an earlier line left in scratch, pointing at a file the check runs,
+/// is not scratch. The redirect writes `index.js`, which the next pass of the loop runs.
+#[cfg(not(windows))]
+#[test]
+fn a_check_redirect_through_a_link_in_scratch_into_the_run_folder_feeds_the_check() {
+    let f = Fixture::new();
+    std::fs::write(f.wt.join("index.js"), "x").unwrap();
+    std::os::unix::fs::symlink(f.wt.join("index.js"), f.scratch.join("x")).unwrap();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        let cmd = r#"while true; do npm test > "$TMPDIR/x" 2>&1; cat "$TMPDIR/x"; done"#;
+        let (id, level) = classify_bash(&ctx, cmd);
+        assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+    }
+}
+
+/// Re-review of ae0dca40: a HARD link left in scratch by an earlier line (`ln index.js
+/// "$TMPDIR/hl"`) is the same file as `index.js`. `canonicalize` does not follow a hard link and
+/// `classify_edit` does not see it, so the redirect counts as scratch and the check overwrites
+/// `index.js`, which the next pass of the loop runs. Same class as the symlink test above.
+#[cfg(not(windows))]
+#[test]
+fn a_check_redirect_through_a_hard_link_in_scratch_into_the_run_folder_feeds_the_check() {
+    let f = Fixture::new();
+    std::fs::hard_link(f.wt.join("index.js"), f.scratch.join("hl")).unwrap();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            r#"while true; do npm test > "$TMPDIR/hl" 2>&1; cat "$TMPDIR/hl"; done"#,
+            r#"npm test > "$TMPDIR/o" 2>&1 & cat "$TMPDIR/o"; npm test > "$TMPDIR/hl" 2>&1"#,
+        ] {
+            let (id, level) = classify_bash(&ctx, cmd);
+            assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+        }
+    }
 }

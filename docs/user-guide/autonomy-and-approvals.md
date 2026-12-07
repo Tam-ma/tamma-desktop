@@ -10,6 +10,10 @@ These are the default thresholds. Your custom rules can require approval at a hi
 
 Nothing is automatic. Every action asks before running.
 
+### 40 and 65
+
+At autonomy 40, Tamma can switch to an eligible account and model from the role’s fallback list. At autonomy 65, Tamma can also switch outside the list after every ranked option is unavailable. Below each threshold, Tamma asks you to approve the switch. The default of 75 covers both switches, subject to your custom rules.
+
 ### 75
 
 Tamma can read project files, research, plan, review diffs, edit its own working copy, and run declared tests. It still asks to:

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Output, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use tamma_core::process::Cmd;
 
-use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Policy, Purpose, RunPaths};
 use crate::probe::{self, Mode, ProbeArgs};
 
@@ -103,6 +104,7 @@ impl Sandbox {
                     state_root: state_root.clone(),
                 },
             )
+            .for_self_test(sandbox.probe.clone())
             .build()
             .map_err(|_| Unavailable::PolicyInvalid)?;
             let dirs = vec![
@@ -152,6 +154,22 @@ impl Sandbox {
         self.backend.kind()
     }
 
+    /// What local servers reach under this sandbox's backend.
+    pub fn local_server(&self) -> LocalServerReach {
+        self.backend.local_server()
+    }
+
+    /// Starts a turn's own network ([`LocalServerReach::Private`]): every command whose policy
+    /// names it ([`crate::PolicyBuilder::run_network`]) joins it, so a server one command starts
+    /// is reachable from the next. It lasts until the returned value is dropped.
+    #[cfg(target_os = "linux")]
+    pub fn start_run_network(&self) -> Result<crate::linux::RunNetwork, Unavailable> {
+        if self.backend.local_server() != LocalServerReach::Private {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        crate::linux::RunNetwork::start(&self.probe)
+    }
+
     /// A command that runs `program args` confined by `policy`. `program` must be absolute.
     pub fn command<I, S>(
         &self,
@@ -175,6 +193,11 @@ impl Sandbox {
         if policy.state_root() != self.state_root {
             return Err(Unavailable::PolicyInvalid);
         }
+        // Local servers need a backend that can give them (the backend checks the details).
+        let reach = self.backend.local_server();
+        if policy.network().local_server && reach == LocalServerReach::Unsupported {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         let nonce = nonce()?;
         let write_canary = self.dir.join(format!("write-{nonce}"));
         // The checks prove nothing unless, from out here, the canary is readable and the
@@ -194,16 +217,34 @@ impl Sandbox {
         if policy.network().allowed_ports().contains(&sentinel_port) {
             return Err(Unavailable::SpawnFailed);
         }
+        // The act names the program the sandbox runs, not the runner around it.
+        let runs = match &mode {
+            Mode::Run(cmd) => cmd.split_first().map(|(program, rest)| {
+                let rest: Vec<String> = rest
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                (program.to_string_lossy().into_owned(), rest)
+            }),
+            Mode::Noop(_) => None,
+        };
         let args = ProbeArgs {
             nonce: nonce.clone(),
             canary: self.canary.clone(),
             write_canary,
             sentinel_port,
+            // Only where local servers really open this computer's loopback; in the turn's own
+            // network (bwrap) the sentinel must stay out of reach as for any other command.
+            loopback_open: policy.network().local_server && reach == LocalServerReach::HostLoopback,
             backend_args: Vec::new(),
             mode,
         };
         let launch = ProbeLaunch::new(self.probe.clone(), probe::build_args(&args));
         let mut command = self.backend.wrap(policy, launch)?;
+        command.act_as("shell.run.sandboxed");
+        if let Some((program, rest)) = &runs {
+            command.records_as(program, rest);
+        }
         command.env_clear();
         // Never tammad's own stdin (its parent pipe) or stderr (its log): the caller opts in.
         command.stdin(Stdio::null()).stderr(Stdio::null());
@@ -218,16 +259,19 @@ impl Sandbox {
             sentinel,
             kind: self.backend.kind(),
             report_timeout: self.report_timeout,
+            inherit_process_group: false,
+            on_spawn: None,
         })
     }
 }
 
+type OnSpawnHook = Box<dyn FnOnce(u32) -> Result<(), Unavailable>>;
+
 /// A command ready to spawn confined. Starts from an empty environment: add what the command
 /// needs with [`Self::env`]; the policy's variables (`TMPDIR`, proxy, caches) are set last.
 /// stdin and stderr start as null; stdout is always piped (the probe's report comes first).
-#[derive(Debug)]
 pub struct SandboxedCommand {
-    command: std::process::Command,
+    command: Cmd,
     env: Vec<(OsString, OsString)>,
     policy_env: Vec<(String, String)>,
     run_root: PathBuf,
@@ -237,9 +281,45 @@ pub struct SandboxedCommand {
     sentinel: TcpListener,
     kind: BackendKind,
     report_timeout: Duration,
+    inherit_process_group: bool,
+    on_spawn: Option<OnSpawnHook>,
+}
+
+impl std::fmt::Debug for SandboxedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedCommand")
+            .field("command", &self.command)
+            .field("run_root", &self.run_root)
+            .field("scratch", &self.scratch)
+            .field("cwd", &self.cwd)
+            .field("kind", &self.kind)
+            .field("report_timeout", &self.report_timeout)
+            .field("inherit_process_group", &self.inherit_process_group)
+            .field("has_on_spawn", &self.on_spawn.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SandboxedCommand {
+    /// When `true`, skips calling `setpgid(0, 0)` on the confined child so it inherits the
+    /// caller's already-registered dedicated process group with zero spawn-to-registration gap.
+    /// Defaults to `false` (each spawn gets its own process group).
+    pub fn inherit_process_group(&mut self, inherit: bool) -> &mut Self {
+        self.inherit_process_group = inherit;
+        self
+    }
+
+    /// Registers a hook invoked immediately after the OS spawns the confined process (in its own
+    /// process group `child_pid` on Unix unless [`Self::inherit_process_group`] is set) and
+    /// **before** waiting for the probe's report. If the hook returns `Err(err)`, the spawned
+    /// process is killed immediately and [`Self::spawn`] fails closed with `err`.
+    pub fn on_spawn<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: FnOnce(u32) -> Result<(), Unavailable> + 'static,
+    {
+        self.on_spawn = Some(Box::new(hook));
+        self
+    }
     /// Adds a variable. Dynamic-loader variables (`DYLD_*`, `LD_*`, …) make
     /// [`Self::spawn`] fail: they would load code into the probe before its checks.
     pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
@@ -298,14 +378,20 @@ impl SandboxedCommand {
         configure_direct(&mut self.command, &cwd, env);
         self.command.stdout(Stdio::piped());
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
+        if !self.inherit_process_group {
             // Its own process group, so a failed spawn takes every descendant with it.
             self.command.process_group(0);
         }
+        let inherit_pg = self.inherit_process_group;
         let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
+        if let Some(hook) = self.on_spawn.take() {
+            if let Err(err) = hook(child.id()) {
+                kill_spawned(&mut child, inherit_pg);
+                return Err(err);
+            }
+        }
         let Some(stdout) = child.stdout.take() else {
-            kill(&mut child);
+            kill_spawned(&mut child, inherit_pg);
             return Err(Unavailable::SpawnFailed);
         };
         let (tx, rx) = mpsc::channel();
@@ -333,9 +419,10 @@ impl SandboxedCommand {
                     spawn_id: self.nonce,
                     backend: self.kind,
                 },
+                inherited_group: inherit_pg,
             }),
             Err(e) => {
-                kill(&mut child);
+                kill_spawned(&mut child, inherit_pg);
                 Err(e)
             }
         }
@@ -343,7 +430,7 @@ impl SandboxedCommand {
 }
 
 fn configure_direct<'a>(
-    command: &mut std::process::Command,
+    command: &mut Cmd,
     cwd: &Path,
     env: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
 ) {
@@ -379,9 +466,11 @@ fn is_loader_var(key: &OsStr) -> bool {
         .contains(&k.as_str())
 }
 
-/// Kills the child's whole process group (Unix), then the child, and reaps it.
-fn kill(child: &mut Child) {
-    kill_group(child.id());
+/// Kills the spawned child (and its whole process group when it owns one), then reaps it.
+fn kill_spawned(child: &mut Child, inherited_group: bool) {
+    if !inherited_group {
+        kill_group(child.id());
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -441,6 +530,7 @@ pub struct VerifiedChild {
     child: Child,
     stdout: BufReader<ChildStdout>,
     receipt: Confined,
+    inherited_group: bool,
 }
 
 impl VerifiedChild {
@@ -459,9 +549,10 @@ impl VerifiedChild {
         &mut self.child
     }
 
-    /// Kills the command and everything it started (its process group, on Unix).
+    /// Kills the command and everything it started (its process group, on Unix, unless it
+    /// inherited the caller's process group).
     pub fn kill(&mut self) {
-        kill(&mut self.child);
+        kill_spawned(&mut self.child, self.inherited_group);
     }
 
     /// Reads stdout (and stderr, if piped) to the end and waits.
@@ -659,7 +750,7 @@ fn ensure_canary(path: &Path) -> Result<(), Unavailable> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use tamma_core::process::Cmd as Command;
 
     /// Runs `/bin/sh -c <script>` in place of the probe.
     #[derive(Debug)]
@@ -743,6 +834,72 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         false
+    }
+
+    #[test]
+    fn self_test_without_a_report_cleans_its_run_directories() {
+        let f = fixture();
+        let config = SandboxConfig {
+            probe: PathBuf::from("/bin/sh"),
+            state_root: f.policy.state_root().into(),
+            home: f.root.clone(),
+        };
+        let result = Sandbox::start_with(Arc::new(Script("exit 0".into())), &config);
+        assert_eq!(result.err(), Some(Unavailable::NoReport));
+        let dir = config.state_root.join(SANDBOX_DIR);
+        assert!(dir.join("canary").is_file());
+        assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("self-test-")));
+    }
+
+    #[test]
+    fn preparing_a_command_requires_the_policy_state_root_and_readable_canary() {
+        let f = fixture();
+        let other = fixture();
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(5));
+        let prepare = |policy: &Policy| sb.command(policy, Path::new("/bin/sh"), [""; 0]);
+        assert_eq!(
+            prepare(&other.policy).unwrap_err(),
+            Unavailable::PolicyInvalid
+        );
+        std::fs::write(&sb.canary, b"").unwrap();
+        assert_eq!(prepare(&f.policy).unwrap_err(), Unavailable::StateDir);
+        std::fs::remove_file(&sb.canary).unwrap();
+        std::fs::create_dir(&sb.canary).unwrap();
+        assert_eq!(prepare(&f.policy).unwrap_err(), Unavailable::StateDir);
+        assert!(sb.canary.is_dir());
+    }
+
+    #[test]
+    fn a_backend_without_a_local_server_refuses_one() {
+        let f = fixture();
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(5));
+        assert_eq!(sb.local_server(), LocalServerReach::Unsupported);
+        let state = f.policy.state_root().to_path_buf();
+        let p = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: f.policy.run_root().to_path_buf(),
+                scratch: f.policy.scratch().to_path_buf(),
+                home: f.root.clone(),
+                state_root: state,
+            },
+        )
+        .without_home_toolchains()
+        .local_servers()
+        .build()
+        .unwrap();
+        assert_eq!(
+            sb.command(&p, Path::new("/bin/true"), [""; 0]).unwrap_err(),
+            Unavailable::PolicyNotExpressible
+        );
+        // The same folders without the allowance prepare as before.
+        assert!(sb
+            .command(&f.policy, Path::new("/bin/true"), [""; 0])
+            .is_ok());
     }
 
     #[test]

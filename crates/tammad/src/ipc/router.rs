@@ -63,6 +63,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "telemetry",
     "activity",
     "brain",
+    "storage",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -107,6 +108,9 @@ pub struct ServerState {
     /// Native runtime (Epic D11): browser profiles, device sessions, governed computer-use
     /// and Xcode; `None` if its state failed to open.
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// Store B, the context store, opened right after store A; `None` only in embedders that
+    /// build a `ServerState` without starting a daemon.
+    pub context: Option<Arc<tamma_context::ContextHandle>>,
     /// D2-6 self-healing engine shared by the RPCs and the watchdog.
     pub health: Arc<crate::telemetry::HealthEngine>,
     /// Per-start consent-surface attestation for the native runtime (redacted `Debug`).
@@ -132,8 +136,16 @@ pub struct ServerState {
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// The Tamma Desktop GitHub App (connect, repo bindings, updates); `None` without Brain state.
     pub github: Option<Arc<tamma_brain_client::GithubApp>>,
+    /// The default-on pre-commit secret check in local projects; `None` in embedders that
+    /// don't set it up.
+    pub secret_hooks: Option<Arc<super::SecretHooks>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
+    pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+    /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
+    /// the daemon once the workspace and workflows are open.
+    pub(crate) storage: Arc<crate::storage::Storage>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -146,13 +158,24 @@ impl ServerState {
         shutdown: CancellationToken,
         hello_timeout: Duration,
     ) -> Self {
-        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
-            super::provider_event_sink(store.clone()),
-        ));
+        // Answered approvals are journaled under the state root before the answer, so a
+        // process kill loses none; the next start writes what the store never took.
+        let journal = state_root
+            .path()
+            .join("journal")
+            .join("approval-records.jsonl");
+        let turns = Arc::new(
+            tamma_providers::turns::ActiveTurnRegistry::recording_after_answers(
+                super::provider_store_append(store.clone()),
+                Some(&journal),
+                tamma_providers::turns::store_writer::Retry::default(),
+            ),
+        );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // The environment access floor reads the person's labels from this root.
         tamma_decide::env_floor::set_state_root(state_root.path());
-        ServerState {
+        let mut state = ServerState {
+            storage: Arc::default(),
             notice_cache: Default::default(),
             decisions: None,
             store,
@@ -176,6 +199,7 @@ impl ServerState {
             lawh: None,
             saqr: None,
             native: None,
+            context: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
@@ -186,14 +210,18 @@ impl ServerState {
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             github: None,
+            secret_hooks: None,
             turns,
+            sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
             instance_id: uuid::Uuid::now_v7(),
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
-        }
+        };
+        state.storage = crate::storage::Storage::for_state(&state);
+        state
     }
 
     pub(crate) fn extra_agent_pids_snapshot(&self) -> std::collections::HashSet<u32> {
@@ -237,8 +265,8 @@ pub(crate) fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Resu
 
 /// Serializes a message, refusing anything over the frame ceiling.
 fn encode(value: &impl Serialize) -> Result<Bytes, RpcError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode failed: {e}")))?;
+    // Responses and notifications hold JSON values, strings and integers only.
+    let bytes = serde_json::to_vec(value).expect("protocol messages serialize");
     if bytes.len() + 1 > MAX_FRAME_BYTES {
         return Err(RpcError::new(
             ErrorCode::FrameTooLarge,
@@ -434,7 +462,7 @@ impl Conn {
                 .await;
             return Flow::Close;
         }
-        let request: Request = match serde_json::from_slice(&frame.payload) {
+        let mut request: Request = match serde_json::from_slice(&frame.payload) {
             Ok(r) => r,
             Err(e) => {
                 let value: Result<Value, _> = serde_json::from_slice(&frame.payload);
@@ -468,7 +496,7 @@ impl Conn {
                 Flow::Close
             };
         }
-        let Some(id) = request.id.clone() else {
+        let Some(id) = request.id.take() else {
             // Client notifications carry no reply; none are defined yet.
             return Flow::Continue;
         };
@@ -576,7 +604,9 @@ impl Conn {
                 || super::saqr::handles(m)
                 || super::native::handles(m)
                 || super::health::handles(m)
-                || super::brain::handles(m) =>
+                || super::brain::handles(m)
+                || super::secret_hooks::handles(m)
+                || super::storage::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -699,8 +729,7 @@ impl Conn {
         self.out
             .respond(
                 id,
-                serde_json::to_value(ack)
-                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string())),
+                Ok(serde_json::to_value(ack).expect("a hello acknowledgement serializes")),
             )
             .await;
         Flow::Continue
@@ -943,10 +972,13 @@ async fn dispatch(
         return super::activity::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
-        return super::providers::dispatch(state, method, raw).await;
+        return super::providers::dispatch(state, peer.principal.as_str(), method, raw).await;
     }
     if super::environments::handles(method) {
         return super::environments::dispatch(state, method, raw).await;
+    }
+    if method == super::run_timing::METHOD {
+        return super::run_timing::dispatch(state, raw).await;
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;
@@ -971,6 +1003,12 @@ async fn dispatch(
     }
     if super::brain::handles(method) {
         return super::brain::dispatch(state, peer, method, raw).await;
+    }
+    if super::secret_hooks::handles(method) {
+        return super::secret_hooks::dispatch(state, method, raw).await;
+    }
+    if let Some(m) = super::storage::method(method) {
+        return super::storage::dispatch(state, peer, m, raw).await;
     }
     match method {
         "daemon.activity" => {
@@ -1015,6 +1053,8 @@ async fn dispatch(
                 // Whether the app that launched it is still running (`null`: not watched).
                 "parent_alive": crate::parent_watch::parent_alive(),
                 "state_root": state.state_root.path(),
+                "sandbox_verified": state.sandbox.is_some(),
+                "sandbox_backend": state.sandbox.as_ref().map(|s| s.kind().code()),
                 "store": diag,
             }))
         }
@@ -1024,8 +1064,7 @@ async fn dispatch(
             let store = state.store.clone();
             let mut page = blocking(move || store.read_page(&query)).await?;
             strip_legacy_proposals(&mut page.events);
-            serde_json::to_value(page)
-                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+            Ok(serde_json::to_value(page).expect("an event page serializes"))
         }
         "command.submit" => submit(state, peer, raw).await,
         other => Err(RpcError::new(
@@ -1080,8 +1119,7 @@ async fn submit(
     }
     // Digest the *normalized* params (defaults filled, keys canonicalized) so equivalent
     // retries match and any semantic change is detected as ID reuse.
-    let normalized =
-        serde_json::to_value(&p).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let normalized = serde_json::to_value(&p).expect("submit params arrived as JSON");
     let digest = RequestDigest::compute("command.submit", &normalized);
     let command_id = p.command_id;
     let request = AppendRequest {
@@ -1096,8 +1134,7 @@ async fn submit(
     };
     let store = state.store.clone();
     let outcome = blocking(move || store.append(request)).await?;
-    let receipt = serde_json::to_value(&outcome.receipt)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let receipt = serde_json::to_value(&outcome.receipt).expect("a store receipt serializes");
     match outcome.receipt.outcome {
         ReceiptOutcome::Committed { .. } => {
             Ok(json!({"receipt": receipt, "replayed": outcome.replayed}))
@@ -1109,3 +1146,7 @@ async fn submit(
         .with_data(json!({"receipt": receipt, "replayed": outcome.replayed}))),
     }
 }
+
+#[cfg(test)]
+#[path = "router/tests/connection.rs"]
+mod connection_tests;

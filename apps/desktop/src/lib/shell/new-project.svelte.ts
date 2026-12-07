@@ -84,7 +84,7 @@ export function projectNameError(raw: string): MessageKey | null {
   if (!name) return "project.new.error.empty";
   if (/[/\\]/.test(name)) return "project.new.error.separator";
   if (name === "." || name.includes("..")) return "project.new.error.dots";
-  const stem = (name.split(".")[0] ?? name).trimEnd();
+  const stem = name.replace(/\..*/s, "").trimEnd();
   if (RESERVED.test(stem)) return "project.new.error.reserved";
   // eslint-disable-next-line no-control-regex
   if ([...name].length > 100 || /^[.-]/.test(name) || name.endsWith(".") || /[<>:"|?*\u0000-\u001f\u007f]/.test(name)) {
@@ -105,7 +105,7 @@ function pathOk(path: string): boolean {
 }
 
 function nameFromPath(path: string): string | null {
-  const last = path.replace(/\/+$/, "").split(/[/:]/).pop() ?? "";
+  const last = path.replace(/\/+$/, "").replace(/^.*[/:]/s, "");
   const name = last.endsWith(".git") ? last.slice(0, -4) : last;
   return projectNameError(name) ? null : name.trim();
 }
@@ -128,9 +128,9 @@ export function checkGitUrl(raw: string): GitUrlCheck {
     if (scheme !== "https" && scheme !== "ssh") return fail("project.url.error.transport");
     // The authority as typed: ASCII only, no @ for https (a user name there is a token), at
     // most one for ssh, and the parsed host and user must be exactly the typed ones.
-    const authority = url.slice(url.indexOf("://") + 3).split("/")[0] ?? "";
+    const authority = url.slice(url.indexOf("://") + 3).replace(/\/.*/s, "");
     // eslint-disable-next-line no-control-regex
-    if (!/^[\x00-\x7f]*$/.test(authority) || !/^[\x00-\x7f]*$/.test(scheme ?? "")) return fail("project.url.error.invalid");
+    if (!/^[\x00-\x7f]*$/.test(authority)) return fail("project.url.error.invalid");
     const ats = authority.split("@").length - 1;
     if (scheme === "https" && ats > 0) return fail("project.url.error.credentials");
     if (ats > 1) return fail("project.url.error.invalid");

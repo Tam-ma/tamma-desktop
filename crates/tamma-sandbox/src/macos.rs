@@ -15,12 +15,23 @@
 //!   evaluation); no keychain service, no DNS (`mDNSResponder`), no other IPC;
 //! - outbound TCP only to `localhost` on the policy's allowed ports. No listening, no UDP,
 //!   no pseudo-terminals, no POSIX semaphores; `sysctl` reads from a short list.
+//!
+//! A policy with local servers ([`crate::Network::local_server`]) also gets, over TCP and UDP,
+//! bind and inbound on any port and outbound to any `localhost` port, plus Unix sockets
+//! (bind, listen, connect) inside the run and scratch folders only. Outbound to any other
+//! address stays refused, and so does every Unix socket elsewhere (Tamma's own, Docker's).
+//! Measured on macOS: `(local ip "localhost:0")` does not compile and port ranges don't
+//! either, and a bind to port 0 is checked as port 0, so no port list covers the port the
+//! kernel picks for `listen(0)`. `(local ... "localhost:N")` checks only the port, so a bind
+//! to `0.0.0.0` or the LAN address passes too: Seatbelt can't keep a listener on loopback.
+//! Tamma's own listeners ([`crate::Network::tamma_ports`]) are denied after that, by port: the
+//! last matching rule wins.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
-use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Deny, Policy};
 
 /// The only `sandbox-exec` used: never one found through `PATH` or a project.
@@ -56,6 +67,10 @@ impl Backend for Seatbelt {
         BackendKind::Seatbelt
     }
 
+    fn local_server(&self) -> LocalServerReach {
+        LocalServerReach::HostLoopback
+    }
+
     fn check_available(&self) -> Result<(), Unavailable> {
         match std::fs::metadata(&self.tool) {
             Ok(m) if m.is_file() => Ok(()),
@@ -63,9 +78,9 @@ impl Backend for Seatbelt {
         }
     }
 
-    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable> {
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable> {
         let profile = render(policy, probe.program())?;
-        let mut cmd = Command::new(&self.tool);
+        let mut cmd = Cmd::new(&self.tool);
         cmd.arg("-p")
             .arg(profile)
             .arg("--")
@@ -242,6 +257,43 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         }
         p.push_str(")\n");
     }
+    if policy.network().local_server {
+        // Local servers: bind and accept on any port (the kernel picks it for `listen(0)`),
+        // connect to any port on this computer's loopback, over TCP and UDP. Unix sockets only
+        // inside the run and scratch folders.
+        p.push_str(
+            "(allow network-bind network-inbound (local tcp \"localhost:*\") \
+             (local udp \"localhost:*\"))\n",
+        );
+        p.push_str(
+            "(allow network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n",
+        );
+        p.push_str("(allow network-bind network-inbound network-outbound");
+        for r in roots {
+            let _ = write!(
+                p,
+                " (local unix-socket (subpath {0})) (remote unix-socket (subpath {0}))",
+                lit(r)?
+            );
+        }
+        p.push_str(")\n");
+        // Last, so it wins over `localhost:*`: never Tamma's own listeners. A port 0 means a
+        // broken registry, never "no port".
+        let tamma = &policy.network().tamma_ports;
+        if tamma.contains(&0) {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if !tamma.is_empty() {
+            p.push_str("(deny network-outbound");
+            for port in tamma {
+                let _ = write!(
+                    p,
+                    " (remote tcp \"localhost:{port}\") (remote udp \"localhost:{port}\")"
+                );
+            }
+            p.push_str(")\n");
+        }
+    }
     Ok(p)
 }
 
@@ -297,5 +349,53 @@ mod tests {
         assert_eq!(regex_ci("a+b(1)").unwrap(), "[aA]\\+[bB]\\(1\\)");
         assert_eq!(regex_ci("/a\"b"), Err(Unavailable::PolicyNotExpressible));
         assert_eq!(regex_ci("/.Env1").unwrap(), "/\\.[eE][nN][vV]1");
+    }
+
+    #[test]
+    fn only_a_local_server_policy_listens_and_reaches_local_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (home, state) = (root.join("home"), root.join("home/.tamma"));
+        let (run, tmp) = (state.join("run"), state.join("tmp"));
+        for d in [&run, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let builder = || {
+            crate::Policy::builder(
+                crate::Purpose::AgentCommand,
+                crate::RunPaths {
+                    run_root: run.clone(),
+                    scratch: tmp.clone(),
+                    home: home.clone(),
+                    state_root: state.clone(),
+                },
+            )
+            .without_home_toolchains()
+        };
+        let probe = Path::new("/usr/bin/true");
+        let plain = render(&builder().build().unwrap(), probe).unwrap();
+        let open = render(&builder().local_servers().build().unwrap(), probe).unwrap();
+        let unix = |dir: &Path| format!("(local unix-socket (subpath \"{}\"))", dir.display());
+        for rule in [
+            "network-bind".to_owned(),
+            "network-inbound".to_owned(),
+            "(remote tcp \"localhost:*\")".to_owned(),
+            "(local udp \"localhost:*\")".to_owned(),
+            "(remote udp \"localhost:*\")".to_owned(),
+            unix(&run),
+            unix(&tmp),
+        ] {
+            assert!(!plain.contains(&rule), "{rule}");
+            assert!(open.contains(&rule), "{rule}");
+        }
+        // Every outbound rule names localhost or a Unix socket in the run or scratch folder.
+        for line in open.lines().filter(|l| l.contains("network-outbound")) {
+            assert!(
+                !line.contains("(remote ip") && !line.contains("\"*:"),
+                "{line}"
+            );
+        }
+        // Links stay allowed: `python3 -m venv` and npm's `.bin` need them.
+        assert!(!open.contains("SYMLINK"));
     }
 }

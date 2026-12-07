@@ -1,4 +1,5 @@
 //! D2-1 in-process integration tests against the real store and Unix socket transport.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -42,6 +43,26 @@ async fn hello_ping_status_round_trip() {
     assert_eq!(code(&err), Some(ErrorCode::MethodNotFound));
     let err = c.call("daemon.hello", json!({})).await.unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::InvalidRequest));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ping_echoes_a_null_id_and_ignores_an_omitted_id() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for request in [
+        br#"{"jsonrpc":"2.0","method":"daemon.ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":null}"#,
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":"next"}"#,
+    ] {
+        c.send_raw(&encode_json(request).unwrap()).await.unwrap();
+    }
+    for id in [Value::Null, json!("next")] {
+        let response = c.read_response().await.unwrap();
+        assert_eq!(response.id, id);
+        assert_eq!(response.result.unwrap()["pong"], true);
+    }
     daemon.shutdown().await;
 }
 
@@ -792,3 +813,6 @@ async fn legacy_proposal_events_are_stripped_in_replay_and_subscription_sync() {
 
     daemon.shutdown().await;
 }
+
+#[path = "ipc/request_ids.rs"]
+mod request_ids;

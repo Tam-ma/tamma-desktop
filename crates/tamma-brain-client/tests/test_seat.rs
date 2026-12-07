@@ -2,6 +2,7 @@
 //! enrollment code, bound to the device key made in this data folder, then refreshing with a
 //! key proof. Runs against the loopback mock identity portal and mock Brain; every key is
 //! generated at runtime and nothing touches the OS keychain.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -109,6 +110,7 @@ fn file_contains(path: &std::path::Path, needle: &str) -> bool {
 async fn a_code_signs_the_test_seat_in_binds_this_device_key_and_registers_it() {
     let r = rig(MockAuthOptions::default()).await;
     let code = r.auth.issue_enrollment_code();
+    assert_eq!(r.auth.enrollment_codes(), std::slice::from_ref(&code));
     let v = r.svc.enroll_test_seat(params(&code)).await.unwrap();
     assert_eq!(v["test_seat"], true);
     assert_eq!(v["signed_in"], true);
@@ -236,4 +238,188 @@ async fn the_code_is_redacted_from_the_params_debug() {
     let p = params("tse_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     let shown = format!("{p:?}");
     assert!(!shown.contains("tse_"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_free_test_seat_auto_registers_on_lite_and_starts_a_lite_run() {
+    use tamma_brain_client::protocol::SeatTier;
+    let r = rig(MockAuthOptions {
+        seat_tier: SeatTier::Free,
+        tamma_ai_enabled: true,
+        ..Default::default()
+    })
+    .await;
+    let code = r.auth.issue_enrollment_code();
+    let v = r.svc.enroll_test_seat(params(&code)).await.unwrap();
+    assert_eq!(v["test_seat"], true);
+    assert_eq!(v["signed_in"], true);
+    assert_eq!(v["seat_tier"], "free", "{v}");
+    assert_eq!(v["tamma_ai_entitled"], true, "{v}");
+    assert_eq!(v["engine"], "lite", "{v}");
+    assert_eq!(v["device_registered"], true, "{v}");
+    assert_eq!(r.brain.count("/v1/devices/register"), 1);
+    assert_eq!(r.brain.count("/v1/lite/devices/register"), 0);
+
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(r.brain.count("/v1/workflows/start"), 1);
+    assert_eq!(r.brain.count("/v1/lite/workflows/start"), 0);
+}
+
+#[tokio::test]
+async fn a_free_test_seat_enrolled_before_enable_and_consent_registers_and_runs_on_lite() {
+    use tamma_brain_client::protocol::SeatTier;
+    use tamma_brain_client::Engine;
+
+    // Order A: enroll -> enable (no consent yet) -> engine lite -> accept_workflow_consent (local)
+    // -> retry configure_and_register(tamma_ai_enabled: true) -> run_start.
+    let ledger = SeatLedger::default();
+    let brain = MockBrain::start_with_ledger(ledger.clone(), MARKER)
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(
+        ledger,
+        MockAuthOptions {
+            seat_tier: SeatTier::Free,
+            tamma_ai_enabled: true,
+            brain_url: Some(brain.url()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path(), &auth, false), Arc::new(Pass)).unwrap();
+    let code = auth.issue_enrollment_code();
+    let enrolled = svc.enroll_test_seat(params(&code)).await.unwrap();
+    assert_eq!(enrolled["signed_in"], true);
+    assert_eq!(enrolled["seat_tier"], "free");
+    assert_eq!(enrolled["tamma_ai_entitled"], true, "{enrolled}");
+    assert_eq!(enrolled["device_registered"], false, "{enrolled}");
+    assert_eq!(brain.request_count(), 0, "Tamma AI is OFF");
+
+    let enabled = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(enabled["tamma_ai_enabled"], true);
+    assert_eq!(enabled["device_registered"], false);
+    assert_eq!(brain.request_count(), 0, "consent not yet accepted");
+
+    let eng = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: None,
+            brain_url: None,
+            engine: Some(Engine::Lite),
+        })
+        .await
+        .unwrap();
+    assert_eq!(eng["device_registered"], false);
+    assert_eq!(brain.request_count(), 0, "consent still not accepted");
+
+    let consent = svc.accept_workflow_consent().unwrap();
+    assert_eq!(consent["accepted"], true, "{consent}");
+    assert_eq!(brain.request_count(), 0, "consent is pure local state");
+
+    // Retrying `configure_and_register(tamma_ai_enabled: Some(true))` after consent registers.
+    let retried = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(retried["device_registered"], true, "{retried}");
+    assert_eq!(brain.count("/v1/devices/register"), 1);
+    assert_eq!(brain.count("/v1/lite/devices/register"), 0);
+
+    let run = svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(brain.count("/v1/workflows/start"), 1);
+    assert_eq!(brain.count("/v1/lite/workflows/start"), 0);
+
+    // Order B: enroll -> workflow-consent -> brain-configure --tamma-ai on -> run_start.
+    let dir2 = tempfile::tempdir().unwrap();
+    let svc2 = BrainService::open(config(dir2.path(), &auth, false), Arc::new(Pass)).unwrap();
+    let before = brain.request_count();
+    let code2 = auth.issue_enrollment_code();
+    svc2.enroll_test_seat(params(&code2)).await.unwrap();
+    assert_eq!(brain.request_count(), before, "Tamma AI is OFF");
+
+    let consent2 = svc2.accept_workflow_consent().unwrap();
+    assert_eq!(consent2["accepted"], true);
+    assert_eq!(brain.request_count(), before, "Tamma AI is still OFF");
+
+    let enabled2 = svc2
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(enabled2["device_registered"], true, "{enabled2}");
+    assert_eq!(enabled2["engine"], "lite", "{enabled2}");
+    assert_eq!(brain.count("/v1/devices/register"), 2);
+    assert_eq!(brain.count("/v1/lite/devices/register"), 0);
+
+    let run2 = svc2.run_start(run_params()).await.unwrap();
+    assert_eq!(run2["status"], "completed", "{run2}");
+    assert_eq!(brain.count("/v1/workflows/start"), 2);
+    assert_eq!(brain.count("/v1/lite/workflows/start"), 0);
+}
+
+#[tokio::test]
+async fn enroll_and_register_without_consent_never_refresh_near_expiry_seat() {
+    use tamma_brain_client::protocol::SeatTier;
+    use tamma_brain_client::RegisterParams;
+
+    let ledger = SeatLedger::default();
+    let brain = MockBrain::start_with_ledger(ledger.clone(), MARKER)
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(
+        ledger,
+        MockAuthOptions {
+            seat_tier: SeatTier::Free,
+            tamma_ai_enabled: true,
+            // Inside the 60 s refresh window: calling `client.route().await` would hit
+            // `/api/v1/token/refresh` unless consent is checked first.
+            seat_lifetime_ms: 30_000,
+            brain_url: Some(brain.url()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path(), &auth, false), Arc::new(Pass)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: None,
+        engine: None,
+    })
+    .unwrap();
+
+    // No workflow consent yet: enroll must not call the Brain or refresh the near-expiry seat.
+    let code = auth.issue_enrollment_code();
+    let enrolled = svc.enroll_test_seat(params(&code)).await.unwrap();
+    assert_eq!(enrolled["signed_in"], true);
+    assert_eq!(enrolled["device_registered"], false);
+    assert_eq!(auth.count(auth_paths::TOKEN_REFRESH), 0);
+    assert_eq!(brain.request_count(), 0);
+
+    // Direct `register_device` without consent must also fail locally before refreshing.
+    let err = svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err, BrainClientError::ConsentRequired);
+    assert_eq!(auth.count(auth_paths::TOKEN_REFRESH), 0);
+    assert_eq!(brain.request_count(), 0);
 }

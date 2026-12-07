@@ -443,7 +443,132 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "provider_turn.no_executor"
         | "mcp_tool.no_executor"
         | "step.failed" => Some(value),
+        // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
+        v if is_hygiene_outcome(v) => Some(value),
         _ => None,
+    }
+}
+
+/// Every `git-commit-push` and `repo-hygiene` step, with the outcomes it may report
+/// (`docs/spec/REPO-HYGIENE-CONTRACT.md`). Nothing else is accepted in a [`HygieneReceipt`].
+pub const HYGIENE_STEPS: &[(&str, &str, &[&str])] = &[
+    (
+        "git-commit-push",
+        "stage",
+        &["staged", "nothing-to-commit", "failed"],
+    ),
+    (
+        "git-commit-push",
+        "hygiene-check",
+        &[
+            "clean",
+            "gaps-found",
+            "secret-staged",
+            "secret-tracked",
+            "failed",
+        ],
+    ),
+    (
+        "git-commit-push",
+        "approve",
+        &["not-needed", "waiting-approval", "approved", "declined"],
+    ),
+    ("git-commit-push", "commit", &["committed", "failed"]),
+    (
+        "git-commit-push",
+        "push",
+        &["pushed", "not-requested", "blocked-secret", "failed"],
+    ),
+    ("git-commit-push", "report", &["reported"]),
+    (
+        "repo-hygiene",
+        "hygiene-check",
+        &[
+            "clean",
+            "gaps-found",
+            "secret-staged",
+            "secret-tracked",
+            "failed",
+        ],
+    ),
+    (
+        "repo-hygiene",
+        "propose",
+        &["proposed", "nothing-to-propose"],
+    ),
+    (
+        "repo-hygiene",
+        "approve",
+        &["not-needed", "waiting-approval", "approved", "declined"],
+    ),
+    ("repo-hygiene", "apply", &["applied", "skipped", "failed"]),
+    ("repo-hygiene", "report", &["reported"]),
+];
+
+/// The run outcomes (`waiting-approval` is a paused status).
+pub const HYGIENE_RUN_OUTCOMES: &[&str] = &[
+    "committed",
+    "pushed",
+    "nothing-to-commit",
+    "blocked-secret",
+    "waiting-approval",
+    "declined",
+    "failed",
+    "clean",
+    "fixed",
+    "needs-you",
+    "secret-tracked-rotate",
+];
+
+fn is_hygiene_outcome(value: &str) -> bool {
+    HYGIENE_RUN_OUTCOMES.contains(&value)
+        || HYGIENE_STEPS
+            .iter()
+            .any(|(_, _, outcomes)| outcomes.contains(&value))
+}
+
+/// Counts per category in a [`HygieneReceipt`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HygieneCounts {
+    pub secret: u64,
+    pub generated: u64,
+    pub local: u64,
+}
+
+/// A `git-commit-push` / `repo-hygiene` step receipt: the contract's only shape. Categories,
+/// counts, step ids, outcomes and the opaque run id; never a path, file name, glob pattern,
+/// diff, digest of a path or commit message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HygieneReceipt {
+    pub workflow_id: String,
+    /// The Desktop run id (`wf-<uuid v7>`), the only id Brain holds.
+    pub run_id: String,
+    pub step_id: String,
+    pub outcome: String,
+    pub counts: HygieneCounts,
+    pub rules_added: u64,
+    pub files_untracked: u64,
+}
+
+impl HygieneReceipt {
+    /// The receipt when every string is one of the contract's; `None` otherwise.
+    pub fn sanitize(self) -> Option<Self> {
+        let known = HYGIENE_STEPS.iter().any(|(w, s, outcomes)| {
+            *w == self.workflow_id
+                && *s == self.step_id
+                && outcomes.contains(&self.outcome.as_str())
+        });
+        let id = self.run_id.strip_prefix("wf-").unwrap_or(&self.run_id);
+        let run_id_ok = uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 7)
+            && self.run_id.len() <= 64;
+        (known && run_id_ok).then_some(self)
+    }
+
+    /// Parses and sanitizes one receipt (unknown fields and unknown strings are refused).
+    pub fn from_value(v: serde_json::Value) -> Option<Self> {
+        serde_json::from_value::<Self>(v).ok()?.sanitize()
     }
 }
 
@@ -1029,6 +1154,8 @@ pub enum ErrorCode {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// Retention-pruned or missing workflow instance on the Brain cell (HTTP 404).
+    UnknownInstance,
     InvalidRunToken,
     RunTokenExpired,
     ReplayDetected,
@@ -1062,6 +1189,7 @@ impl ErrorCode {
             ErrorCode::Unauthorized => "unauthorized",
             ErrorCode::Forbidden => "forbidden",
             ErrorCode::NotFound => "not_found",
+            ErrorCode::UnknownInstance => "unknown_instance",
             ErrorCode::InvalidRunToken => "invalid_run_token",
             ErrorCode::RunTokenExpired => "run_token_expired",
             ErrorCode::ReplayDetected => "replay_detected",
@@ -1101,6 +1229,65 @@ pub struct ApiErrorBody {
     pub retry_after_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+}
+
+#[cfg(test)]
+mod hygiene_receipt_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn good() -> serde_json::Value {
+        json!({"workflow_id": "git-commit-push", "run_id": format!("wf-{}", uuid::Uuid::now_v7()),
+               "step_id": "hygiene-check", "outcome": "secret-staged",
+               "counts": {"secret": 1, "generated": 0, "local": 2}, "rules_added": 0, "files_untracked": 0})
+    }
+
+    #[test]
+    fn only_the_contract_shape_and_strings_are_accepted() {
+        let r = HygieneReceipt::from_value(good()).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap(), good_with(&r.run_id));
+        // Any extra field (a path, a message, a digest) is refused.
+        for extra in ["path", "paths", "message", "digest", "glob"] {
+            let mut v = good();
+            v[extra] = json!("CANARY_HYG_7Q.env");
+            assert!(HygieneReceipt::from_value(v).is_none(), "{extra}");
+        }
+        let mut v = good();
+        v["counts"]["names"] = json!(["x"]);
+        assert!(HygieneReceipt::from_value(v).is_none());
+        // Only the contract's strings, for the right step and workflow.
+        for (k, bad) in [
+            ("outcome", "CANARY_HYG_7Q.env"),
+            ("outcome", "pushed"),
+            ("step_id", "scan"),
+            ("workflow_id", "other"),
+            ("run_id", "CANARY_HYG_7Q.env"),
+            ("run_id", "wf-00000000-0000-4000-8000-000000000000"),
+        ] {
+            let mut v = good();
+            v[k] = json!(bad);
+            assert!(HygieneReceipt::from_value(v).is_none(), "{k}={bad}");
+        }
+    }
+
+    fn good_with(run_id: &str) -> serde_json::Value {
+        let mut v = good();
+        v["run_id"] = json!(run_id);
+        v
+    }
+
+    #[test]
+    fn the_outcomes_are_receipt_reasons() {
+        for (_, _, outcomes) in HYGIENE_STEPS {
+            for o in *outcomes {
+                assert_eq!(receipt_reason(o), Some(*o));
+            }
+        }
+        for o in HYGIENE_RUN_OUTCOMES {
+            assert_eq!(receipt_reason(o), Some(*o));
+        }
+        assert_eq!(receipt_reason("CANARY_HYG_7Q.env"), None);
+    }
 }
 
 #[cfg(test)]
@@ -1280,5 +1467,20 @@ mod tests {
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
+    }
+
+    #[test]
+    fn unknown_instance_parses_and_marks_run_missing() {
+        let code: ErrorCode = serde_json::from_value(json!("unknown_instance")).unwrap();
+        assert_eq!(code, ErrorCode::UnknownInstance);
+        assert_eq!(code.stable(), "BRAIN.UNKNOWN_INSTANCE");
+        let err = crate::error::BrainClientError::Api {
+            status: 404,
+            code: Some(code),
+            message: "pruned past retention".into(),
+            retry_after_ms: None,
+        };
+        assert!(err.is_run_missing());
+        assert_eq!(err.code(), Some(ErrorCode::UnknownInstance));
     }
 }

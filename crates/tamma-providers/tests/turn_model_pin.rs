@@ -1,6 +1,7 @@
 //! A turn pinned from the message box (`TurnSpec::model`) runs on that account for that turn
 //! only, follows the configured order when the account cannot run, and names only a model the
 //! account discovered.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -140,7 +141,7 @@ fn an_exhausted_pinned_account_falls_back_to_the_order_and_says_so() {
     assert_eq!(fallback["reason"], "quota_exhausted");
     assert_eq!(
         fallback["note"],
-        "Your chosen account Tool (second) is out of quota; used Tool (first) m instead."
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) m instead."
     );
     // Already blocked by that failure: a later pin to the same account falls back at admission.
     let r = hub
@@ -366,7 +367,7 @@ fn a_fallback_drops_options_its_model_lacks_and_says_so() {
     assert_eq!(r["pin_fallback"]["dropped_options"], json!(["Fast mode"]));
     assert_eq!(
         r["pin_fallback"]["note"],
-        "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there."
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) sonnet instead; Fast mode isn't available there."
     );
     // Opus was asked with the explicit Off; Sonnet was asked with no option at all.
     let second_requests = factory.account("second").requests();

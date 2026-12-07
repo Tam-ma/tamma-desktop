@@ -3,6 +3,7 @@
 //! approved work starts `desktop-issue-cycle` with the same run context, a restart while
 //! Tamma waits picks the run up from the server, cancel ends it there too, and the request,
 //! the answers and the document never reach the server.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -57,7 +58,7 @@ impl RequirementsModel for Model {
             "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
                 "remainingAmbiguities": [], "resolved": true}),
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export."}],
+                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC admins can export.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "KIWI-DOC export.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())
@@ -233,6 +234,15 @@ async fn restart(
     (d, c)
 }
 
+/// Every request the server got, in order, with its answer: what a failure needs to show.
+fn requests_seen(mock: &MockBrain) -> String {
+    mock.seen()
+        .iter()
+        .map(|s| format!("{} {} -> {}", s.method, s.path, s.status))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn assert_private(mock: &MockBrain) {
     let sent = mock
         .request_bodies()
@@ -269,7 +279,7 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     sign_in(&mut c, &home).await;
 
     chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,
@@ -476,19 +486,26 @@ async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
     assert!(events.contains("REQUIREMENTS.RUN.CANCELLED"), "{events}");
 
     // With nothing open here any more, the next start still ends the server's run, once.
+    // `restart` stops the first daemon fully (its restart recovery included) before the second
+    // starts, so every cancel after it is the second daemon's.
+    let server_runs = mock.requirements_runs();
+    assert_eq!(server_runs.len(), 1, "{}", requests_seen(&mock));
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, false).await;
     tokio::time::timeout(Duration::from_secs(20), async {
-        while mock.count("/v1/workflows/cancel") < 2 {
+        while mock.count("/v1/workflows/cancel") < 2
+            || !mock.requirements_run_ended(&server_runs[0])
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the cancel is sent again");
+    .unwrap_or_else(|_| panic!("the cancel is sent again: {}", requests_seen(&mock)));
     c.call("requirements.resume", json!({})).await.unwrap();
     assert_eq!(
         mock.count("/v1/workflows/cancel"),
         2,
-        "confirmed once, then left alone"
+        "confirmed once, then left alone: {}",
+        requests_seen(&mock)
     );
     assert_private(&mock);
     d.shutdown().await;

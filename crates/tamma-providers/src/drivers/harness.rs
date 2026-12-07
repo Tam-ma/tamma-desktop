@@ -144,7 +144,7 @@ pub(crate) fn run_bounded(
     }
     // Seal an unattended data folder before anything runs; refuse when that fails.
     ctx.agent_pids.ensure_sealed()?;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_retrying()?;
     let _pid_guard = ctx.agent_pids.register(child.id());
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
@@ -172,10 +172,470 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// Whether lowercase vendor text `t` reports a used-up plan or a rate limit, the one rule for
+/// text from a tool's output and from an HTTP error body ([`classify_http`]):
+///
+/// 1. A plan window or credits mean used up: a usage, daily, weekly, session or hour limit,
+///    "monthly" (as a word), a per-day window, out of usage, out of or insufficient credits, a
+///    credit balance or limit, "add N credits", `insufficient_quota`, or a retry wait of an
+///    hour or more. A per-day window stays used up even with a retry in minutes; the error
+///    carries that time as its reset.
+/// 2. Otherwise a retry wait under an hour ("try again in 20s", "retry in 36.5s", "7m12s",
+///    `"retryDelay": "36s"`), a per-minute or per-second window refused ([`refused_window`]),
+///    a concurrency cap, or an exhausted resource (Gemini's per-minute `RESOURCE_EXHAUSTED`)
+///    means rate limited.
+/// 3. Otherwise "quota", "billing" or "credit" (as words) means used up.
+/// 4. Otherwise a rate limit, or too many requests, means rate limited.
+/// 5. Otherwise any other "… limit reached" means used up.
+///
+/// A word does not count inside a path, a file name, an identifier or code (`/srv/billing/`,
+/// `monthly_summary.csv`, `credit_card`, `accredited`, `'billing'`; see [`names_word`]).
+///
+/// [`classify_http`]: crate::drivers::http_api::classify_http
+pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
+    static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // A wait of an hour or more is as long as the per-day windows: used up.
+    const SHORT_WAIT_MS: f64 = 3_600_000.0;
+    let wait = crate::limits::retry_wait_ms(t);
+    let add_credits = ADD_CREDITS.get_or_init(|| {
+        regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
+    });
+    let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
+    if any(&[
+        "usage limit",
+        "daily limit",
+        "weekly limit",
+        "session limit",
+        "hour limit",
+        "per day",
+        "per-day",
+        "perday",
+        "out of usage",
+        "out of extra usage",
+        "out of credits",
+        "insufficient credits",
+        "credit balance",
+        "credit limit",
+        "insufficient_quota",
+    ]) || add_credits.is_match(t)
+        || names_word(t, "monthly")
+        || wait.is_some_and(|ms| ms >= SHORT_WAIT_MS)
+    {
+        Some(ErrorKind::QuotaExhausted)
+    } else if wait.is_some()
+        || refused_window(t)
+        || any(&[
+            "max concurrent",
+            "concurrent requests",
+            "resource has been exhausted",
+            "resource_exhausted",
+        ])
+    {
+        Some(ErrorKind::RateLimited)
+    } else if names_quota(t) || names_word(t, "billing") || names_word(t, "credit") {
+        Some(ErrorKind::QuotaExhausted)
+    } else if any(&["rate limit", "rate_limit", "too many requests"]) {
+        Some(ErrorKind::RateLimited)
+    } else if t.contains("limit reached") {
+        Some(ErrorKind::QuotaExhausted)
+    } else {
+        None
+    }
+}
+
+/// How far before a per-minute or per-second window its refusal word may be, in bytes.
+const REFUSAL_REACH: usize = 60;
+
+/// The words that refuse a window: a limit, exceeded, throttled, a quota, maximum, a cap that
+/// was hit or reached, or "rate above". A bare "hit" or "reached" is how a speed line reads
+/// ("decode hit 120 tokens per second"), so it refuses nothing.
+const REFUSAL: &str = r"\b(?:limit\w*|exceeded|throttl\w*|quota\w*|maximum|(?:hit|reached) (?:the |a )?cap|cap reached|rate above)\b";
+
+/// Whether lowercase `t` refuses a per-minute or per-second window: a window (a count or
+/// requests, tokens or calls per minute or second: "3 / min", "1 request per second",
+/// "requests/second", "Requests per minute"; or a quota id, `requests_per_minute`,
+/// `RequestsPerMinute`) with a [`REFUSAL`] word either at most [`REFUSAL_REACH`] bytes before
+/// it in the same clause ("Limit: 3 / min", "exceeded the limit of 10 requests per minute"),
+/// or "exceeded", "limit reached" or "limit exceeded" right after it on the same line, with
+/// only spaces between ("60 requests per minute exceeded", "5 requests/sec limit reached"). A
+/// speed line has neither ("eval rate: 16.2 tokens per second", "16.2 tokens per second
+/// (limit 4096 tokens)"), and "one value per sec" has no count.
+fn refused_window(t: &str) -> bool {
+    static WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BEFORE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static AFTER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let window = WINDOW.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?:\d[\d,.]*\s*|(?:requests?|tokens|calls?)\s*)",
+            r"(?:\bper (?:minute|min|second|sec)\b|/ ?(?:minute|min|second|sec)\b)",
+            r"|requests_per_minute|requestsperminute",
+        ))
+        .expect("valid pattern")
+    });
+    let before = BEFORE.get_or_init(|| regex::Regex::new(REFUSAL).expect("valid pattern"));
+    // After the window only a refusal of it counts, on the same line with only spaces
+    // between: "limited by memory bandwidth" names what held a speed down, and a "Limit:" on
+    // the next line is another line.
+    let after = AFTER.get_or_init(|| {
+        regex::Regex::new(r"^ *(?:limit (?:reached|exceeded)|exceeded)").expect("valid pattern")
+    });
+    window.find_iter(t).any(|m| {
+        let head = &t[..m.start()];
+        // The clause: after the last sentence end or line break.
+        let clause = head
+            .rfind(['\n', ';'])
+            .map_or(0, |i| i + 1)
+            .max(head.rfind(". ").map_or(0, |i| i + 2));
+        let mut from = clause.max(m.start().saturating_sub(REFUSAL_REACH));
+        while !t.is_char_boundary(from) {
+            from += 1;
+        }
+        before.is_match(&t[from..m.start()]) || after.is_match(&t[m.end()..])
+    })
+}
+
+/// Vendor limit messages and how [`limit_kind`] reads them, shared by the text and HTTP tests.
+#[cfg(test)]
+pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
+    // A short retry time or a per-minute window: rate limited.
+    ("Rate limit reached. Please try again in 6s", ErrorKind::RateLimited),
+    ("API Error: Rate limit reached", ErrorKind::RateLimited),
+    (
+        "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region'. Please retry in 36.588s.",
+        ErrorKind::RateLimited,
+    ),
+    ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
+    ("Max concurrent requests limit reached", ErrorKind::RateLimited),
+    // Requests, tokens or calls per minute or second, in text that says it is a limit: each
+    // count word and each limit word on its own.
+    ("Quota: 60 calls / min", ErrorKind::RateLimited),
+    ("Request rate above 5 per second", ErrorKind::RateLimited),
+    ("Limited to 5 calls per second", ErrorKind::RateLimited),
+    ("Exceeded 60 requests per second", ErrorKind::RateLimited),
+    ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
+    ("60 requests per minute limit exceeded", ErrorKind::RateLimited),
+    ("Maximum 60 requests per minute", ErrorKind::RateLimited),
+    ("You hit the cap of 60 requests per minute", ErrorKind::RateLimited),
+    ("Reached a cap: 60 requests per minute", ErrorKind::RateLimited),
+    ("Cap reached: 60 requests per minute", ErrorKind::RateLimited),
+    ("Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel", ErrorKind::RateLimited),
+    ("Exceeded 40000 tokens per min", ErrorKind::RateLimited),
+    ("Throttled at 100 calls per minute", ErrorKind::RateLimited),
+    ("Quota exceeded: 10 requests per second", ErrorKind::RateLimited),
+    (
+        "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
+        ErrorKind::RateLimited,
+    ),
+    // Gemini's body with only a short `retryDelay`: a rate limit.
+    (
+        r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"36s"}]}}"#,
+        ErrorKind::RateLimited,
+    ),
+    // A wait of a day, written in seconds or minutes: used up.
+    (
+        "Requests to the ChatCompletions_Create Operation under Azure OpenAI API version 2024-02-01 have exceeded token rate limit of your current OpenAI S0 pricing tier. Please retry after 86400 seconds.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached. Please try again in 4320 minutes.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // A per-day window with credits to add, credits that ran out, or a long wait: used up.
+    (
+        "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Insufficient credits. Add more using https://openrouter.ai/credits",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // Gemini's free tier per minute: "exceeded your current quota" and "billing", but a
+    // per-minute quota and a retry in seconds.
+    (
+        "You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s. RESOURCE_EXHAUSTED quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier retryDelay 36s",
+        ErrorKind::RateLimited,
+    ),
+    // OpenAI's plain-text out-of-quota message is still used up.
+    (
+        "You exceeded your current quota, please check your plan and billing details.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // A per-day window stays used up, with a retry in minutes as its reset.
+    (
+        "Rate limit reached for gpt-4o-mini in organization org-1 on requests per day (RPD): Limit 10000, Used 10000. Please try again in 7m12s.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached for model `llama-3.3-70b` on tokens per day (TPD): Limit 100000, Used 99990. Please try again in 12m52.8s.",
+        ErrorKind::QuotaExhausted,
+    ),
+];
+
+/// Errors that only mention a limit word inside a path, a file name or an identifier: none
+/// of them is about an account's limits.
+#[cfg(test)]
+pub(crate) const NOT_LIMITS: &[&str] = &[
+    "error: failed to open /srv/billing/ledger.rs: permission denied",
+    "Error: ENOENT: no such file or directory, open 'reports/monthly_summary.csv'",
+    "error: could not parse accreditation.toml",
+    "ERROR: schema validation failed: credit_card field not allowed",
+    "Invalid schema for function 'monthly_report': additionalProperties must be false",
+    "Invalid value: 'accredited'. Supported values are: 'pending' and 'approved'.",
+    // A quote, backtick, backslash, `:` or `=` next to the word marks code, not prose.
+    "TypeError: Cannot read properties of undefined (reading 'credit')",
+    "KeyError: 'billing'",
+    "Invalid value: 'monthly'. Supported values are: 'daily' and 'weekly'.",
+    "cannot find value `credit`",
+    "`billing`",
+    "billing::Invoice",
+    "error[E0433]: failed to resolve: could not find `Invoice` in `crate::billing`",
+    // A word after `=` is a query value; a word before `://`, before `.rs` or after `.` is a
+    // scheme, a file name or a hidden name.
+    "GET /items?kind=billing -> 404",
+    "failed to load https://app.example/settings?tab=billing",
+    "GET /items?section=credit&x=1 -> 404",
+    // A refusal word in another sentence, or far before the window, refuses nothing.
+    "Limit raised. Now generating 12 tokens per second",
+    "Limit raised; now generating 12 tokens per second",
+    "Limit raised\nnow generating 12 tokens per second",
+    "Speed: 32 tokens per second\nExceeded the time budget for this run",
+    "Batch limit 8 was set when this local server started, and it now generates 12 tokens per second",
+    "Throughput above 30 tokens per second",
+    // "unlimited" is no refusal.
+    "Plan: unlimited 60 requests per minute",
+    // A `/min` inside a path is no window, even in text that names a limit.
+    "error: failed to open /opt/min/limits.toml",
+    "credit://host/path",
+    "billing.rs",
+    ".billing",
+    "?billing=true",
+    "C:\\srv\\billing\\ledger.rs",
+    "Unknown parameter: 'billing'.",
+    // "per" or "/" before a longer word is not a per-minute or per-second window.
+    "error: spawn /mingw64/bin/git ENOENT",
+    "Error: Cannot find module '/app/node_modules/minimatch/index.js'",
+    "error: failed to read value per section of the config",
+    "error: no permission per secret store entry",
+    "failed to parse per minimum version in lockfile",
+];
+
+/// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
+/// word, a path, a file name or an identifier (`_`, `/`, `\\` or `-` on either side, `.`
+/// before it or before more of a name), not code (`::` or `=` on either side, or a `:/`
+/// scheme after it), and not quoted as a value (the same quote or backtick on both sides). A
+/// colon after the word ("credit: insufficient", a JSON "billing:\\n…") is prose.
+fn names_word(t: &str, word: &str) -> bool {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-');
+    t.match_indices(word).any(|(i, _)| {
+        let head = &t[..i];
+        let before = head.chars().next_back();
+        let rest = &t[i + word.len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        let mut after = rest.chars();
+        let next = after.next();
+        let dotted_name = next == Some('.') && after.next().is_some_and(char::is_alphanumeric);
+        let code_after = ["::", ":/", "="].iter().any(|p| rest.starts_with(p));
+        let quoted = before.is_some_and(|q| matches!(q, '\'' | '"' | '`') && next == Some(q));
+        !before.is_some_and(|c| name_char(c) || matches!(c, '.' | '='))
+            && !head.ends_with("::")
+            && !next.is_some_and(name_char)
+            && !dotted_name
+            && !code_after
+            && !quoted
+    })
+}
+
+/// Whether lowercase `t` names a quota as a word ("quota", "quotas", "insufficient_quota"), not
+/// inside another word ("quotation", a `quotaincrease` link).
+fn names_quota(t: &str) -> bool {
+    t.match_indices("quota").any(|(i, _)| {
+        let before = t[..i].chars().next_back();
+        let rest = &t[i + "quota".len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        !before.is_some_and(char::is_alphanumeric)
+            && !rest.chars().next().is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Text saying the account cannot serve the requested model (lowercase input). It must be in the
+/// text that is itself the error: its first line, after nothing but error labels such as
+/// `Error:`, `API Error: 404`, `unexpected status 404 Not Found:`, or a JSON body that starts
+/// there and is read up to its close (a whole text that is JSON, pretty-printed or not, starts
+/// there too; Codex's `, url: …` after the body is left out). Warnings printed before the error
+/// (Node's `(node:N) …DeprecationWarning`, its `(Use \`node --trace-…` hint, `Warning:` lines)
+/// are passed over; any other line before it makes the text a log. What counts:
+/// - a vendor's own sentence or error name: Claude Code's "There's an issue with the selected
+///   model" and "API model not found:"; Codex's "The 'x' model is not supported when using
+///   Codex"; OpenAI's "The model `x` does not exist"; Gemini's "models/x is not found for API
+///   version"; OpenCode's "Request failed: Model is unavailable" and
+///   `ProviderModelNotFoundError` as an error's name; Anthropic's `not_found_error` with
+///   `"message":"model: x"`;
+/// - OpenAI's and Codex's `"code":"model_not_found"` / `"type":"invalid_model"` in the body (a
+///   body cut short counts by the code alone);
+/// - a short phrase and a model id, quoted (`unknown model 'gpt-9'`) or, in a short one-line
+///   text, bare (`model not found: qwen3-coder`). An id has two letters in a row, a digit and a
+///   `-`, `/` or `.`, and is not a file name;
+/// - anywhere: Claude Code's plan and deployment messages, each two clauses that name its plan
+///   or its admin; and a short message that is the whole text ("Model is unavailable.").
+///
+/// A false match moves the work to the next account and sets the model aside, so a tool's own
+/// output after it ran is not the account refusing a model: "unknown model flag --foo",
+/// "invalid model v2", "invalid model src/lib.rs:3:1", a panic, an assertion, a test or a source
+/// line that names a model or holds the JSON code, a vendor sentence on a later line of a log,
+/// or a log line (`<time> ERROR codex: unknown model 'x'` is a log, not the error itself).
+pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
+    use std::sync::OnceLock;
+    static NAMED: OnceLock<regex::Regex> = OnceLock::new();
+    static FILE: OnceLock<regex::Regex> = OnceLock::new();
+    static SENTENCE: OnceLock<regex::Regex> = OnceLock::new();
+    static CODE: OnceLock<regex::Regex> = OnceLock::new();
+    static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
+    // The phrase, a colon or a blank (never a line break), maybe a quote, then the word.
+    let named = NAMED.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::[ \t]*|[ \t]+)(['"`]?)([a-z0-9][a-z0-9._:/\-]*)"#,
+        )
+        .expect("constant regex compiles")
+    });
+    // A file name, maybe with a line and column, maybe followed by punctuation: `lib.rs:3:1.`.
+    let file = FILE.get_or_init(|| {
+        regex::Regex::new(r"\.[a-z][a-z0-9]{0,5}(?::[0-9]+)*[.,;:]*$")
+            .expect("constant regex compiles")
+    });
+    // The vendors' own sentences, each from where it starts.
+    let sentence = SENTENCE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            // OpenCode.
+            r"request failed: model is unavailable",
+            // Claude Code (its own text, from the CLI's bundle).
+            r"|there's an issue with the selected model|api model not found:",
+            // Codex: "The 'x' model is not supported when using Codex with a ChatGPT account."
+            r#"|(?:the [`'"][^`'"\n]+[`'"] )?model is not supported when using codex"#,
+            // OpenAI's API: "The model `gpt-x` does not exist (or you do not have access to it)."
+            r#"|the model [`'"][^`'"\n]+[`'"] does not exist"#,
+            // Gemini: "models/gemini-x is not found for API version v1beta".
+            r"|models/[a-z0-9._\-]+ is not found for api version",
+            // OpenCode's error, by its name.
+            r"|providermodelnotfounderror:",
+        ))
+        .expect("constant regex compiles")
+    });
+    let code = CODE.get_or_init(|| {
+        regex::Regex::new(
+            r#""(?:code|type)"\s*:\s*"(?:model_not_found|invalid_model)"|"name"\s*:\s*"providermodelnotfounderror""#,
+        )
+        .expect("constant regex compiles")
+    });
+    // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
+    let anthropic = ANTHROPIC.get_or_init(|| {
+        regex::Regex::new(r#""not_found_error".*"message"\s*:\s*"model:"#)
+            .expect("constant regex compiles")
+    });
+    let model_id = |id: &str| {
+        let letters = id
+            .as_bytes()
+            .windows(2)
+            .any(|w| w.iter().all(u8::is_ascii_lowercase));
+        letters
+            && id.contains(|c: char| c.is_ascii_digit())
+            && id.contains(['-', '/', '.'])
+            && !file.is_match(id)
+    };
+    // Warnings a CLI prints before its error (Node's deprecation notices and the hint after
+    // them, a `Warning:` line) are passed over. Nothing else is: a log or test line before the
+    // error makes the text a log.
+    let warning = |l: &str| {
+        l.starts_with("(node:") || l.starts_with("(use `node --trace-") || l.starts_with("warning:")
+    };
+    let all = lc.trim();
+    let skipped: usize = all
+        .split_inclusive('\n')
+        .take_while(|l| warning(l))
+        .map(str::len)
+        .sum();
+    let trimmed = &all[skipped..];
+    // The text that is itself the error: its first line. A log, a panic's message or an echoed
+    // fixture after it is not.
+    let first = trimmed.lines().next().unwrap_or_default();
+    // Only error labels, an HTTP status and punctuation.
+    let error_label = |before: &str| {
+        before
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .all(|w| {
+                matches!(
+                    w,
+                    "error"
+                        | "api"
+                        | "request"
+                        | "failed"
+                        | "unexpected"
+                        | "status"
+                        | "not"
+                        | "found"
+                        | "upstream"
+                ) || w.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    // A JSON body right after the labels, where the first line's `{` is.
+    let body_at = first.find('{').filter(|&b| error_label(&first[..b]));
+    // Whether a match at `at` on the first line is in the error: after labels only, or in its
+    // body (a match before the body is among the labels).
+    let in_error = |at: usize| error_label(&first[..at]) || body_at.is_some();
+    let short = !trimmed.contains('\n') && trimmed.len() <= 120;
+    let refused = |c: &regex::Captures| {
+        let quoted = !c[1].is_empty();
+        let at = c.get(0).map_or(0, |m| m.start());
+        model_id(&c[2]) && in_error(at) && (quoted || short)
+    };
+    // The body read as JSON (over several lines when the whole text is one, and up to its
+    // close: Codex adds `, url: …` after it): its error's code, type, name or message.
+    let body_says = || {
+        let Some(Ok(body)) = body_at.and_then(|b| {
+            serde_json::Deserializer::from_str(&trimmed[b..])
+                .into_iter::<serde_json::Value>()
+                .next()
+        }) else {
+            return false;
+        };
+        let text = |at: &str| body.pointer(at).and_then(serde_json::Value::as_str);
+        ["/error/code", "/error/type"]
+            .iter()
+            .any(|at| matches!(text(at), Some("model_not_found" | "invalid_model")))
+            || text("/name") == Some("providermodelnotfounderror")
+            || text("/error/type") == Some("not_found_error")
+                && text("/error/message").is_some_and(|m| m.starts_with("model:"))
+            || text("/error/message").is_some_and(|m| {
+                sentence.is_match(m) || named.captures_iter(m).any(|c| model_id(&c[2]))
+            })
+    };
+    let whole = matches!(
+        trimmed.trim_end_matches(['.', '!']),
+        "model is unavailable" | "model not found" | "model not available on your plan"
+    );
+    sentence.find_iter(first).any(|m| in_error(m.start()))
+        || body_at.is_some_and(|b| code.is_match(&first[b..]) || anthropic.is_match(&first[b..]))
+        || body_says()
+        || named.captures_iter(first).any(|c| refused(&c))
+        // Claude Code: "Claude Opus is not available with the Claude Pro plan. … run /logout
+        // and /login for the plan to take effect." (a model the plan lacks, not a lost login).
+        || (lc.contains("is not available with the claude") && lc.contains(" plan"))
+        // Claude Code: "The model x is not available on your Bedrock deployment. … ask your
+        // admin to enable this model."
+        || (lc.contains("is not available on your") && lc.contains("enable this model"))
+        || whole
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
+    let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
+    let plan_limit = hit_your_limit || t.contains("usage limit");
     // Context overflow first: "You've hit your context limit" is not a plan limit.
     let kind = if t.contains("prompt is too long")
         || t.contains("context length")
@@ -185,20 +645,17 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
-    } else if t.contains("usage limit")
-        || t.contains("limit reached")
+    } else if mentions_model_unavailable(&t) && !plan_limit {
+        // An error about the model is the model's even when it carries a limit word ("retry
+        // in 5s", "your credit is not affected"). Only a plan's own limit wins over it: "usage
+        // limit reached. The model is not available on your plan" is the plan running out.
+        ErrorKind::ModelUnavailable
+    } else if let Some(kind) = limit_kind(&t) {
+        kind
+    } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
-        || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
-        || t.contains("out of extra usage")
-        || t.contains("out of usage")
-        || t.contains("quota")
-        || t.contains("out of credits")
-        || t.contains("credit balance")
-    {
         ErrorKind::QuotaExhausted
-    } else if t.contains("rate limit")
-        || t.contains("rate_limit")
-        || t.contains("429")
+    } else if t.contains("429")
         || t.contains("529")
         || t.contains("overloaded")
         || t.contains("too many requests")
@@ -365,6 +822,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         return Err(claude_limit_notice_error(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
     let cost = v
         .get("total_cost_usd")
         .and_then(Value::as_f64)
@@ -375,6 +833,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         native_thread_id: v
             .get("session_id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         usage: claude_usage(&usage),
         reported_cost_micros: cost,
@@ -384,6 +843,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         usage_reported: Some(claude_usage_reported(&usage)),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 
@@ -463,6 +923,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 
@@ -639,12 +1100,16 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        if self.spec.parser == TurnParser::None {
-            return Err(ProviderError::unsupported(format!(
-                "structured turns for `{}` are not available in this build",
-                ctx.instance.driver
-            )));
-        }
+        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result,
+            TurnParser::CodexJsonl => parse_codex_events,
+            TurnParser::None => {
+                return Err(ProviderError::unsupported(format!(
+                    "structured turns for `{}` are not available in this build",
+                    ctx.instance.driver
+                )));
+            }
+        };
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
@@ -667,11 +1132,7 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result(&captured.stdout),
-            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout),
-            TurnParser::None => unreachable_unsupported(),
-        };
+        let parsed = parse(&captured.stdout);
         match parsed {
             Err(e)
                 if !captured.success
@@ -685,10 +1146,6 @@ impl ProviderDriver for HarnessDriver {
             other => other,
         }
     }
-}
-
-fn unreachable_unsupported() -> Result<TurnOutcome, ProviderError> {
-    Err(ProviderError::unsupported("no turn parser"))
 }
 
 /// Default factory: official harness adapters for every known driver.
@@ -760,11 +1217,109 @@ mod tests {
     }
 
     #[test]
+    fn claude_result_ignores_an_empty_session_id() {
+        let result = claude_result_after(
+            &serde_json::json!({"session_id": "", "total_cost_usd": 0.8, "result": "done"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.native_thread_id, None);
+        assert_eq!(result.reported_cost_micros, Some(800_000));
+    }
+
+    /// An error about the model is the model's, even when it carries a limit word; only a
+    /// plan-limit message ("hit your limit", "usage limit reached") wins over it.
+    #[test]
+    fn a_model_error_with_a_limit_word_is_the_model_unless_the_plan_ran_out() {
+        for text in [
+            "API Error: 404 model not found: claude-opus-4-1 (retry in 5s)",
+            "There's an issue with the selected model (claude-x). It may not exist or you may not have access to it. Your credit is not affected.",
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::ModelUnavailable, "{text}");
+        }
+        for text in [
+            "Usage limit reached. Claude Opus is not available with the Claude Pro plan.",
+            "You've hit your limit. Claude Opus is not available with the Claude Pro plan.",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_colon_after_the_word_still_names_a_limit() {
+        for text in [
+            "Not enough credit: top up to continue",
+            "credit: insufficient",
+            "Billing: payment required",
+            "Out of credit: add funds",
+            "Monthly: exceeded",
+            "error:billing problem",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_message_opening_with_the_word_names_a_limit() {
+        let text = r#"{"error":{"message":"Monthly usage exceeded"}}"#;
+        assert_eq!(classify_text(text).kind, ErrorKind::QuotaExhausted);
+    }
+
+    #[test]
+    fn a_wait_beyond_f64_is_not_a_short_one() {
+        let text = format!(
+            "Rate limit reached. Please try again in {} seconds.",
+            "9".repeat(400)
+        );
+        assert_eq!(classify_text(&text).kind, ErrorKind::QuotaExhausted);
+    }
+
+    #[test]
+    fn a_wait_of_an_hour_is_used_up_and_a_minute_less_is_not() {
+        let retry = |wait: &str| format!("Rate limit reached. Please try again in {wait}.");
+        for wait in ["3599s", "59m59s", "59 minutes"] {
+            assert_eq!(
+                classify_text(&retry(wait)).kind,
+                ErrorKind::RateLimited,
+                "{wait}"
+            );
+        }
+        for wait in ["3600s", "60 minutes", "1h", "1h0m0s"] {
+            assert_eq!(
+                classify_text(&retry(wait)).kind,
+                ErrorKind::QuotaExhausted,
+                "{wait}"
+            );
+        }
+        let delay = |wait: &str| format!(r#"{{"retryDelay":"{wait}"}}"#);
+        assert_eq!(classify_text(&delay("3599s")).kind, ErrorKind::RateLimited);
+        assert_eq!(
+            classify_text(&delay("3600s")).kind,
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    #[test]
     fn claude_limit_notices_are_out_of_quota() {
         crate::limits::set_local_zone_name(Some("America/New_York"));
+        // Yearless reset dates resolve relative to wall-clock time; keep the fixture in the future.
+        let future = time::OffsetDateTime::now_utc() + time::Duration::days(3);
+        let month = &future.month().to_string()[..3];
+        let weekly_notice = format!(
+            "You\u{2019}ve hit your weekly limit \u{b7} resets {month} {}, 4:59am",
+            future.day()
+        );
         for text in [
             "You've hit your limit \u{b7} resets 5am (America/New_York)",
-            "You\u{2019}ve hit your weekly limit \u{b7} resets Dec 5, 4:59am",
+            weekly_notice.as_str(),
             "You're out of extra usage \u{b7} resets 3pm",
             "Claude AI usage limit reached|1890000000",
             "5-hour limit reached \u{2219} resets 3pm",
@@ -794,6 +1349,109 @@ mod tests {
             classify_text("You've hit your rate limit").kind,
             ErrorKind::RateLimited
         );
+        // OpenAI's wording: a rate limit, so the account is not marked out of usage, wherever
+        // it sits in the text (Codex passes stderr lines through).
+        for rate_limited in [
+            "Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "ERROR: Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "2026-12-06T05:00:00Z ERROR codex_core: Rate limit reached for gpt-x on requests per min",
+            "429 Rate limit reached for gpt-x in organization org-1",
+            r#"{"error":{"message":"Rate limit reached for gpt-x in organization org-1 on tokens per min","type":"tokens","code":"rate_limit_exceeded"}}"#,
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
+        for (text, kind) in LIMIT_CASES {
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        for text in NOT_LIMITS {
+            let kind = classify_text(text).kind;
+            assert!(
+                !matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::RateLimited),
+                "{text}: {kind:?}"
+            );
+        }
+        // A per-day window carries its retry in minutes as the reset.
+        let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+        let daily = classify_text(LIMIT_CASES[LIMIT_CASES.len() - 2].0);
+        let reset = daily.resets_at_ms.expect("a reset time") - now;
+        assert!((430_000..=434_000).contains(&reset), "{reset}");
+        // The words still count in prose.
+        for used_up in [
+            "Your monthly limit is used up.",
+            "Check your billing details.",
+            "Not enough credit, top up to continue",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
+        // Each plan term alone turns "Rate limit reached for …" into a used-up plan.
+        for term in [
+            "usage limit",
+            "daily limit",
+            "weekly limit",
+            "monthly",
+            "session limit",
+            "hour limit",
+            "credit",
+            "quota",
+            "out of usage",
+            "out of extra usage",
+        ] {
+            let text = format!("Rate limit reached for gpt-x in organization org-1: {term}");
+            assert_eq!(
+                classify_text(&text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+        // "quota" counts only as a word.
+        for rate_limited in [
+            "Rate limit reached for gpt-x; see https://platform.example/quotaincrease",
+            "Rate limit reached for gpt-x while drafting the quotation",
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
+        for used_up in [
+            "You exceeded your current quota",
+            "insufficient_quota",
+            "All quotas used",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
+        assert_ne!(
+            classify_text("The quotation service failed").kind,
+            ErrorKind::QuotaExhausted
+        );
+        for used_up in [
+            "Rate limit reached for gpt-x: weekly limit reached",
+            "ERROR: Rate limit reached for org-1: monthly credit limit reached",
+            "5-hour limit reached ∙ resets 3pm",
+            "Daily limit reached. Rate limit resets at midnight",
+            "Weekly limit reached (rate limit)",
+            "Session limit reached - rate limited until 4pm",
+            "Rate limit reached: monthly credit limit reached",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
     }
 
     #[test]
@@ -866,6 +1524,203 @@ mod tests {
     }
 
     #[test]
+    fn r9_codex_error_with_a_pretty_printed_body_and_its_url_suffix_is_a_model_error() {
+        let text =
+            "unexpected status 404 Not Found: {\n  \"error\": {\n    \"message\": \"The model \
+                    `gpt-9` does not exist or you do not have access to it.\",\n    \"type\": \
+                    \"invalid_request_error\",\n    \"param\": \"model\",\n    \"code\": \
+                    \"model_not_found\"\n  }\n}, url: https://api.openai.com/v1/responses, request \
+                    id: req_1";
+        assert_eq!(classify_text(text).kind, ErrorKind::ModelUnavailable);
+    }
+
+    #[test]
+    fn r9_a_model_error_after_a_warning_line_is_still_the_error() {
+        for text in [
+            "(node:48211) [DEP0040] DeprecationWarning: The punycode module is deprecated.\n\
+             Error: models/gemini-9 is not found for API version v1beta",
+            "(node:48211) [DEP0040] DeprecationWarning: The punycode module is deprecated.\n\
+             (Use `node --trace-deprecation ...` to show where the warning was created)\n\
+             Error: unknown model 'gpt-9'",
+            "Warning: no stdin data received in 3s, proceeding without it.\nAPI Error: 404 model \
+             not found: claude-opus-4-1",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::ModelUnavailable,
+                "{text:?}"
+            );
+        }
+        // Only warnings are passed over: a log or test line is not.
+        for text in [
+            "running 1 test\nError: unknown model 'gpt-9'",
+            "Warning: x\nrunning 1 test\nError: unknown model 'gpt-9'",
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::Unknown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_the_account_cannot_use_is_its_own_kind() {
+        let unavailable = [
+            // Claude Code's result text for a model the account may not use.
+            "There's an issue with the selected model (claude-x). It may not exist or you may \
+             not have access to it. Run /model to pick a different model.",
+            // Claude Code's plan and deployment messages, as its bundle spells them.
+            "Claude Opus is not available with the Claude Pro plan. If you have updated your \
+             subscription plan recently, run /logout and /login for the plan to take effect.",
+            "The model claude-x is not available on your Bedrock deployment. Try switching to \
+             claude-y, or ask your admin to enable this model.",
+            "API model not found: claude-x",
+            r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
+            "The model `gpt-x` does not exist or you do not have access to it.",
+            "Error: model not found: qwen3-coder",
+            "error: unknown model 'gpt-9'",
+            // Quoted, the id counts in a longer text too, on its first line.
+            "request failed: unknown model `gpt-9` (see the log)\nretrying",
+            // Claude Code's own message, whatever the model's name.
+            "API model not found: sonnet",
+            // The error code in OpenAI's and Codex's JSON.
+            r#"{"error":{"code":"model_not_found"}}"#,
+            r#"{"error":{"type":"invalid_model","message":"x"}}"#,
+            // A JSON body over several lines, by its error's code or type.
+            "{\n  \"error\": {\n    \"code\": \"model_not_found\"\n  }\n}",
+            "{\n  \"error\": {\n    \"type\": \"invalid_model\"\n  }\n}",
+            // Codex, OpenAI without the access clause, Gemini.
+            "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
+            "The model `gpt-8` does not exist",
+            "models/gemini-9 is not found for API version v1beta",
+            // After error labels and an HTTP status.
+            "API Error: 404 model not found: claude-opus-4-1",
+            "ERROR: unexpected status 404 Not Found: model not found: gpt-5.1-codex",
+            // OpenCode's error, by its name.
+            r#"{"name":"ProviderModelNotFoundError","data":{}}"#,
+            "ProviderModelNotFoundError: unknown model",
+            "Upstream request failed: Model is unavailable.",
+            // Short messages that are the whole text.
+            "Model is unavailable",
+            "model not found",
+            "Model not available on your plan.",
+            // The phrase, then a word shaped like a model id.
+            "unknown model gpt-4o",
+            "invalid model anthropic/claude-9",
+            // Anthropic's error, written with spaces.
+            r#"{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
+            // A JSON body after error labels, by its error's message; cut short, by its code.
+            r#"{"error":{"code":404,"message":"models/gemini-9 is not found for API version v1beta","status":"NOT_FOUND"}}"#,
+            "{\n  \"error\": {\n    \"message\": \"The model `gpt-8` does not exist\"\n  }\n}",
+            r#"Error: {"error":{"message":"unknown model 'gpt-9'"}}"#,
+            r#"unexpected status 404 Not Found: {"error":{"message":"The model x is gone","code":"model_not_found","#,
+            // Bodies cut short, by Anthropic's error or OpenCode's name; one whose code is
+            // something else, by its type.
+            r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x""#,
+            r#"{"name":"ProviderModelNotFoundError","data":{"#,
+            // Cut short before its code, by the sentence in its message.
+            r#"unexpected status 404 Not Found: {"error":{"message":"The model `gpt-8` does not exist or you do"#,
+            "{\n  \"error\": {\n    \"code\": \"bad_request\",\n    \"type\": \"invalid_model\"\n  }\n}",
+            // Bodies over several lines, by their name, Anthropic's error, or a message.
+            "{\n  \"name\": \"ProviderModelNotFoundError\",\n  \"data\": {}\n}",
+            "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"model: claude-x\"\n  }\n}",
+            "{\n  \"error\": {\n    \"message\": \"unknown model 'gpt-9'\"\n  }\n}",
+        ];
+        // A tool's own output that mentions a model is not the account refusing one.
+        let unknown = [
+            "error: unknown model flag --foo",
+            "error: model not found in registry.json",
+            "warning: model unavailable, using the default",
+            "unknown model flag",
+            "the model is unavailable in this sandbox until the tool restarts",
+            r#"{"type":"not_found_error","message":"file: model.bin"}"#,
+            "running 3 tests\nModel is unavailable\ntest result: FAILED",
+            "invalid model: expected struct Foo",
+            "unknown model 3",
+            // A path, a file or a word with a `-` or `/` but no digit is not a model id.
+            "model not found: models/foo.bin",
+            "invalid model e-commerce/products.rs",
+            "unknown model: user-profile",
+            "invalid model src/lib.rs:3:1",
+            "invalid model src/v2.rs.",
+            // The phrase ends its line: the next line's word is not its model.
+            "invalid model\nstep-2 done",
+            // A test named after the error code, or a log line that names it.
+            "test api::model_not_found ... ok",
+            r#"the client maps "model_not_found" is returned to a retry"#,
+            "the test checks ProviderModelNotFoundError handling",
+            "the test checks ProviderModelNotFoundError: handling",
+            // An echoed fixture or source line holding the code, after the first line.
+            "running 1 test\n{\"error\":{\"code\":\"model_not_found\"}}",
+            "fn fixture() -> Value {\n    json!({\"code\": \"model_not_found\"})\n}",
+            // A panic or an assertion that names a model.
+            "thread 'x' panicked at src/a.rs:3: unknown model `gpt-9`",
+            "assertion failed: invalid model 'node-18'",
+            // The code on the first line, but not after error labels.
+            r#"thread 'x' panicked at src/a.rs:3: {"error":{"code":"model_not_found"}}"#,
+            r#"assertion failed: body == {"code":"model_not_found"}"#,
+            r#"test client::maps {"code":"model_not_found"} ... FAILED"#,
+            r#"src/a.rs:12:    "code": "model_not_found","#,
+            // A vendor's sentence after the first line, in a test log or a log.
+            "running 1 test\ntest x ... FAILED\nThe model `gpt-8` does not exist: want ModelUnavailable",
+            "running 1 test\nmodels/gemini-9 is not found for API version v1beta",
+            "running 1 test\nAPI model not found: x",
+            "log\nthere's an issue with the selected model (x)",
+            "log\nthe 'x' model is not supported when using codex",
+            r#"running 1 test
+{"name":"ProviderModelNotFoundError"}"#,
+            r#"running 1 test
+{"type":"not_found_error","message":"model: claude-x"}"#,
+            // Bodies over several lines whose error is about something else.
+            "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"file: x\"\n  }\n}",
+            "{\n  \"error\": {\n    \"message\": \"unknown model flag\"\n  }\n}",
+            "{\n  \"name\": \"OtherError\"\n}",
+            // A label alone on the first line: the next line is not the error itself.
+            "Error:\nThe model `gpt-8` does not exist",
+            // A log line is a log, whatever program wrote it: not the error itself.
+            "2026-01-01T00:00:00Z ERROR codex: unknown model 'gpt-9'",
+            // Not OpenAI's or Gemini's sentence: no quoted model, no `models/`.
+            "The model registry does not exist yet",
+            "the file is not found for API version 2",
+            // A version, an arch, a word with a digit: no separator, or not two letters in a row.
+            "invalid model v2",
+            "unknown model x86_64",
+            "unknown model e2e",
+            "unknown model utf8",
+            "unknown model s3",
+            "unknown model sm80",
+            "model not found: user2",
+            "unknown model v3.1.4",
+            // A bare id that doesn't open a short one-line text.
+            "warning: unknown model gpt-4o in the cache",
+            "running 2 tests\nunknown model gpt-4o",
+            "unknown model gpt-4o\nrunning 2 tests",
+            "unknown model gpt-4o-mini, said the third test of the suite, which then went on to \
+             print far more than any error message would",
+            // The Claude Code and OpenAI sentences, without what makes them about a model.
+            "Thinking is not available with the Claude Haiku model",
+            "This command is not available on your system",
+            "The directory /x does not exist or you do not have access to it.",
+        ];
+        // Every row is checked; a failure lists each wrong one.
+        let wrong: Vec<String> = unavailable
+            .iter()
+            .map(|t| (t, ErrorKind::ModelUnavailable))
+            .chain(unknown.iter().map(|t| (t, ErrorKind::Unknown)))
+            .filter(|(t, want)| classify_text(t).kind != *want)
+            .map(|(t, want)| format!("{t:?}: want {want:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // A missing file that happens to be named after a model is not one.
+        assert_eq!(
+            classify_text("error: src/model.rs does not exist").kind,
+            ErrorKind::Unknown
+        );
+        // A plan's limit that also mentions the model is the limit.
+        assert_eq!(
+            classify_text("usage limit reached. The model is not available on your plan").kind,
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    #[test]
     fn legacy_single_shot_path_fails_closed_on_restricted_turns() {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::profiles::ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
@@ -917,6 +1772,7 @@ mod tests {
             allowed_tools: None,
             max_turns: None,
             options: None,
+            no_native_agents: false,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));
@@ -934,5 +1790,411 @@ mod tests {
         }
         let claude = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         assert!(claude.turn_args(&req("m", Some("--continue"))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod r11_findings {
+    use super::*;
+
+    // F1: a colon then a JSON escape (`\n`, `\t`) after the word reads as a Windows drive.
+    #[test]
+    fn f1_word_colon_json_newline_is_prose() {
+        for t in [
+            r#"{"error":{"message":"Billing:\nadd a payment method"}}"#,
+            r#"{"error":{"message":"Insufficient credit:\tadd funds"}}"#,
+            r"Your credit:\\ran out",
+        ] {
+            assert_eq!(classify_text(t).kind, ErrorKind::QuotaExhausted, "{t}");
+        }
+    }
+
+    // F2: a query value is data, like the key the PR already rejects (`?billing=true`).
+    #[test]
+    fn f2_word_as_a_query_value_is_not_a_limit() {
+        for t in [
+            "GET /items?kind=billing -> 404",
+            "failed to load https://app.example/settings?tab=billing",
+            "GET /items?section=credit&x=1 -> 404",
+        ] {
+            let k = classify_text(t).kind;
+            assert!(
+                !matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited),
+                "{t}: {k:?}"
+            );
+        }
+    }
+
+    // r13 (the open r12 finding): `/ ?min` has nothing before the slash, so a path or a file
+    // name (`/min.js`, `/min/`, `/min'`) reads as a per-minute window: a RateLimited that the
+    // hub retries and fails over on, from an error that has nothing to do with limits.
+    #[test]
+    fn r13_a_path_ending_in_min_is_not_a_per_minute_window() {
+        let mut bad = Vec::new();
+        for t in [
+            "Error: Cannot find module '/app/node_modules/jquery/dist/min.js'",
+            "error: failed to open /opt/min/config.json: permission denied",
+            "ENOENT: no such file or directory, open '/var/lib/min'",
+            "error: cannot read /usr/share/doc/minute/README",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r13: "per sec" and "per min" count as a window with no number, rate word or limit word
+    // anywhere in the text, so prose about a count per second or a minimum is a RateLimited.
+    #[test]
+    fn r13_per_sec_prose_with_no_limit_word_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "error: expected one value per sec, found two",
+            "failed to parse 3 values per sec: unexpected token",
+            "error: no entry in the table per min was found",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r14_findings {
+    use super::*;
+
+    // r14: the r13 gate is a keyword (`tokens`, `requests`, `limit`, `rate`) anywhere in the
+    // text, which is as common in prose as in limit messages. A throughput line (llama.cpp's
+    // timings, printed on a local model's stderr) says "tokens per second" and is no limit.
+    #[test]
+    fn r14_a_tokens_per_second_speed_line_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "llama_print_timings: eval time = 1234 ms / 20 tokens (61.7 ms per token, 16.2 tokens per second)",
+            "error: model server crashed after generating 12 tokens per second",
+            "error: invalid limit: expected one value per sec",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r14: `(?:^|[\s\d])/ ?min` rejects a letter before the slash, so the two commonest ways to
+    // write a rate, `requests/min` and `tokens/min`, no longer count as a window, and a limit
+    // message with no other limit word (Cohere's trial-key text: "limited to 20 API calls /
+    // minute"; "Limit: 60 requests/min exceeded") falls through to Unknown. Before r13's
+    // second commit they were RateLimited.
+    #[test]
+    fn r14_requests_slash_min_is_still_a_per_minute_window() {
+        let mut bad = Vec::new();
+        for t in [
+            "Limit: 60 requests/min exceeded",
+            "Exceeded 40000 tokens/min",
+            "You are using a Trial key, which is limited to 20 API calls / minute.",
+        ] {
+            let k = classify_text(t).kind;
+            if !matches!(k, ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r15_findings {
+    use super::*;
+
+    fn limited(t: &str) -> bool {
+        matches!(
+            classify_text(t).kind,
+            ErrorKind::QuotaExhausted | ErrorKind::RateLimited
+        )
+    }
+
+    // r15: the gate is "a count word per minute/second" plus ONE of rate|limit*|exceeded|
+    // quota|throttl* anywhere in the text. A speed line says "rate" ("eval rate", "a rate of")
+    // as often as it says "tokens per second", so it still passes as a RateLimited, and the
+    // account is put on cooldown for a progress line.
+    #[test]
+    fn r15_a_speed_line_that_says_rate_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "eval rate: 16.20 tokens per second",
+            "Generated 512 tokens in 31.6s, a rate of 16.2 tokens per second",
+            "Generation: 16.2 tokens per second (limit 4096 tokens)",
+            "indexing 40000 tokens/min, rate steady",
+            "Streaming at 32 tokens per second (exceeded estimate)",
+        ] {
+            if limited(t) {
+                bad.push(format!("{t}: {:?}", classify_text(t).kind));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r15: the window count words are plural only, so the same limit with a count of one (a
+    // free tier's "1 request per second", "one call per minute") is Unknown, while "5 requests
+    // per second" is a rate limit.
+    #[test]
+    fn r15_one_request_per_minute_is_a_window_like_five_requests() {
+        let mut bad = Vec::new();
+        for t in [
+            "Limit exceeded: 1 request per minute",
+            "Exceeded 1 request per second",
+            "Throttled: only 1 call per second allowed",
+            "Exceeded 1 request/min",
+        ] {
+            let k = classify_text(t).kind;
+            if k != ErrorKind::RateLimited {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r15: the row the author rewrote from "Request rate above 5 per second" to "... 5 calls
+    // per second" was RateLimited before r14 (a per-second phrase plus the word `rate`) and is
+    // Unknown now: a limit stated as a bare count ("Limit: 3 per minute", OpenAI's "Limit: 3 /
+    // min") has no count word. The rewrite moved the row to the case that passes.
+    #[test]
+    fn r15_the_original_request_rate_row_is_still_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "Request rate above 5 per second",
+            "Limit: 3 per minute",
+            "Limit: 3 / min",
+        ] {
+            let k = classify_text(t).kind;
+            if k != ErrorKind::RateLimited {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r16_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: ErrorKind) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = classify_text(t).kind;
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r16: the refusal word must sit directly before the count, with only to|at|only between.
+    // Real refusals put other words there: "Limit exceeded (100 requests per minute)", "the
+    // limit of 5 requests per second", "exceeded the maximum number of requests per minute".
+    // r14's gate (a limit word anywhere plus "requests per minute") read all of them as rate
+    // limits; they are Unknown now (no "rate limit", no retry time), so the account is not
+    // put on cooldown and the turn fails on the next attempt.
+    #[test]
+    fn r16_a_refusal_with_words_between_the_limit_word_and_the_count_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "Limit exceeded (100 requests per minute)",
+                "You have hit the limit of 5 requests per second",
+                "You have exceeded the limit of 10 requests per minute.",
+                "Exceeded limit of 3 requests per minute for this key",
+                "Limit exceeded: maximum 60 requests per minute",
+                "You have exceeded the maximum number of requests per minute",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: a per-minute quota is a rate limit (the author's own row "Quota exceeded: 10
+    // requests per second" says so), but with "of" between the quota word and the count it is
+    // a QuotaExhausted by `names_quota`, a long cooldown for a one-minute window. Gemini's own
+    // text names its per-minute quota with no count ("... 'Generate Content API requests per
+    // minute' and limit 'GenerateContent request limit per minute for a region'"), and with no
+    // retry time in it (the CLI keeps only the first line) it is QuotaExhausted too: the row in
+    // LIMIT_CASES passes only because its text ends "Please retry in 36.588s".
+    #[test]
+    fn r16_a_per_minute_quota_without_a_retry_time_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "You exceeded your current quota of 60 requests per minute",
+                "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region' of service 'generativelanguage.googleapis.com' for consumer 'project_number:123'.",
+                "Quota exceeded for quota metric 'Gemini 2.5 Pro Requests' and limit 'Gemini 2.5 Pro Requests per minute per user per project'",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: a Vertex quota id names the window in snake_case. The "perminute" test is for
+    // Gemini's CamelCase id (`GenerateRequestsPerMinutePerProject...`) and the per-window
+    // regex needs spaces, so `..._requests_per_minute_per_project_per_base_model` is read by
+    // `names_quota` alone: used up, for a minute's window.
+    #[test]
+    fn r16_a_snake_case_per_minute_quota_id_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "Quota exceeded for aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model with base model: gemini-1.5-pro. Please submit a quota increase request.",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: the window is "per minute or second", but only `per second` is read for seconds;
+    // a slash is read for minutes alone, so "10 requests/second" is Unknown while "10
+    // requests per second" and "10 requests/minute" are rate limits.
+    #[test]
+    fn r16_a_slash_second_window_is_read_like_a_slash_minute() {
+        let bad = kinds(
+            &[
+                "Exceeded 10 requests/second",
+                "Limit: 10 requests / second",
+                "Limited to 5 calls/sec",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r17_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: Option<ErrorKind>) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = limit_kind(&t.to_lowercase());
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r17: `refused_window` only looks BEFORE the window, so a refusal that follows its window
+    // is missed. "5 requests/sec limit reached" and "Requests per minute limit reached" fall
+    // through to rule 5 ("... limit reached" = used up): a per-second window becomes a
+    // QuotaExhausted, a long cooldown for a one-second window. "60 requests per minute
+    // exceeded" is Unknown, so the account is not put on cooldown at all.
+    #[test]
+    fn r17_a_refusal_after_its_window_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "5 requests/sec limit reached",
+                "Requests per minute limit reached",
+                "60 requests per minute exceeded",
+                "Requests per minute exceeded",
+            ],
+            Some(ErrorKind::RateLimited),
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r17: "hit" and "reached" are refusal words, but they are also how a speed or progress
+    // line reads. A failed local-model run whose log says "decode hit 120 tokens per second"
+    // or "reached 50 tokens per second" is read as rate limited, and the account is put on
+    // cooldown for a line that reports how fast it ran.
+    #[test]
+    fn r17_a_speed_line_with_hit_or_reached_is_no_limit() {
+        let bad = kinds(
+            &[
+                "decode hit 120 tokens per second",
+                "Generation reached 50 tokens per second",
+                "reached 50 tokens per second",
+            ],
+            None,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r18_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: Option<ErrorKind>) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = limit_kind(&t.to_lowercase());
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r18 #1: the refusal after a window is read with `^\s*`, and `\s` includes a line break,
+    // so a speed line whose NEXT line opens with "Limit" or "Exceeded" is read as refused. The
+    // refusal before a window stops at a line break (NOT_LIMITS has "Limit raised\nnow
+    // generating 12 tokens per second"); this is the same two lines the other way round.
+    #[test]
+    fn r18_a_speed_line_followed_by_a_limit_line_is_no_limit() {
+        let bad = kinds(
+            &[
+                "Throughput: 12 tokens per second\nLimit raised to 8192",
+                "Speed: 32 tokens per second\nLimit: 4096 tokens",
+            ],
+            None,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r18 #2: "limit\w*" and "throttl\w*" are refusal words after a window, but "limited by"
+    // and "throttled by" after a speed say what held the speed down. A local model's log line
+    // is read as rate limited and its account put on cooldown.
+    #[test]
+    fn r18_a_speed_line_limited_or_throttled_by_something_is_no_limit() {
+        let bad = kinds(
+            &[
+                "decode 20 tokens per second limited by memory bandwidth",
+                "decode 20 tokens per second throttled by thermal state",
+            ],
+            None,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r18 #3: `refused_window` steps `from` forward until it is a char boundary, but no test
+    // puts a multi-byte character where `m.start() - REFUSAL_REACH` lands. Without the loop
+    // this slices inside a character and panics; the branch is reachable and untested.
+    #[test]
+    fn r18_a_window_after_multibyte_text_is_read_not_a_panic() {
+        // 40 two-byte characters, so the window starts at byte 83 and 83 - 60 is inside one.
+        let lead = "é".repeat(40);
+        assert_eq!(limit_kind(&format!("{lead} 5 requests per second")), None);
+        assert_eq!(
+            limit_kind(&format!("{lead} limit 5 requests per second")),
+            Some(ErrorKind::RateLimited)
+        );
+    }
+}
+
+#[cfg(test)]
+mod r19_findings {
+    use super::*;
+
+    // r19 accepted miss (shepherd's call), pinned as the PR body states it: a per-minute window
+    // that names a quota with no refusal next to it is used up, through `names_quota`, so the
+    // account waits for a quota reset instead of a minute.
+    #[test]
+    fn r19_a_per_minute_window_naming_a_quota_is_used_up() {
+        for t in [
+            "60 requests per minute quota",
+            "60 requests per minute quota exceeded",
+        ] {
+            assert_eq!(limit_kind(t), Some(ErrorKind::QuotaExhausted), "{t}");
+        }
     }
 }

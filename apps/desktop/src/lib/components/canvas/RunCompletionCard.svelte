@@ -4,7 +4,8 @@
   - `all_done`: shows the golden "تمّ" stamp, summary, and the checklist of
     asked items ("You asked for: ...").
   - `not_finished` (or partly finished): never shows the stamp; shows
-    "Not finished: <reason>" and a button for `next_step.label`.
+    "Not finished: <reason>", the plan tasks still open by name, and a button
+    for `next_step.label`.
   - `ready_to_merge`: the work is on its `tamma/` branch because the base is
     checked out in the person's checkout and Tamma could not fast-forward it
     (the checkout is not clean, not on the base, or not a fast-forward; the
@@ -12,7 +13,9 @@
     the message, the git command with a copy button, and "Check again" once
     they have merged.
   - Both: the run's tokens and API-equivalent cost (all turns, Tamma's own
-    included) with a per-role breakdown, from `provider.usage.totals`.
+    included) with a per-role breakdown, from `provider.usage.totals`, and
+    "How the time went" (`workflow.timing`): per phase and step, the waits,
+    repairs and delays, and each turn's agent, account and model.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
@@ -20,30 +23,38 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
+  import {
+    completionAwaitsPerson,
+    completionReadyToMerge,
+    isCompletionAllDone,
+    localizedNextStepLabel,
+    notFinishedReason,
+  } from "../../workflows/completion";
   import { missingToolFromMessage } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
+  import RunTimingPanel from "./RunTimingPanel.svelte";
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
     completion,
-    compact = false,
     onNextStep = undefined,
   }: {
     completion: RunCompletionItem;
-    compact?: boolean;
     onNextStep?: (step: CompletionNextStep) => void | Promise<void>;
   } = $props();
 
   const allDone = $derived(isCompletionAllDone(completion));
-  const ready = $derived(
-    !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
-  );
+  const ready = $derived(completionReadyToMerge(completion));
   const reason = $derived(notFinishedReason(completion));
+  // A run that waits on the person carries the warning border, like other notices, and its step.
+  // Once the run moved on, the step is gone; merge work keeps its "Check again".
+  const awaitsPerson = $derived(completionAwaitsPerson(completion));
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
+  // The plan tasks still open, by name (the asked items are listed below with their state).
+  const openTasks = $derived(completion.checks.find((c) => c.id === "tasks" && !c.ok)?.open ?? []);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
   );
@@ -79,9 +90,29 @@
           daemon.pendingDecisions.find((d) => d.workflowId === completion.workflowId) ??
           daemon.pendingDecisions.find((d) => completion.projectId && d.projectId === completion.projectId) ??
           daemon.pendingDecisions[0];
-        if (pending) ui.focusDecision = pending.id;
-        ui.openRight("lawh");
+        if (pending) ui.openDecision(pending.id);
+        else ui.openRight("lawh");
         return;
+      }
+      if (step.action === "address_review" || step.action === "continue") {
+        const pendingNotDone = daemon.pendingDecisions.find(
+          (d) =>
+            d.notDone &&
+            d.workflowId === completion.workflowId &&
+            (!completion.projectId || d.projectId === completion.projectId) &&
+            d.lawhStatus !== "withdrawn",
+        );
+        if (pendingNotDone) {
+          if (pendingNotDone.severity === "always_escalate") {
+            ui.openDecision(pendingNotDone.id);
+            return;
+          }
+          const result = await daemon.answerDecision(pendingNotDone.id, "request_revision");
+          if (result.state !== "committed") {
+            actionError = result.reason ?? i18n.t("completion.nextStepError");
+          }
+          return;
+        }
       }
       if (completion.projectId && daemon.state.activeProjectId !== completion.projectId) {
         daemon.selectProject(completion.projectId);
@@ -97,14 +128,14 @@
 </script>
 
 <article
-  class="rounded-card border border-line bg-surface {compact ? 'p-2.5' : 'px-4 py-3.5'} text-xs"
+  class="rounded-card border bg-surface px-4 py-3.5 text-xs {awaitsPerson ? 'border-warn/40' : 'border-line'}"
   data-testid="run-completion-card"
   data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}
 >
   <div class="flex items-start gap-3">
     {#if allDone}
-      <TamStamp size={compact ? 34 : 44} />
+      <TamStamp size={44} />
     {:else if ready}
       <Icon name="merge" size={16} class="mt-0.5 shrink-0 text-accent" />
     {:else}
@@ -114,17 +145,17 @@
     <div class="flex min-w-0 flex-1 flex-col gap-1.5">
       {#if allDone}
         {#if completion.summary}
-          <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-summary">
+          <p class="text-[13px] font-semibold text-fg" data-testid="completion-summary">
             {completion.summary}
           </p>
         {/if}
       {:else if ready}
-        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-ready-to-merge">
+        <p class="text-[13px] font-semibold text-fg" data-testid="completion-ready-to-merge">
           {i18n.t("completion.readyToMerge")}
         </p>
         <MergeCommand message={ready.message || completion.summary} command={ready.command} />
       {:else}
-        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-not-finished">
+        <p class="text-[13px] font-semibold text-fg" data-testid="completion-not-finished">
           {i18n.t("completion.notFinished", { reason })}
         </p>
         {#if missingTool}
@@ -132,6 +163,11 @@
         {/if}
         {#if completion.summary && completion.summary !== reason}
           <p class="text-muted" data-testid="completion-summary">{completion.summary}</p>
+        {/if}
+        {#if openTasks.length > 0}
+          <p class="text-muted" data-testid="completion-open-tasks">
+            {i18n.t("completion.openTasks", { tasks: openTasks.join(" · ") })}
+          </p>
         {/if}
       {/if}
 
@@ -141,9 +177,10 @@
         </p>
       {/if}
 
-      <RunCostLine runId={completion.workflowId} {compact} />
+      <RunCostLine runId={completion.workflowId} />
+      <RunTimingPanel runId={completion.workflowId} />
 
-      {#if !allDone && completion.nextStep}
+      {#if completion.nextStep && (ready || awaitsPerson)}
         <div class="mt-1 flex flex-wrap items-center gap-2">
           <button
             type="button"

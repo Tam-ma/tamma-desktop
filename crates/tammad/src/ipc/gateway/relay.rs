@@ -39,6 +39,59 @@ pub(super) async fn run(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: String) 
         delay = (delay * 2).min(30 * SECOND);
     }
 }
+/// How long an `allowlist.sync` or `allowlist.revoke` may go unconfirmed before it is sent again.
+const CONTROL_RETRY: Duration = Duration::from_secs(2);
+/// Frames queued for one device while an earlier one is still being routed.
+const MAX_QUEUED_PER_DEVICE: usize = 64;
+/// Relay errors about a single frame (it is dropped, the connection stays). Any other error
+/// answers this host's own control messages: reconnect and send the allowlist again.
+const FRAME_ERRORS: &[&str] = &[
+    "DEVICE_OFFLINE",
+    "FRAME_TOO_LARGE",
+    "FRAME_TYPE_NOT_ALLOWED",
+    "MALFORMED_FRAME",
+    "NOT_HOLDABLE",
+    "PAIRING_UNAVAILABLE",
+    "QUEUE_FULL",
+    "RATE_LIMITED",
+    "ROUTING_MISMATCH",
+];
+
+type Peers = Arc<std::sync::Mutex<HashMap<String, Channel>>>;
+
+fn lock_peers(peers: &Peers) -> std::sync::MutexGuard<'_, HashMap<String, Channel>> {
+    peers.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Test binaries only: device id -> how long each of its relayed frames waits before routing.
+fn test_route_delays() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static DELAYS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    DELAYS.get_or_init(Default::default)
+}
+
+/// Holds back routing of `device_id`'s relayed frames by `ms` (a slow command stand-in), for
+/// tests. Release builds ignore it.
+#[doc(hidden)]
+pub fn delay_relay_routing_for_tests(device_id: &str, ms: u64) {
+    if cfg!(debug_assertions) {
+        if let Ok(mut delays) = test_route_delays().lock() {
+            delays.insert(device_id.to_owned(), ms);
+        }
+    }
+}
+
+/// A revoke sent to the relay and not yet covered by a confirmed allowlist.
+struct PendingRevoke {
+    device: String,
+    sent: tokio::time::Instant,
+    /// The first allowlist generation seen after the revoke: confirming it confirms the revoke.
+    floor: Option<u64>,
+}
+
+/// One routed frame's outcome: its device lane (`None` for sealed held frames) and replies.
+type Routed = (Option<String>, Result<Vec<Message>, Error>);
+
 async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
     let host = svc.relay_handle()?;
     let url = endpoint(base, &host)?;
@@ -65,24 +118,93 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
         .filter(|_| hello["t"] == "hello" && hello["role"] == "host" && hello["v"] == 1)
         .ok_or("invalid relay allocation")?;
     tracing::info!(generation = allocation, "host relay connected");
-    let mut peers: HashMap<String, Channel> = HashMap::new();
+    let mut closed = saqr_host.sessions_closed.subscribe();
+    let peers: Peers = Arc::default();
+    let (routed_tx, mut routed_rx) = tokio::sync::mpsc::unbounded_channel::<Routed>();
+    // Frames of one device are routed in order, one at a time; other devices don't wait.
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut queued: HashMap<String, std::collections::VecDeque<Vec<u8>>> = HashMap::new();
     let mut sent = HashSet::new();
-    let mut generation = Value::Null;
+    // The allowlist generation the relay confirmed (`allowlist.ok`), and the one sent and
+    // awaiting confirmation. Only a confirmation moves `confirmed`.
+    let mut confirmed: Option<u64> = None;
+    let mut awaiting: Option<(u64, tokio::time::Instant)> = None;
+    let mut revokes: Vec<PendingRevoke> = Vec::new();
     let mut timer = tokio::time::interval(Duration::from_millis(350));
     let mut ready = false;
     let mut last_ping = tokio::time::Instant::now();
     let mut last_pong = last_ping;
     let _published = Published(svc.clone(), RouteKind::Relay);
+    let dispatch = |lane: Option<String>, data: Vec<u8>| {
+        let runtime = svc.clone();
+        let host_ref = saqr_host.clone();
+        let expected = host.clone();
+        let peers = peers.clone();
+        let done = routed_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = route(&host_ref, &runtime, &expected, &peers, &data);
+            let _ = done.send((lane, result));
+        });
+    };
     loop {
         enum Tick {
             Timer,
             Incoming(Option<Message>),
+            Closed(Result<Arc<tamma_saqr::SessionsClosed>, RecvError>),
+            Routed(Routed),
         }
         let event = tokio::select! {
             _ = timer.tick() => Tick::Timer,
             message = ws.next() => Tick::Incoming(message.transpose()?),
+            notice = closed.recv() => Tick::Closed(notice),
+            Some(done) = routed_rx.recv() => Tick::Routed(done),
         };
         match event {
+            Tick::Closed(notice) => {
+                // Drop the relayed channels of dropped sessions now, not at their next frame.
+                lock_peers(&peers).retain(|device, peer| {
+                    closed_reason(&notice, peer.session.as_deref(), Some(device), &svc).is_none()
+                });
+                match notice {
+                    Ok(c) => {
+                        if let Some(device) = &c.revoked_device {
+                            // End the device's relay access now: its relay sockets close and
+                            // its held frames are refused, without waiting for a sync. It is
+                            // sent again until a confirmed allowlist covers it.
+                            ws.send(revoke_message(device)).await?;
+                            revokes.push(PendingRevoke {
+                                device: device.clone(),
+                                sent: tokio::time::Instant::now(),
+                                floor: None,
+                            });
+                            // Send the allowlist on the next tick, not after a retry wait.
+                            awaiting = None;
+                        }
+                    }
+                    Err(RecvError::Closed) => return Err("host closed".into()),
+                    // A missed notice may have been a revoke: send the whole allowlist again.
+                    Err(RecvError::Lagged(_)) => {
+                        confirmed = None;
+                        awaiting = None;
+                    }
+                }
+            }
+            Tick::Routed((lane, result)) => {
+                if let Ok(messages) = result {
+                    for m in messages {
+                        ws.send(m).await?;
+                    }
+                }
+                if let Some(device) = lane {
+                    match queued.get_mut(&device).and_then(|q| q.pop_front()) {
+                        Some(next) => dispatch(Some(device), next),
+                        None => {
+                            busy.remove(&device);
+                            queued.remove(&device);
+                        }
+                    }
+                }
+            }
             Tick::Timer => {
                 if last_pong.elapsed() > 75 * SECOND {
                     return Err("relay heartbeat timed out".into());
@@ -97,9 +219,24 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
                 let runtime = svc.clone();
                 let (list, intents) =
                     tokio::task::spawn_blocking(move || runtime.relay_state()).await??;
-                if generation != list["generation"] {
-                    generation = list["generation"].clone();
+                let want = list["generation"]
+                    .as_u64()
+                    .ok_or("allowlist without a generation")?;
+                for revoke in revokes.iter_mut().filter(|r| r.floor.is_none()) {
+                    revoke.floor = Some(want);
+                }
+                revokes.retain(|r| !confirmed.is_some_and(|c| r.floor.is_some_and(|f| c >= f)));
+                for revoke in revokes.iter_mut() {
+                    if revoke.sent.elapsed() >= CONTROL_RETRY {
+                        ws.send(revoke_message(&revoke.device)).await?;
+                        revoke.sent = tokio::time::Instant::now();
+                    }
+                }
+                let resend =
+                    awaiting.is_none_or(|(g, at)| g != want || at.elapsed() >= CONTROL_RETRY);
+                if confirmed != Some(want) && resend {
                     ws.send(Message::text(list.to_string())).await?;
+                    awaiting = Some((want, tokio::time::Instant::now()));
                 }
                 if !ready {
                     ws.send(Message::text(r#"{"t":"hold.sync"}"#)).await?;
@@ -127,11 +264,12 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
                     }
                 }
                 sent = current;
-                if peers.values().any(|p| p.cursor.is_some()) {
+                if lock_peers(&peers).values().any(|p| p.cursor.is_some()) {
                     let destination = host.clone();
-                    let (next, updates) = tokio::task::spawn_blocking(move || {
+                    let polled = peers.clone();
+                    let updates = tokio::task::spawn_blocking(move || {
                         let mut updates = Vec::new();
-                        peers.retain(|device, peer| match peer.events() {
+                        lock_peers(&polled).retain(|device, peer| match peer.events() {
                             Ok(Some(body)) => {
                                 let header = tamma_saqr::envelope::FrameHeader {
                                     v: 1,
@@ -150,10 +288,9 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
                             Ok(None) => true,
                             Err(_) => false,
                         });
-                        (peers, updates)
+                        updates
                     })
                     .await?;
-                    peers = next;
                     for bytes in updates {
                         ws.send(Message::binary(bytes)).await?;
                     }
@@ -161,19 +298,25 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
             }
             Tick::Incoming(message) => match message {
                 Some(Message::Binary(data)) => {
-                    let runtime = svc.clone();
-                    let host_ref = saqr_host.clone();
-                    let expected = host.clone();
-                    let (next, result) = tokio::task::spawn_blocking(move || {
-                        let result = route(&host_ref, &runtime, &expected, &mut peers, &data);
-                        (peers, result)
-                    })
-                    .await?;
-                    peers = next;
-                    if let Ok(messages) = result {
-                        for m in messages {
-                            ws.send(m).await?;
+                    // Routing runs off this loop, so a slow command never holds back control
+                    // messages such as a revoke.
+                    let lane = match decode_envelope(&data) {
+                        Ok(frame) if !frame.header.holdable => Some(frame.header.device_id),
+                        Ok(_) => None,
+                        Err(_) => continue,
+                    };
+                    match lane {
+                        Some(device) if busy.contains(&device) => {
+                            let queue = queued.entry(device).or_default();
+                            if queue.len() < MAX_QUEUED_PER_DEVICE {
+                                queue.push_back(data.to_vec());
+                            }
                         }
+                        Some(device) => {
+                            busy.insert(device.clone());
+                            dispatch(Some(device), data.to_vec());
+                        }
+                        None => dispatch(None, data.to_vec()),
                     }
                 }
                 Some(Message::Close(_)) | None => return Ok(()),
@@ -182,11 +325,22 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
                 }
                 Some(Message::Text(control)) => {
                     let v: Value = serde_json::from_str(&control)?;
-                    if v["t"] == "error" && v["code"] == "ALLOWLIST_STALE" {
-                        return Err("relay registry stale".into());
-                    }
-                    if v["t"] == "error" {
-                        tracing::debug!(code = %v["code"], "relay refused a frame from this host");
+                    if v["t"] == "allowlist.ok" {
+                        if let (Some((g, _)), Some(acked)) = (awaiting, v["generation"].as_u64()) {
+                            if acked == g {
+                                confirmed = Some(g);
+                                awaiting = None;
+                            }
+                        }
+                    } else if v["t"] == "error" {
+                        let code = v["code"].as_str().unwrap_or_default();
+                        if !FRAME_ERRORS.contains(&code) {
+                            // A control message (an allowlist sync or revoke among them) was
+                            // refused: start over so the relay's allowlist is sent again.
+                            tracing::warn!(code, "relay refused a control message; reconnecting");
+                            return Err("relay refused a control message".into());
+                        }
+                        tracing::debug!(code, "relay refused a frame from this host");
                     }
                 }
                 _ => {}
@@ -195,17 +349,28 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
     }
 }
 
+fn revoke_message(device: &str) -> Message {
+    Message::text(json!({"t": "allowlist.revoke", "deviceId": device}).to_string())
+}
+
 fn route(
     saqr_host: &Arc<SaqrHost>,
     svc: &Arc<Saqr>,
     host: &str,
-    peers: &mut HashMap<String, Channel>,
+    peers: &Peers,
     data: &[u8],
 ) -> Result<Vec<Message>, Error> {
     let frame = decode_envelope(data)?;
     let mut header = frame.header;
     if header.host_id != host {
         return Err("wrong host".into());
+    }
+    let delay = test_route_delays()
+        .lock()
+        .ok()
+        .and_then(|d| d.get(&header.device_id).copied());
+    if let Some(ms) = delay {
+        std::thread::sleep(Duration::from_millis(ms));
     }
     let mut messages = Vec::new();
     let reply = if header.holdable {
@@ -228,11 +393,14 @@ fn route(
             .and_then(b64url_decode)
             .ok_or("missing sealed receipt")?
     } else {
-        let mut peer = peers.remove(&header.device_id).unwrap_or_else(|| Channel {
+        // Taken out while it works, so the map is never locked during a command.
+        let taken = lock_peers(peers).remove(&header.device_id);
+        let mut peer = taken.unwrap_or_else(|| Channel {
             host: saqr_host.clone(),
             svc: svc.clone(),
             session: None,
             cursor: None,
+            source: None,
         });
         let allowed = match header.frame_type {
             FrameType::Pairing => matches!(frame.body.first(), Some(1 | 2)),
@@ -243,8 +411,9 @@ fn route(
             return Err("unexpected packet".into());
         }
         let reply = peer.packet(frame.body, Some(&header.device_id));
-        if peer.session.is_some() {
-            peers.insert(header.device_id.clone(), peer);
+        // Put back only a session that is still open: one revoked meanwhile is dropped.
+        if peer.session.as_deref().is_some_and(|s| svc.has_session(s)) {
+            lock_peers(peers).insert(header.device_id.clone(), peer);
         }
         reply
     };

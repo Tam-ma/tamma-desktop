@@ -5,7 +5,6 @@
 //! process a quiet check left for reuse is reused only after sealing.
 use super::*;
 use crate::driver::ProviderDriver as _;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Fixture {
@@ -24,8 +23,11 @@ impl Fixture {
         std::fs::create_dir(&bin).unwrap();
         for name in ["codex", "opencode", "kimi", "claude"] {
             let path = bin.join(name);
-            std::fs::write(&path, include_str!("../../tests/fixtures/fake_cli.py")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            tamma_core::spawn_retry::write_executable(
+                &path,
+                include_str!("../../tests/fixtures/fake_cli.py"),
+            )
+            .unwrap();
         }
         let mut config = HubConfig::new(dir.path().join("providers"));
         let mut env = vec![(
@@ -173,8 +175,11 @@ fn an_account_with_its_own_commands_seals_when_checked() {
     // its calls beside itself.
     let tools = tempfile::tempdir().unwrap();
     let program = tools.path().join("codex");
-    std::fs::write(&program, include_str!("../../tests/fixtures/fake_cli.py")).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tamma_core::spawn_retry::write_executable(
+        &program,
+        include_str!("../../tests/fixtures/fake_cli.py"),
+    )
+    .unwrap();
     let tools_calls = tools.path().join("calls");
     let codex = program.display().to_string();
     let bin = move |_: &Fixture| codex.clone();

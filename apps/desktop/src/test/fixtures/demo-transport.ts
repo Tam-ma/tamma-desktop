@@ -176,7 +176,6 @@ export class DemoTransport implements Transport {
           if (op.op === "orc_chat") return this.orcSend({ projectId: op.project_id, text: op.text, commandId: op.command_id });
           if (op.op === "thread_send") return { message_id: this.id("msg"), outcome: "queued" };
           if (op.op === "orc_steer_mirror") return this.steer({ subThreadId: op.sub_thread_id, text: op.text });
-          if (op.op === "provider_turn_list") return { turns: [] };
           return this.ops.handle(op);
         }
       default:

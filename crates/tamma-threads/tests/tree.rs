@@ -1,12 +1,15 @@
 //! D9-1 / D9-2: the durable tree, local delegation, message modes, failover handoff,
 //! restart recovery, merge-back, cancellation and review panels — against the real D3 hub
 //! (scripted drivers), a real Git workspace and a real `tamma-store`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use tamma_providers::clock::{Clock, ManualClock};
 use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::usage::WindowKind;
 
@@ -77,7 +80,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
     fx.factory.account("claude-work").next_turn(outcome(
-        r#"Done. {"documents": [{"type": "plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
+        r#"Done. {"documents": [{"type": "plan", "document_id":"ledger-plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
     ));
     ok(&t, "thread.drive", json!({"thread_id": child}));
     assert_eq!(state(&t, &child), "completed");
@@ -99,6 +102,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(m["replayed"], false);
     assert_eq!(m["documents"].as_array().unwrap().len(), 1);
     assert_eq!(m["documents"][0]["type"], "plan");
+    assert_eq!(m["documents"][0]["ref"], "ledger-plan");
     assert!(m["diff"]["files"]
         .as_array()
         .unwrap()
@@ -842,6 +846,11 @@ fn limits_tick(fx: &Fx, t: &tamma_threads::Threads) -> Vec<String> {
         .unwrap()
 }
 
+fn quota_fixture() -> (Fx, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now_ms()));
+    (Fx::with_clock(clock.clone()), clock)
+}
+
 /// A planner child (its ranking lists one account) that has run once.
 fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
     let parent = root(fx, t, false);
@@ -878,10 +887,10 @@ fn out_until(fx: &Fx, t: &tamma_threads::Threads, child: &str, resets: i64) {
 
 #[test]
 fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + 1_500;
+    let resets = clock.now_ms() + 1_500;
     out_until(&fx, &t, &child, resets);
     assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
 
@@ -892,7 +901,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
 
     // After the reset the thread resumes by itself and the queued work runs.
-    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    clock.set(resets);
     assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
     ok(&t, "thread.drive", json!({"thread_id": child}));
     let g = get(&t, &child);
@@ -927,32 +936,32 @@ fn only_waits_on_limits_resume_by_themselves() {
     let turns = fx.factory.account("claude-work").counters().turns;
 
     // Cancelled while waiting on limits: never resumed.
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
     ok(
         &t,
         "thread.cancel",
         json!({"thread_id": child, "reason": "not needed"}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    clock.advance(400);
     assert!(limits_tick(&fx, &t).is_empty());
     assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
 }
 
 #[test]
 fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
     ok(
         &t,
         "config.set_local",
         json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    clock.advance(400);
     assert!(limits_tick(&fx, &t).is_empty());
     assert!(limits_tick(&fx, &t).is_empty());
     let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
@@ -1513,6 +1522,21 @@ fn the_project_threads_children_never_share_its_orch_worktree() {
     assert_eq!(project["workspace_mode"], "orch", "{project}");
     assert_eq!(project["workspace_state"], "ready", "{project}");
     let orch = project["worktree_path"].as_str().unwrap().to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id":project["thread_id"],"text":"Summarize the plan"}),
+    );
+    ok(
+        &t,
+        "thread.drive",
+        json!({"thread_id":project["thread_id"]}),
+    );
+    let requests = fx.factory.account("claude-work").requests();
+    let request = requests.last().unwrap();
+    assert_eq!(request.workflow_id, project["thread_id"].as_str().unwrap());
+    assert!(request.input.contains("Summarize the plan"));
+    assert_eq!(state(&t, project["thread_id"].as_str().unwrap()), "idle");
     // Even an explicit `shared` child gets its own checkout, stacked on the orch worktree.
     let d = ok(
         &t,
@@ -1567,3 +1591,181 @@ fn a_parent_whose_checkout_is_not_ready_cannot_delegate() {
         );
     }
 }
+
+#[test]
+fn a_delegated_worktree_keeps_the_roots_git_settings_baseline() {
+    use tamma_git::{hook_setup::HookBaseline, repo_guard};
+
+    let fx = Fx::new();
+    let t = fx.threads();
+    let git = fx.workspace.git();
+    git.cmd(&fx.repo)
+        .args(["config", "http.sslVerify", "true"])
+        .run()
+        .unwrap();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    git.cmd(&fx.repo)
+        .args([
+            "config",
+            "remote.example.url",
+            "https://example.invalid/repo.git",
+        ])
+        .run()
+        .unwrap();
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": root["thread_id"], "role": "developer", "task": "Child", "isolation": "worktree"}),
+    );
+    let child = &child["thread"];
+    let checkout = std::path::Path::new(child["worktree_path"].as_str().unwrap());
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let read = |thread: &Value| {
+        let raw: String = db
+            .query_row(
+                "SELECT baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                [thread["thread_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<HookBaseline>(&raw)
+            .unwrap()
+            .repo
+            .unwrap()
+    };
+    let root = read(&root);
+    let child = read(child);
+    assert_eq!(child.common_dir, root.common_dir);
+    assert_ne!(child.git_dir, root.git_dir);
+    assert_eq!(child.settings, root.settings);
+    assert!(child.settings.contains_key("http.sslverify"));
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_err());
+    git.cmd(&fx.repo)
+        .args(["config", "--unset", "remote.example.url"])
+        .run()
+        .unwrap();
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_ok());
+}
+
+#[test]
+fn merge_back_never_commits_a_secret_and_names_no_file() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Implement the ledger", "isolation": "worktree"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    fx.factory
+        .account("claude-work")
+        .next_turn(outcome("Done."));
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+    let head = common::git(&wt, &["rev-parse", "HEAD"]);
+
+    std::fs::write(wt.join("ledger.rs"), "pub fn post() {}\n").unwrap();
+    std::fs::write(wt.join("canary-name.env"), "TOKEN=canary-value\n").unwrap();
+    let e = t
+        .call("thread.merge_back", "test", json!({"thread_id": child}))
+        .unwrap_err();
+    assert_eq!(e.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    let data = e.data.clone().unwrap();
+    assert_eq!(data["outcome"], "blocked-secret");
+    assert_eq!(data["counts"]["secret"], 1);
+    assert!(
+        !format!("{e} {data}").contains("canary"),
+        "blocked-secret leaked canary"
+    );
+    assert_eq!(
+        common::git(&wt, &["rev-parse", "HEAD"]),
+        head,
+        "nothing committed"
+    );
+    assert!(get(&t, &parent)["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["kind"] != "merge_back"));
+
+    // Without the secret file the same merge back goes through.
+    std::fs::remove_file(wt.join("canary-name.env")).unwrap();
+    let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(m["replayed"], false);
+}
+
+#[test]
+fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
+    use tamma_workflows::tools::ThreadSwitchSource;
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let child = ok(&t, "thread.delegate", json!({
+        "parent_thread_id": parent, "role": "implementer", "task": "Draft a change",
+        "one_shot": false, "context": {"summary": "Keep the interface.", "work_state": "api_key=canary"}
+    }))["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert!(ThreadSwitchSource::role(&t, "another-project", &child).is_err());
+    let role = ThreadSwitchSource::role(&t, "payments", &child).unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("claude-work").requests();
+    assert!(requests
+        .last()
+        .unwrap()
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    assert!(!requests.last().unwrap().input.contains("canary"));
+
+    ThreadSwitchSource::switch(
+        &t,
+        tamma_providers::hub::SwitchRouteSpec {
+            workflow_id: child.clone(),
+            project_id: "payments".into(),
+            role,
+            stage_id: None,
+            target_instance_id: Some("codex-work".into()),
+            target_model: None,
+            next_fallback: false,
+            allow_outside_fallback: false,
+            authorized_kind: Some(tamma_providers::hub::SwitchKind::InFallback),
+            context: Some(tamma_providers::handoff::SuppliedContext {
+                findings: vec!["One changed line.".into()],
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    ok(
+        &t,
+        "thread.send",
+        json!({
+            "thread_id": child, "text": "Review the changes",
+            "context": {"summary": "The tests passed."}
+        }),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("codex-work").requests();
+    let last = requests.last().unwrap();
+    assert!(last.input.contains("The tests passed."));
+    assert!(last
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    let handoff = last.handoff.as_ref().unwrap().framed_prompt(&last.input);
+    assert!(handoff.contains("One changed line."));
+    assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
+}
+
+#[path = "unit/panel_receipts.rs"]
+mod panel_receipts;

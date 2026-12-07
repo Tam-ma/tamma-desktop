@@ -1,5 +1,6 @@
 //! Round-7 positive simple-subset gate (A'), fail-closed option allowlists (B1–B5),
 //! sed bracket/backup and awk in-place fixes (C1–C3), and over-raise baselines (D).
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -201,17 +202,28 @@ fn h1_to_h5_and_a_prime_simple_subset_gate() {
         "A' simple-subset gate floors non-simple constructs at 85",
         85,
         &[
-            "echo hi |& cat",
-            "echo ${HOME}",
-            "echo $((1+1))",
             "echo $\"a\"",
             "ls src/*/x",
             "ls .?",
             "ls .*",
             "ls -d */",
             "echo x >| src/out.txt",
-            "cat <<< hi",
             "echo x 3>src/out.txt",
+        ],
+    );
+}
+
+#[test]
+fn constructs_the_reader_reads_are_decided_by_what_runs() {
+    // `|&`, `${NAME}`, `$((…))` and here-strings were floored at 85 while the reader could not
+    // read them. It reads each now, and nothing here writes or runs anything else.
+    table(
+        "read constructs follow their parts",
+        &[
+            ("echo hi |& cat", "fs.read", 1),
+            ("echo ${HOME}", "fs.read", 1),
+            ("echo $((1+1))", "fs.read", 1),
+            ("cat <<< hi", "fs.read", 1),
         ],
     );
 }
@@ -631,9 +643,9 @@ fn d_over_raise_fixes_and_benign_baselines() {
         .with_fact("branch.pushed", "false")
         .with_fact("push.force", "false");
     for (cmd, want_id, want_lv) in [
-        ("git commit --amend --no-edit", "shell.run", 85),
-        ("git push origin feat", "shell.run", 85),
-        ("git push -u origin feat", "shell.run", 85),
+        ("git commit --amend --no-edit", "git.commit.shell", 101),
+        ("git push origin feat", "git.push.shell", 101),
+        ("git push -u origin feat", "git.push.shell", 101),
         ("git rebase origin/main", "git.rebase", 45),
         ("git checkout -b feat", "git.branch.create", 20),
         ("git checkout -- src/x.rs", "git.restore.file", 45),

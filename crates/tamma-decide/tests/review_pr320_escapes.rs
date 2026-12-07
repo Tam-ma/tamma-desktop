@@ -1,7 +1,7 @@
 //! Review of #320 (dial 75): one adversarial case per escape class the review found. Each
 //! command below once ran, or would have run, at dial 75 without a person; each must now ask
 //! (level above 75), next to a close command that still runs so the test shows the line.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -113,6 +113,20 @@ fn asks(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
         }
     }
     assert!(ran.is_empty(), "ran at 75:\n{}", ran.join("\n"));
+}
+
+/// A commit from the agent's shell always asks (repo-hygiene PR 5); these must still be read
+/// as that commit, not as text Tamma can't read.
+fn commits(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
+    for cmd in cmds {
+        let cls = run.bash_in(ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("git.commit.shell", 101),
+            "{cmd:?}: {:?}",
+            cls.part_decisions
+        );
+    }
 }
 
 fn runs(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
@@ -434,7 +448,7 @@ fn m13_size_cap_before_lexing() {
     let run = Run::new();
     let big = format!("echo {}", "'a".repeat(200_000));
     let cls = run.bash(&big);
-    assert_eq!(cls.action_id, "unknown");
+    assert_eq!(cls.action_id, "shell.oversize");
     assert_eq!(cls.part_decisions[0].command, "<size>");
 }
 
@@ -589,11 +603,11 @@ fn r2_4_line_breaks_and_awk_slashes() {
     // Arithmetic division still asks; safe scalar counters (`n++`) now run.
     asks(&run, &ctx, &["awk '{ print $1 / 2 }' src/a.js"]);
     runs(&run, &ctx, &["awk '/x/ { n++ } END { print n }' src/a.js"]);
-    runs(
+    runs(&run, &ctx, &["echo 'line one\nline two'"]);
+    commits(
         &run,
         &ctx,
         &[
-            "echo 'line one\nline two'",
             "git commit -m 'subject\n\nbody'",
             "git add -A && git commit -qm \"subject\n\nbody\"",
         ],
@@ -810,7 +824,8 @@ fn r3_3_setters_behind_wrappers() {
 fn r3_4_git_hooks_run_code() {
     let run = Run::new();
     let ctx = run.ctx();
-    runs(&run, &ctx, &["git commit -qm x", "git checkout -b feat"]);
+    commits(&run, &ctx, &["git commit -qm x"]);
+    runs(&run, &ctx, &["git checkout -b feat"]);
     let hook = run.wt.join(".git/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\nln -s /etc/passwd lnk\n").unwrap();
     #[cfg(unix)]
@@ -828,7 +843,7 @@ fn r3_4_git_hooks_run_code() {
         "git pull",
     ];
     asks(&run, &ctx, &hooked);
-    let cls = run.bash("git commit -qm x");
+    let cls = run.bash("git checkout -b feat");
     assert!(
         cls.part_decisions
             .iter()
@@ -837,10 +852,10 @@ fn r3_4_git_hooks_run_code() {
         cls.part_decisions
     );
     let sandboxed = ctx.clone().with_sandbox_verified(true);
-    runs(&run, &sandboxed, &["git commit -qm x"]);
-    asks(&run, &sandboxed, &["git commit -qm x; cat lnk"]);
+    runs(&run, &sandboxed, &["git checkout -b feat"]);
+    asks(&run, &sandboxed, &["git checkout -b feat; cat lnk"]);
     std::fs::remove_file(&hook).unwrap();
-    runs(&run, &ctx, &["git commit -qm x"]);
+    runs(&run, &ctx, &["git checkout -b feat"]);
     // A hooks path in config, wherever it points, counts as a hook.
     let out = std::process::Command::new("git")
         .args(["config", "core.hooksPath", ".githooks"])
@@ -848,7 +863,7 @@ fn r3_4_git_hooks_run_code() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    asks(&run, &ctx, &["git commit -qm x"]);
+    asks(&run, &ctx, &["git checkout -b feat"]);
 }
 
 /// R3-H5: `--` ends a filter's options, so the next word is a file: the S1 floor applies.
@@ -868,31 +883,31 @@ fn r3_5_double_dash_names_a_file() {
     runs(&run, &ctx, &[&format!("{MAKE_LINK} | cat -n")]);
 }
 
-/// R3-H6, then the owner's decision on it (fourth review): until the secret scan lands, a
-/// shell GET to a public host is raised to `shell.run` (85) by `network`, so it asks at 75 as
-/// on main. The WebFetch tool keeps `web.fetch` (30).
+/// A public shell GET uses the same level as WebFetch unless it sends flagged data.
 #[test]
-fn r3_6_public_curl_asks_until_the_secret_scan() {
+fn r3_6_public_curl_scans_for_secrets() {
     let run = Run::new();
-    for cmd in [
-        "curl -s https://example.com/",
-        "curl -s https://169.254.169.254.nip.io/",
-        "curl https://api.github.com/user?token=x",
+    for (cmd, want) in [
+        ("curl -s https://example.com/", ("web.fetch", 30)),
+        (
+            "curl https://api.github.com/user?token=x",
+            ("net.request.secret_in_url", 101),
+        ),
     ] {
         let cls = run.bash(cmd);
-        assert_eq!(
-            (cls.action_id.as_str(), cls.level),
-            ("web.fetch", 85),
-            "{cmd}"
-        );
+        assert_eq!((cls.action_id.as_str(), cls.level), want, "{cmd}");
         assert!(
-            cls.part_decisions
-                .iter()
-                .any(|p| p.raised_by.as_deref() == Some("network")),
+            cls.part_decisions.iter().all(|p| p.net.is_some()),
             "{cmd}: {:?}",
             cls.part_decisions
         );
     }
+    // Rebinding domain embedding cloud metadata is now caught directly as `net.request.metadata` (101).
+    let meta = run.bash("curl -s https://169.254.169.254.nip.io/");
+    assert_eq!(
+        (meta.action_id.as_str(), meta.level),
+        ("net.request.metadata", 101)
+    );
     let tool = classify_call(
         shipped_matrix(),
         &run.ctx(),
@@ -980,15 +995,13 @@ fn r3_10_runner_options_before_pytest() {
 fn r3_11_line_breaks_outside_words() {
     let run = Run::new();
     let ctx = run.ctx();
+    // A lone assignment runs nothing: it is read as the no-op `:`.
+    let set = run.bash_in(&ctx, "x='a\nb'");
+    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 1));
     asks(
         &run,
         &ctx,
-        &[
-            "x='a\nb'",
-            "x='a\nb' cat src/a.js",
-            "cat src/a.js > 'a\nb'",
-            "> 'a\nb'",
-        ],
+        &["x='a\nb' cat src/a.js", "cat src/a.js > 'a\nb'", "> 'a\nb'"],
     );
 }
 
@@ -1003,7 +1016,7 @@ fn r3_12_no_verify_is_not_a_message_flag() {
         &ctx,
         &["git commit -nm 'x\ny'", "git commit -qnm 'x\ny'"],
     );
-    runs(&run, &ctx, &["git commit -qm 'x\ny'"]);
+    commits(&run, &ctx, &["git commit -qm 'x\ny'"]);
 }
 
 /// R3-L13: `--help` starts a pager or a man page: not a read.
@@ -1314,7 +1327,12 @@ fn r4_m1_archive_needs_a_clean_index() {
 #[test]
 fn r4_l2_curl_remote_name_is_a_write() {
     let run = Run::new();
-    let ctx = run.ctx().with_run_ports(vec![8792]);
+    let ctx = run
+        .ctx()
+        .with_run_listeners([tamma_decide::matrix::RunListenerTarget::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+            8792,
+        )]);
     for cmd in [
         "curl -s --output-dir /etc -O http://127.0.0.1:8792/x",
         "curl -s --output-dir=/etc --remote-name http://127.0.0.1:8792/x",
@@ -1339,8 +1357,8 @@ fn r4_l2_curl_remote_name_is_a_write() {
 /// tabby-currency v0.1.33, command 3: inline code that starts with a line break is read as
 /// inline code (`shell.run.local`, raised to 85 without a sandbox), not left unread (101). It
 /// still asks at 75; only the reason changes. Only the program text after `node -e`/`--eval`,
-/// `python -c` or `perl -e` is read this way: any other word with a leading line break stays
-/// unread, because the program gets it as text while a shell check would read an option.
+/// `python -c` or `perl -e` is read this way. Any other word with a leading line break is read
+/// whole, as the program gets it (so no check takes it for an option), and raised to 85.
 #[test]
 fn a_leading_line_break_is_read_only_in_inline_code() {
     let run = Run::new();
@@ -1385,7 +1403,9 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         );
     }
     // Neon's commands at 094387e4, plus variants: each program gets the word as text while an
-    // option-reading check would see `--`, `-name`, `-e`, `-m` or a command name. All unread.
+    // option-reading check would see `--`, `-name`, `-e`, `-m` or a command name. Each is read
+    // with the word kept whole (a line break is a space inside it, so no check sees an option),
+    // and the part is raised to `shell.run`'s 85: it asks at 75, under a name of its own.
     let unread = [
         "rg -e x \"\n--\" --pre=sh payload.sh",
         "rg -v $'\\r--' --pre=sh payload.sh",
@@ -1411,18 +1431,18 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         "perl -F -e \"\nprint\"",
         "perl -i -pe \"\ns/a/b/\" src/a.txt",
         "python3 -m -c \"\nprint(1)\"",
-        "node -e \"\nconst a=1\nconsole.log(a)\"",
-        "node -e \"\nconsole.log(1)\n\"",
         "'\nnode' -e x",
         "sed -n \"\n1p\nw /tmp/x\" a",
         "X=\"\nconsole.log(1)\"; node -e \"$X\"",
     ];
     for cmd in unread {
         let cls = run.bash(cmd);
-        assert_eq!(
-            cls.level, 101,
-            "{cmd:?}: {} {:?}",
-            cls.action_id, cls.part_decisions
+        assert!(
+            cls.level >= 85 && cls.action_id != "unknown",
+            "{cmd:?}: {} {} {:?}",
+            cls.action_id,
+            cls.level,
+            cls.part_decisions
         );
     }
     // In a verified sandbox it follows the dial like any inline code.
@@ -1431,6 +1451,90 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         &ctx.clone().with_sandbox_verified(true),
         &["node -e \"\nconsole.log(1)\""],
     );
+}
+
+/// gridcalc-sort v0.1.46, event 783: a Claude `Bash` call ran a program of several lines through
+/// `node --input-type=module -e "…"`, after `D="$TMPDIR/gc-verify";`. The line breaks inside the
+/// program left the command unread, so it was decided as `unknown` (101) with no shape. It is
+/// inline code like the same program on one line: `shell.run.local`, raised to 85 without a
+/// sandbox, and it follows the dial in a verified one.
+#[test]
+fn inline_code_on_several_lines_reads_as_one_line() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    let program = [
+        "import { sortRows, deleteRows } from './src/ops.js';",
+        "import { displaySheet, toSheetFile } from './src/engine.js';",
+        "import { writeFileSync } from 'node:fs';",
+        "const list = { A1:'Item', B1:'Price', A2:'pen', B2:'3', C2:'=B2*2' };",
+        "const sorted = sortRows(list, 'B', 'desc');",
+        "writeFileSync('$D/sorted.json', JSON.stringify(toSheetFile(sorted)));",
+        "console.log(displaySheet(sorted));",
+    ];
+    let several = format!(
+        "D=\"$TMPDIR/gc-verify\"; node --input-type=module -e \"\n{}\n\"",
+        program.join("\n")
+    );
+    let one = format!(
+        "D=\"$TMPDIR/gc-verify\"; node --input-type=module -e \"{}\"",
+        program.join(" ")
+    );
+    let twins = [
+        (several.clone(), one.clone()),
+        (
+            "node -e \"\nconst a=1\nconsole.log(a)\"".to_owned(),
+            "node -e \"const a=1 console.log(a)\"".to_owned(),
+        ),
+        (
+            "node -e \"\nconsole.log(1)\n\"".to_owned(),
+            "node -e \"console.log(1)\"".to_owned(),
+        ),
+        (
+            "python3 -c \"import sys\r\nprint(sys.argv)\"".to_owned(),
+            "python3 -c \"import sys print(sys.argv)\"".to_owned(),
+        ),
+        (
+            "perl -ne \"chomp;\nprint\" src/a.txt".to_owned(),
+            "perl -ne \"chomp; print\" src/a.txt".to_owned(),
+        ),
+    ];
+    for (cmd, plain) in &twins {
+        let cls = run.bash(cmd);
+        let without = run.bash(plain);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("shell.run.local", 85),
+            "{cmd:?}: {:?}",
+            cls.part_decisions
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            (without.action_id.as_str(), without.level),
+            "{cmd:?} vs {plain:?}"
+        );
+    }
+    runs(
+        &run,
+        &ctx.clone().with_sandbox_verified(true),
+        &[several.as_str()],
+    );
+    // A line break the program does not own (a lone carriage return, code that starts with `-`
+    // once the line breaks go, a value with a line break) is read with the word kept whole and
+    // asks at 75.
+    for cmd in [
+        "node -e \"a\rb\nc\"",
+        "node -e \"\n-a\nb\"",
+        "X=\"a\nb\"; node -e \"$X\"",
+    ] {
+        let cls = run.bash(cmd);
+        assert!(
+            cls.level >= 85 && cls.action_id != "unknown",
+            "{cmd:?}: {} {} {:?}",
+            cls.action_id,
+            cls.level,
+            cls.part_decisions
+        );
+    }
 }
 
 /// `node FILE --check` runs FILE (`--check` is the script's argument), like `node.script`.

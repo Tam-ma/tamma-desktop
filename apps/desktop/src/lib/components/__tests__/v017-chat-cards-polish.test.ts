@@ -80,6 +80,18 @@ describe("v0.1.7 copy polish", () => {
     expect(state.subThreads.find(t => t.workflowId === "wf1")).toMatchObject({projectId: "shop", title: label, status: "running"});
   });
 
+  it("supersedes earlier pending start proposals when a newer proposal arrives in the same project", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(state, [
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p1", flowKind: "adl.plan" }),
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p2", flowKind: "adl.issue-to-pr" }),
+    ], false, []);
+    const thread = state.threads["shop"] ?? [];
+    expect(thread).toHaveLength(2);
+    expect(thread[0]).toMatchObject({ id: "p1", proposalId: null, label: "Superseded by a newer proposal" });
+    expect(thread[1]).toMatchObject({ id: "p2", proposalId: "p2", label: "Ready to start" });
+  });
+
   it("fetches start card details via local IPC, ignores any event proposal payload, and maps legacy stage/review titles", async () => {
     const state = daemon.state;
     applyStoredEvents(
@@ -164,10 +176,11 @@ describe("v0.1.7 copy polish", () => {
       expect(text).toContain("Fix and merge");
       expect(text).toContain("Fix pageCount");
       expect(text).toContain("Round up partial pages");
-      expect(text).toContain("Test: npm run test");
-      expect(text).toContain("Lint: npm run lint");
       expect(text).not.toContain('["npm"');
       expect(text).not.toContain("/home/dev/shop-utils");
+      // The commands are fields the person can edit before approving.
+      expect(screen.getByTestId("orc-start-test-input")).toHaveValue("npm run test");
+      expect(screen.getByTestId("orc-start-lint-input")).toHaveValue("npm run lint");
     });
     expect(screen.getByTestId("orc-row-action")).toBeEnabled();
     expect(spy).toHaveBeenCalledWith({
@@ -212,9 +225,8 @@ describe("v0.1.7 copy polish", () => {
     // Retry loads the details and enables approval once state is "recorded".
     await userEvent.click(screen.getByTestId("orc-proposal-retry"));
     await waitFor(() => {
-      const text = screen.getByTestId("orc-proposal-details").textContent ?? "";
-      expect(text).toContain("Test: cargo test");
-      expect(text).toContain("Lint: cargo clippy");
+      expect(screen.getByTestId("orc-start-test-input")).toHaveValue("cargo test");
+      expect(screen.getByTestId("orc-start-lint-input")).toHaveValue("cargo clippy");
       expect(screen.getByTestId("orc-row-action")).toBeEnabled();
     });
     expect(screen.queryByTestId("orc-proposal-error")).not.toBeInTheDocument();
@@ -232,8 +244,9 @@ describe("v0.1.7 copy polish", () => {
     });
     render(OrcRow, { props: { item } });
     await waitFor(() => {
-      expect(screen.getByTestId("orc-proposal-details").textContent).toContain("Test: cargo test");
+      expect(screen.getByTestId("orc-start-checks-shown").textContent).toContain("Test: cargo test");
     });
+    expect(screen.queryByTestId("orc-start-test-input")).toBeNull();
     expect(screen.getByTestId("orc-row-action")).toBeDisabled();
   });
 

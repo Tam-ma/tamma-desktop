@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.37"
+version = "0.1.55"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -45,8 +45,9 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native folder picker that can list hidden account folders (the dialog plugin cannot).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols", "NSWorkspace"] }
+# NSUserDefaults: WebKit's text substitutions are turned off before the first web view (text_substitution.rs).
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSUserDefaults", "NSDictionary", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
 same-file = "1"
@@ -66,6 +67,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+tamma-store = { path = "../../../crates/tamma-store" }
 tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }
 tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["test-fixtures"] }

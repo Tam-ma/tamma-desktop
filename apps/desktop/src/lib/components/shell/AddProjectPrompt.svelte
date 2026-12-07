@@ -5,6 +5,7 @@
   typed path. Used in the empty states and in the Add project dialog.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { onDestroy } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -25,10 +26,8 @@
   const uid = $props.id();
   // svelte-ignore state_referenced_locally
   let option = $state<AddProjectOption>(initial);
-  // The computer every step runs on. The selector shows only when there is more than one.
-  // svelte-ignore state_referenced_locally
-  let targetId = $state(initialTarget);
-  const target = $derived(addProjectTargets.get(targetId));
+  // The computer every step runs on.
+  const target = $derived(addProjectTargets.get(initialTarget));
   /** Settings and Connectors open on this computer, so their links show only for it. */
   const local = $derived(target.id === THIS_COMPUTER);
   /** Set once the prompt is gone: late answers then change nothing. */
@@ -272,14 +271,6 @@
     if (await clone(repoCloneUrl(host.host, repo))) repo = "";
   }
 
-  function chooseTarget(next: string) {
-    if (busy) return;
-    targetId = next;
-    error = "";
-    missingTool = null;
-    clearPreview();
-  }
-
   function choose(next: AddProjectOption) {
     if (busy) return;
     option = next;
@@ -294,16 +285,6 @@
 </script>
 
 <div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option} data-target={target.id}>
-  {#if addProjectTargets.list.length > 1}
-    <label class="flex items-center gap-2 text-xs text-muted">
-      {i18n.t("project.target.label")}
-      <select class="field !h-8 text-xs" value={target.id} disabled={busy} onchange={(e) => chooseTarget(e.currentTarget.value)} data-testid="add-project-target">
-        {#each addProjectTargets.list as t (t.id)}
-          <option value={t.id}>{t.label()}</option>
-        {/each}
-      </select>
-    </label>
-  {/if}
   <div class="flex flex-wrap justify-center gap-1" role="group" aria-label={i18n.t("project.options.label")}>
     {#each ADD_PROJECT_OPTIONS as o (o)}
       <button type="button" class="chip {option === o ? 'border-accent text-accent' : ''}" aria-pressed={option === o}
@@ -317,7 +298,7 @@
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={addTyped} data-testid="add-project-path-form">
       <label class="text-xs text-muted" for="{uid}-path">{i18n.t("project.path.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off"
           placeholder={i18n.t("project.path.placeholder")}
           aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
           bind:value={path} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive} data-testid="add-project-path" />
@@ -330,7 +311,7 @@
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={create} data-testid="add-project-new-form">
       <label class="text-xs text-muted" for="{uid}-name">{i18n.t("project.new.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off"
           placeholder={i18n.t("project.new.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
           bind:value={name} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-new-name" />
@@ -355,7 +336,7 @@
     <form class="flex w-full max-w-md flex-col gap-1" onsubmit={cloneUrl} data-testid="add-project-url-form">
       <label class="text-xs text-muted" for="{uid}-url">{i18n.t("project.url.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off"
           placeholder={i18n.t("project.url.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
           bind:value={url} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-url" />
@@ -390,7 +371,7 @@
         </div>
         <div class="flex flex-col gap-1">
           <label class="text-xs text-muted" for="{uid}-search">{i18n.t("project.host.search")}</label>
-          <input id="{uid}-search" class="field !h-8 text-xs" type="search" dir="ltr" autocomplete="off" spellcheck="false"
+          <input {...plainText} id="{uid}-search" class="field !h-8 text-xs" type="search" dir="ltr" autocomplete="off"
             bind:value={search} disabled={busy || repos === null} data-testid="add-project-host-search" />
         </div>
         {#if repos === null}

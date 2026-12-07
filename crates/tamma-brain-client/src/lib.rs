@@ -20,6 +20,7 @@
 //! * [`service`] — the daemon-facing facade.
 //! * [`github`] / [`github_app`] — the Tamma Desktop GitHub App: install, repo bindings and
 //!   the ids-only event long-poll.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod auth_flow;
 pub mod client;
@@ -72,3 +73,9 @@ pub use triage::{
     sanitize_desktop_triage_receipt, sanitize_desktop_triage_receipt_json, CellRunPresence,
     TriageReceipt, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
+
+#[cfg(test)]
+#[path = "../tests/unit/test_locks.rs"]
+mod test_locks;
+#[cfg(test)]
+use test_locks::interrupt_lock_owner;

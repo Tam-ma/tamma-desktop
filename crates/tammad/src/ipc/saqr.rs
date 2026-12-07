@@ -91,7 +91,8 @@ pub(crate) fn store_request(e: &SaqrEvent) -> Result<tamma_store::AppendRequest,
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL)
+            .expect("STORE_PRINCIPAL is a valid principal ID"),
         command_id: CommandId::parse(&e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -111,7 +112,14 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_saqr::EventSink {
         };
         match store.append(req) {
             Ok(_) => Ok(()),
-            Err(err) if err.is_client_facing() => {
+            Err(err)
+                if matches!(
+                    err.code(),
+                    ErrorCode::InvalidParams
+                        | ErrorCode::CommandIdReuse
+                        | ErrorCode::UnsupportedSchema
+                ) =>
+            {
                 tracing::warn!(error = %err, event_type = %e.event_type, "store rejected a saqr event");
                 Ok(())
             }
@@ -180,6 +188,27 @@ pub(crate) fn event_subject(e: &tamma_core::StoredEvent) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The only fields of a stored event a remote ever receives, in an `events.resume` page.
+/// Payloads, the other tags, and the ids of commands, principals and correlations stay on the
+/// computer; so does every ACT.* and PROVIDER_RUN.* event, whose family is not remote-visible.
+pub(crate) const REMOTE_EVENT_FIELDS: [&str; 3] = ["seq", "type", "subject"];
+
+/// What a remote receives about `e`, or `None` when its family is not remote-visible: exactly
+/// the [`REMOTE_EVENT_FIELDS`].
+pub(crate) fn remote_entry(e: &tamma_core::StoredEvent) -> Option<Value> {
+    if !remote_visible(e.event_type.as_str()) {
+        return None;
+    }
+    let values = [json!(e.seq.get()), json!(e.event_type), event_subject(e)];
+    Some(Value::Object(
+        REMOTE_EVENT_FIELDS
+            .iter()
+            .map(|f| (*f).to_owned())
+            .zip(values)
+            .collect(),
+    ))
+}
+
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
 pub(crate) struct StoreExecutor(
@@ -188,6 +217,22 @@ pub(crate) struct StoreExecutor(
 );
 
 impl StoreExecutor {
+    /// Every registered project's folder, against which a remote reply's free text is made
+    /// project-relative. None while the daemon runs without its threads service.
+    fn project_folders(&self) -> Vec<String> {
+        let threads = self
+            .1
+            .get()
+            .and_then(|s| s.upgrade())
+            .and_then(|s| s.threads.clone());
+        threads
+            .and_then(|t| t.project_folders().ok())
+            .into_iter()
+            .flatten()
+            .map(|(_, _, path)| path)
+            .collect()
+    }
+
     fn dispatch(&self, c: &RemoteCommand, principal: &str) -> tamma_saqr::Result<Value> {
         let state = self
             .1
@@ -214,15 +259,12 @@ impl StoreExecutor {
                 let page = state
                     .store
                     .read_page(&tamma_store::EventQuery::after(
-                        tamma_core::Seq::new(after).map_err(|e| failed(e.to_string()))?,
+                        // `after <= head`, and the head is itself a sequence number.
+                        tamma_core::Seq::new(after)
+                            .expect("a cursor at or below the head is a valid sequence"),
                     ))
                     .map_err(|e| failed(e.to_string()))?;
-                let events: Vec<_> = page
-                    .events
-                    .iter()
-                    .filter(|e| remote_visible(e.event_type.as_str()))
-                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type,"subject":event_subject(e)}))
-                    .collect();
+                let events: Vec<_> = page.events.iter().filter_map(remote_entry).collect();
                 Ok(
                     json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false,"hasMore":page.has_more}),
                 )
@@ -232,7 +274,7 @@ impl StoreExecutor {
                 let mut quota = hub
                     .quota_snapshot(p["account_id"].as_str())
                     .map_err(|e| failed(e.to_string()))?;
-                quota["cost"] = hub.budget_status(None).map_err(|e| failed(e.to_string()))?;
+                quota["cost"] = hub.budget_report(None);
                 Ok(quota)
             }
             "diff.read" => tokio::runtime::Handle::current()
@@ -315,10 +357,11 @@ impl StoreExecutor {
                     p,
                 )
                 .map_err(|e| failed(e.message))?;
-                if method == "task.inbox" {
-                    without_local_commands(&mut out);
-                } else if method == "orc.chat" {
-                    without_local_proposals(&mut out);
+                match method {
+                    "task.inbox" | "task.respond" => without_local_task_details(&mut out),
+                    "workflow.status" => without_local_run_details(&mut out),
+                    "orc.chat" => without_local_proposals(&mut out),
+                    _ => {}
                 }
                 Ok(out)
             }
@@ -354,21 +397,93 @@ impl StoreExecutor {
     }
 }
 
-/// A paired computer's inbox never carries a command this computer would run: a test command
-/// card's suggestions stay on this computer (it is answered here).
-fn without_local_commands(inbox: &mut Value) {
-    for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
+/// What a paired computer's inbox, and the task a `task.respond` reply returns, leave out: a test
+/// command card's suggested test and lint commands (the card is answered here), and a not-done
+/// question's `open` list (the plan tasks, the requests in their words and each acceptance
+/// criterion with its wording, which nothing else in the inbox reply names). The ids, closed codes
+/// and the question's own title and summary remain. The requirements document itself still holds
+/// the criteria, for a paired computer that can read documents.
+fn without_local_task_details(reply: &mut Value) {
+    let strip = |task: &mut Value| {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
             subject.remove("candidates");
+            subject.remove("lint_candidates");
+            subject.remove("open");
         }
+    };
+    reply
+        .get_mut("tasks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .for_each(strip);
+    if let Some(task) = reply.get_mut("task") {
+        strip(task);
+    }
+}
+
+/// What a paired computer's `workflow.read` of a run leaves out: the run's local evidence of done,
+/// and each completion check's `open` list (the plan tasks, requests and criteria it found open).
+/// The evidence (each acceptance criterion's wording, the commands run and their output) is in
+/// `outputs.done_evidence`, and copied into the repair review a completion or premerge check
+/// hands back: a stage's `pending_review` and, after its fix round, `previous_review`, or
+/// `outputs.completion_remediation.repair` for a run with no Implement stage. The verdict, each
+/// check's id, result and reason, and each review's issues remain.
+///
+/// This keeps the wording out of run results only: a paired computer that can read documents
+/// (a remote chat's `document.lineage`) can read the requirements the criteria come from.
+fn without_local_run_details(status: &mut Value) {
+    fn without_open(check: Option<&mut Value>) {
+        let checks = check
+            .and_then(|c| c.get_mut("checks"))
+            .and_then(Value::as_array_mut);
+        for check in checks
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            check.remove("open");
+        }
+    }
+    fn without_evidence(review: Option<&mut Value>) {
+        if let Some(review) = review.and_then(Value::as_object_mut) {
+            review.remove("evidence");
+        }
+    }
+    without_open(status.get_mut("completion_check"));
+    let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    outputs.remove("done_evidence");
+    without_open(outputs.get_mut("completion_check"));
+    without_evidence(
+        outputs
+            .get_mut("completion_remediation")
+            .and_then(|r| r.get_mut("repair")),
+    );
+    for stage in outputs.values_mut() {
+        without_evidence(stage.get_mut("pending_review"));
+        without_evidence(stage.get_mut("previous_review"));
     }
 }
 
 /// A paired device's chat reply never carries a start proposal's local folder path or commands
 /// (only ids and closed codes leave this computer; full proposal details are fetched locally via
-/// `orc.start_proposal`).
+/// `orc.start_proposal`), nor what [`without_local_task_details`] and
+/// [`without_local_run_details`] leave out of an inbox or a run the Orchestrator read during the
+/// turn. This covers the raw inbox and run results only: the Orchestrator's own reply text may
+/// restate what it read, and its `document.lineage` results carry the requirements document,
+/// criteria wording included, unchanged.
 fn without_local_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        let strip = match result["tool"].as_str() {
+            Some("task.inbox") => without_local_task_details,
+            Some("workflow.status") => without_local_run_details,
+            _ => |_: &mut Value| {},
+        };
+        if let Some(read) = result.get_mut("result") {
+            strip(read);
+        }
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
         }
@@ -383,21 +498,15 @@ impl CommandExecutor for StoreExecutor {
             CommandId::parse(&c.command_id).map_err(|_| invalid("commandId must be a UUIDv7"))?;
         let principal = PrincipalId::new(Principal::remote_name(&c.device_id))
             .map_err(|_| invalid("invalid remote principal"))?;
-        let result = self.dispatch(c, principal.as_str())?;
-        if !matches!(
-            c.method.as_str(),
-            "orc.prompt"
-                | "orc.steer"
-                | "orc.stop"
-                | "task.respond"
-                | "peer.message.deliver"
-                | "peer.message.reply"
-                | "peer.message.ack"
-        ) {
+        // A read leaves this computer only through its field allowlist.
+        let reply = self.dispatch(c, principal.as_str())?;
+        let paths = super::remote_reads::LocalPaths::local(self.project_folders());
+        let result = super::remote_reads::remote_reply(&c.method, reply, &paths);
+        if !super::remote_reads::is_write(&c.method) {
             return Ok(result);
         }
         let ty = EventType::parse("REMOTE.COMMAND.ACCEPTED")
-            .map_err(|_| invalid("invalid event type"))?;
+            .expect("REMOTE.COMMAND.ACCEPTED is a valid event type");
         // Content-free: the method name and its parameter keys, never parameter values.
         let param_keys: Vec<&str> = c
             .params
@@ -453,13 +562,24 @@ struct PendingPeerPair {
 /// Lazily opened Saqr runtime bound to the daemon's event store.
 pub struct SaqrHost {
     pub(super) settings_changed: tokio::sync::Notify,
+    /// Sessions the host dropped (revoke, route switch, restore). LAN and relay sockets
+    /// subscribe and close the matching connections at once.
+    pub(super) sessions_closed: tokio::sync::broadcast::Sender<Arc<tamma_saqr::SessionsClosed>>,
     cfg: tamma_saqr::SaqrConfig,
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
+    /// Serializes the open (held across the root-key read, which may wait on a keychain
+    /// prompt) and holds the runtime once open.
     slot: Mutex<Option<Arc<Saqr>>>,
+    /// The runtime once open, readable without waiting on an open in progress
+    /// ([`Self::opened`], used by the drain).
+    published: std::sync::OnceLock<Arc<Saqr>>,
     /// The relay origin while the relay is turned on; peer messages fall back to it.
     relay_base: Mutex<Option<String>>,
     pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
+    /// The start-up open running in the background (the root key is read from the OS
+    /// keychain, which may wait on a prompt); the drain waits for it before the store closes.
+    warming: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -474,12 +594,41 @@ impl SaqrHost {
     pub(crate) fn new(cfg: tamma_saqr::SaqrConfig, store: tamma_store::Store) -> Self {
         SaqrHost {
             settings_changed: tokio::sync::Notify::new(),
+            sessions_closed: tokio::sync::broadcast::channel(64).0,
             cfg,
             store,
             state: Arc::default(),
             slot: Mutex::new(None),
+            published: std::sync::OnceLock::new(),
             relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
+            warming: Mutex::new(None),
+        }
+    }
+
+    /// Opens the runtime on a blocking thread without holding up the caller, so a keychain
+    /// prompt (or a locked keychain) never delays daemon start-up. A failure is logged without
+    /// a path and the next call tries again; remote access stays off meanwhile.
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
+        let host = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            if let Err(e) = host.runtime() {
+                tracing::warn!(code = e.code, "saqr deferred: state failed to open");
+            }
+        });
+        if let Ok(mut warming) = self.warming.lock() {
+            *warming = Some(task);
+        }
+    }
+
+    /// Waits (at most `limit`) for a background start-up open, so it never writes the store
+    /// after the drain has closed it.
+    pub(crate) async fn wait_warm(&self, limit: std::time::Duration) {
+        let task = self.warming.lock().ok().and_then(|mut w| w.take());
+        if let Some(task) = task {
+            if tokio::time::timeout(limit, task).await.is_err() {
+                tracing::warn!("saqr start-up open still running at shutdown");
+            }
         }
     }
 
@@ -539,15 +688,22 @@ impl SaqrHost {
             self.store.clone(),
             self.state.clone(),
         )));
+        let closed = self.sessions_closed.clone();
+        svc.on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            // No subscribers (no transport running) is fine.
+            let _ = closed.send(Arc::new(c.clone()));
+        }));
         svc.flush()?;
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
+        let _ = self.published.set(svc.clone());
         Ok(svc)
     }
 
-    /// The runtime if it is already open (never creates state).
+    /// The runtime if it is already open (never creates state). Never waits: an open still in
+    /// progress (a keychain prompt left open at shutdown) reads as not open.
     pub(crate) fn opened(&self) -> Option<Arc<Saqr>> {
-        self.slot.lock().ok().and_then(|s| s.clone())
+        self.published.get().cloned()
     }
 }
 
@@ -620,17 +776,8 @@ impl SaqrPeerTransport {
             }
             Err(e) => return saqr_failure(&e),
         };
-        let device_id = target.device_id.clone();
         let auth_failure = std::cell::RefCell::new(None);
-        let auth = |htu: &str| {
-            rt.peer_relay_auth(&device_id, htu).map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    let message = e.message.clone();
-                    *auth_failure.borrow_mut() = Some(e);
-                    message.into()
-                },
-            )
-        };
+        let auth = |htu: &str| relay_auth(rt, &target.device_id, htu, &auth_failure);
         let sent = self.runtime.block_on(send_peer_via_relay(
             RelayPeerSend {
                 base: &base,
@@ -699,16 +846,7 @@ impl SaqrPeerTransport {
                     &receipt_bytes,
                 ) {
                     Ok(receipt) => {
-                        let acked_at = receipt["result"]["acked_at"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                receipt["committedAt"].as_u64().map(|ms| {
-                                    tamma_workflows::service::rfc3339_ms(
-                                        i64::try_from(ms).unwrap_or(i64::MAX),
-                                    )
-                                })
-                            });
+                        let acked_at = receipt_time(&receipt);
                         RemoteDelivery::Delivered {
                             computer_name: peer.label,
                             acked_at,
@@ -763,6 +901,8 @@ impl SaqrPeerTransport {
                         | tamma_saqr::codes::DEVICE_UNKNOWN
                         | tamma_saqr::codes::DEVICE_REPAIR_REQUIRED
                         | tamma_saqr::codes::METHOD_FORBIDDEN
+                        // The same message id with another body never succeeds on a retry.
+                        | tamma_saqr::codes::COMMAND_ID_REUSED
                 ) {
                     RemoteDelivery::Refused {
                         code,
@@ -814,6 +954,31 @@ enum PeerWire {
     NeedsUser(String),
     /// Neither route reached the peer.
     Unreachable(String),
+}
+
+/// Timestamp returned to the sending project once the peer receipt has been verified.
+fn receipt_time(receipt: &Value) -> Option<String> {
+    receipt["result"]["acked_at"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            receipt["committedAt"].as_u64().map(|ms| {
+                tamma_workflows::service::rfc3339_ms(i64::try_from(ms).unwrap_or(i64::MAX))
+            })
+        })
+}
+
+fn relay_auth(
+    rt: &Saqr,
+    device: &str,
+    htu: &str,
+    failure: &std::cell::RefCell<Option<SaqrError>>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    rt.peer_relay_auth(device, htu).map_err(|e| {
+        let message = e.message.clone();
+        *failure.borrow_mut() = Some(e);
+        message.into()
+    })
 }
 
 /// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
@@ -868,7 +1033,7 @@ fn peer_command_id(
 
 impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
     fn local_computer_name(&self) -> String {
-        tamma_saqr::util::computer_name().unwrap_or_else(|| "This computer".to_owned())
+        computer_label(tamma_saqr::util::computer_name())
     }
 
     fn verify_peer(&self, to_device_id: &str) -> Result<String, (String, String)> {
@@ -980,6 +1145,19 @@ fn pick_peer_route(
     .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE})))
 }
 
+fn computer_label(os_name: Option<String>) -> String {
+    os_name.unwrap_or_else(|| "This computer".into())
+}
+
+async fn pairing_task<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, SaqrError> + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
+        .map_err(rpc_error)
+}
+
 async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError> {
     let uri = raw["uri"]
         .as_str()
@@ -992,7 +1170,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
     let route = pick_peer_route(&qr, explicit_route.as_deref())?;
 
     let host_for_owner = host.clone();
-    let (local_host_id, local_owner) = tokio::task::spawn_blocking(move || {
+    let (local_host_id, local_owner) = pairing_task(move || {
         let rt = host_for_owner.runtime()?;
         let owner = host_for_owner.sync_owner(&rt);
         let Some(owner) = owner else {
@@ -1003,9 +1181,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         };
         Ok((rt.host_id()?, owner))
     })
-    .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
-    .map_err(rpc_error)?;
+    .await?;
 
     if qr.host_id == local_host_id {
         return Err(RpcError::new(
@@ -1049,7 +1225,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         .map_err(rpc_error)?;
 
     let peer_keys = tamma_saqr::keys::DeviceKeys::generate();
-    let local_label = tamma_saqr::util::computer_name().unwrap_or_else(|| "This computer".into());
+    let local_label = computer_label(tamma_saqr::util::computer_name());
     let expires_at = qr.expires_at_ms;
     let remote_host_id = qr.host_id.clone();
     let pairing = tamma_saqr::client::PairingClient::new(
@@ -1252,7 +1428,7 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
     let label = custom_label.unwrap_or_else(|| "Paired computer".to_owned());
 
     let host_for_reg = host.clone();
-    let registered = tokio::task::spawn_blocking(move || {
+    let registered = pairing_task(move || {
         let rt = host_for_reg.runtime()?;
         let _ = host_for_reg.sync_owner(&rt);
         rt.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
@@ -1271,9 +1447,7 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
             relay_signing_seed: Some(&relay_seed),
         })
     })
-    .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
-    .map_err(rpc_error)?;
+    .await?;
 
     if let Ok(mut map) = host.pending_peer_pairs.lock() {
         map.remove(&pairing_id);
@@ -1369,6 +1543,49 @@ mod peer_tests {
     }
 
     #[test]
+    fn a_remote_receives_only_the_allowed_fields_of_allowed_families() {
+        let stored = |event_type: &str| {
+            serde_json::from_value::<tamma_core::StoredEvent>(json!({
+                "seq": "9",
+                "event_id": "0190a5b0-0000-7000-8000-000000000003",
+                "type": event_type,
+                "schema_version": 1,
+                "recorded_at": "2026-12-03T00:00:00Z",
+                "correlation_id": "0190a5b0-0000-7000-8000-000000000004",
+                "principal_id": "someone",
+                "payload": {"command": "curl https://host.example/a", "path": "src/a.rs"},
+                "tags": [{"key": "threadId", "value": "t-1"}, {"key": "secret", "value": "s"}],
+            }))
+            .unwrap()
+        };
+        let entry = remote_entry(&stored("THREAD.MESSAGE.APPENDED")).unwrap();
+        let fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut allowed = REMOTE_EVENT_FIELDS.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(fields, allowed);
+        assert_eq!(
+            entry,
+            json!({"seq": 9, "type": "THREAD.MESSAGE.APPENDED",
+                   "subject": {"kind": "thread", "id": "t-1"}})
+        );
+        // What an agent did, and how a provider ran, never leaves the computer.
+        for local in [
+            "ACT.TOOL.STARTED",
+            "ACT.TOOL.COMPLETED",
+            "ACT.WEB.FETCHED",
+            "ACT.SESSION.STARTED",
+            "PROVIDER_RUN.TURN.STREAMED",
+        ] {
+            assert_eq!(remote_entry(&stored(local)), None, "{local}");
+        }
+    }
+
+    #[test]
     fn only_remote_visible_event_families_reach_a_remote() {
         for kept in [
             "PROJECT.REGISTER.COMPLETED",
@@ -1390,6 +1607,9 @@ mod peer_tests {
             "TERMINAL.LEASE.GRANTED",
             "REPO_HYGIENE.SCAN.COMPLETED",
             "PROVIDER.TURN.COMPLETED",
+            "PROVIDER_RUN.TURN.STREAMED",
+            "ACT.TOOL.STARTED",
+            "ACT.GIT.COMMITTED",
             "SOMETHING.NEW",
             "THREADS",
             "",
@@ -1454,15 +1674,182 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The start-up open in the background: the drain's wait leaves the runtime open (or the
+    /// open given up), and a call during it waits on the same open instead of a second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_start_up_open_is_waited_for_and_shared() {
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let cfg = crate::DaemonConfig::new(root).saqr_config();
+        let first = std::sync::Arc::new(super::SaqrHost::new(cfg.clone(), store.clone()));
+        let id = first
+            .runtime()
+            .expect("provision")
+            .host_id()
+            .expect("host id");
+        drop(first);
+
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        assert!(host.provisioned());
+        host.warm_in_background();
+        let early = host.clone();
+        let called = tokio::task::spawn_blocking(move || early.runtime().and_then(|s| s.host_id()));
+        host.wait_warm(std::time::Duration::from_secs(10)).await;
+        let opened = host.opened().expect("the background open finished");
+        assert_eq!(opened.host_id().unwrap(), id);
+        assert_eq!(called.await.unwrap().unwrap(), id);
+        assert!(std::sync::Arc::ptr_eq(&opened, &host.runtime().unwrap()));
+        // Nothing left to wait for.
+        host.wait_warm(std::time::Duration::from_millis(1)).await;
+        store.shutdown();
+    }
+
+    /// A start-up open stuck on the keychain (a prompt left open) never holds up the drain:
+    /// the wait gives up after its limit and `opened` answers at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_up_open_stuck_on_the_keychain_never_hangs_the_drain() {
+        /// Answers only once the prompt closes (the sender drops).
+        struct Stuck(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl tamma_saqr::RootKeyStore for Stuck {
+            fn load(&self) -> tamma_saqr::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+                let _ = self.0.lock().map(|prompt| prompt.recv());
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+            fn save(&self, _: &[u8]) -> tamma_saqr::Result<()> {
+                Err(tamma_saqr::SaqrError::internal("keychain locked"))
+            }
+        }
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let (open_prompt, answer) = std::sync::mpsc::channel::<()>();
+        let prompt = std::sync::Arc::new(Stuck(std::sync::Mutex::new(answer)));
+        let mut cfg = crate::DaemonConfig::new(root).saqr_config();
+        cfg.root_key = Some(prompt.clone());
+        let host = std::sync::Arc::new(super::SaqrHost::new(cfg, store.clone()));
+        host.warm_in_background();
+        let started = std::time::Instant::now();
+        host.wait_warm(std::time::Duration::from_millis(200)).await;
+        assert!(host.opened().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(open_prompt);
+        store.shutdown();
+    }
+
+    #[test]
+    fn closed_store_does_not_acknowledge_a_saqr_event() {
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let sink = super::store_sink(store.clone());
+        store.shutdown();
+
+        let event = tamma_saqr::SaqrEvent {
+            key: tamma_core::CommandId::generate().to_string(),
+            event_type: "THREAD.STATE.CHANGED".into(),
+            payload: serde_json::json!({"state": "waiting"}),
+            tags: vec![],
+        };
+        assert!(sink(&event).is_err());
+    }
+
     #[test]
     fn a_paired_computers_inbox_carries_no_command_suggestions() {
         let mut inbox = serde_json::json!({"tasks": [
             {"kind": "test_command", "subject": {"kind": "test_command", "candidates": [["npm", "test"]]}},
             {"kind": "acceptance", "subject": {"kind": "document"}}
         ]});
-        super::without_local_commands(&mut inbox);
+        super::without_local_task_details(&mut inbox);
         assert!(!inbox.to_string().contains("npm"), "{inbox}");
         assert_eq!(inbox["tasks"][0]["subject"]["kind"], "test_command");
+    }
+
+    fn not_done_task() -> serde_json::Value {
+        serde_json::json!({"kind": "escalation", "subject": {
+            "kind": "not_done",
+            "failed_checks": ["tasks", "acceptance"],
+            "open": {"tasks": ["P2 Backoff"], "acceptance": ["AC-2: Admins receive the file by mail"]},
+        }})
+    }
+
+    #[test]
+    fn a_paired_computers_inbox_and_answer_carry_no_open_work_of_a_run_that_is_not_done() {
+        let mut inbox = serde_json::json!({"tasks": [not_done_task()]});
+        super::without_local_task_details(&mut inbox);
+        let mut answered = serde_json::json!({"task": not_done_task(), "resumed": true});
+        super::without_local_task_details(&mut answered);
+        for (reply, subject) in [
+            (&inbox, &inbox["tasks"][0]["subject"]),
+            (&answered, &answered["task"]["subject"]),
+        ] {
+            let text = reply.to_string();
+            assert!(
+                !text.contains("Admins receive") && !text.contains("Backoff"),
+                "{text}"
+            );
+            assert_eq!(subject["kind"], "not_done");
+            assert_eq!(
+                subject["failed_checks"],
+                serde_json::json!(["tasks", "acceptance"])
+            );
+        }
+        assert_eq!(answered["resumed"], true);
+        assert!(answered.get("tasks").is_none(), "{answered}");
+    }
+
+    /// The same holds for the raw tool results when a paired computer's prompt makes the
+    /// Orchestrator read the inbox or a run's status.
+    #[test]
+    fn a_paired_devices_chat_reply_carries_no_open_work_the_orchestrator_read() {
+        let check = serde_json::json!({"verdict": "not_finished", "checks": [
+            {"id": "tasks", "ok": false, "reason": "Plan tasks not finished.", "open": ["P2 Backoff"]},
+        ]});
+        let mut reply = serde_json::json!({"reply": "One question waits.", "tool_results": [
+            {"tool": "task.inbox", "status": "completed", "result": {"tasks": [not_done_task()]}},
+            {"tool": "workflow.status", "status": "completed", "result": {
+                "workflow_id": "wf-1",
+                "completion_check": check,
+                "outputs": {
+                    "completion_check": check,
+                    "done_evidence": {"criteria": [
+                        {"id": "AC-2", "text": "Admins receive the file by mail"},
+                    ]},
+                    "implement": {"pending_review": {"verdict": "request_changes", "evidence": {
+                        "criteria": [{"id": "AC-2", "text": "Admins receive the file by mail"}],
+                    }}},
+                },
+            }},
+            {"tool": "workflow.list", "status": "completed", "result": {"workflows": [{"open": "kept"}]}},
+        ]});
+        super::without_local_proposals(&mut reply);
+        let text = reply.to_string();
+        assert!(
+            !text.contains("Admins receive") && !text.contains("Backoff"),
+            "{text}"
+        );
+        let results = &reply["tool_results"];
+        assert_eq!(
+            results[0]["result"]["tasks"][0]["subject"]["failed_checks"],
+            serde_json::json!(["tasks", "acceptance"])
+        );
+        let status = &results[1]["result"];
+        assert_eq!(status["workflow_id"], "wf-1");
+        for check in [
+            &status["completion_check"],
+            &status["outputs"]["completion_check"],
+        ] {
+            assert_eq!(check["verdict"], "not_finished");
+            assert_eq!(check["checks"][0]["id"], "tasks");
+            assert_eq!(check["checks"][0]["ok"], false);
+        }
+        assert!(status["outputs"].get("done_evidence").is_none(), "{status}");
+        assert_eq!(
+            status["outputs"]["implement"]["pending_review"]["verdict"],
+            "request_changes"
+        );
+        // Only the tools that read open work are filtered.
+        assert_eq!(results[2]["result"]["workflows"][0]["open"], "kept");
     }
 
     #[test]
@@ -1490,4 +1877,6 @@ mod tests {
         assert_eq!(reply["tool_results"][0]["proposal_id"], "prop-1");
         assert_eq!(reply["tool_results"][0]["flow_kind"], "adl.issue-to-pr");
     }
+    mod route_selection;
+    mod thread_read_fixture;
 }

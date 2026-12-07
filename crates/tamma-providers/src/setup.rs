@@ -876,7 +876,7 @@ pub fn run_cli_login(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(not_started)?;
+    let mut child = cmd.spawn_retrying().map_err(not_started)?;
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         spawn_lines(out, tx.clone());
@@ -1407,3 +1407,6 @@ mod tests {
         assert!(!plain_arg(""));
     }
 }
+
+#[cfg(test)]
+mod session_history_tests;

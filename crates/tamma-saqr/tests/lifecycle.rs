@@ -1,7 +1,7 @@
 //! Service-level lifecycle: QR pairing → SAS → explicit approval → Noise IK + DPoP commands →
 //! offline envelopes with durable dedup → immediate revocation → restart persistence →
 //! Argon2id recovery, plus the refusal matrix (MITM, replays, expiry, rate limits, PTY).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,10 @@ use tamma_saqr::client::{open_session, PairingClient, SessionClient};
 use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
 use tamma_saqr::util::{b64url, b64url_decode, random_id};
-use tamma_saqr::{codes, CommandExecutor, RemoteCommand, Saqr, SaqrConfig, SaqrEvent};
+use tamma_saqr::{
+    codes, CommandExecutor, MemoryRootKeyStore, RemoteCommand, RootKeyStore, Saqr, SaqrConfig,
+    SaqrEvent,
+};
 
 const T0: u64 = 1_800_000_000_000;
 
@@ -72,8 +75,33 @@ struct Host {
     events: Arc<Mutex<Vec<SaqrEvent>>>,
 }
 
+type Keychains = std::collections::HashMap<std::path::PathBuf, Arc<MemoryRootKeyStore>>;
+
+/// One in-memory keychain per state directory, so a restarted host finds its root key.
+fn keychains() -> std::sync::MutexGuard<'static, Keychains> {
+    static KEYCHAINS: std::sync::OnceLock<Mutex<Keychains>> = std::sync::OnceLock::new();
+    KEYCHAINS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn keychain_for(dir: &std::path::Path) -> Arc<MemoryRootKeyStore> {
+    keychains().entry(dir.to_owned()).or_default().clone()
+}
+
 fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
+    host_with(dir, clock, |_| {})
+}
+
+fn host_with(
+    dir: &std::path::Path,
+    clock: Arc<AtomicU64>,
+    tweak: impl FnOnce(&mut SaqrConfig),
+) -> Host {
     let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(keychain_for(dir));
+    tweak(&mut cfg);
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
@@ -202,7 +230,17 @@ impl Host {
         command_id: &str,
         text: &str,
     ) -> tamma_saqr::Result<Value> {
-        let wire = s.command(method, json!({"text": text}), command_id, self.now())?;
+        self.send_params(s, method, command_id, json!({"text": text}))
+    }
+
+    fn send_params(
+        &self,
+        s: &mut SessionClient,
+        method: &str,
+        command_id: &str,
+        params: Value,
+    ) -> tamma_saqr::Result<Value> {
+        let wire = s.command(method, params, command_id, self.now())?;
         let r = self.call(
             "remote.frame",
             json!({"sessionId": s.session_id, "records": b64url(&wire)}),
@@ -503,6 +541,49 @@ fn revocation_and_identity_survive_restart() {
 }
 
 #[test]
+fn a_key_file_from_an_older_build_moves_into_the_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(T0));
+    let phone = DeviceKeys::generate();
+    let host_id = {
+        let h = host_at(dir.path(), clock.clone());
+        h.pair(&phone);
+        h.saqr.host_id().unwrap()
+    };
+    // As an older build left it: the root key in `saqr.key`, nothing in the keychain.
+    let key = keychain_for(dir.path()).load().unwrap().unwrap();
+    let file = dir.path().join("saqr.key");
+    std::fs::write(&file, key.as_slice()).unwrap();
+    keychains().remove(dir.path());
+
+    let h = host_at(dir.path(), clock);
+    assert_eq!(h.saqr.host_id().unwrap(), host_id, "same identity");
+    assert!(
+        !file.exists(),
+        "the file is gone once the keychain holds the key"
+    );
+    assert_eq!(
+        keychain_for(dir.path()).load().unwrap().unwrap().as_slice(),
+        key.as_slice()
+    );
+    assert!(h.session(&phone).is_ok(), "paired devices keep working");
+}
+
+#[test]
+fn a_locked_keychain_keeps_remote_access_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryRootKeyStore::default());
+    keys.set_locked(true);
+    let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(keys.clone());
+    assert!(Saqr::open(cfg, tamma_saqr::null_sink()).is_err());
+    assert!(!dir.path().join("saqr.key").exists(), "no file fallback");
+
+    let no_keychain = SaqrConfig::new(dir.path());
+    assert!(Saqr::open(no_keychain, tamma_saqr::null_sink()).is_err());
+}
+
+#[test]
 fn sas_mismatch_mitm_leaves_no_paired_state() {
     let dir = tempfile::tempdir().unwrap();
     let h = host(dir.path());
@@ -546,6 +627,78 @@ fn host_key_substitution_fails_before_any_handshake() {
         .err()
         .map(|e| e.code);
     assert_eq!(err, Some(codes::BUNDLE_INVALID));
+}
+
+/// The per-minute budgets of op 3 (session open) and op 6 (envelope ingest) are spent only by a
+/// paired device: its key opens a session, its secret seals an envelope. Garbage from anyone who
+/// can reach the gateway (on this computer, a command of an agent's turn) spends neither, so it
+/// can't keep a paired phone from connecting (review of #580, round 4).
+#[test]
+fn session_open_and_envelope_ingest_budgets_are_spent_only_by_a_paired_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.session_attempts_per_minute = 2;
+        cfg.envelope_attempts_per_minute = 3;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    for _ in 0..10 {
+        let bad = json!({"message": b64url(b"bad")});
+        assert_ne!(h.code("remote.session.open", bad), codes::RATE_LIMITED);
+        let bad = json!({"frame": b64url(b"bad")});
+        assert_ne!(h.code("remote.envelope.ingest", bad), codes::RATE_LIMITED);
+    }
+    let session = h.session(&phone).unwrap();
+    h.session(&phone).unwrap();
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::RATE_LIMITED)
+    );
+    let sealed = || {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..3 {
+        assert_ne!(sealed(), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(), codes::RATE_LIMITED);
+    // A minute later both budgets are back.
+    h.advance(61_000);
+    assert!(h.session(&phone).is_ok());
+}
+
+/// Review of #580 (round 5): the test above replaced `peer_same_user`'s
+/// `session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets`, which also proved that
+/// a minute later *both* budgets are back. The replacement checks only the session budget's
+/// return, so an envelope budget that never comes back passes it.
+#[test]
+fn rev580r5_the_envelope_budget_is_back_a_minute_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.envelope_attempts_per_minute = 2;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let session = h.session(&phone).unwrap();
+    let sealed = |session: &SessionClient| {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..2 {
+        assert_ne!(sealed(&session), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(&session), codes::RATE_LIMITED);
+    h.advance(61_000);
+    let session = h.session(&phone).unwrap();
+    assert_ne!(
+        sealed(&session),
+        codes::RATE_LIMITED,
+        "the envelope budget was not back a minute later"
+    );
 }
 
 #[test]
@@ -766,6 +919,15 @@ fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
         a.session(&phone).err().map(|e| e.code),
         Some(codes::DEVICE_REPAIR_REQUIRED)
     );
+    let recovered = a
+        .call(
+            "backup.restore",
+            json!({"container":container,"passphrase":pass,"confirm":true,"restoreRegistry":true}),
+        )
+        .unwrap();
+    assert_eq!(recovered["devicesRestored"], 1);
+    assert_eq!(recovered["devicesRequiringRepair"], 0);
+    assert!(a.session(&phone).is_ok());
     let dir_c = tempfile::tempdir().unwrap();
     let c = host(dir_c.path());
     c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();
@@ -918,6 +1080,232 @@ fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
 }
 
 #[test]
+fn a_receipt_without_a_digest_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    // As a receipt written before digests were stored.
+    let db = rusqlite::Connection::open(dir.path().join("saqr.sqlite")).unwrap();
+    db.execute("UPDATE receipts SET request_digest = NULL", [])
+        .unwrap();
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &id, "ship it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reads_cannot_reuse_a_command_id_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    for (method, params) in [
+        ("device.list", json!({})),
+        ("command.status", json!({"commandId": id})),
+    ] {
+        assert_eq!(
+            h.send_params(&mut s, method, &id, params)
+                .err()
+                .map(|e| e.code),
+            Some(codes::COMMAND_ID_REUSED),
+            "{method}"
+        );
+    }
+    // With fresh ids they answer.
+    let status = h
+        .send_params(&mut s, "command.status", &cid(), json!({"commandId": id}))
+        .unwrap();
+    assert_eq!(status["result"]["receipt"]["commandId"], json!(id));
+    assert!(h
+        .send_params(&mut s, "device.list", &cid(), json!({}))
+        .is_ok());
+}
+
+#[test]
+fn a_reused_command_id_with_a_different_body_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    let first = h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    assert_eq!(first["duplicate"], json!(false));
+    // A retry of the same command is a duplicate.
+    let retry = h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    assert_eq!(retry["duplicate"], json!(true));
+    // The same id with another body, or another method, is refused, not answered with the
+    // first receipt.
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &id, "delete it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    assert_eq!(
+        h.send_text(&mut s, "orc.steer", &id, "ship it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    // A held copy of the original still dedupes.
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "ship it"}),
+            &id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let r = h
+        .call("remote.envelope.ingest", json!({"frame": b64url(&held)}))
+        .unwrap();
+    assert_eq!(r["duplicate"], json!(true));
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn dropped_sessions_are_announced_with_their_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let seen: Arc<Mutex<Vec<tamma_saqr::SessionsClosed>>> = Arc::default();
+    let sink = seen.clone();
+    h.saqr
+        .on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            sink.lock().unwrap().push(c.clone());
+        }));
+    h.call(
+        "remote.route.select",
+        json!({"configure": [{"kind": "lan", "address": "192.168.1.5:7443"}, {"kind": "relay", "address": "wss://relay.example.invalid"}],
+               "reports": [{"kind": "lan", "healthy": true, "latencyMs": 2}, {"kind": "relay", "healthy": true}]}),
+    )
+    .unwrap();
+    let phone = DeviceKeys::generate();
+    let other = DeviceKeys::generate();
+    h.pair(&phone);
+    h.pair(&other);
+
+    // A route switch drops every session; reconnect.
+    let s1 = h.session(&phone).unwrap();
+    h.call(
+        "remote.route.select",
+        json!({"reports": [{"kind": "lan", "healthy": false}]}),
+    )
+    .unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last.reason, codes::SESSION_UNKNOWN);
+        assert_eq!(
+            last.sessions,
+            vec![(s1.session_id.clone(), phone.device_id.clone())]
+        );
+        assert_eq!(last.revoked_device, None);
+    }
+    assert!(!h.saqr.has_session(&s1.session_id));
+
+    // A revoke drops only that device's sessions and names the device.
+    let mine = h.session(&phone).unwrap();
+    let theirs = h.session(&other).unwrap();
+    h.call("device.revoke", json!({"deviceId": phone.device_id}))
+        .unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last.reason, codes::DEVICE_REVOKED);
+        assert_eq!(
+            last.sessions,
+            vec![(mine.session_id.clone(), phone.device_id.clone())]
+        );
+        assert_eq!(
+            last.revoked_device.as_deref(),
+            Some(phone.device_id.as_str())
+        );
+    }
+    assert!(!h.saqr.has_session(&mine.session_id));
+    assert!(h.saqr.has_session(&theirs.session_id));
+}
+
+#[test]
+fn the_closed_sessions_hook_may_call_back_into_saqr() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let weak = Arc::downgrade(&h.saqr);
+    let (tx, rx) = mpsc::channel();
+    h.saqr
+        .on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            // Run under the database or session lock, these would never return.
+            let saqr = weak.upgrade().unwrap();
+            let status = saqr.call("remote.status", json!({})).is_ok();
+            let open = c.sessions.iter().any(|(id, _)| saqr.has_session(id));
+            let _ = tx.send((c.reason, status, open));
+        }));
+    h.call(
+        "remote.route.select",
+        json!({"configure": [{"kind": "lan", "address": "192.168.1.5:7443"}, {"kind": "relay", "address": "wss://relay.example.invalid"}],
+               "reports": [{"kind": "lan", "healthy": true, "latencyMs": 2}, {"kind": "relay", "healthy": true}]}),
+    )
+    .unwrap();
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    h.session(&phone).unwrap();
+    let wait = |what: &str| {
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{what}: the hook deadlocked"))
+    };
+
+    let saqr = h.saqr.clone();
+    std::thread::spawn(move || {
+        saqr.call(
+            "remote.route.select",
+            json!({"reports": [{"kind": "lan", "healthy": false}]}),
+        )
+    });
+    assert_eq!(wait("route switch"), (codes::SESSION_UNKNOWN, true, false));
+
+    h.session(&phone).unwrap();
+    let saqr = h.saqr.clone();
+    let device = phone.device_id.clone();
+    std::thread::spawn(move || saqr.call("device.revoke", json!({"deviceId": device})));
+    assert_eq!(wait("revoke"), (codes::DEVICE_REVOKED, true, false));
+}
+
+#[test]
+fn a_revoke_racing_a_session_open_leaves_no_session() {
+    for round in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let h = host(dir.path());
+        let phone = DeviceKeys::generate();
+        h.pair(&phone);
+        let opened = std::thread::scope(|scope| {
+            let open = scope.spawn(|| h.session(&phone));
+            let revoke =
+                scope.spawn(|| h.call("device.revoke", json!({"deviceId": phone.device_id})));
+            revoke.join().unwrap().unwrap();
+            open.join().unwrap()
+        });
+        if let Ok(s) = opened {
+            assert!(
+                !h.saqr.has_session(&s.session_id),
+                "round {round}: a session opened across a revoke survived it"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_device_cannot_pair_under_this_computers_own_id() {
     let dir = tempfile::tempdir().unwrap();
     let h = host(dir.path());
@@ -932,3 +1320,9 @@ fn a_device_cannot_pair_under_this_computers_own_id() {
     // Any other device still pairs.
     h.pair(&DeviceKeys::generate());
 }
+
+#[path = "lifecycle/event_updates.rs"]
+mod event_updates;
+
+#[path = "lifecycle/recovery_and_relay.rs"]
+mod recovery_and_relay;

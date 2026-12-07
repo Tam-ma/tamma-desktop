@@ -8,13 +8,15 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tamma_core::process::Cmd;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::ipc::CommandError;
+pub use tamma_core::lookup_log::LookupStep;
 
 /// Win32 creation flag preventing console window flashes for child probes/shims.
 pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -60,9 +62,6 @@ pub struct ProviderDetection {
     pub auth_detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_command: Option<Vec<String>>,
-    /// Where the program was looked for, when it wasn't found.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
     pub checked_at_ms: i64,
 }
 
@@ -144,17 +143,50 @@ fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> 
 
 /// Before any tool is looked up in this app: no tool comes from Tamma's own folder (with its
 /// worktrees). The daemon does the same in its own process.
+///
+/// On Windows the app also keeps the daemon's tool `PATH`: the live `Path` from the registry
+/// (the person's and the machine's), merged with the one the app was started with and the
+/// install folders ([`tamma_core::tool_path::Resolver`]). Started from the Start menu, the app
+/// has Explorer's copy, which misses a folder added since (an installer that didn't announce
+/// it); every lookup here ([`lookup_env`], and `apply_to_vars` for git and gh) reads the live
+/// one instead.
 pub fn init_tool_lookup() {
     let home = crate::daemon_link::user_home();
-    if let Some(root) =
+    let excluded: Vec<PathBuf> =
         crate::ipc::tamma_home(std::env::var("TAMMA_HOME").ok().as_deref(), home.as_deref())
-    {
-        tamma_core::tool_path::set_excluded_roots(vec![root]);
+            .into_iter()
+            .collect();
+    tamma_core::tool_path::set_excluded_roots(excluded.clone());
+    if let Some(home) = excluded.first() {
+        set_lookup_log(home.join("logs").join(LOOKUP_LOG_FILE));
     }
     // Short (8.3) names are expanded the way the daemon does, so both check `FNM_MU~1` as
     // `fnm_multishells`, through junctions too.
     #[cfg(windows)]
-    tamma_core::tool_path::install_long_path_expander(long_path);
+    {
+        tamma_core::tool_path::install_long_path_expander(long_path);
+        let registry: std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry> =
+            std::sync::Arc::new(tamma_core::tool_path::SystemRegistry);
+        if let Some(resolver) =
+            tamma_core::tool_path::Resolver::from_process(&excluded, Some(registry))
+        {
+            let cache =
+                tamma_core::tool_path::install(tamma_core::tool_path::ToolPathCache::new(resolver));
+            cache.refresh(Duration::ZERO);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = excluded;
+}
+
+/// The environment a provider's program is looked up and checked in: the app's own, with the
+/// tool `PATH` read again when it is older than a few seconds (on Windows, the registry's,
+/// [`init_tool_lookup`]).
+pub fn lookup_env() -> Vec<(String, String)> {
+    tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE);
+    let mut env = crate::account_env::launch_env();
+    tamma_core::tool_path::apply_to_vars(&mut env);
+    env
 }
 
 /// An existing `path` with each short (8.3) name expanded to its long name (`GetLongPathNameW`,
@@ -267,6 +299,42 @@ pub fn resolve_executable_in_env(
     env: &[(String, String)],
     is_windows: bool,
 ) -> Option<PathBuf> {
+    resolve_in(program, env, is_windows, &mut None)
+}
+
+/// [`resolve_executable_in_env`], adding each place tried, in order, to `steps` (for the log:
+/// [`log_lookup`]).
+pub fn resolve_traced(
+    program: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+    steps: &mut Vec<LookupStep>,
+) -> Option<PathBuf> {
+    resolve_in(program, env, is_windows, &mut Some(steps))
+}
+
+/// Adds a step when tracing; `result` is only worked out then.
+fn note(
+    trace: &mut Option<&mut Vec<LookupStep>>,
+    program: &str,
+    path: &Path,
+    result: impl FnOnce() -> String,
+) {
+    if let Some(steps) = trace.as_deref_mut() {
+        steps.push(LookupStep {
+            program: program.to_owned(),
+            path: path.display().to_string(),
+            result: result(),
+        });
+    }
+}
+
+fn resolve_in(
+    program: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+    trace: &mut Option<&mut Vec<LookupStep>>,
+) -> Option<PathBuf> {
     use std::path::Component;
     let trimmed = program.trim();
     if trimmed.is_empty() {
@@ -279,50 +347,83 @@ pub fn resolve_executable_in_env(
     };
 
     if !tamma_core::tool_path::is_bare_program_name(trimmed) {
-        let home =
-            home_from_env(env, is_windows).filter(|h| tamma_core::tool_path::is_local_absolute(h));
-        let expanded = expand_home_path(trimmed.trim_matches('"'), home.as_deref());
-        if trimmed.contains('\0')
-            || !tamma_core::tool_path::is_local_absolute(&expanded)
-            || expanded
-                .components()
-                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        {
-            return None;
-        }
-        let mut candidates = vec![expanded.clone()];
-        if is_windows && expanded.extension().is_none() {
-            candidates.extend(pathext.iter().map(|ext| {
-                let mut os = expanded.as_os_str().to_os_string();
-                os.push(ext);
-                PathBuf::from(os)
-            }));
-        }
-        let excluded = tamma_core::tool_path::excluded_roots();
-        let found = candidates
-            .into_iter()
-            .find(|c| is_executable_file(c, is_windows, &pathext))?;
-        // A program whose real path can't be read isn't run: where it leads is unknown.
-        let real = std::fs::canonicalize(&found).ok()?;
-        // A local link may lead to a network share: what it leads to must be local too.
-        if !tamma_core::tool_path::is_local_absolute(&real) {
-            return None;
-        }
-        return (!tamma_core::tool_path::inside_any_with(&found, Some(&real), &excluded))
-            .then_some(found);
+        let found = (|| {
+            let home = home_from_env(env, is_windows)
+                .filter(|h| tamma_core::tool_path::is_local_absolute(h));
+            let expanded = expand_home_path(trimmed.trim_matches('"'), home.as_deref());
+            if trimmed.contains('\0')
+                || !tamma_core::tool_path::is_local_absolute(&expanded)
+                || expanded
+                    .components()
+                    .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+            {
+                return Err("not usable: not a full path on this computer");
+            }
+            let mut candidates = vec![expanded.clone()];
+            if is_windows && expanded.extension().is_none() {
+                candidates.extend(pathext.iter().map(|ext| {
+                    let mut os = expanded.as_os_str().to_os_string();
+                    os.push(ext);
+                    PathBuf::from(os)
+                }));
+            }
+            let excluded = tamma_core::tool_path::excluded_roots();
+            let found = candidates
+                .into_iter()
+                .find(|c| is_executable_file(c, is_windows, &pathext))
+                .ok_or("not found")?;
+            // A program whose real path can't be read isn't run: where it leads is unknown.
+            let real = std::fs::canonicalize(&found)
+                .map_err(|_| "not usable: its real path can't be read")?;
+            // A local link may lead to a network share: what it leads to must be local too.
+            if !tamma_core::tool_path::is_local_absolute(&real) {
+                return Err("not usable: it leads off this computer");
+            }
+            if tamma_core::tool_path::inside_any_with(&found, Some(&real), &excluded) {
+                return Err("not usable: in Tamma's own folder or a task's worktree");
+            }
+            Ok(found)
+        })();
+        note(trace, trimmed, Path::new(trimmed), || match &found {
+            Ok(_) => "found".to_owned(),
+            Err(why) => (*why).to_owned(),
+        });
+        return found.ok();
     }
 
+    let excluded = tamma_core::tool_path::excluded_roots();
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
-    for dir in search_dirs(env, is_windows) {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in path_entries(env, is_windows) {
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        if let Some(why) = tamma_core::tool_path::entry_skip_reason(&dir, &excluded) {
+            note(trace, trimmed, &dir, || why.into_owned());
+            continue;
+        }
+        let mut unusable = None;
         for name in &candidates {
             let candidate = dir.join(name);
             // A link into a worktree, a project or another app's copy is not run.
-            if is_executable_file(&candidate, is_windows, &pathext)
-                && tamma_core::tool_path::usable_program(&candidate)
-            {
-                return Some(candidate);
+            if is_executable_file(&candidate, is_windows, &pathext) {
+                if tamma_core::tool_path::usable_program(&candidate) {
+                    note(trace, trimmed, &candidate, || "found".to_owned());
+                    return Some(candidate);
+                }
+                unusable.get_or_insert(candidate);
             }
         }
+        note(trace, trimmed, &dir, || {
+            match unusable {
+            Some(p) => format!(
+                "{} is there but not usable: it leads into Tamma's folder, a project or another app's copy",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "not found".to_owned(),
+        }
+        });
     }
     None
 }
@@ -354,30 +455,17 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
     dirs
 }
 
-/// The folders shown as "looked in" when a tool isn't found: those [`search_dirs`] would
-/// search, including ones that aren't there yet. Nothing is read from disk.
-fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in path_entries(env, is_windows) {
-        if tamma_core::tool_path::lexically_usable(&dir) && !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    dirs
-}
-
 pub fn is_windows_batch_shim(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-fn build_command_no_window(program: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(program);
+fn build_command_no_window(program: &Path, args: &[&str]) -> Cmd {
+    let mut cmd = Cmd::new(program);
     cmd.args(args);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
     }
     cmd
@@ -430,6 +518,26 @@ fn read_stream(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Str
         let _ = std::io::copy(&mut r, &mut std::io::sink());
         String::from_utf8_lossy(&buf).into_owned()
     })
+}
+
+/// `program --version`, run again once with the daemon's longer limit when it timed out on
+/// the program's first start (the antivirus scan of a fresh download), as the daemon's check
+/// does ([`tamma_core::first_start`]).
+fn run_version_probe(
+    program: &Path,
+    env: &[(String, String)],
+    first: Duration,
+) -> std::io::Result<Captured> {
+    let out = run_probe(program, &["--version"], env, first)?;
+    if !out.timed_out || !tamma_core::first_start::retry_slow_start(program) {
+        return Ok(out);
+    }
+    run_probe(
+        program,
+        &["--version"],
+        env,
+        tamma_core::first_start::FIRST_START_TIMEOUT,
+    )
 }
 
 fn run_probe(
@@ -623,6 +731,57 @@ fn check_gemini_auth(env: &[(String, String)]) -> (AuthState, Option<String>, St
     )
 }
 
+/// The app's own log, beside the daemon's (`tammad.jsonl`): where it looked for each provider's
+/// program when it checks one itself ([`log_lookup`]).
+pub const LOOKUP_LOG_FILE: &str = "desktop.jsonl";
+
+/// Above this size the log is moved to `desktop.jsonl.1` before the next entry.
+const LOOKUP_LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+
+static LOOKUP_LOG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Where [`log_lookup`] writes (set at start-up from Tamma's folder).
+pub fn set_lookup_log(path: PathBuf) {
+    *LOOKUP_LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+/// Logs one check of a provider's program the way the daemon does
+/// ([`tamma_core::lookup_log`]): the driver, the outcome and each place tried, the first time
+/// and each time what it found changes. The line is redacted like the daemon's (secrets,
+/// emails, the home folder's name). Returns whether an entry was written.
+pub fn log_lookup(key: &str, driver: &str, steps: &[LookupStep], outcome: &str, ok: bool) -> bool {
+    use tamma_core::lookup_log;
+    if !lookup_log::first_or_changed(key, outcome, steps) {
+        return false;
+    }
+    let Some(path) = LOOKUP_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return false;
+    };
+    let entry = lookup_log::entry("tamma_desktop", driver, outcome, ok, steps).to_string();
+    let redacted = tamma_core::redact::redact(&entry);
+    let line = tamma_core::redact::redact_personal(&redacted);
+    append_log_line(&path, &line).is_ok()
+}
+
+fn append_log_line(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > LOOKUP_LOG_ROTATE_BYTES) {
+        let _ = std::fs::rename(path, path.with_extension("jsonl.1"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(format!("{line}\n").as_bytes())
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -641,14 +800,21 @@ pub fn detect_driver_in_env(
     let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
     let default_name = candidates.first().copied().unwrap_or("");
 
+    // Every place tried, logged with the outcome when it changed ([`log_lookup`]).
+    let mut steps: Vec<LookupStep> = Vec::new();
+    let log_key = tamma_core::lookup_log::check_key(
+        driver,
+        &["desktop", override_clean.unwrap_or_default()],
+        env,
+    );
     let (binary_name, resolved) = if let Some(ov) = override_clean {
         (
             ov.to_owned(),
-            resolve_executable_in_env(ov, env, cfg!(windows)),
+            resolve_traced(ov, env, cfg!(windows), &mut steps),
         )
     } else {
         let found = candidates.iter().find_map(|c| {
-            resolve_executable_in_env(c, env, cfg!(windows)).map(|p| ((*c).to_owned(), p))
+            resolve_traced(c, env, cfg!(windows), &mut steps).map(|p| ((*c).to_owned(), p))
         });
         match found {
             Some((n, p)) => (n, Some(p)),
@@ -668,6 +834,7 @@ pub fn detect_driver_in_env(
     });
 
     let Some(resolved_path) = resolved else {
+        log_lookup(&log_key, driver, &steps, "not found", false);
         return ProviderDetection {
             driver: driver.to_owned(),
             binary_name: binary_name.clone(),
@@ -677,72 +844,67 @@ pub fn detect_driver_in_env(
             auth_state: AuthState::Unknown,
             auth_method: None,
             auth_email: None,
-            auth_detail: format!("`{binary_name}` was not found."),
+            auth_detail: format!(
+                "`{binary_name}` wasn't found on this computer. If it's installed, choose the file."
+            ),
             login_command,
-            searched: match override_clean {
-                // Only a local path is named at all.
-                Some(ov) if !tamma_core::tool_path::is_bare_program_name(ov) => {
-                    let home = home_from_env(env, cfg!(windows))
-                        .filter(|h| tamma_core::tool_path::is_local_absolute(h));
-                    let expanded = expand_home_path(ov, home.as_deref());
-                    tamma_core::tool_path::is_local_absolute(&expanded)
-                        .then(|| expanded.display().to_string())
-                        .into_iter()
-                        .collect()
-                }
-                _ => looked_in(env, cfg!(windows))
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect(),
-            },
             checked_at_ms,
         };
     };
 
     let path_str = resolved_path.to_string_lossy().into_owned();
-    let (installed, version, version_err) =
-        match run_probe(&resolved_path, &["--version"], env, VERSION_TIMEOUT) {
-            Ok(out) => {
-                let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
-                let err = if out.timed_out {
-                    Some("Version check timed out.".to_owned())
-                } else if !out.success {
-                    Some(format!("`--version` exited with {:?}.", out.code))
-                } else {
-                    None
-                };
-                (true, v, err)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                false,
-                None,
-                Some(format!(
-                    "`{binary_name}` was found but could not be started: it is no longer there."
-                )),
-            ),
-            Err(e) => (
-                true,
-                None,
-                Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
-            ),
-        };
-
-    if !installed {
-        return ProviderDetection {
-            driver: driver.to_owned(),
-            binary_name,
-            binary_path: None,
-            installed: false,
-            version: None,
-            auth_state: AuthState::Unknown,
-            auth_method: None,
-            auth_email: None,
-            auth_detail: version_err.unwrap_or_else(|| "CLI not found.".into()),
-            login_command,
-            searched: Vec::new(),
-            checked_at_ms,
-        };
-    }
+    let version_out = run_version_probe(&resolved_path, env, VERSION_TIMEOUT);
+    let outcome = match &version_out {
+        Ok(out) if out.timed_out => "spawn failed: `--version` timed out".to_owned(),
+        Ok(out) if !out.success => format!("found; `--version` exited with {:?}", out.code),
+        Ok(out) => format!(
+            "found; version {}",
+            parse_cli_version(&out.stdout, &out.stderr, true).unwrap_or_default()
+        ),
+        Err(e) => format!("spawn failed: {e}"),
+    };
+    log_lookup(
+        &log_key,
+        driver,
+        &steps,
+        &outcome,
+        version_out.as_ref().is_ok_and(|o| o.success),
+    );
+    let (version, version_err) = match version_out {
+        Ok(out) => {
+            let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
+            let err = if out.timed_out {
+                Some("Version check timed out.".to_owned())
+            } else if !out.success {
+                Some(format!("`--version` exited with {:?}.", out.code))
+            } else {
+                None
+            };
+            (v, err)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let auth_detail = format!(
+                "`{binary_name}` was found but could not be started: it is no longer there."
+            );
+            return ProviderDetection {
+                driver: driver.to_owned(),
+                binary_name,
+                binary_path: None,
+                installed: false,
+                version: None,
+                auth_state: AuthState::Unknown,
+                auth_method: None,
+                auth_email: None,
+                auth_detail,
+                login_command,
+                checked_at_ms,
+            };
+        }
+        Err(e) => (
+            None,
+            Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
+        ),
+    };
 
     let (auth_state, auth_method, auth_email, auth_detail) = if let Some(err) = version_err {
         (AuthState::Unknown, None, None, err)
@@ -772,14 +934,13 @@ pub fn detect_driver_in_env(
         driver: driver.to_owned(),
         binary_name,
         binary_path: Some(path_str),
-        installed,
+        installed: true,
         version,
         auth_state,
         auth_method,
         auth_email,
         auth_detail,
         login_command,
-        searched: Vec::new(),
         checked_at_ms,
     }
 }
@@ -798,16 +959,14 @@ pub async fn detect_provider(
             });
         }
     }
-    let env: Vec<(String, String)> = crate::account_env::launch_env();
+    let env = lookup_env();
     let ts = now_ms();
-    tokio::task::spawn_blocking(move || {
-        detect_driver_in_env(canonical, binary.as_deref(), &env, ts)
-    })
-    .await
-    .map_err(|_| CommandError {
-        code: "PROVIDER.DETECT_FAILED".into(),
-        message: "provider detection task failed".into(),
-    })
+    crate::ipc::spawn_blocking(move || detect_driver_in_env(canonical, binary.as_deref(), &env, ts))
+        .await
+        .map_err(|_| CommandError {
+            code: "PROVIDER.DETECT_FAILED".into(),
+            message: "provider detection task failed".into(),
+        })
 }
 
 #[tauri::command]
@@ -821,12 +980,12 @@ pub async fn detect_providers(
             .collect::<Result<Vec<_>, _>>()?,
         _ => KNOWN_CLI_DRIVERS.to_vec(),
     };
-    let env: Vec<(String, String)> = crate::account_env::launch_env();
+    let env = lookup_env();
     let ts = now_ms();
     let mut handles = Vec::with_capacity(list.len());
     for drv in list {
         let env_clone = env.clone();
-        handles.push(tokio::task::spawn_blocking(move || {
+        handles.push(crate::ipc::spawn_blocking(move || {
             detect_driver_in_env(drv, None, &env_clone, ts)
         }));
     }
@@ -913,5 +1072,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[path = "provider_probe_tests.rs"]
+mod probe_tests;
+
+#[cfg(test)]
+#[test]
+fn driver_tools_resolve_home_from_either_platform_variable() {
+    let vars = |key: &str| vec![(key.to_owned(), "user".to_owned())];
+    for windows in [true, false] {
+        for key in ["HOME", "USERPROFILE"] {
+            assert_eq!(
+                home_from_env(&vars(key), windows),
+                Some(PathBuf::from("user"))
+            );
+        }
+        assert_eq!(home_from_env(&[], windows), None);
     }
 }

@@ -22,6 +22,10 @@ use serde_json::Value;
 use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
+
+/// The note a `git_action` the staged-secret guard stopped carries: the contract's outcome
+/// (`docs/spec/REPO-HYGIENE-CONTRACT.md`), never a name.
+const BLOCKED_SECRET: &str = "blocked-secret";
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
@@ -32,9 +36,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Default)]
 struct Delivery {
     change: Option<Value>,
-    authors: Vec<String>,
-    /// The model each of `authors` used (same order).
-    author_models: Vec<String>,
+    /// Who wrote the delivery's steps: each account and its turn's models by kind.
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
     check_output: Zeroizing<String>,
@@ -99,32 +102,31 @@ impl DaemonExecutor {
     }
 
     fn ensure_worktree(&self, ctx: &StepContext<'_>) -> bool {
-        self.ensure_worktree_until(ctx.cancel)
+        self.ensure_worktree_until(ctx.cancel).is_some()
     }
 
-    fn ensure_worktree_until(&self, cancel: &tokio_util::sync::CancellationToken) -> bool {
-        if self.worktree.get().is_some() {
-            return true;
+    /// The work's managed checkout, created (after its approval) when it does not exist yet.
+    fn ensure_worktree_until(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<PathBuf> {
+        if let Some(path) = self.worktree.get() {
+            return Some(path.clone());
         }
-        let Some(wf) = self.workflow.as_ref() else {
-            return false;
-        };
+        let wf = self.workflow.as_ref()?;
         if !self.allowed_until(
             cancel,
             "effect:worktree.create",
             "Create a project worktree?",
         ) {
-            return false;
+            return None;
         }
-        let Some(path) = self
+        let path = self
             .workflows
             .upgrade()
-            .and_then(|w| w.cloud_worktree(wf).ok())
-        else {
-            return false;
-        };
-        let _ = self.worktree.set(path);
-        true
+            .and_then(|w| w.cloud_worktree(wf).ok())?;
+        // A concurrent caller may have set it first; both name the work's one checkout.
+        Some(self.worktree.get_or_init(|| path).clone())
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -183,6 +185,17 @@ impl DaemonExecutor {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
         let d = ctx.directive;
+        // A planning step: the run's tasks are verified against the plan it saves. Recorded
+        // before it runs, so a plan that is then missing is never taken for a playbook
+        // without one.
+        if role == Role::Planner && d.stage_id != "clarify" {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                if let Err(e) = w.expect_cloud_plan(wf, &d.stage_id) {
+                    tracing::warn!(error = %e, "could not record the cloud run's planning step");
+                    return CallOutcome::failed("step.failed");
+                }
+            }
+        }
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
         // The change under work, read before an implementing step starts a new one: the
@@ -260,18 +273,28 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
-        // The run's own records, private temp folder, and commits, from the run as stored now
-        // (not the row this executor started with).
-        let (evidence, revisions, scratch_dir) =
+        // The run's own records, private temp folder, commits, and (when running in a managed
+        // worktree) the project's original checkout, from the run as stored now (not the row this
+        // executor started with): what the step may read besides the worktree.
+        let in_worktree = self.worktree.get().is_some();
+        let (evidence, original_checkout, revisions, scratch_dir) =
             match (self.workflows.upgrade(), self.workflow.as_ref()) {
                 (Some(w), Some(wf)) => (
                     w.run_evidence(&wf.workflow_id),
+                    in_worktree
+                        .then(|| w.run_original_checkout(&wf.workflow_id))
+                        .flatten(),
                     w.run_revisions(&wf.workflow_id),
                     w.run_scratch_dir(&wf.workflow_id),
                 ),
-                _ => (None, Vec::new(), None),
+                _ => (None, None, Vec::new(), None),
             };
-        let mut access = read_access(evidence, revisions, delivery.change.as_ref());
+        let mut access = read_access(
+            evidence,
+            original_checkout,
+            revisions,
+            delivery.change.as_ref(),
+        );
         access.scratch_dir = scratch_dir;
         if let Some(note) = tamma_workflows::evidence::note(&access) {
             input.push_str("\n\n");
@@ -296,11 +319,19 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
+        let review_authors = if role == Role::Reviewer {
+            tamma_providers::model_kinds::author_lists(&delivery.authors)
+        } else {
+            Default::default()
+        };
         let spec = TurnSpec {
+            stage_id: None,
+            place: Default::default(),
             required_session: None,
+            // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
-                scratch_dir: access.scratch_dir.clone(),
-                ..Default::default()
+                workflow_step: true,
+                ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
             workflow_id,
@@ -322,18 +353,12 @@ Return a JSON object with:
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: if role == Role::Reviewer {
-                delivery.authors.clone()
-            } else {
-                Vec::new()
-            },
-            review_author_models: if role == Role::Reviewer {
-                delivery.author_models.clone()
-            } else {
-                Vec::new()
-            },
+            review_authors: review_authors.0,
+            review_author_models: review_authors.1,
+            review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),
@@ -350,6 +375,14 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // A step's agent never puts itself to sleep.
+            workflow_step: true,
+            // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
+            net: match (self.workflows.upgrade(), &self.workflow) {
+                (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
+                (Some(wf), None) => wf.net_hosts_for(""),
+                _ => access.net.clone(),
+            },
             ..access
         };
         let workflows = self.workflows.clone();
@@ -357,6 +390,9 @@ Return a JSON object with:
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                if policy.sleep_refused(request) {
+                    return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+                }
                 if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
                     return ApprovalDecision::deny(
                         "Outside the approved project worktree or commands.",
@@ -376,9 +412,17 @@ Return a JSON object with:
                     })
                     .unwrap_or(false)
                 }) {
-                    ApprovalDecision::AllowOnce
+                    // A shell commit or push runs only after Tamma's secret-file check.
+                    match tamma_providers::shell_git_guard::check_request(scope.as_deref(), request)
+                    {
+                        Ok(()) => ApprovalDecision::AllowOnce,
+                        Err(blocked) => ApprovalDecision::deny(blocked.message()),
+                    }
                 } else {
-                    ApprovalDecision::deny("Project policy requires approval.")
+                    tamma_providers::shell_git_guard::steer(
+                        ApprovalDecision::deny("Project policy requires approval."),
+                        request,
+                    )
                 }
             })))
             .with_control(tamma_providers::driver::TurnControl::from_token(
@@ -403,16 +447,12 @@ Return a JSON object with:
                     // author: a later review must not be one of them, nor resume their session.
                     if role != Role::Reviewer {
                         if let Some(author) = &provider {
-                            let model = v
-                                .get("model_used")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
                             record_author(
                                 &mut delivery.authors,
-                                &mut delivery.author_models,
-                                author,
-                                model,
+                                tamma_providers::model_kinds::TurnAuthor {
+                                    provider_instance_id: author.clone(),
+                                    models: tamma_providers::model_kinds::TurnModels::read(&v),
+                                },
                             );
                         }
                     }
@@ -421,6 +461,9 @@ Return a JSON object with:
                     let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
                     let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
                     delivery.approved = verdict == Some(Some(true));
+                    // A plan this computer could not save would leave the run's tasks unverified
+                    // at its completion check: the planning step fails instead of passing.
+                    let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
                         // Kept on this computer for the later steps (the server gets a hash).
@@ -451,17 +494,25 @@ Return a JSON object with:
                                 })
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| vec![format!("Complete {}", d.stage_id)]);
-                            let _ = w.record_cloud_plan(wf, tasks);
+                            if let Err(e) = w.record_cloud_plan(wf, tasks) {
+                                tracing::warn!(error = %e, "could not save the cloud run's plan");
+                                plan_unsaved = true;
+                            }
                         }
                     }
                     CallOutcome {
                         review_approved: verdict.map(|v| v.unwrap_or(false)),
                         status: match verdict {
+                            _ if plan_unsaved => CallStatus::Failed,
                             Some(None) => CallStatus::Blocked,
                             Some(Some(false)) => CallStatus::NeedsRevision,
                             _ => CallStatus::Succeeded,
                         },
-                        note: (verdict == Some(None)).then(|| "review.missing_verdict".into()),
+                        note: if plan_unsaved {
+                            Some("step.failed".into())
+                        } else {
+                            (verdict == Some(None)).then(|| "review.missing_verdict".into())
+                        },
                         artifacts: vec![Artifact {
                             kind: if role == Role::Planner && d.stage_id == "clarify" {
                                 DocumentKind::Summary
@@ -687,8 +738,17 @@ Return a JSON object with:
                     ..Default::default()
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 delivery.approved = false;
+                // The merge would bring in a secret file: stopped before it started.
+                if e.is_blocked_secret() {
+                    return CallOutcome {
+                        status: CallStatus::Blocked,
+                        changed: Some(false),
+                        note: Some(BLOCKED_SECRET.into()),
+                        ..Default::default()
+                    };
+                }
                 CallOutcome {
                     status: CallStatus::Failed,
                     changed: Some(false),
@@ -722,10 +782,13 @@ Return a JSON object with:
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
                 if let Some(change) = &delivery.change {
-                    if w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled())
-                        .unwrap_or(false)
-                    {
-                        return CallOutcome::default();
+                    match w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled()) {
+                        Ok(true) => return CallOutcome::default(),
+                        // The push range holds a secret file: nothing was sent.
+                        Err(e) if e.is_blocked_secret() => {
+                            return CallOutcome::blocked(BLOCKED_SECRET)
+                        }
+                        _ => {}
                     }
                 }
             } else if self.allowed(
@@ -736,12 +799,17 @@ Return a JSON object with:
             {
                 delivery.approved = false;
                 delivery.verified = false;
-                delivery.change = w
-                    .cloud_commit(
-                        wf,
-                        &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
-                    )
-                    .ok();
+                let committed = w.cloud_commit(
+                    wf,
+                    &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+                );
+                // A secret file in what the commit records: nothing is committed, and Brain
+                // reads the contract's `blocked-secret`.
+                if committed.as_ref().is_err_and(|e| e.is_blocked_secret()) {
+                    delivery.change = None;
+                    return CallOutcome::blocked(BLOCKED_SECRET);
+                }
+                delivery.change = committed.ok();
                 if delivery.change.is_some() {
                     return CallOutcome::default();
                 }
@@ -800,12 +868,10 @@ impl DaemonExecutor {
         let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Err(BrainClientError::NoWorkspace);
         };
-        if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?")
-            || !self.ensure_worktree_until(cancel)
-        {
+        if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?") {
             return Err(BrainClientError::NoWorkspace);
         }
-        let Some(root) = self.worktree.get().cloned() else {
+        let Some(root) = self.ensure_worktree_until(cancel) else {
             return Err(BrainClientError::NoWorkspace);
         };
         // What was asked; the requirements, the answers, the plan, the test specification and
@@ -957,6 +1023,17 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    /// The policy the hub routes the turn by: it may edit the worktree exactly when its
+    /// tools may (as the approvals that check each call say), so a step that may write is
+    /// never taken for a read-only review and handed to another account mid-change.
+    fn turn_policy(&self, scratch_dir: Option<PathBuf>) -> tamma_providers::approvals::ReadPolicy {
+        tamma_providers::approvals::ReadPolicy {
+            scratch_dir,
+            worktree_edits: self.write,
+            ..Default::default()
+        }
+    }
+
     fn has_read(&self) -> bool {
         self.tools
             .iter()
@@ -1314,6 +1391,22 @@ pub(crate) struct ChatPlanner {
     pub shutdown: tokio_util::sync::CancellationToken,
 }
 
+fn cloud_request_id(
+    workflow_id: &str,
+    outputs: &serde_json::Map<String, Value>,
+    playbook: &str,
+) -> String {
+    let continuations = outputs
+        .get(playbook)
+        .and_then(|v| v["continuations"].as_u64())
+        .unwrap_or(0);
+    if continuations == 0 {
+        workflow_id.to_owned()
+    } else {
+        format!("{workflow_id}:c{continuations}")
+    }
+}
+
 impl ChatPlanner {
     /// Starts the debug run for work whose requirements named `desktop-debug`. The run uses
     /// the work's managed checkout and the project's confirmed test and lint commands.
@@ -1340,7 +1433,7 @@ impl ChatPlanner {
         // The same `effect:worktree.create` check as every other Tamma AI step: the person
         // approves the checkout (or policy allows it) before the hunt touches the project. The
         // check gives up when the work run stops or the daemon does.
-        if !exec.ensure_worktree_until(&self.shutdown) {
+        let Some(root) = exec.ensure_worktree_until(&self.shutdown) else {
             // The daemon stopped while the approval was open: the work run is not failed; it
             // asks again after the restart.
             if self.shutdown.is_cancelled() {
@@ -1355,27 +1448,27 @@ impl ChatPlanner {
                 "DEVRUN.WORKTREE_DECLINED",
                 "The debug run needs a project worktree, and it was not created.",
             ));
-        }
-        let root = exec.worktree.get().cloned().ok_or_else(|| {
-            tamma_workflows::WorkflowError::conflict("Project worktree unavailable.")
-        })?;
+        };
         let request = tamma_workflows::engine::work_request_text(&workflow.params);
-        // The same run context as the requirements run that named `desktop-debug`.
-        let source = w.requirements_source(workflow)?;
+        // The same run context as the requirements run that named `desktop-debug`. Only a
+        // requirements hand-off starts a debug run, and a hand-off names its requirements run.
+        let Some(source) = w.requirements_source(workflow)? else {
+            return Err(tamma_workflows::WorkflowError::internal(
+                "A debug run starts only from a requirements hand-off.",
+            ));
+        };
         let id = w.devrun_start(&DevStart {
             kind: Kind::Debug,
             project_id: workflow.project_id.clone(),
-            thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+            thread_id: Some(source.thread_id),
             work_workflow_id: workflow.workflow_id.clone(),
             work_stage: "cloud/debug".into(),
             parent_run_id: None,
             request,
             labels: labels_of(&workflow.params),
             worktree: root.clone(),
-            origin: source
-                .as_ref()
-                .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
-            request_id: Some(source.map_or_else(|| workflow.workflow_id.clone(), |s| s.request_id)),
+            origin: source.origin,
+            request_id: Some(source.request_id),
             test_command: exec.confirmed_command(&root, "tests", "test_command"),
             lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
             base_oid: head_oid(&root),
@@ -1487,7 +1580,11 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 labels: None,
                 language: None,
             },
-            client_request_id: Some(workflow.workflow_id.clone()),
+            client_request_id: Some(cloud_request_id(
+                &workflow.workflow_id,
+                &workflow.outputs,
+                playbook,
+            )),
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
@@ -1510,10 +1607,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 .block_on(self.service.run_from_chat(params, exec)),
         }
         .map_err(workflow_error)?;
-        run["run_id"]
+        // `run_with_executor` builds this answer in this process: either its own `json!` with
+        // the started run's `String` id, or, on a replay, `run_status` over the stored
+        // `RunRecord`, whose `run_id` is a `String` too.
+        Ok(run["run_id"]
             .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| tamma_workflows::WorkflowError::invalid("Missing run ID"))
+            .expect("a started Brain run always carries its run_id")
+            .to_owned())
     }
 
     fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {
@@ -1542,8 +1642,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             })
             .map_err(workflow_error)?;
         let status = run["status"].as_str().unwrap_or("failed");
-        if !matches!(status, "running" | "awaiting_children" | "completed") {
+        if !matches!(
+            status,
+            "running" | "awaiting_children" | "awaiting_human" | "completed"
+        ) {
             if let Some(code) = run["last_error_code"].as_str() {
+                if code == "BRAIN.UNKNOWN_INSTANCE" {
+                    return Ok("expired".to_owned());
+                }
                 return Err(workflow_error_code(code));
             }
         }
@@ -1587,23 +1693,41 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
 }
 
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
-/// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
-/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
-/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
+/// worktree, the run's evidence folder, original checkout and commits, the confirmed commands),
+/// concrete action classification never hits an always-human / secret / refused / out-of-scope
+/// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
+/// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
+/// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
+/// the step has no one to ask.
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
-    policy.in_scope(scope, request)
-        && !policy.refused(scope, request)
-        && !policy.floor_holds(scope, request)
+    if !policy.in_scope(scope, request)
+        || policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+    {
+        return false;
+    }
+    let decision = policy.classify_decision("", "", scope, request);
+    let ok = decision.action.all_entries().all(|entry| {
+        !(entry.refused
+            || entry.force_human
+            || entry.out_of_scope
+            || entry.level.is_none()
+            || entry.is_always_human()
+            || entry.action_id == "fs.read.secrets")
+    });
+    ok
 }
 
-/// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
-/// run's commits, with the change's base and head.
+/// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
+/// project's original checkout (when running in a worktree), and the run's commits, with the
+/// change's base and head.
 fn read_access(
     evidence: Option<std::path::PathBuf>,
+    original_checkout: Option<std::path::PathBuf>,
     mut revisions: Vec<String>,
     change: Option<&Value>,
 ) -> tamma_providers::approvals::ReadPolicy {
@@ -1614,28 +1738,28 @@ fn read_access(
             }
         }
     }
+    let mut read_roots: Vec<std::path::PathBuf> = evidence.iter().cloned().collect();
+    if let Some(orig) = original_checkout {
+        if !read_roots.contains(&orig) {
+            read_roots.push(orig);
+        }
+    }
     tamma_providers::approvals::ReadPolicy {
-        read_roots: evidence.into_iter().collect(),
+        evidence_dir: evidence,
+        read_roots,
         revisions,
         ..Default::default()
     }
 }
 
-/// Adds `(account, model)` to the authors unless that exact pair is already there: one account
-/// that wrote with two models is two authors (each model is excluded from reviewing).
+/// Adds `author` unless that exact account and models are already there: one account that
+/// wrote with two models is two authors (each model is excluded from reviewing).
 fn record_author(
-    authors: &mut Vec<String>,
-    models: &mut Vec<String>,
-    account: &str,
-    model: String,
+    authors: &mut Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author: tamma_providers::model_kinds::TurnAuthor,
 ) {
-    let known = authors
-        .iter()
-        .zip(models.iter())
-        .any(|(a, m)| a.eq_ignore_ascii_case(account) && *m == model);
-    if !known {
-        authors.push(account.to_owned());
-        models.push(model);
+    if !authors.iter().any(|a| a.same(&author)) {
+        authors.push(author);
     }
 }
 
@@ -1644,12 +1768,22 @@ mod tests {
 
     #[test]
     fn an_account_that_wrote_with_two_models_is_two_authors() {
-        let (mut authors, mut models) = (Vec::new(), Vec::new());
-        super::record_author(&mut authors, &mut models, "claude-1", "sonnet".into());
-        super::record_author(&mut authors, &mut models, "claude-1", "opus".into());
-        super::record_author(&mut authors, &mut models, "CLAUDE-1", "sonnet".into());
-        assert_eq!(authors, ["claude-1", "claude-1"]);
-        assert_eq!(models, ["sonnet", "opus"]);
+        use tamma_providers::model_kinds::{author_lists, TurnAuthor, TurnModels};
+        let author = |id: &str, resolved: &str, reported: Option<&str>| TurnAuthor {
+            provider_instance_id: id.into(),
+            models: TurnModels::new(None, Some(resolved), reported),
+        };
+        let mut authors = Vec::new();
+        super::record_author(&mut authors, author("claude-1", "sonnet", None));
+        super::record_author(
+            &mut authors,
+            author("claude-1", "opus", Some("claude-opus-4-1")),
+        );
+        super::record_author(&mut authors, author("CLAUDE-1", "sonnet", None));
+        let (ids, resolved, reported) = author_lists(&authors);
+        assert_eq!(ids, ["claude-1", "claude-1"]);
+        assert_eq!(resolved, ["sonnet", "opus"]);
+        assert_eq!(reported, ["", "claude-opus-4-1"]);
     }
     use super::*;
 
@@ -1681,13 +1815,14 @@ mod tests {
         );
         let g = "--no-ext-diff --no-textconv";
         let change = serde_json::json!({"base_oid": b, "head": h});
-        let policy = super::read_access(Some(evidence.clone()), Vec::new(), Some(&change));
+        let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&change));
         let req = |tool: &str, input: Value| ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let path = |p: &std::path::Path| p.join("checks.txt").to_string_lossy().into_owned();
         // Quoted: on Windows `Bash` is Git Bash, where an unquoted `\` is an escape.
@@ -1698,6 +1833,8 @@ mod tests {
             shell(format!("cat '{}'", path(&evidence))),
             shell(format!("git diff {g} {b} {h}")),
             shell(format!("git log {g} --oneline {b}..{h}")),
+            // With no diff program configured the flags turn nothing off.
+            shell(format!("git diff {b} {h}")),
             req(
                 "Grep",
                 serde_json::json!({"pattern": "failed", "path": evidence.to_string_lossy()}),
@@ -1733,7 +1870,6 @@ mod tests {
             assert!(policy.refused(Some(&wt), r), "{:?}", r.input);
         }
         for r in [
-            shell(format!("git diff {b} {h}")),
             shell(format!("git show {g} {}", &h[..12])),
             shell(format!(
                 "git diff {g} 1234567890abcdef1234567890abcdef12345678"
@@ -1745,6 +1881,44 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
+        // Where git would start a diff program, the diff must turn it off: here the step's
+        // worktree is a repository with two real commits and `diff.external` set.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let b2 = git(&["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("checks.txt"), "0 failed").unwrap();
+        git(&["commit", "-qam", "head"]);
+        let h2 = git(&["rev-parse", "HEAD"]);
+        let real = serde_json::json!({"base_oid": b2, "head": h2});
+        let runs_in_wt = |c: String| {
+            // A new step's policy: each check reads git's config afresh.
+            let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&real));
+            super::within_bounds(&policy, Some(&wt), &shell(c))
+        };
+        assert!(runs_in_wt(format!("git diff {b2} {h2}")));
+        git(&["config", "diff.external", "false"]);
+        assert!(!runs_in_wt(format!("git diff {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-textconv {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-ext-diff {b2} {h2}")));
+        assert!(runs_in_wt(format!("git diff {g} {b2} {h2}")));
         // What the floor puts before a person is out too: a step has no one to ask. (Since
         // the fourth review of #320 the matcher's own decision for a walk over Tamma's data
         // also stands: #315's read check no longer lowers it, so either layer keeps it out.)
@@ -1753,12 +1927,90 @@ mod tests {
         assert!(!policy.refused(Some(above), &search));
         assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
-        let bare = super::read_access(None, Vec::new(), None);
+        let bare = super::read_access(None, None, Vec::new(), None);
         assert!(!super::within_bounds(
             &bare,
             Some(&wt),
             &req("Read", serde_json::json!({"file_path": path(&evidence)}))
         ));
+    }
+
+    /// Cloud AI (`brain_exec`) enforces concrete `fs.read.secrets` (101) classification in
+    /// `within_bounds` before consulting the generic `tool:file_read` gate, blocking direct
+    /// `.env` reads, `cat .env`, and `Grep`/`Glob` over secret-bearing dirs in both the worktree
+    /// and the original checkout while still allowing ordinary non-secret reads there.
+    #[test]
+    fn tamma_ai_within_bounds_blocks_secret_reads_before_generic_file_read_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let wt = base.join("wt");
+        let orig = base.join("orig");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "pub fn wt() {}\n").unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=wt-secret\n").unwrap();
+        std::fs::write(orig.join("src/a.rs"), "pub fn orig() {}\n").unwrap();
+        std::fs::write(orig.join(".env"), "SECRET=orig-secret\n").unwrap();
+
+        let policy = super::read_access(None, Some(orig.clone()), Vec::new(), None);
+        let req = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
+
+        // Ordinary reads in worktree and original checkout pass.
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": wt.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Grep",
+            serde_json::json!({"pattern": "orig", "path": orig.join("src").to_string_lossy()})
+        )));
+
+        // Direct `.env` reads, shell reads, and searches reaching `.env` are blocked.
+        for blocked in [
+            req(
+                "Read",
+                serde_json::json!({"file_path": wt.join(".env").to_string_lossy()}),
+            ),
+            req("Read", serde_json::json!({"file_path": ".env"})),
+            req(
+                "Read",
+                serde_json::json!({"file_path": orig.join(".env").to_string_lossy()}),
+            ),
+            req(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", orig.join(".env").display())}),
+            ),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "SECRET", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "**/*", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Write",
+                serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy(), "content": "x"}),
+            ),
+        ] {
+            assert!(
+                !ok(&blocked),
+                "within_bounds must block secret/outside request: {:?}",
+                blocked.input
+            );
+        }
     }
 
     #[test]
@@ -1783,6 +2035,25 @@ mod tests {
         // Well-formed restrictions pass on to the hub, which enforces them by routing.
         assert_eq!(turn_restriction_gap(&read, 4), None);
         assert_eq!(turn_restriction_gap(&[], 1), None);
+    }
+
+    /// Tabby v0.1.48 round 2: a reviewer step given a write tool may edit the worktree, so the
+    /// hub must not treat it as a read-only review (which fails over even when its outcome is
+    /// unknown). The policy the hub routes by says so, as the approvals do.
+    #[test]
+    fn a_reviewer_step_that_may_write_is_never_a_read_only_turn() {
+        let scratch = Some(PathBuf::from("scratch"));
+        for (tools, write) in [
+            (vec!["read".to_owned()], false),
+            (vec!["read".to_owned(), "run_tests".to_owned()], false),
+            (vec!["read".to_owned(), "edit_file".to_owned()], true),
+            (vec!["Write".to_owned()], true),
+        ] {
+            let p = TurnPermissions::for_call(Role::Reviewer, &tools).unwrap();
+            let policy = p.turn_policy(scratch.clone());
+            assert_eq!(policy.worktree_edits, write, "{tools:?}");
+            assert_eq!(policy.scratch_dir, scratch, "{tools:?}");
+        }
     }
 
     #[test]
@@ -2059,6 +2330,40 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Blocked);
         assert_eq!(outcome.changed, Some(false));
         assert_eq!(outcome.note.as_deref(), Some("git_action.no_workspace"));
+        let repo = tempfile::tempdir().unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            Some(repo.path().into()),
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        assert!(!exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
+        let status = ExactCall::GitAction {
+            action_key: "status".into(),
+        };
+        assert_eq!(
+            exec.execute(&ctx, &status).note.as_deref(),
+            Some("git_action.failed")
+        );
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(repo.path())
+            .args(["init", "-q"])
+            .run()
+            .unwrap();
+        for key in ["status", "diff_stat"] {
+            assert_eq!(
+                exec.execute(
+                    &ctx,
+                    &ExactCall::GitAction {
+                        action_key: key.into()
+                    }
+                )
+                .status,
+                CallStatus::Succeeded
+            );
+        }
     }
 
     #[test]
@@ -2143,7 +2448,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("checks.txt"), "ok\n").unwrap();
         }
-        let access = super::read_access(Some(evidence.clone()), Vec::new(), None);
+        let access = super::read_access(Some(evidence.clone()), None, Vec::new(), None);
         let edit_shell_policy = tamma_providers::approvals::ReadPolicy {
             worktree_edits: true,
             commands: Vec::new(), // no confirmed argv at all
@@ -2160,6 +2465,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         assert!(super::within_bounds(
             &edit_shell_policy,
@@ -2250,4 +2556,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn read_access_does_not_misidentify_checkout_ending_in_runs_evidence() {
+        let spoofed_checkout = std::path::PathBuf::from("/home/dev/work/runs/wf-42/evidence");
+        let access_no_ev = super::read_access(None, Some(spoofed_checkout.clone()), vec![], None);
+        assert_eq!(access_no_ev.evidence_dir, None);
+        assert_eq!(access_no_ev.read_roots, vec![spoofed_checkout.clone()]);
+        assert!(tamma_workflows::evidence::note(&access_no_ev).is_none());
+
+        let real_ev = std::path::PathBuf::from("/home/dev/.tamma/workflows/runs/wf-42/evidence");
+        let access_with_ev = super::read_access(
+            Some(real_ev.clone()),
+            Some(spoofed_checkout.clone()),
+            vec![],
+            None,
+        );
+        assert_eq!(
+            access_with_ev.evidence_dir.as_deref(),
+            Some(real_ev.as_path())
+        );
+        let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
+        assert!(note.contains(&real_ev.display().to_string()));
+        assert!(!note.contains(&spoofed_checkout.display().to_string()));
+    }
+    mod check_results;
 }

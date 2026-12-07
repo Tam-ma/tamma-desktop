@@ -124,6 +124,8 @@ pub enum ArgKind {
     PositiveInt,
     /// Strictly bounded non-negative ASCII decimal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`), e.g. `read -t`.
     NonNegDecimal,
+    /// A `date` output format: `+` and then text. Any other `date` operand sets the clock.
+    DateFormat,
     /// Exact literal token equality.
     Literal { value: String },
     /// Exact literal match against a small allowlisted set.
@@ -134,6 +136,10 @@ pub enum ArgKind {
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
     BranchName,
+    /// What `git switch` or `git checkout --detach` moves `HEAD` to: `-` (where it was before),
+    /// or a branch name or commit id ([`ArgKind::BranchName`], with no part that starts with
+    /// `.`, so never `.`). Judged by spelling alone: neither command reads the word as a path.
+    CheckoutTarget,
     /// Configured git remote with safe effective URL (after repo/global/system/env `insteadOf`)
     /// and no shadowing local file/dir in cwd.
     RemoteName,
@@ -145,6 +151,9 @@ pub enum ArgKind {
     SafePattern,
     /// Non-empty plain text value (never treated as a filesystem path).
     NonEmptyText,
+    /// Plain text a program only prints, the empty string included (`printf '%s\n' '' x`,
+    /// `echo ''`); never treated as a filesystem path.
+    Text,
     /// A `sed` script with no command that writes or reads a file or runs a command
     /// (`w`, `W`, `r`, `R`, `e`, and the `w`/`e` flags of `s`). See [`sed_script_is_safe`].
     SedScript,
@@ -157,6 +166,9 @@ pub enum ArgKind {
     AwkVarAssign,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
+    /// A registry package (`left-pad`, `@scope/name`, `wrangler@4`), never a URL, git, file,
+    /// alias or folder spec. See [`npm_package_spec_ok`].
+    NpmPackageSpec,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
     /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
@@ -169,11 +181,19 @@ pub enum ArgKind {
     /// An `http://` URL on a loopback address (127.0.0.0/8, `::1`, `localhost`) whose port a
     /// process started by this run listens on.
     LoopbackUrlRunPort,
+    /// Any canonical `http://` URL on a loopback address (127.x.x.x, `[::1]`, `localhost`) with
+    /// no userinfo and no curl globbing; gated by `local.service` via `when`.
+    LoopbackHttpUrl,
     /// An `http(s)://` URL on a public host name: no user info, and not a loopback, private,
     /// link-local or single-label host. See [`public_http_url`].
     PublicHttpUrl,
     /// Request data given inline (never `@file`, which would read a file).
     InlineData,
+    /// `curl -w` / `--write-out` inline format string: never `@file` and never curl 8.3+
+    /// `%output{filename}` which writes arbitrary files at read tier.
+    CurlWriteOut,
+    /// `curl --data-urlencode` inline payload: never `@file`, `name@file`, or `<file`.
+    CurlUrlencodeData,
     /// A shell variable name a script may set without changing how later commands resolve:
     /// never `PATH`, `IFS`, `CDPATH`, `HOME`, `TMPDIR` or another name a program reads (see
     /// `normalize::assignment_is_local`).
@@ -200,6 +220,13 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// Git in the run's repository starts no program for this read: the caller found no
+    /// external diff or text conversion program in its settings (or the command turns them off
+    /// with `--no-ext-diff --no-textconv`), and no clean filter or fsmonitor hook.
+    RequiresNoDiffProgram,
+    /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
+    /// its HEAD never moves the person's own checkout.
+    RequiresLinkedWorktree,
 }
 
 /// One option specification inside a [`CommandFormSpec`].
@@ -281,6 +308,11 @@ pub struct CommandFormSpec {
     pub min_level: Option<u8>,
     #[serde(default)]
     pub allow_short_clusters: bool,
+    /// When one of the form's guards fails, the form steps aside: the segment is rejected as if
+    /// this form did not exist, so another form's rejection (and whatever reads the segment
+    /// after the map) decides it. For a form added over a shape the map left unplaced.
+    #[serde(default)]
+    pub guards_step_aside: bool,
     /// Allows short numeric flags like `-5`, `-20` (and, when `allow_short_clusters` is true,
     /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
     #[serde(default)]
@@ -356,8 +388,10 @@ pub(crate) struct CompiledForm {
     pub command: String,
     pub subcommand: Vec<String>,
     pub action_id: String,
+    pub read_only: bool,
     pub min_level: Option<u8>,
     pub allow_short_clusters: bool,
+    pub guards_step_aside: bool,
     pub short_numeric_flag: bool,
     pub options_after_positionals: bool,
     pub required_any_option: Vec<String>,
@@ -407,10 +441,42 @@ pub enum MapRejectionReason {
     PositionalCountMismatch,
     PositionalKindFailed,
     GuardFailed,
+    /// A guard of a `guards_step_aside` form failed: ranked below every other rejection.
+    GuardSteppedAside,
     WhenFactFailed,
     S1WriteThenRead,
+    /// The write-then-read floor stands only because the sandbox is not verified: every earlier
+    /// change was the confirmed check with its redirects in the run, which inside the verified
+    /// sandbox would not floor (docs/spec/SHELL-WRITE-THEN-READ.md).
+    S1SandboxUnverified,
     StructuralDisqualifier,
     Raised,
+}
+
+impl MapRejectionReason {
+    /// The snake_case name this reason serializes to.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::MapEmpty => "map_empty",
+            Self::GrammarRejected => "grammar_rejected",
+            Self::UnmappedCommand => "unmapped_command",
+            Self::UnmappedSubcommand => "unmapped_subcommand",
+            Self::UnlistedOption => "unlisted_option",
+            Self::ArityMismatch => "arity_mismatch",
+            Self::MissingRequiredOption => "missing_required_option",
+            Self::DoubleDashDisallowed => "double_dash_disallowed",
+            Self::PositionalCountMismatch => "positional_count_mismatch",
+            Self::PositionalKindFailed => "positional_kind_failed",
+            Self::GuardFailed => "guard_failed",
+            Self::GuardSteppedAside => "guard_stepped_aside",
+            Self::WhenFactFailed => "when_fact_failed",
+            Self::S1WriteThenRead => "s1_write_then_read",
+            Self::S1SandboxUnverified => "s1_sandbox_unverified",
+            Self::StructuralDisqualifier => "structural_disqualifier",
+            Self::Raised => "raised",
+        }
+    }
 }
 
 /// Secret-safe abstract command shape recorded locally in shadow mode (and reusable by the
@@ -453,8 +519,14 @@ pub(crate) enum SegmentMapOutcome {
 /// Host callbacks used by the generic matcher to validate typed arguments and form guards
 /// without coupling [`CommandMap`] directly to filesystem or git internals.
 pub(crate) trait FormValidationHost {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool;
-    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool;
+    fn validate_arg(&self, kind: &ArgKind, value: &str, read_only: bool) -> bool;
+    fn check_guard(
+        &self,
+        guard: FormGuard,
+        argv: &[String],
+        positionals: &[&str],
+        read_only: bool,
+    ) -> bool;
     fn check_action_when(&self, action_id: &str) -> bool;
 }
 
@@ -543,17 +615,25 @@ pub fn is_safe_shape_option_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Whether a name word (program, subcommand, long option) may be shown in a shape: never one
+/// holding a credential, nor a long hex string (a key, a hash: a value, not a name).
+fn shape_name_shown(word: &str) -> bool {
+    let hex = word.len() >= 16 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    !hex && !tamma_core::redact::contains_known_token(word)
+}
+
 /// Redacts one raw option token for [`CommandShape`].
 ///
 /// - Strips any `=...` value before checking `--name`.
 /// - For single-dash tokens (`-x`), keeps exact single-char `-x` or pure numeric `-123`; any
 ///   longer single-dash token (`-pSuperSecret`, `-lahtr`) becomes `"<other>"` so attached values
 ///   can never leak secrets.
-/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` becomes `"<other>"`.
+/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`, or whose name holds a credential
+///   or is a long hex string, becomes `"<other>"`.
 pub fn redact_option_for_shape(raw: &str) -> String {
     if raw.starts_with("--") {
         let name = raw.split_once('=').map_or(raw, |(k, _)| k);
-        if is_safe_shape_option_name(name) {
+        if is_safe_shape_option_name(name) && shape_name_shown(name) {
             name.to_owned()
         } else {
             "<other>".to_owned()
@@ -600,14 +680,14 @@ pub fn build_command_shape(
             "<untrusted_path>".to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
-            if is_valid_command_name(base) && base.len() <= 40 {
+            if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
                 base.to_owned()
             } else {
                 "<other>".to_owned()
             }
         }
     } else if let Some(first) = argv.first() {
-        if is_valid_command_name(first) && first.len() <= 40 {
+        if is_valid_command_name(first) && first.len() <= 40 && shape_name_shown(first) {
             first.clone()
         } else {
             "<other>".to_owned()
@@ -619,7 +699,7 @@ pub fn build_command_shape(
     let mut start_idx = 1usize;
     let subcommand = if KNOWN_SUBCOMMAND_CLIS.contains(&command.as_str()) {
         argv.get(1)
-            .filter(|tok| is_valid_subcommand_token(tok))
+            .filter(|tok| is_valid_subcommand_token(tok) && shape_name_shown(tok))
             .map(|tok| {
                 start_idx = 2;
                 tok.clone()
@@ -693,7 +773,7 @@ fn lexical_path_ok(value: &str) -> bool {
 }
 
 impl FormValidationHost for LexicalHost {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool {
+    fn validate_arg(&self, kind: &ArgKind, value: &str, _read_only: bool) -> bool {
         match kind {
             ArgKind::PathInProject
             | ArgKind::GitConfigFileInProject
@@ -715,21 +795,34 @@ impl FormValidationHost for LexicalHost {
                 is_non_neg_int(value) && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
             ArgKind::NonNegDecimal => is_non_neg_decimal(value),
+            ArgKind::DateFormat => is_date_format(value),
+            ArgKind::CheckoutTarget => is_checkout_target(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
             ArgKind::AwkProgram => awk_program_is_safe(value),
             ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
-            ArgKind::LoopbackUrlRunPort => loopback_http_port(value).is_some(),
+            ArgKind::NpmPackageSpec => npm_package_spec_ok(value),
+            ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
+                loopback_http_port(value).is_some()
+            }
             ArgKind::PublicHttpUrl => public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
+            ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
-            ArgKind::SafePattern => true,
+            ArgKind::SafePattern | ArgKind::Text => true,
             _ => !value.is_empty(),
         }
     }
-    fn check_guard(&self, _guard: FormGuard, _argv: &[String], _positionals: &[&str]) -> bool {
+    fn check_guard(
+        &self,
+        _guard: FormGuard,
+        _argv: &[String],
+        _positionals: &[&str],
+        _read_only: bool,
+    ) -> bool {
         true
     }
     fn check_action_when(&self, _action_id: &str) -> bool {
@@ -786,6 +879,46 @@ pub(crate) fn bare_name_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-:+@".contains(&b))
+}
+
+/// Whether an npm install argument names a package from the registry: an optional `@scope/`,
+/// a lowercase name and an optional `@version` or tag. A URL, `git+…`, `github:`, `file:`,
+/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.TAR`) or folder (`../pkg`, `./pkg`) is not one:
+/// installing those reaches what the registry does not review, so they are never a run
+/// folder's plain add.
+pub(crate) fn npm_package_spec_ok(value: &str) -> bool {
+    // npm reads a spec ending like a tarball (any case) as a local file, with or without a name.
+    let lower = value.to_ascii_lowercase();
+    if [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '_', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._~".contains(&b))
+    };
+    let (scope, rest) = match value.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => (Some(scope), rest),
+            None => return false,
+        },
+        None => (None, value),
+    };
+    let (name, version) = match rest.split_once('@') {
+        Some((name, version)) => (name, Some(version)),
+        None => (rest, None),
+    };
+    scope.is_none_or(part)
+        && part(name)
+        && version.is_none_or(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~^<>=|*+".contains(&b))
+        })
 }
 
 /// Whether a `sed` script only prints, deletes, substitutes and moves between lines: no command
@@ -1084,6 +1217,36 @@ pub fn is_non_neg_int(value: &str) -> bool {
     !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// A safe local branch name: `[A-Za-z0-9._/-]+`, not `HEAD`, no `..`, no leading `-`.
+pub fn is_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value != "HEAD"
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+/// What `git switch` or `git checkout --detach` moves to, by its spelling: `-` (where `HEAD` was
+/// before), or a branch name or commit id no part of which starts with `.` (git refuses such a
+/// branch name). Neither command reads the word as a path, so nothing on disk is consulted.
+pub fn is_checkout_target(value: &str) -> bool {
+    value == "-"
+        || is_branch_name(value)
+            && value
+                .split('/')
+                .all(|p| !p.is_empty() && !p.starts_with('.'))
+}
+
+/// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
+/// character. Without the `+` the word is a time to set the clock to.
+pub fn is_date_format(value: &str) -> bool {
+    value
+        .strip_prefix('+')
+        .is_some_and(|f| !f.chars().any(char::is_control))
+}
+
 /// Strictly bounded non-negative ASCII decimal literal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`).
 /// Used for `read -t` so zsh's `matheval` cannot evaluate arbitrary expressions or mutate state.
 pub fn is_non_neg_decimal(value: &str) -> bool {
@@ -1183,6 +1346,9 @@ enum AwkTok {
     Close,
     LParen,
     RParen,
+    /// `[` and `]` around the subscript of a user array element (`seen[$0]`).
+    LBracket,
+    RBracket,
 }
 
 /// The tokens of a read-only awk program, or `None` when any character or identifier falls outside it.
@@ -1203,6 +1369,7 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
                     | AwkTok::Length
                     | AwkTok::Regex
                     | AwkTok::RParen
+                    | AwkTok::RBracket
                     | AwkTok::IncDec
             )
         );
@@ -1300,6 +1467,10 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
             '}' => AwkTok::Close,
             '(' => AwkTok::LParen,
             ')' => AwkTok::RParen,
+            // Only after a safe user variable: an element of the script's own array. The
+            // tokens before it can only be such a variable for the parser to take it.
+            '[' if out.last() == Some(&AwkTok::Var) => AwkTok::LBracket,
+            ']' => AwkTok::RBracket,
             _ if c.is_ascii_digit() => {
                 while b
                     .get(i + 1)
@@ -1371,9 +1542,34 @@ impl AwkParser {
         }
     }
 
-    fn operand(&mut self) -> bool {
-        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) || self.eat(&AwkTok::Var) {
+    /// A safe user variable, or an element of a safe user array: `seen[$0]`, `c[$1, $2]`. The
+    /// subscript is pure operands (fields, values, variables, pure functions) separated by
+    /// commas, so it reads nothing and changes nothing. The names awk gives meaning to
+    /// (`ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, …) never tokenize as a variable.
+    fn lvalue(&mut self) -> bool {
+        if !self.eat(&AwkTok::Var) {
+            return false;
+        }
+        if !self.eat(&AwkTok::LBracket) {
             return true;
+        }
+        self.nested(|p| loop {
+            if !p.operand() {
+                return false;
+            }
+            if p.eat(&AwkTok::Comma) {
+                continue;
+            }
+            return p.eat(&AwkTok::RBracket);
+        })
+    }
+
+    fn operand(&mut self) -> bool {
+        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) {
+            return true;
+        }
+        if self.peek() == Some(&AwkTok::Var) {
+            return self.lvalue();
         }
         if self.eat(&AwkTok::Length) {
             if !self.eat(&AwkTok::LParen) {
@@ -1415,7 +1611,13 @@ impl AwkParser {
         if self.eat(&AwkTok::Regex) {
             return true;
         }
-        if !self.operand() {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
+            // `!seen[$0]++`: a post-increment of the script's own variable or element.
+            self.eat(&AwkTok::IncDec);
+        } else if !self.operand() {
             return false;
         }
         if self.eat(&AwkTok::Compare) {
@@ -1451,7 +1653,10 @@ impl AwkParser {
         if self.eat(&AwkTok::Next) {
             return true;
         }
-        if self.eat(&AwkTok::Var) {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
             if self.eat(&AwkTok::Assign) || self.eat(&AwkTok::CompoundAssign) {
                 return self.operand();
             }
@@ -1522,11 +1727,13 @@ impl AwkParser {
 /// Whether an `awk` program is strictly read-only: patterns (`NR<=2`, `length($0)>100`,
 /// `$3 == "x"`, `/re/`, `f`, `!`, `&&`, `||`, a range `p1, p2`) with optional actions that only
 /// `print`/`printf` operands (fields, `NR`/`NF`/`FNR`/`FILENAME`, numbers, strings, safe user
-/// scalar vars, pure string/int functions `length`/`substr`/`index`/`tolower`/`toupper`/`int`),
-/// update safe user scalar state variables (`{f=1}`, `{c++}`, `{c+=1}`), `next`, or `if (expr)`
-/// guarding one such statement. Anything else (`system`, `getline`, `ARGV`, `ENVIRON`, `PROCINFO`,
-/// `SYMTAB`, pipes `|`/`|&`, output redirections `>`/`>>`, arrays `[...]`, user functions,
-/// `#`/`@`, escapes in regexes) is refused.
+/// scalar vars and elements of safe user arrays, pure string/int functions
+/// `length`/`substr`/`index`/`tolower`/`toupper`/`int`), update safe user state variables or
+/// array elements (`{f=1}`, `{c++}`, `{c+=1}`, `{n[$1]++}`, and `!seen[$0]++` in a pattern),
+/// `next`, or `if (expr)` guarding one such statement. Anything else (`system`, `getline`,
+/// `ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, any element of a built-in array, `delete`, `in`,
+/// pipes `|`/`|&`, output redirections `>`/`>>`, user functions, `#`/`@`, escapes in regexes) is
+/// refused.
 pub fn awk_program_is_safe(prog: &str) -> bool {
     // A `#` (a comment to one reader, text to another) or `@` (`@include`, `@load`) refuses
     // the program wherever it sits, strings included (#320, third review H2).
@@ -1544,44 +1751,26 @@ pub fn awk_program_is_safe(prog: &str) -> bool {
     p.program() && p.at == p.toks.len()
 }
 
-/// The port of an `http://` URL on a loopback host (`127.0.0.0/8`, `[::1]`, `localhost`), or
-/// `None` for any other URL. A LAN or private address is never loopback.
+/// The port of an `http://` URL on a canonical loopback host (`127.x.x.x` dotted-quad, `[::1]`,
+/// `localhost`), or `None` for any other URL. A LAN, private, or obfuscated IP is never accepted.
+/// URL globbing without `-g`/`--globoff` is rejected by `local_hosts::analyze_curl`.
 pub(crate) fn loopback_http_port(value: &str) -> Option<u16> {
-    // curl reads a URL with no scheme as `http://`.
-    let rest = match value.strip_prefix("http://") {
-        Some(rest) => rest,
-        None if !value.contains("://") => value,
-        None => return None,
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
-        let (h, p) = h.split_once(']')?;
-        (h.to_owned(), p.strip_prefix(':').unwrap_or(""))
+    let parsed = super::local_hosts::parse_url_target(value);
+    if !parsed.non_http_scheme && parsed.canonical_loopback {
+        parsed.port
     } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p),
-            None => (authority.to_owned(), ""),
-        }
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
-        return None;
+        None
     }
-    if port.is_empty() {
-        return Some(80);
-    }
-    port.parse::<u16>().ok()
 }
 
-/// Whether `value` is an `http(s)://` URL on a public host: a dotted DNS name that is not
-/// `localhost`, `*.local`, `*.internal` or `*.localhost`, or a public IP literal; no user info.
+/// Whether `value` is an `http(s)://` URL on a public host name: a dotted DNS name that is not
+/// `localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, metadata, rebinding, or an IP
+/// literal; no user info and no curl globbing.
+///
+/// Security note: shell `curl.get.public` matches `web.fetch`, which `classify_bash` always
+/// raises to `shell.run` (85, `NETWORK_REACH`) so unverified public DNS names never run at level
+/// 30; decision-time DNS resolution (`MatchContext::with_resolved_host`) monotonically upgrades
+/// any hostname resolving to metadata (101) or private/loopback (90).
 pub(crate) fn public_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("https://")
@@ -1589,41 +1778,20 @@ pub(crate) fn public_http_url(value: &str) -> bool {
     else {
         return false;
     };
+    if super::local_hosts::url_has_curl_glob(value) {
+        return false;
+    }
     let Some(authority) = rest.split(['/', '?', '#']).next() else {
         return false;
     };
-    // No user info, and no IPv6 literal (not checked here).
     if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
         return false;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, p)| {
-            if p.bytes().all(|b| b.is_ascii_digit()) {
-                h
-            } else {
-                authority
-            }
-        })
-        .to_ascii_lowercase();
-    // A host name only: its last label is letters. Every numeric spelling of an address
-    // (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`, `169.254.43518`, a plain public IPv4) is refused,
-    // since curl reads short, octal and hex forms as loopback, private or metadata addresses.
-    let tld_ok = host
-        .rsplit('.')
-        .next()
-        .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
-    tld_ok
-        && host.contains('.')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        && !host.ends_with(".local")
-        && !host.ends_with(".localhost")
-        && !host.ends_with(".internal")
-        && !host.ends_with(".lan")
-        && !host.ends_with(".home.arpa")
-        && host != "localhost"
+    let parsed = super::local_hosts::parse_url_target(value);
+    !parsed.non_http_scheme
+        && parsed.host_class == super::local_hosts::UrlHostClass::Public
+        && parsed.literal_ip.is_none()
+        && parsed.port.is_some()
 }
 
 fn validate_and_compile_form(
@@ -1773,13 +1941,18 @@ fn validate_and_compile_form(
     let spec_verb = spec.verb.clone();
     let spec_where = spec.where_.clone();
     let examples = spec.examples.clone();
+    let read_only = !spec_verb.is_empty()
+        && spec_verb.iter().all(|v| *v == ActionVerb::Read)
+        && matches!(spec.action_id.as_str(), "fs.read" | "git.read");
     let compiled = CompiledForm {
         id: spec.id,
         command: spec.command,
         subcommand: spec.subcommand,
         action_id: spec.action_id,
+        read_only,
         min_level: spec.min_level,
         allow_short_clusters: spec.allow_short_clusters,
+        guards_step_aside: spec.guards_step_aside,
         short_numeric_flag: spec.short_numeric_flag,
         options_after_positionals: spec.options_after_positionals,
         required_any_option: spec.required_any_option,
@@ -1981,29 +2154,27 @@ impl CommandMap {
     /// [`Self::from_signed_envelope`], which accepts nothing until [`PROD_COMMAND_MAP_KEYS`]
     /// holds a production key.
     pub fn builtin(matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
-        let mut root: serde_json::Value = toml::from_str(BUILTIN_COMMAND_MAP_TOML)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
-        let obj = root
-            .as_object_mut()
-            .ok_or_else(|| CommandMapError::MalformedPayload("not a table".into()))?;
-        let forms = obj
+        // The embedded file is a fixed TOML table (the build-time test
+        // `the_builtin_command_map_loads_against_the_shipped_matrix` parses it), and a JSON
+        // value serialized into memory cannot fail.
+        let mut root: serde_json::Map<String, serde_json::Value> =
+            toml::from_str(BUILTIN_COMMAND_MAP_TOML)
+                .expect("the embedded command map is a valid TOML table");
+        let forms = root
             .remove("form")
             .unwrap_or(serde_json::Value::Array(Vec::new()));
-        obj.insert("forms".into(), forms);
-        let json = serde_json::to_vec(&root)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        root.insert("forms".into(), forms);
+        let json = serde_json::to_vec(&root).expect("a JSON object serializes");
         Self::from_canonical_json_bytes(&json, matrix)
     }
 
-    /// The built-in map for the shipped matrix, parsed once. Fails closed to the empty map (every
-    /// shell command then falls back and asks) if the embedded file cannot be read, which a test
-    /// rules out for every build.
+    /// The built-in map for the shipped matrix, parsed once. Both inputs are fixed at build time
+    /// and `the_builtin_command_map_loads_against_the_shipped_matrix` loads exactly this pair, so
+    /// this cannot fail in a built binary.
     pub fn builtin_ref() -> &'static Self {
         static BUILTIN: LazyLock<CommandMap> = LazyLock::new(|| {
-            CommandMap::builtin(crate::matrix::shipped_matrix()).unwrap_or_else(|e| {
-                tracing::error!(error = %e, "built-in command map failed to load; every command asks");
-                CommandMap::empty()
-            })
+            CommandMap::builtin(crate::matrix::shipped_matrix())
+                .expect("the built-in command map loads against the shipped matrix")
         });
         &BUILTIN
     }
@@ -2012,8 +2183,7 @@ impl CommandMap {
     /// Strictly gated to tests and the `test-fixtures` feature; never reachable in release builds.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn from_spec(spec: CommandMapSpec, matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
-        let json = serde_json::to_vec(&spec)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        let json = serde_json::to_vec(&spec).expect("a command map spec serializes");
         Self::from_canonical_json_bytes(&json, matrix)
     }
 
@@ -2159,7 +2329,7 @@ fn match_compiled_form(
                         let Some(ref vk) = opt.value_kind else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         seen_options.insert(opt.canonical_name.as_str());
@@ -2186,7 +2356,7 @@ fn match_compiled_form(
                     let Some(ref vk) = opt.value_kind else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
-                    if !host.validate_arg(vk, val) {
+                    if !host.validate_arg(vk, val, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2214,7 +2384,7 @@ fn match_compiled_form(
                         let Some(ref vk) = opt.value_kind else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         seen_options.insert(opt.canonical_name.as_str());
@@ -2258,7 +2428,7 @@ fn match_compiled_form(
                     let Some(ref vk) = opt.value_kind else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
-                    if !host.validate_arg(vk, val) {
+                    if !host.validate_arg(vk, val, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2282,7 +2452,7 @@ fn match_compiled_form(
                 let Some(ref vk) = opt.value_kind else {
                     return Err(MapRejectionReason::ArityMismatch);
                 };
-                if !host.validate_arg(vk, attached) {
+                if !host.validate_arg(vk, attached, form.read_only) {
                     return Err(MapRejectionReason::PositionalKindFailed);
                 }
                 seen_options.insert(opt.canonical_name.as_str());
@@ -2329,11 +2499,11 @@ fn match_compiled_form(
                         let Some(val) = argv.get(i + 1).map(String::as_str) else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         consumed_next = true;
-                    } else if !host.validate_arg(vk, tail) {
+                    } else if !host.validate_arg(vk, tail, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2372,11 +2542,16 @@ fn match_compiled_form(
         let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
         combined.extend_from_slice(&pre_dd_pos);
         combined.extend_from_slice(&post_dd_pos);
-        match_positional_slots(&form.positionals.any, &combined, host)?;
+        match_positional_slots(&form.positionals.any, &combined, host, form.read_only)?;
         combined
     } else {
-        match_positional_slots(&form.positionals.pre_dd, &pre_dd_pos, host)?;
-        match_positional_slots(&form.positionals.post_dd, &post_dd_pos, host)?;
+        match_positional_slots(&form.positionals.pre_dd, &pre_dd_pos, host, form.read_only)?;
+        match_positional_slots(
+            &form.positionals.post_dd,
+            &post_dd_pos,
+            host,
+            form.read_only,
+        )?;
         let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
         combined.extend_from_slice(&pre_dd_pos);
         combined.extend_from_slice(&post_dd_pos);
@@ -2385,8 +2560,12 @@ fn match_compiled_form(
 
     // 5. Evaluate form guards (static + option-added).
     for guard in form.guards.iter().chain(dynamic_guards.iter()) {
-        if !host.check_guard(*guard, argv, &all_pos) {
-            return Err(MapRejectionReason::GuardFailed);
+        if !host.check_guard(*guard, argv, &all_pos, form.read_only) {
+            return Err(if form.guards_step_aside {
+                MapRejectionReason::GuardSteppedAside
+            } else {
+                MapRejectionReason::GuardFailed
+            });
         }
     }
 
@@ -2408,6 +2587,7 @@ fn match_positional_slots(
     slots: &[PositionalSlotSpec],
     args: &[&str],
     host: &dyn FormValidationHost,
+    read_only: bool,
 ) -> Result<(), MapRejectionReason> {
     if slots.is_empty() {
         return if args.is_empty() {
@@ -2430,7 +2610,7 @@ fn match_positional_slots(
             return Err(MapRejectionReason::PositionalCountMismatch);
         }
         for arg in args {
-            if !host.validate_arg(&slot.kind, arg) {
+            if !host.validate_arg(&slot.kind, arg, read_only) {
                 return Err(MapRejectionReason::PositionalKindFailed);
             }
         }
@@ -2449,6 +2629,7 @@ fn match_positional_slots(
     }
 
     // Multi-slot bounded DP/recursion (forms have at most a handful of slots).
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         slots: &[PositionalSlotSpec],
         min_after: &[usize],
@@ -2456,6 +2637,7 @@ fn match_positional_slots(
         si: usize,
         ai: usize,
         host: &dyn FormValidationHost,
+        read_only: bool,
         saw_kind_fail: &mut bool,
     ) -> bool {
         if si == slots.len() {
@@ -2501,7 +2683,7 @@ fn match_positional_slots(
         // Pre-validate prefix up to max_take (greedy/bounded: stop at first invalid arg for this slot).
         let mut valid_up_to = 0usize;
         while valid_up_to < max_take {
-            if host.validate_arg(&slot.kind, args[ai + valid_up_to]) {
+            if host.validate_arg(&slot.kind, args[ai + valid_up_to], read_only) {
                 valid_up_to += 1;
             } else {
                 *saw_kind_fail = true;
@@ -2519,6 +2701,7 @@ fn match_positional_slots(
                 si + 1,
                 ai + take,
                 host,
+                read_only,
                 saw_kind_fail,
             ) {
                 return true;
@@ -2528,7 +2711,16 @@ fn match_positional_slots(
     }
 
     let mut saw_kind_fail = false;
-    if rec(slots, &min_after, args, 0, 0, host, &mut saw_kind_fail) {
+    if rec(
+        slots,
+        &min_after,
+        args,
+        0,
+        0,
+        host,
+        read_only,
+        &mut saw_kind_fail,
+    ) {
         Ok(())
     } else if saw_kind_fail {
         Err(MapRejectionReason::PositionalKindFailed)

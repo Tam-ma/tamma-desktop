@@ -9,7 +9,6 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tamma_connectors::{
@@ -128,14 +127,13 @@ pub(crate) struct DecisionService {
 }
 impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
-        let root = config.state_root.path();
-        let scope = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let scope = keychain::scope(config.state_root.path());
         let vault: Arc<dyn SecretVault> = config
             .connectors
             .vault
             .clone()
             .or_else(|| config.decision_vault.clone())
-            .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
+            .unwrap_or_else(|| Arc::new(keychain::Keychain::jev(scope)));
         Self {
             vault,
             transport: config.connectors.transport.clone(),
@@ -1428,6 +1426,7 @@ retry_budget = 1
             input: json!({"command": "cargo test"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
     }
@@ -1760,6 +1759,7 @@ retry_budget = 1
             input: json!({"command": command}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let disposition = tamma_providers::approvals::ApprovalReview::evaluate(
             f.service.as_ref(),
@@ -2155,3 +2155,6 @@ retry_budget = 1
 
 #[cfg(test)]
 mod gate_tests;
+
+#[cfg(test)]
+mod recovery_tests;

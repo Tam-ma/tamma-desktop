@@ -1,4 +1,5 @@
 //! Exercise the local executable through registration, lookup, routing and ACP stdio.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
@@ -246,6 +247,12 @@ fn quota_probe_marks_acp_agent_without_quota_method_unsupported() {
     let snap = hub.quota_snapshot(Some("kimi-work")).unwrap();
     assert_eq!(snap["accounts"][0]["probe_supported"], false);
     assert_eq!(snap["accounts"][0]["unavailable"]["reason"], "unsupported");
+    let limits = hub.limits_view_for(Some("project"));
+    let account = &limits["accounts"][0];
+    assert_eq!(account["accountId"], "kimi-work");
+    assert_eq!(account["driver"], "acpRegistry:kimi-code");
+    assert_eq!(account["inFallbackList"], false);
+    assert_eq!(account["state"], "unknown");
 }
 
 #[test]
@@ -272,3 +279,6 @@ fn acp_model_discovery_uses_local_bundled_recipe_and_preserves_account_default()
     assert_eq!(updated["default_model"], "kimi-k2");
     assert_eq!(updated["custom_models"], json!(["kimi", "kimi-k2"]));
 }
+
+#[path = "acp_registry_turn/terminal_methods.rs"]
+mod terminal_methods;

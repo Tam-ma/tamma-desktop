@@ -1,5 +1,6 @@
 //! D11-4 service behavior: typed build with diagnostics + build log binding, signing
 //! escalation that never runs, and governed MCP discovery.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -133,4 +134,70 @@ fn typed_build_diagnostics_and_signing_escalation() {
         plan["invocation"]["args"],
         json!(["simctl", "openurl", "booted", "myapp://x"])
     );
+}
+
+#[test]
+fn xcode_bridge_discovery_reports_the_reason_tool_listing_is_unavailable() {
+    use tamma_computer_use::xcode::{discover_mcp, McpPolicy, XcrunMcpProbe};
+    let runner = Arc::new(ScriptedRunner::new(&["xcrun"]));
+    let probe = XcrunMcpProbe {
+        runner: runner.clone(),
+    };
+    let policy = McpPolicy::default();
+    #[cfg(target_os = "macos")]
+    {
+        runner.on(&["xcrun", "--find", "mcpbridge"], 1, "");
+        runner.on(&["xcrun", "--find", "mcpbridge"], 0, "fixture/mcpbridge");
+        let absent = discover_mcp(&probe, &policy);
+        assert_eq!(absent["available"], false);
+        assert_eq!(absent["code"], codes::PLATFORM_UNAVAILABLE);
+        let found = discover_mcp(&probe, &policy);
+        assert_eq!(found["available"], false);
+        assert_eq!(found["code"], codes::UNSUPPORTED);
+        assert!(found["reason"]
+            .as_str()
+            .unwrap()
+            .contains("governed MCP client"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            discover_mcp(&probe, &policy)["code"],
+            codes::PLATFORM_UNAVAILABLE
+        );
+        assert!(runner.calls().is_empty());
+    }
+}
+
+#[test]
+fn planning_simulator_commands_validates_the_target_before_execution() {
+    use tamma_computer_use::xcode::{parse_diagnostics, plan, XcodeCommand};
+    assert!(plan(None, &XcodeCommand::Clean, &[], &[])
+        .unwrap_err()
+        .message
+        .contains("target"));
+    let launch = |udid: &str, id: &str| {
+        plan(
+            None,
+            &XcodeCommand::SimLaunch {
+                udid: udid.into(),
+                bundle_id: id.into(),
+            },
+            &[],
+            &[],
+        )
+    };
+    assert!(launch("beef-1234", "org.example.app").is_ok());
+    for (id, bundle) in [("zz", "org.example.app"), ("beef-1234", "two words")] {
+        assert_eq!(
+            launch(id, bundle).unwrap_err().kind,
+            tamma_computer_use::ErrorKind::Invalid
+        );
+    }
+    let report = parse_diagnostics("folder:source.swift:7: warning: deprecated");
+    assert_eq!(
+        report.diagnostics[0].file.as_deref(),
+        Some("folder:source.swift")
+    );
+    assert_eq!(report.diagnostics[0].line, Some(7));
 }

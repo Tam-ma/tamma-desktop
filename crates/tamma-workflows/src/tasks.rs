@@ -101,6 +101,16 @@ pub(crate) fn get_bookmark(conn: &Connection, id: &str) -> Result<Option<Bookmar
         .optional()?)
 }
 
+/// A bookmark the caller's transaction has just written or found. Bookmarks are never deleted
+/// or rekeyed, so a missing row is a database error like any other.
+pub(crate) fn require_bookmark(conn: &Connection, id: &str) -> Result<Bookmark> {
+    Ok(conn.query_row(
+        &format!("{SELECT_BOOKMARK} WHERE bookmark_id = ?1"),
+        [id],
+        row_to_bookmark,
+    )?)
+}
+
 /// Gate coordinates.
 #[derive(Debug, Clone)]
 pub(crate) struct Gate<'a> {
@@ -170,8 +180,32 @@ pub(crate) fn open_bookmark(
     )
     .tag("workflowId", g.workflow_id)
     .emit(conn)?;
-    let b = get_bookmark(conn, &id)?.ok_or_else(|| WorkflowError::internal("bookmark vanished"))?;
-    Ok((b, true))
+    Ok((require_bookmark(conn, &id)?, true))
+}
+
+/// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it, from a closed set: the
+/// decision module that decided for Tamma within the autonomy dial (`rules`, `local_model`,
+/// `fast_decisions`, `llm_judged`: the response's `decider`), the `orchestrator`, `tamma` itself (a card
+/// superseded by Tamma's own state, or closed by the finished tutorial), or the `person`. Any
+/// other principal is a person's, `local` included (the default `by` of a person's answer).
+pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
+    use tamma_decide::decision::DeciderKind;
+    match serde_json::from_value::<DeciderKind>(response["decider"].clone()) {
+        Ok(DeciderKind::User) => return "person",
+        Ok(DeciderKind::Rules) => return "rules",
+        Ok(DeciderKind::LocalModel) => return "local_model",
+        Ok(DeciderKind::FastDecisions) => return "fast_decisions",
+        Ok(DeciderKind::Orchestrator) => return "orchestrator",
+        Ok(DeciderKind::LlmJudged) => return "llm_judged",
+        Err(_) => {}
+    }
+    if response["decision"] == "superseded" || principal == "tutorial" {
+        "tamma"
+    } else if principal.starts_with("orc:") {
+        "orchestrator"
+    } else {
+        "person"
+    }
 }
 
 /// Conditional consumption: `true` iff this call won the gate.
@@ -197,6 +231,7 @@ pub(crate) fn consume_bookmark(
                     "bookmark_id": id,
                     "gate": b.gate,
                     "consumed_by": principal,
+                    "answered_by": answered_by(principal, response),
                     "decision": response.get("decision").cloned().unwrap_or(Value::Null),
                 }),
             )
@@ -297,6 +332,15 @@ pub(crate) fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskItem>> 
         .optional()?)
 }
 
+/// A task the caller's transaction has just written: a missing row is a database error.
+fn require_task(conn: &Connection, id: &str) -> Result<TaskItem> {
+    Ok(conn.query_row(
+        &format!("{SELECT_TASK} WHERE task_id = ?1"),
+        [id],
+        row_to_task,
+    )?)
+}
+
 pub(crate) fn task_for_bookmark(conn: &Connection, bookmark_id: &str) -> Result<Option<TaskItem>> {
     Ok(conn
         .query_row(
@@ -326,11 +370,33 @@ pub(crate) struct NewTask {
 /// `engine::close_reviewer_question`).
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
-fn options_for(kind: &str, escalated: bool) -> Value {
+fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
+    if subject["kind"] == crate::done_gates::NOT_DONE {
+        let confirm = subject["needs_confirmation"] == true;
+        let mut options = vec![
+            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm}),
+            json!({"id": "reject", "label": "Stop run", "votes": 0, "recommended": false}),
+        ];
+        if confirm {
+            options.insert(0, json!({"id": "accept", "label": "Confirm and re-check", "votes": 0, "recommended": true}));
+        }
+        if subject["confirm_completion"] == true {
+            options[0]["recommended"] = json!(false);
+            options.insert(0, json!({"id": "accept", "label": "Confirm completion", "votes": 0, "recommended": true}));
+        }
+        return json!(options);
+    }
     if kind == "governance_change" || kind == crate::orc::peer::PEER_GATE {
         return json!([
             {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
+        ]);
+    }
+    if kind == crate::asked::TASK_KIND {
+        // Keeping what the person asked is the safe choice; dropping it asks to confirm.
+        return json!([
+            {"id": "accept", "label": "Keep it", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Drop it", "votes": 0, "recommended": false},
         ]);
     }
     if kind == crate::test_command::KIND {
@@ -349,20 +415,45 @@ fn options_for(kind: &str, escalated: bool) -> Value {
             {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
     }
+    // A Juice design held for the person: Allow runs exactly that design once.
+    if kind == "escalation" && subject["evidence"]["designBudget"].is_object() {
+        return json!([
+            {"id": "accept", "label": "Allow this design", "votes": 0, "recommended": true},
+            {"id": "request_revision", "label": "Reply in your own words", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Reject", "votes": 0, "recommended": false},
+        ]);
+    }
+    let accept_label = if kind == "escalation" {
+        "Approve and continue"
+    } else {
+        "Accept"
+    };
+    // A step that ran out of repairs: only a well-formed draft it kept can be approved as it
+    // is. Without one, "Approve and continue" would only run the step again.
+    let validation_exhausted = kind == "escalation"
+        && (reason == crate::documents::LifecycleOutcome::ValidationExhausted.as_str()
+            || subject["evidence"]["can_accept"].is_boolean());
+    let can_accept = !validation_exhausted || subject["evidence"]["can_accept"] == true;
+    let recommended = if subject["verdict"] == "request_changes"
+        || validation_exhausted
+        || (kind == "escalation" && summary.contains("Request a revision or reject"))
+    {
+        "request_revision"
+    } else {
+        "accept"
+    };
     let all = [
-        ("accept", "Accept"),
+        ("accept", accept_label),
         ("request_revision", "Request revision"),
         ("reject", "Reject"),
         ("escalate", "Escalate"),
     ];
     Value::Array(
         all.iter()
-            .filter(|(id, _)| {
-                !(kind == "escalation" && *id == "accept")
-                    && !((kind == "escalation" || escalated) && *id == "escalate")
-            })
+            .filter(|(id, _)| !((kind == "escalation" || escalated) && *id == "escalate"))
+            .filter(|(id, _)| can_accept || *id != "accept")
             .map(|(id, label)| {
-                json!({"id": id, "label": label, "votes": 0, "recommended": *id == "accept" || (kind == "escalation" && *id == "request_revision")})
+                json!({"id": id, "label": label, "votes": 0, "recommended": *id == recommended})
             })
             .collect(),
     )
@@ -474,10 +565,10 @@ pub(crate) fn create_task(
         "decisionId": task_id,
         "projectId": t.project_id,
         "title": t.title,
-        "summary": t.summary,
+        "summary": if t.subject["kind"] == crate::done_gates::NOT_DONE { &t.title } else { &t.summary },
         "url": "",
         "severity": severity,
-        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated) },
+        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject, &t.summary, &t.reason) },
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
@@ -499,13 +590,30 @@ pub(crate) fn create_task(
         .tag("workflowId", &t.workflow_id)
         .tag("projectId", &t.project_id)
         .emit(conn)?;
-    get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
+    require_task(conn, &task_id)
 }
 
-/// A task's subject as an event carries it. Requirements content and diff-settle free text
-/// (raw reviewer issues and model reasons) stay on this computer: the card reads them from the
+/// A task's subject as an event carries it. Requirements content, diff-settle free text
+/// (raw reviewer issues and model reasons) and a not-done run's open work stay on this computer: the card reads them from the
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
+    if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
+        // The names of changed hook files, and the commands the hooks run, are on the card only.
+        let mut out = subject.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.remove("hook_files");
+            o.remove("hook_commands");
+        }
+        return out;
+    }
+    if subject["kind"] == crate::done_gates::NOT_DONE {
+        // The open tasks, requests and criteria stay on the card; this copy leaves them out.
+        let mut out = subject.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.remove("open");
+        }
+        return out;
+    }
     if subject["kind"] == "requirements" {
         let mut out = subject.clone();
         if let Some(questions) = out["questions"].as_array_mut() {
@@ -620,7 +728,15 @@ pub(crate) struct RespondParams {
     /// A help request's chosen option (`option_{n}`), with `response: accept`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// The test command card: the lint command the person confirms with the test command
+    /// (as typed; empty confirms none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_command: Option<String>,
 }
+
+/// The principal Lawh answers gates as (`tammad`'s own Lawh bridge). Transport-derived
+/// principals are `local-uid:*` or a remote device's, so no IPC caller can claim it.
+pub const LAWH_PRINCIPAL: &str = "tammad.lawh";
 
 /// The task kinds a caller without Tamma Desktop's session (the benchmark kit's `tamma
 /// unattended approvals`) may answer: workflow gates (push, pull request, merge and other
@@ -641,6 +757,14 @@ pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
 impl Workflows {
     /// `task.inbox`: the same projection backs listing, counts and badges.
     pub fn task_inbox(&self, raw: Value) -> Result<Value> {
+        self.task_inbox_with_local_hook_details(raw, false)
+    }
+
+    pub(crate) fn task_inbox_with_local_hook_details(
+        &self,
+        raw: Value,
+        local: bool,
+    ) -> Result<Value> {
         let p: InboxParams = parse(raw)?;
         let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
         let state = p.state.unwrap_or_else(|| "pending".into());
@@ -659,7 +783,7 @@ impl Workflows {
             let tasks: Vec<Value> = rows
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
-                .map(|t| {
+                .map(|t| -> Result<Value> {
                     let created = time::OffsetDateTime::parse(
                         &t.created_at,
                         &time::format_description::well_known::Rfc3339,
@@ -667,15 +791,32 @@ impl Workflows {
                     .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
                     .unwrap_or(now_ms);
                     let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    if t.subject["kind"] == crate::git_commit_push::DEFINITION_ID
+                        && (!local || t.state != "pending")
+                    {
+                        v["subject"] = event_subject(&t.subject);
+                    }
                     if t.kind == crate::test_command::KIND && t.state == "pending" {
                         // The commands to confirm, for the person (never in an event).
-                        v["subject"]["candidates"] = self.test_command_candidates(c, &t);
+                        let (candidates, lint) = self.test_command_candidates(c, &t);
+                        v["subject"]["candidates"] = candidates;
+                        v["subject"]["lint_candidates"] = lint;
+                    }
+                    if t.subject["kind"] == crate::done_gates::NOT_DONE {
+                        let subject = &mut v["subject"];
+                        if subject["needs_confirmation"].is_null() {
+                            subject["needs_confirmation"] = json!(get_bookmark(c, &t.bookmark_id)?
+                                .is_some_and(|bm| crate::done_gates::needs_command_confirmation(
+                                    &bm.request
+                                )));
+                        }
+                        v["options"] = options_for(&t.kind, true, subject, &t.summary, &t.reason);
                     }
                     v["age_ms"] = json!((now_ms - created).max(0));
                     v["actionable"] = json!(t.state == "pending");
-                    v
+                    Ok(v)
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let pending: i64 = c.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE state = 'pending'",
                 [],
@@ -731,9 +872,28 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            // An open point in the requirements is the person's to settle: never an agent's,
-            // Tamma's or a schedule's.
+            // An open point in the requirements or a worktree dependency install is the person's
+            // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
+            let bookmark = get_bookmark(tx, &task.bookmark_id)?;
+            let not_done = bookmark.as_ref().filter(|bm| {
+                bm.gate == "user_escalation" && bm.subject_id == crate::done_gates::NOT_DONE
+            });
+            let confirm_completion = not_done.is_some_and(|bm| bm.request["confirm_completion"] == true);
+            let confirm_commands = not_done.is_some() && p.response == TaskResponse::Accept && !confirm_completion;
+            if confirm_completion && p.response == TaskResponse::Accept && !crate::done_gates::by_person(principal) {
+                return Err(WorkflowError::invalid("Only a person can confirm completion."));
+            }
+            if confirm_commands {
+                if !not_done.is_some_and(|bm| crate::done_gates::needs_command_confirmation(&bm.request)) {
+                    return Err(WorkflowError::invalid("No commands need confirmation. Choose Check again or Stop run."));
+                }
+                if !crate::done_gates::by_person(principal) {
+                    return Err(WorkflowError::invalid("Only a person can confirm commands."));
+                }
+            }
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
@@ -746,11 +906,8 @@ impl Workflows {
                 {
                     return Err(WorkflowError::invalid("peer message requests can only be allowed (accept) or denied (reject)"));
                 }
-                TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
+                TaskResponse::RequestRevision if not_done.is_none() && p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
                     return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
-                }
-                TaskResponse::Accept if task.kind == "escalation" => {
-                    return Err(WorkflowError::invalid("an escalated subject cannot be accepted; request a revision or reject it"));
                 }
                 TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
                     return Err(WorkflowError::invalid("clarification answers are required"));
@@ -765,6 +922,17 @@ impl Workflows {
                     return Err(WorkflowError::invalid("accept the work as it is, try the review again, or reject it"));
                 }
                 _ => {}
+            }
+            // The person's reply in their own words ("PATCH in scope") adds what it asks for
+            // to their request, and the approved requirements gain a criterion for it.
+            if p.response == TaskResponse::RequestRevision && crate::done_gates::by_person(principal) {
+                let feedback = p.feedback.as_deref().filter(|f| !f.trim().is_empty());
+                if let Some(feedback) = feedback {
+                    if crate::asked::load(tx, &task.workflow_id)?.is_some() {
+                        let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                        crate::asked::add_reply(tx, &wf, &task.task_id, feedback)?;
+                    }
+                }
             }
             if task.kind == "governance_change" && !principal.starts_with("local-uid:") {
                 return Err(WorkflowError::coded(
@@ -837,8 +1005,7 @@ impl Workflows {
                 if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
                     return Err(conflict("was already decided"));
                 }
-                let orig_bm = get_bookmark(tx, &task.bookmark_id)?
-                    .ok_or_else(|| WorkflowError::internal("escalated bookmark vanished"))?;
+                let orig_bm = require_bookmark(tx, &task.bookmark_id)?;
                 let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
                 let rev_str = task.revision.to_string();
                 let esc_gate = Gate {
@@ -936,7 +1103,7 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            let decision = json!({
+            let mut decision = json!({
                 "decision": p.response.as_str(),
                 "feedback": p.feedback,
                 "reason": p.reason,
@@ -945,6 +1112,15 @@ impl Workflows {
                 "by": principal,
                 "task_revision": task.revision,
             });
+            // An answer given in Lawh carries no text, so any `feedback` or `reason` on it is
+            // Tamma's wording. Marked from the principal, never the payload, so no caller can
+            // hide a person's own words as Tamma's.
+            if principal == LAWH_PRINCIPAL && (p.feedback.is_some() || p.reason.is_some()) {
+                decision["system_note"] = json!(true);
+            }
+            if confirm_commands {
+                decision["confirm_commands"] = json!(true);
+            }
             let changed = tx.execute(
                 "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
                     resolved_by = ?4, updated_at = ?5
@@ -991,7 +1167,7 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            if let Some(bm) = get_bookmark(tx, &task.bookmark_id)? {
+            if let Some(bm) = bookmark {
                 if bm.gate == "user_escalation" {
                     if let Some(orig_bm_id) = bm.request["escalated_from_bookmark_id"].as_str() {
                         tx.execute(
@@ -1006,14 +1182,14 @@ impl Workflows {
                         params![task.workflow_id, now],
                     )?;
                     if moved == 1 {
-                        crate::engine::emit_resumed_event(tx, &wf, principal)?;
-                        // "Check again" on a run held as not done: its issue intake follows the
-                        // run again, as `workflow.resume` does.
-                        if bm.subject_id == crate::done_gates::NOT_DONE
-                            && p.response == TaskResponse::RequestRevision
-                        {
+                        if bm.subject_id == crate::done_gates::NOT_DONE && matches!(
+                            p.response, TaskResponse::RequestRevision | TaskResponse::Accept
+                        ) {
+                            crate::done_gates::resume(tx, &wf, &bm, principal, p.feedback.as_deref(), false, &now)?;
                             crate::intake::follow_resumed_run(tx, &task.workflow_id, &now)?;
                         }
+                        let resumed = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                        crate::engine::emit_resumed_event(tx, &resumed, principal)?;
                     }
                 }
             }
@@ -1120,5 +1296,67 @@ impl Workflows {
             }
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod answered_by_tests {
+    use super::*;
+
+    #[test]
+    fn names_who_answered_each_card() {
+        let none = json!({"decision": "accept"});
+        assert_eq!(answered_by("local-uid:501", &none), "person");
+        // `local` is the default `by` of a person's answer, not Tamma.
+        assert_eq!(answered_by("local", &none), "person");
+        assert_eq!(answered_by("orc:proj:orc-1", &none), "orchestrator");
+        assert_eq!(answered_by("tutorial", &none), "tamma");
+        let superseded = json!({"decision": "superseded"});
+        assert_eq!(answered_by("superseded", &superseded), "tamma");
+        assert_eq!(answered_by("local", &superseded), "tamma");
+        // Tamma accepted within the dial on the Orchestrator's behalf: the decider answered,
+        // named by the decision module's own closed set.
+        for (decider, by) in [
+            ("rules", "rules"),
+            ("local_model", "local_model"),
+            ("fast_decisions", "fast_decisions"),
+            ("llm_judged", "llm_judged"),
+            ("user", "person"),
+        ] {
+            let ruled = json!({"decision": "accept", "decider": decider});
+            assert_eq!(answered_by("orc:proj:orc-1", &ruled), by, "{decider}");
+        }
+        // The Orchestrator's own answer to an agent's ask, whoever's principal carries it.
+        let routed = json!({"decision": "accept", "decider": "orchestrator"});
+        assert_eq!(answered_by("local", &routed), "orchestrator");
+        // An unknown decider is never passed through.
+        let odd = json!({"decision": "accept", "decider": "something-else"});
+        assert_eq!(answered_by("orc:proj:orc-1", &odd), "orchestrator");
+    }
+}
+
+#[cfg(test)]
+mod decision_option_regression {
+    use super::*;
+
+    #[test]
+    fn cards_that_request_changes_recommend_revision() {
+        for (kind, subject, summary) in [
+            ("acceptance", json!({"verdict": "request_changes"}), ""),
+            (
+                "escalation",
+                json!({"kind": "lifecycle"}),
+                "Request a revision or reject.",
+            ),
+        ] {
+            let options = options_for(kind, false, &subject, summary, "");
+            let recommended = options
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["recommended"] == true)
+                .unwrap();
+            assert_eq!(recommended["id"], "request_revision");
+        }
     }
 }

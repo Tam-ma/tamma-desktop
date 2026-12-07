@@ -33,7 +33,7 @@ pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
     tool_path::install_long_path_expander(crate::win_short_path::long_path);
     #[cfg(windows)]
     let registry: Option<std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry>> =
-        Some(std::sync::Arc::new(crate::win_env::SystemRegistry));
+        Some(std::sync::Arc::new(tamma_core::tool_path::SystemRegistry));
     // Read-only, to tell a desktop app installed without its command-line tool.
     #[cfg(windows)]
     tool_path::install_app_registry(std::sync::Arc::new(crate::win_env::SystemApps));
@@ -110,7 +110,7 @@ pub fn refresh(force: bool) -> Value {
         log_state(None);
         return json!({ "refreshed": false, "changed": false });
     };
-    log_state(r.changed.then_some(&r));
+    log_refresh(&r);
     json!({
         "refreshed": r.fresh,
         "changed": r.changed,
@@ -136,17 +136,29 @@ pub fn watch(
     debounce: Duration,
     on_change: impl Fn(&Refreshed) + Send + 'static,
 ) -> std::io::Result<Watching> {
-    use notify::{RecursiveMode, Watcher};
+    watch_with::<notify::RecommendedWatcher>(cache, debounce, notify::Config::default(), on_change)
+}
+
+fn watch_with<W: notify::Watcher + Send + 'static>(
+    cache: &'static ToolPathCache,
+    debounce: Duration,
+    config: notify::Config,
+    on_change: impl Fn(&Refreshed) + Send + 'static,
+) -> std::io::Result<Watching> {
+    use notify::RecursiveMode;
     let (send, recv) = std::sync::mpsc::channel::<()>();
     let nudge = send.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            let _ = send.send(());
-        }
-    })
+    let mut watcher = W::new(
+        move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                let _ = send.send(());
+            }
+        },
+        config,
+    )
     .map_err(std::io::Error::other)?;
     let mut watched: Vec<PathBuf> = Vec::new();
-    let rewatch = move |watcher: &mut notify::RecommendedWatcher, watched: &mut Vec<PathBuf>| {
+    let rewatch = move |watcher: &mut W, watched: &mut Vec<PathBuf>| {
         let now = cache.watched_dirs();
         for gone in watched.iter().filter(|d| !now.contains(d)) {
             let _ = watcher.unwatch(gone);
@@ -186,13 +198,17 @@ pub fn watch(
     Ok(Watching { thread, nudge })
 }
 
+fn log_refresh(result: &Refreshed) {
+    log_state(result.changed.then_some(result));
+}
+
 /// Starts the watcher for the installed cache, logging each change; on Windows, also hears
 /// `WM_SETTINGCHANGE` for the environment (an installer changed `Path`). Nothing on Linux.
 pub fn start_watching() {
     let Some(cache) = tool_path::global() else {
         return;
     };
-    let watching = match watch(cache, WATCH_DEBOUNCE, |r| log_state(r.changed.then_some(r))) {
+    let watching = match watch(cache, WATCH_DEBOUNCE, log_refresh) {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(error = %e, "could not watch the tool install folders");
@@ -241,18 +257,27 @@ mod tests {
         assert!(cache.watched_dirs().contains(&local_bin));
 
         let (seen, changes) = mpsc::channel();
-        let _watch = watch(cache, Duration::from_millis(200), move |_| {
-            let _ = seen.send(());
-        })
-        .unwrap();
-        // Give the watcher a moment to start, then install.
-        std::thread::sleep(Duration::from_millis(500));
         let claude = local_bin.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\necho 2.1.0\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        changes
-            .recv_timeout(Duration::from_secs(15))
-            .expect("the install folder change was seen");
+        let expected = claude.clone();
+        // PollWatcher completes its initial directory scan before watch() returns. A file
+        // published after that scan remains observable even if the worker is descheduled.
+        let _watching = watch_with::<notify::PollWatcher>(
+            cache,
+            Duration::ZERO,
+            notify::Config::default().with_poll_interval(Duration::from_millis(100)),
+            move |change| {
+                if change.fresh && lookup(cache).as_ref() == Some(&expected) {
+                    let _ = seen.send(());
+                }
+            },
+        )
+        .unwrap();
+        let staged = home.join("claude");
+        std::fs::write(&staged, "#!/bin/sh\necho 2.1.0\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(staged, &claude).unwrap();
+
+        changes.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(lookup(cache), Some(claude));
     }
 }
@@ -330,15 +355,29 @@ mod windows_tests {
         assert!(cache.watched_dirs().contains(&local_bin));
         assert_eq!(lookup(cache, "claude"), None);
         let (seen, changes) = mpsc::channel();
-        let _watching = watch(cache, Duration::from_millis(200), move |_| {
-            let _ = seen.send(());
-        })
+        let executable = local_bin.join("claude.exe");
+        let expected = executable.clone();
+        let _watching = watch_with::<notify::PollWatcher>(
+            cache,
+            Duration::ZERO,
+            notify::Config::default().with_poll_interval(Duration::from_millis(100)),
+            move |change| {
+                if change.fresh && lookup(cache, "claude").as_ref() == Some(&expected) {
+                    let _ = seen.send(());
+                }
+            },
+        )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        std::fs::write(local_bin.join("claude.exe"), b"MZ").unwrap();
+        let staged = root.join("claude.exe");
+        std::fs::write(&staged, b"MZ").unwrap();
+        std::fs::rename(staged, &executable).unwrap();
         changes
             .recv_timeout(Duration::from_secs(15))
             .expect("the install folder change was seen");
         assert_eq!(lookup(cache, "claude"), Some(local_bin.join("claude.exe")));
     }
 }
+
+#[cfg(test)]
+#[path = "tool_path/tests/diagnostics.rs"]
+mod diagnostics;

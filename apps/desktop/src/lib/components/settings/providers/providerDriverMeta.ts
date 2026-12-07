@@ -23,7 +23,6 @@ export interface ProviderDriverMeta {
   readonly shortLabel: string;
   readonly installHint?: string;
   readonly available?: boolean;
-  readonly featured: boolean;
   readonly defaultBinary: string;
   readonly loginCommandDisplay: string;
   readonly profileEnvVar: string | null;
@@ -38,7 +37,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "claudeAgent",
     label: "Claude Code",
     shortLabel: "Claude",
-    featured: true,
     defaultBinary: "claude",
     loginCommandDisplay: "claude auth login",
     profileEnvVar: "CLAUDE_CONFIG_DIR",
@@ -51,7 +49,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "codex",
     label: "Codex",
     shortLabel: "Codex",
-    featured: true,
     defaultBinary: "codex",
     loginCommandDisplay: "codex login",
     profileEnvVar: "CODEX_HOME",
@@ -64,7 +61,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "gemini",
     label: "Gemini CLI",
     shortLabel: "Gemini",
-    featured: true,
     defaultBinary: "gemini",
     loginCommandDisplay: "gemini",
     profileEnvVar: "GEMINI_HOME",
@@ -77,7 +73,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "cursor",
     label: "Cursor Agent",
     shortLabel: "Cursor",
-    featured: true,
     defaultBinary: "cursor-agent",
     loginCommandDisplay: "cursor-agent login",
     profileEnvVar: "CURSOR_CONFIG_DIR",
@@ -90,7 +85,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "opencode",
     label: "OpenCode",
     shortLabel: "OpenCode",
-    featured: true,
     defaultBinary: "opencode",
     loginCommandDisplay: "opencode auth login",
     profileEnvVar: null,
@@ -103,7 +97,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "pi",
     label: "Pi",
     shortLabel: "Pi",
-    featured: false,
     defaultBinary: "pi",
     loginCommandDisplay: "pi",
     profileEnvVar: "PI_CODING_AGENT_DIR",
@@ -116,7 +109,6 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     driverKind: "antigravity",
     label: "Antigravity",
     shortLabel: "Antigravity",
-    featured: false,
     defaultBinary: "agy",
     loginCommandDisplay: "agy acp --login",
     profileEnvVar: "GEMINI_HOME",
@@ -137,8 +129,6 @@ export function installDocsFor(driver: string): string | null {
   return url.startsWith("https://") ? url : null;
 }
 
-export const FEATURED_DRIVERS: readonly ProviderDriverMeta[] = ALL_CLI_DRIVERS.filter((d) => d.featured);
-export const MORE_DRIVERS: readonly ProviderDriverMeta[] = ALL_CLI_DRIVERS.filter((d) => !d.featured);
 
 const BY_KIND = new Map<string, ProviderDriverMeta>(ALL_CLI_DRIVERS.map((d) => [d.driverKind, d]));
 
@@ -149,7 +139,7 @@ export function registryDrivers(response: unknown): ProviderDriverMeta[] {
     if (!agent || typeof agent.id !== "string" || !/^[a-z0-9-]{1,48}$/.test(agent.id) || typeof agent.name !== "string") continue;
     const item: ProviderDriverMeta = {
       driverKind: `acpRegistry:${agent.id}`, label: agent.name, shortLabel: agent.name,
-      defaultBinary: agent.binary ?? agent.id, featured: false,
+      defaultBinary: agent.binary ?? agent.id,
       available: Boolean(agent.binary), installHint: agent.install ?? "",
       profileEnvVar: agent.profile_env ?? null, summary: "", loginCommandDisplay: "",
       customModelPlaceholder: "", docsUrl: agent.docs ?? "", defaultAccent: "#657b8a",
@@ -180,10 +170,6 @@ export function canonicalDriverKind(raw: string): ProviderDriverKind | null {
 export function getDriverMeta(driver: string): ProviderDriverMeta | undefined {
   const canonical = canonicalDriverKind(driver);
   return canonical ? BY_KIND.get(canonical) : undefined;
-}
-
-export function isSupportedCliDriver(driver: string): boolean {
-  return canonicalDriverKind(driver) !== null;
 }
 
 export const ACCENT_COLOR_PRESETS: readonly string[] = [

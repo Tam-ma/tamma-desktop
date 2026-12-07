@@ -9,6 +9,7 @@
   finishing, the same screens open again read-only for review.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { tick as nextTick } from "svelte";
   import { Dialog } from "bits-ui";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -338,7 +339,7 @@
       <Dialog.Description class="mt-3 text-[13px] leading-relaxed">{t("tutorial.s8.warning")}</Dialog.Description>
       <label class="mt-4 flex items-center gap-2 text-xs text-muted">
         {t("tutorial.s8.newLevel")}
-        <input class="field !h-7 !w-16 font-mono" value="95" disabled />
+        <input {...plainText} class="field !h-7 !w-16 font-mono" value="95" disabled />
       </label>
       <p class="mt-2 text-xs text-muted">{t("tutorial.s8.practiceOnly")}</p>
       <div class="mt-6 flex flex-wrap justify-end gap-2">

@@ -355,5 +355,5 @@ pub fn sign_envelope_for_tests(
         payload_b64: URL_SAFE_NO_PAD.encode(payload_bytes),
         signature_b64: URL_SAFE_NO_PAD.encode(sig.to_bytes()),
     };
-    serde_json::to_vec(&env).map_err(|e| EnvelopeError::MalformedJson(e.to_string()))
+    Ok(serde_json::to_vec(&env).expect("a signed envelope serializes"))
 }

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,9 @@ pub enum ErrorKind {
     Unavailable,
     /// The request does not fit the model's context window.
     ContextOverflow,
+    /// The provider refused the request itself as malformed (HTTP 400/422): another account
+    /// would refuse the same request, so it never goes to the next one.
+    InvalidRequest,
     /// A provider-side or local spend cap refused the request.
     BudgetExceeded,
     /// The driver does not support the requested operation (no effect happened).
@@ -44,12 +48,25 @@ pub enum ErrorKind {
     /// separate Antigravity account on an `agy` that shares one sign-in). Not a sign-in
     /// problem: the account is set aside, with [`ProviderError::code`] saying why.
     CannotRun,
+    /// The account cannot serve the model the turn asked for ("model is unavailable", "model
+    /// not found", HTTP 404): another model or account takes the work, and this account's
+    /// model is set aside for a while ([`crate::usage::UsageState::model_unavailable`]).
+    ModelUnavailable,
     Unknown,
 }
 
 impl ErrorKind {
     pub fn is_transient(self) -> bool {
         matches!(self, ErrorKind::RateLimited | ErrorKind::Unavailable)
+    }
+
+    /// The account stopped for a reason another account does not share: the work moves on and
+    /// continues there, even when tools already ran (the next account is told what was done).
+    pub fn hands_over_mid_work(self) -> bool {
+        matches!(
+            self,
+            ErrorKind::QuotaExhausted | ErrorKind::ModelUnavailable
+        )
     }
 }
 
@@ -255,6 +272,12 @@ pub struct Capabilities {
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
     pub enforces_max_turns: bool,
+    /// The driver wraps every agent shell command it runs in Tamma's verified OS sandbox when
+    /// one is active for the turn (`CLAUDE_CODE_SHELL_PREFIX` for Claude Code `stream_json`).
+    /// Drivers that report `false` (Codex, ACP without client terminal, etc.) keep
+    /// `sandbox_verified = false` (strict fail-closed).
+    #[serde(default)]
+    pub supports_command_sandbox: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -278,6 +301,7 @@ impl Capabilities {
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
             enforces_max_turns: false,
+            supports_command_sandbox: false,
             notes: Vec::new(),
         }
     }
@@ -581,6 +605,10 @@ pub struct TurnRequest {
     /// Reasoning options the person chose for this turn (see [`ProviderDriver::model_options`]).
     #[serde(default)]
     pub options: Option<TurnOptions>,
+    /// The turn may start no native sub-agent (Claude's `Task` / `Agent`, Codex's collab
+    /// agents): an Orchestrator turn, whose sub-agents run on threads of their own.
+    #[serde(default)]
+    pub no_native_agents: bool,
 }
 
 impl TurnRequest {
@@ -604,6 +632,7 @@ impl TurnRequest {
             allowed_tools: None,
             max_turns: None,
             options: None,
+            no_native_agents: false,
         }
     }
 
@@ -778,6 +807,10 @@ pub struct TurnOutcome {
     /// The turn was exactly one model request (its prompt size is known per request).
     #[serde(default)]
     pub single_request: bool,
+    /// True if any tool or command activity was observed during the turn (including drivers that
+    /// manage their own internal execution context such as non-streaming ACP).
+    #[serde(default)]
+    pub tool_activity: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -823,8 +856,10 @@ pub trait ProviderDriver: Send + Sync + Debug {
         false
     }
 
-    /// Account model catalog discovery. Quiet: never creates a model session,
-    /// runs hooks, opens a browser or spends. Never called by background health checks.
+    /// Account model catalog discovery. Quiet: never sends a prompt, opens a browser or
+    /// spends (an ACP agent may need a fresh session to list its models; it is deleted
+    /// afterwards when the agent can). Never called by background health checks.
+    /// `Unsupported` means the tool has no model list, never that the list call failed.
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
@@ -950,6 +985,11 @@ pub struct ApprovalRequest {
     /// Harness-proposed permission updates for an "allow for this session" answer.
     #[serde(default)]
     pub suggestions: Option<serde_json::Value>,
+    /// The harness whose tool names `tool_name` is one of: the gate maps a name only within
+    /// its own harness's set ([`crate::tool_actions::resolve`]). `None` for a request in one
+    /// of the gate's own shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_set: Option<crate::tool_actions::ToolSet>,
 }
 
 /// The answer to an [`ApprovalRequest`].
@@ -957,11 +997,7 @@ pub struct ApprovalRequest {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
-    /// Allow, and auto-allow the same tool for the rest of this session.
-    AllowSession,
-    Deny {
-        reason: String,
-    },
+    Deny { reason: String },
 }
 
 impl ApprovalDecision {
@@ -1002,14 +1038,24 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        /// The harness whose tool names `name` is one of, as on its approval requests
+        /// ([`ApprovalRequest::tool_set`]), so the call's act events name the action the gate
+        /// would decide for it. Never sent to clients.
+        #[serde(skip)]
+        tool_set: Option<crate::tool_actions::ToolSet>,
     },
     ToolCallCompleted {
         call_id: String,
         output: String,
         is_error: bool,
+        /// The command's exit status, when the harness reports one (Codex `exitCode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     ApprovalRequested(ApprovalRequest),
     UserQuestionRequested(UserQuestionRequest),
+    /// What the harness reported loaded for its session (names and statuses only).
+    SessionInventory(SessionInventory),
     RateLimitObserved {
         /// Harness status (`allowed`, `allowed_warning`, `rejected`, …).
         status: String,
@@ -1024,6 +1070,36 @@ pub enum TurnEvent {
     UsageUpdated(TokenUsage),
     TurnCompleted(TurnOutcome),
     TurnFailed(ProviderError),
+}
+
+/// What a harness reported loaded for its session: its MCP servers with their status, and its
+/// plugins, skills, slash commands and sub-agents by name. Names only, never their contents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInventory {
+    /// `(server name, status)` as the harness reports it (`connected`, `failed`, `needs-auth`…).
+    #[serde(default)]
+    pub mcp_servers: Vec<(String, String)>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    /// How many tools the harness offers the model.
+    #[serde(default)]
+    pub tools: usize,
+}
+
+impl SessionInventory {
+    /// True when the harness reported any plugin, skill, slash command or sub-agent.
+    pub fn has_extensions(&self) -> bool {
+        !(self.plugins.is_empty()
+            && self.skills.is_empty()
+            && self.slash_commands.is_empty()
+            && self.agents.is_empty())
+    }
 }
 
 /// Receives [`TurnEvent`]s as they happen. Must not block for long: it runs on the turn loop.
@@ -1092,11 +1168,24 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
-    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
-    /// with a policy re-checks refusals and requests that must ask a person.
-    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
-        true
+    /// [`Self::decide`], and whether the call it allows may change something. A handler that
+    /// cannot tell how a call was allowed counts every allowed call but a file read, search or
+    /// listing; one with the rules says `false` only for a read the rules ran by themselves.
+    fn decide_judged(&self, req: &ApprovalRequest) -> (ApprovalDecision, bool) {
+        let decision = self.decide(req);
+        let may_change = decision.is_allow() && !reads_files_only(req);
+        (decision, may_change)
     }
+}
+
+/// A file read, search or listing by its tool alone (its arguments unread). Only a tool the
+/// gate knows for this tool set: an unknown one may do anything.
+pub fn reads_files_only(req: &ApprovalRequest) -> bool {
+    matches!(
+        crate::tool_actions::resolve(req),
+        crate::tool_actions::ToolAction::Request(r)
+            if matches!(r.tool_name.as_str(), "Read" | "Grep" | "Glob")
+    )
 }
 
 /// The fail-closed default: every tool request is denied.
@@ -1270,6 +1359,19 @@ pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
     /// Rate-limit state the tool reported during the turn (copied off the event stream).
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    /// True once any tool call event has been streamed during the current attempt.
+    tool_activity: Arc<AtomicBool>,
+    /// True once the current attempt was allowed a tool call that may change something
+    /// (anything but reading files): its work can no longer be called read-only.
+    side_effects_allowed: Arc<AtomicBool>,
+    /// The tools the current attempt used, in order (bounded): what a next account is told
+    /// when this attempt stops partway.
+    tool_log: Arc<Mutex<ToolLog>>,
+    /// The turn's tokens so far: the last `UsageUpdated` (no driver emits deltas, only running
+    /// totals), so a turn that fails or is cancelled still has its spent tokens recorded. Cursor,
+    /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
+    /// theirs records none.
+    usage: Arc<Mutex<Option<TokenUsage>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1278,7 +1380,20 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Per-turn verified OS sandbox controller shared with the approval evaluator.
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
+    /// Anchor (PID + start time) recorded for the spawned agent process of this turn.
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
+    /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
+    xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
+    claude_config_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
+    cli: CliSlot,
 }
+
+/// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
+pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
 
 impl Debug for TurnExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1306,31 +1421,181 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
-/// Passes every event on and keeps a copy of rate-limit reports for the usage store.
+/// The tool calls of one attempt: the newest [`TOOL_LOG_MAX`], and how many older ones were
+/// dropped to keep it at that.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolLog {
+    pub calls: Vec<ToolLogEntry>,
+    pub dropped: usize,
+}
+
+/// One tool call of an attempt, as a next account is told about it: the tool, what it was
+/// aimed at (a command, a path, or its input's keys and values) and how it ended. Bounded,
+/// redacted text only ([`crate::record_text::shown`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLogEntry {
+    pub call_id: String,
+    pub name: String,
+    /// The whole command a shell tool ran, the path a file tool used, or else the input's
+    /// keys and values (`key: value, …`); empty when the input had nothing to show.
+    pub target: String,
+    /// `None` while the call had not finished when the attempt stopped.
+    pub outcome: Option<ToolOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutcome {
+    pub is_error: bool,
+    /// The first line of the tool's output (bounded).
+    pub first_line: String,
+}
+
+/// Calls kept per attempt (the newest are kept).
+pub const TOOL_LOG_MAX: usize = 64;
+/// Longest command kept (all its lines, redacted).
+const TOOL_COMMAND_MAX: usize = 500;
+const TOOL_TEXT_MAX: usize = 200;
+/// Longest value kept for one key of an input summary.
+const TOOL_VALUE_MAX: usize = 60;
+
+/// A string field, or an argv array joined with spaces.
+fn text_field(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+/// What a tool call was aimed at: the whole command, a path, or else a summary of its input's
+/// keys and values, so a call to any tool says what it did.
+fn tool_target(input: &serde_json::Value) -> String {
+    use crate::record_text::{shown, HIDDEN};
+    if let Some(command) = ["command", "cmd"]
+        .iter()
+        .find_map(|k| text_field(&input[*k]))
+    {
+        return crate::record_command::shown_command(&command, TOOL_COMMAND_MAX);
+    }
+    if let Some(path) = ["file_path", "path", "notebook_path", "pattern", "url"]
+        .iter()
+        .find_map(|k| text_field(&input[*k]))
+    {
+        return shown(&path, TOOL_TEXT_MAX);
+    }
+    let serde_json::Value::Object(map) = input else {
+        return match input {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => shown(s, TOOL_TEXT_MAX),
+            other => shown(&other.to_string(), TOOL_TEXT_MAX),
+        };
+    };
+    let parts: Vec<String> = map
+        .iter()
+        .map(|(key, value)| {
+            let name = shown(key, TOOL_VALUE_MAX);
+            if crate::record_text::is_secret_name(key) {
+                return format!("{name}: {HIDDEN}");
+            }
+            let value = match value {
+                serde_json::Value::String(s) => format!("\"{}\"", shown(s, TOOL_VALUE_MAX)),
+                serde_json::Value::Array(items) => format!("[{} item(s)]", items.len()),
+                serde_json::Value::Object(_) => "{…}".to_owned(),
+                other => other.to_string(),
+            };
+            format!("{name}: {value}")
+        })
+        .collect();
+    let summary = parts.join(", ");
+    if summary.chars().count() <= TOOL_TEXT_MAX {
+        summary
+    } else {
+        let mut cut: String = summary.chars().take(TOOL_TEXT_MAX - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Passes every event on and keeps a copy of rate-limit reports and the turn's latest usage
+/// for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    tool_activity: Arc<AtomicBool>,
+    tool_log: Arc<Mutex<ToolLog>>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 impl TurnEventSink for RateLimitTap {
     fn on_event(&self, event: TurnEvent) {
-        if let TurnEvent::RateLimitObserved {
-            status,
-            window_id,
-            resets_at_ms,
-            utilization,
-        } = &event
-        {
-            if let Ok(mut seen) = self.seen.lock() {
-                if seen.len() < 256 {
-                    seen.push(ObservedRateLimit {
-                        status: status.clone(),
-                        window_id: window_id.clone(),
-                        resets_at_ms: *resets_at_ms,
-                        utilization: *utilization,
+        match &event {
+            TurnEvent::RateLimitObserved {
+                status,
+                window_id,
+                resets_at_ms,
+                utilization,
+            } => {
+                if let Ok(mut seen) = self.seen.lock() {
+                    if seen.len() < 256 {
+                        seen.push(ObservedRateLimit {
+                            status: status.clone(),
+                            window_id: window_id.clone(),
+                            resets_at_ms: *resets_at_ms,
+                            utilization: *utilization,
+                        });
+                    }
+                }
+            }
+            TurnEvent::ToolCallStarted {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if log.calls.len() == TOOL_LOG_MAX {
+                        log.calls.remove(0);
+                        log.dropped += 1;
+                    }
+                    log.calls.push(ToolLogEntry {
+                        call_id: call_id.clone(),
+                        name: crate::record_text::shown(name, TOOL_TEXT_MAX),
+                        target: tool_target(input),
+                        outcome: None,
                     });
                 }
             }
+            TurnEvent::ToolCallCompleted {
+                call_id,
+                output,
+                is_error,
+                ..
+            } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if let Some(entry) = log.calls.iter_mut().rev().find(|e| &e.call_id == call_id)
+                    {
+                        let line = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        entry.outcome = Some(ToolOutcome {
+                            is_error: *is_error,
+                            first_line: crate::record_text::shown(line, TOOL_TEXT_MAX),
+                        });
+                    }
+                }
+            }
+            TurnEvent::UsageUpdated(u) => {
+                if let Ok(mut usage) = self.usage.lock() {
+                    *usage = Some(*u);
+                }
+            }
+            _ => {}
         }
         self.inner.on_event(event);
     }
@@ -1339,12 +1604,22 @@ impl TurnEventSink for RateLimitTap {
 impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
+        let tool_activity = Arc::new(AtomicBool::new(false));
+        let tool_log = Arc::new(Mutex::new(ToolLog::default()));
+        let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
+            tool_activity: tool_activity.clone(),
+            tool_log: tool_log.clone(),
+            usage: usage.clone(),
         });
         TurnExecutionContext {
             rate_limits,
+            tool_activity,
+            side_effects_allowed: Arc::new(AtomicBool::new(false)),
+            tool_log,
+            usage,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1352,7 +1627,64 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            sandbox: Arc::default(),
+            agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
+            xdg_config_home: Arc::default(),
+            claude_config_dir: Arc::default(),
+            cli: Arc::default(),
         }
+    }
+
+    pub fn with_cli_slot(mut self, slot: CliSlot) -> Self {
+        self.cli = slot;
+        self
+    }
+
+    /// Records the provider CLI this dispatch runs, before running it.
+    pub fn record_cli(&self, cli: crate::detect::TurnCli) {
+        *self.cli.lock().unwrap_or_else(|p| p.into_inner()) = Some(cli);
+    }
+
+    pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.xdg_config_home = slot;
+        self
+    }
+
+    /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
+    pub fn record_xdg_config_home(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+    }
+
+    pub fn with_claude_config_dir_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.claude_config_dir = slot;
+        self
+    }
+
+    /// Records the child's effective `CLAUDE_CONFIG_DIR` from `LaunchEnv` before running a turn.
+    pub fn record_claude_config_dir(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.claude_config_dir.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+    }
+
+    /// Shares an explicit [`TurnAnchorSlot`] so the turn host sees the agent PID + start time
+    /// recorded by the driver at spawn.
+    pub fn with_agent_anchor(mut self, slot: crate::run_ports::TurnAnchorSlot) -> Self {
+        self.agent_anchor = slot;
+        self
+    }
+
+    /// Records the spawned agent process's PID and OS start time as the ancestry anchor for this
+    /// turn.
+    pub fn record_agent_pid(&self, pid: u32) {
+        self.agent_anchor.record(pid);
+    }
+
+    /// Returns the recorded agent process anchor for this turn, if any.
+    pub fn agent_anchor(&self) -> Option<crate::run_ports::ProcessAnchor> {
+        self.agent_anchor.get()
     }
 
     pub fn with_approvals(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
@@ -1394,19 +1726,53 @@ impl TurnExecutionContext {
             .unwrap_or_default()
     }
 
+    /// Takes the tokens the current attempt reported so far (its last running total).
+    pub fn take_usage(&self) -> Option<TokenUsage> {
+        self.usage.lock().ok().and_then(|mut u| u.take())
+    }
+
+    /// Resets per-attempt tool activity tracking (and the attempt's tool log) before a dispatch
+    /// attempt starts.
+    pub fn reset_tool_activity(&self) {
+        self.tool_activity.store(false, Ordering::Relaxed);
+        self.side_effects_allowed.store(false, Ordering::Relaxed);
+        if let Ok(mut log) = self.tool_log.lock() {
+            *log = ToolLog::default();
+        }
+    }
+
+    /// Takes the tools the last attempt used, in order.
+    pub fn take_tool_log(&self) -> ToolLog {
+        self.tool_log
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    /// Returns whether any tool call event has streamed during the current attempt without
+    /// clearing the flag.
+    pub fn saw_tool_activity(&self) -> bool {
+        self.tool_activity.load(Ordering::Relaxed)
+    }
+
+    /// Returns and resets whether any tool call event streamed during the last attempt.
+    pub fn take_tool_activity(&self) -> bool {
+        self.tool_activity.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the current attempt was allowed a tool call that may change something: one a
+    /// person allowed (now or by an earlier session grant), or one the rules ran that does more
+    /// than read ([`ApprovalHandler::decide_judged`]). Reset with [`Self::reset_tool_activity`].
+    pub fn allowed_side_effects(&self) -> bool {
+        self.side_effects_allowed.load(Ordering::Relaxed)
+    }
+
     /// Next pending steer message, if any (non-blocking).
     pub fn try_steer(&self) -> Option<String> {
         if let Some(next) = &self.durable_steer {
             return next();
         }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
-    }
-
-    /// Whether an earlier session grant may answer `req` (no handler: never).
-    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
-        self.approvals
-            .as_ref()
-            .is_some_and(|h| h.session_grant_applies(req))
     }
 
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
@@ -1417,10 +1783,15 @@ impl TurnExecutionContext {
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(handler.decide(&owned));
+            let _ = tx.send(handler.decide_judged(&owned));
         });
-        rx.recv_timeout(self.approval_timeout)
-            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"))
+        let (decision, may_change) = rx
+            .recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
     }
 
     /// Shares a person-wait clock with the approval handler that parks asks for a person.
@@ -1443,6 +1814,26 @@ impl TurnExecutionContext {
             .min(MAX_PERSON_WAIT_CREDIT);
         now.saturating_duration_since(started)
             .saturating_sub(credit)
+    }
+
+    /// Shares a per-turn OS sandbox controller with the approval handler.
+    pub fn with_sandbox_controller(
+        mut self,
+        controller: Arc<crate::sandbox::TurnSandboxController>,
+    ) -> Self {
+        self.sandbox = controller;
+        self
+    }
+
+    /// The per-turn OS command sandbox controller shared between `ProviderHub`, the driver,
+    /// and the approval evaluator.
+    pub fn sandbox_controller(&self) -> &Arc<crate::sandbox::TurnSandboxController> {
+        &self.sandbox
+    }
+
+    /// Whether a verified `Confined` OS sandbox wrapper is actively mounted for this dispatch.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox.is_verified()
     }
 }
 
@@ -1467,6 +1858,144 @@ mod streaming_tests {
     use super::*;
 
     #[test]
+    fn the_tool_log_keeps_each_calls_target_and_first_result_line_per_attempt() {
+        let exec = TurnExecutionContext::default();
+        let start = |id: &str, name: &str, input: serde_json::Value| {
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: id.into(),
+                name: name.into(),
+                input,
+                tool_set: None,
+            });
+        };
+        let done = |id: &str, output: &str, is_error: bool| {
+            exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: id.into(),
+                output: output.into(),
+                is_error,
+                exit_code: None,
+            });
+        };
+        start(
+            "1",
+            "Bash",
+            serde_json::json!({"command": "cargo test\n--quiet"}),
+        );
+        start(
+            "2",
+            "exec_command",
+            serde_json::json!({"cmd": ["git", "status"]}),
+        );
+        start("3", "Read", serde_json::json!({"file_path": "src/lib.rs"}));
+        start(
+            "4",
+            "mcp__linear__save_issue",
+            serde_json::json!({"title": "Fix it", "labels": ["a", "b"], "api_key": "x", "n": 3,
+                               "session": "s", "username": "u"}),
+        );
+        done("1", "\n  test result: ok\nmore", false);
+        done("2", "fatal: not a repo", true);
+        done("unknown", "ignored", false);
+        let log = exec.take_tool_log();
+        assert_eq!(log.dropped, 0);
+        let seen: Vec<_> = log
+            .calls
+            .iter()
+            .map(|t| (t.name.as_str(), t.target.as_str(), t.outcome.clone()))
+            .collect();
+        let ok = |line: &str, is_error| {
+            Some(ToolOutcome {
+                is_error,
+                first_line: line.into(),
+            })
+        };
+        assert_eq!(
+            seen,
+            vec![
+                // The whole command, every line.
+                ("Bash", "cargo test ; --quiet", ok("test result: ok", false)),
+                ("exec_command", "git status", ok("fatal: not a repo", true)),
+                ("Read", "src/lib.rs", None),
+                // A tool with none of the usual keys still says what it did; a credential key's
+                // value is hidden.
+                (
+                    "mcp__linear__save_issue",
+                    "api_key: <hidden>, labels: [2 item(s)], n: 3, session: <hidden>, \
+                     title: \"Fix it\", username: <hidden>",
+                    None
+                ),
+            ]
+        );
+        assert_eq!(exec.take_tool_log(), ToolLog::default());
+
+        // The newest calls are kept, and a new attempt starts with an empty log.
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        exec.reset_tool_activity();
+        assert_eq!(exec.take_tool_log(), ToolLog::default());
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        let log = exec.take_tool_log();
+        assert_eq!(log.calls.len(), TOOL_LOG_MAX);
+        assert_eq!(log.calls[0].target, "f1");
+        assert_eq!(
+            log.dropped, 1,
+            "the call dropped to keep the cap is counted"
+        );
+    }
+
+    #[test]
+    fn the_tool_log_keeps_no_credential_a_command_or_its_output_carried() {
+        let exec = TurnExecutionContext::default();
+        // Dummy values built at run time, so no literal credential sits in the source.
+        let fake = format!("pw{}", "Xk9".repeat(5));
+        for (i, command) in [
+            format!("git push https://bot:{fake}@example.com/r.git"),
+            // curl's user flag, put together at run time like the value.
+            format!(
+                "curl {} admin:{fake} https://example.com",
+                ["-", "u"].concat()
+            ),
+            format!("mysql -p{fake} app"),
+            format!("psql --password {fake}"),
+            format!("NPM_AUTH={fake} npm publish"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: i.to_string(),
+                name: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+                tool_set: None,
+            });
+            exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: i.to_string(),
+                output: format!("using --token {fake}"),
+                is_error: false,
+                exit_code: None,
+            });
+        }
+        let log = exec.take_tool_log();
+        assert_eq!(log.calls.len(), 5);
+        for call in &log.calls {
+            let line = &call.outcome.as_ref().unwrap().first_line;
+            assert!(!call.target.contains(&fake), "call {} target", call.call_id);
+            assert!(!line.contains(&fake), "call {} output", call.call_id);
+        }
+    }
+
+    #[test]
     fn fail_closed_without_handler_and_on_timeout() {
         let req = ApprovalRequest {
             request_id: "r1".into(),
@@ -1474,6 +2003,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default();
         assert!(!exec.decide(&req).is_allow());
@@ -1490,9 +2020,9 @@ mod streaming_tests {
         );
 
         let yes = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
-            |_: &ApprovalRequest| ApprovalDecision::AllowSession,
+            |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
         )));
-        assert_eq!(yes.decide(&req), ApprovalDecision::AllowSession);
+        assert_eq!(yes.decide(&req), ApprovalDecision::AllowOnce);
     }
 
     #[test]
@@ -1558,6 +2088,62 @@ mod streaming_tests {
         );
     }
 
+    /// Tabby v0.1.48 round 2: what an attempt was allowed decides whether its work can be
+    /// called read-only. A handler that cannot tell how a call was allowed counts all but a
+    /// file read; a new attempt starts with nothing allowed.
+    #[test]
+    fn an_attempt_remembers_whether_it_was_allowed_a_change() {
+        let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
+            |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+        )));
+        let read = req("Read", serde_json::json!({"file_path": "src/lib.rs"}));
+        assert!(exec.decide(&read).is_allow());
+        assert!(exec
+            .decide(&req("Grep", serde_json::json!({"pattern": "x"})))
+            .is_allow());
+        assert!(!exec.allowed_side_effects());
+        assert!(exec
+            .decide(&req("Bash", serde_json::json!({"command": "ls"})))
+            .is_allow());
+        assert!(exec.allowed_side_effects());
+        exec.reset_tool_activity();
+        assert!(!exec.allowed_side_effects());
+        // Nothing allowed, nothing changed.
+        let denied = TurnExecutionContext::default();
+        assert!(!denied
+            .decide(&req("Bash", serde_json::json!({"command": "rm x"})))
+            .is_allow());
+        assert!(!denied.allowed_side_effects());
+    }
+
+    /// Only a harness's own read, search or listing tool reads files: a tool named `Read` that
+    /// is not one of its harness's tools is unknown, and may do anything.
+    #[test]
+    fn only_a_known_read_tool_reads_files_only() {
+        let req = |tool: &str, set: Option<crate::tool_actions::ToolSet>| ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: tool.into(),
+            input: serde_json::json!({"file_path": "src/lib.rs"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: set,
+        };
+        use crate::tool_actions::ToolSet;
+        assert!(reads_files_only(&req("Read", None)));
+        assert!(reads_files_only(&req("Read", Some(ToolSet::Claude))));
+        assert!(reads_files_only(&req("read", Some(ToolSet::OpenCode))));
+        assert!(!reads_files_only(&req("Read", Some(ToolSet::Codex))));
+        assert!(!reads_files_only(&req("Bash", None)));
+    }
+
     #[test]
     fn automated_decisions_are_not_person_waits() {
         let req = ApprovalRequest {
@@ -1566,6 +2152,7 @@ mod streaming_tests {
             input: serde_json::json!({"command": "ls"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
             |_: &ApprovalRequest| {
@@ -1622,6 +2209,7 @@ mod streaming_tests {
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
     }

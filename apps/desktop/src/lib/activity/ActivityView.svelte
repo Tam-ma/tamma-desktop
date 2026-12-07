@@ -8,10 +8,13 @@
   import TamStamp from "../components/primitives/TamStamp.svelte";
   import ActivityReplay from "./ActivityReplay.svelte";
   import {
+    activityActionLabel,
+    activityTitle,
     compareActivitySeq,
     mergeActivityItems,
     normalizeActivityPage,
     normalizeActivityUpdates,
+    requestFacetLabel,
     type ActivityFacets,
     type ActivityFilterKind,
     type ActivityItem,
@@ -40,7 +43,6 @@
   const hasFilters = $derived(Boolean(runFilter || agentFilter || onlyTamma) || kindFilter !== "all");
   const time = (at: string) => new Date(at).toLocaleString();
   const icon = (item: ActivityItem): IconName => {
-    if (item.doneStamp) return "checkCircle";
     switch (item.category) {
       case "message": return "message";
       case "run": return "play";
@@ -144,11 +146,10 @@
     }
   }
 
-  function openRun(item: ActivityItem): void {
-    if (!item.runId) return;
-    const sub = daemon.state.subThreads.find((candidate) => candidate.projectId === item.projectId && candidate.workflowId === item.runId);
+  function openRun(item: ActivityItem, runId: string): void {
+    const sub = daemon.state.subThreads.find((candidate) => candidate.projectId === item.projectId && candidate.workflowId === runId);
     if (!sub) {
-      replayRun = item.runId;
+      replayRun = runId;
       return;
     }
     daemon.selectProject(item.projectId);
@@ -162,19 +163,12 @@
     ui.openCheckpoint(checkpointId);
   }
 
-  async function openPr(item: ActivityItem): Promise<void> {
-    const url = item.link?.url;
-    if (!url || !/^https:\/\//i.test(url)) return;
+  async function openPr(url: string): Promise<void> {
     try {
       await openExternal(url);
     } catch {
       failed = true;
     }
-  }
-
-  function openDecision(id: string): void {
-    ui.focusDecision = id;
-    ui.openRight("lawh");
   }
 
   $effect(() => {
@@ -207,7 +201,7 @@
           <select class="h-8 rounded-control border border-border bg-bg px-2 text-xs text-fg" bind:value={runFilter} aria-label={i18n.t("activity.filterRun")} data-testid="activity-run-filter">
             <option value="">{i18n.t("activity.allRuns")}</option>
             {#each facets.runs as run (run.id)}
-              <option value={run.id}>{run.label}</option>
+              <option value={run.id}>{requestFacetLabel(run.label)}</option>
             {/each}
           </select>
         </label>
@@ -264,7 +258,7 @@
                 {/if}
                 <div class="min-w-0 flex-1">
                   <button type="button" class="flex w-full items-start gap-2 text-start" onclick={() => (expanded[item.id] = !expanded[item.id])} aria-expanded={expanded[item.id] === true}>
-                    <span class="min-w-0 flex-1 text-[13px] font-medium leading-5">{item.title}</span>
+                    <span class="min-w-0 flex-1 text-[13px] font-medium leading-5">{activityTitle(item.title)}</span>
                     <Icon name={expanded[item.id] ? "chevronUp" : "chevronDown"} size={13} class="mt-0.5 text-faint" />
                   </button>
                   <div class="mt-1 flex flex-wrap items-center gap-x-2 text-2xs text-faint">
@@ -278,7 +272,7 @@
                     <div class="mt-3 border-t border-line pt-3" data-testid="activity-details">
                       {#if item.decision}
                         <dl class="grid gap-x-5 gap-y-3 text-xs sm:grid-cols-2">
-                          <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5 font-medium">{item.decision.action}</dd></div>
+                          <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5 font-medium">{activityActionLabel(item.decision.action)}</dd></div>
                           {#if item.decision.shape}<div class="sm:col-span-2"><dt class="text-faint">{i18n.t("activity.shape")}</dt><dd class="mt-0.5 font-mono" dir="ltr">{item.decision.shape}</dd></div>{/if}
                           {#if item.decision.scope}<div><dt class="text-faint">{i18n.t("activity.scope")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.scope}</dd></div>{/if}
                           {#if item.decision.cost}<div><dt class="text-faint">{i18n.t("activity.cost")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.cost}</dd></div>{/if}
@@ -297,17 +291,19 @@
                       {/if}
                       <div class="mt-3 flex flex-wrap gap-2">
                         {#if item.runId}
-                          <button type="button" class="btn btn-sm" onclick={() => openRun(item)}><Icon name="play" size={12} />{i18n.t("activity.openRun")}</button>
-                          <button type="button" class="btn btn-sm" onclick={() => (replayRun = item.runId)}><Icon name="rotateCcw" size={12} />{i18n.t("activity.replay")}</button>
+                          {@const runId = item.runId}
+                          <button type="button" class="btn btn-sm" onclick={() => openRun(item, runId)}><Icon name="play" size={12} />{i18n.t("activity.openRun")}</button>
+                          <button type="button" class="btn btn-sm" onclick={() => (replayRun = runId)}><Icon name="rotateCcw" size={12} />{i18n.t("activity.replay")}</button>
                         {/if}
                         {#if item.link?.kind === "diff" && item.link.checkpointId}
                           <button type="button" class="btn btn-sm" onclick={() => openDiff(item.link!.checkpointId!)}><Icon name="fileDiff" size={12} />{i18n.t("activity.openDiff")}</button>
                         {/if}
                         {#if item.link?.kind === "pr" && item.link.url && /^https:\/\//i.test(item.link.url)}
-                          <button type="button" class="btn btn-sm" onclick={() => void openPr(item)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
+                          {@const prUrl = item.link.url}
+                          <button type="button" class="btn btn-sm" onclick={() => void openPr(prUrl)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
                         {/if}
                         {#if item.decision && daemon.state.decisions.some((decision) => decision.id === item.decision!.id)}
-                          <button type="button" class="btn btn-sm" onclick={() => openDecision(item.decision!.id)}><Icon name="vote" size={12} />{i18n.t("activity.openDecision")}</button>
+                          <button type="button" class="btn btn-sm" onclick={() => ui.openDecision(item.decision!.id)}><Icon name="vote" size={12} />{i18n.t("activity.openDecision")}</button>
                         {/if}
                       </div>
                     </div>

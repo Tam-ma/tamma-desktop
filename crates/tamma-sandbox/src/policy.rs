@@ -13,6 +13,9 @@
 //! 5. [`Policy::write_files`] are writable (single files, such as a hook's message file).
 //! 6. [`Policy::deny_write`] is not writable, even inside the run folder (its `.git`).
 //! 7. Network: outbound only to loopback on [`Network::loopback_ports`] and the proxy port.
+//!    With [`Network::local_server`] (`net.listen.local`: every agent command of a turn, while
+//!    the person's local-servers setting is on) the command may also run local servers and
+//!    reach them: see [`crate::LocalServerReach`] for what that reaches on each backend.
 //!
 //! A backend that cannot express a rule must refuse the policy
 //! ([`crate::Unavailable::PolicyNotExpressible`]), never drop the rule.
@@ -89,6 +92,21 @@ pub struct Network {
     pub loopback_ports: Vec<u16>,
     /// The proxy, if the command may use one.
     pub proxy: Option<Proxy>,
+    /// The command may run local servers and reach them (`net.listen.local`): listen on any
+    /// port, including one the kernel picks (`listen(0)`), and connect to it, over TCP and
+    /// UDP, and use Unix sockets in the run and scratch folders. What it reaches depends on the
+    /// backend ([`crate::Backend::local_server`]). Outbound past this computer is unchanged.
+    pub local_server: bool,
+    /// Loopback ports Tamma itself listens on (its gateway, sign-in callbacks, previews:
+    /// `register_tamma_port`), read when the turn starts. A command never connects to them, even
+    /// with [`Network::local_server`]: opening local servers for the app being built must not
+    /// open Tamma itself to the agent.
+    pub tamma_ports: Vec<u16>,
+    /// The turn's own network that the command joins (Linux bwrap,
+    /// [`crate::LocalServerReach::Private`]), so a server one command starts is reachable from
+    /// the next. Set with [`PolicyBuilder::run_network`].
+    #[cfg(target_os = "linux")]
+    pub run_network: Option<crate::linux::RunNetworkId>,
 }
 
 impl Network {
@@ -189,6 +207,7 @@ impl Policy {
             write_files: Vec::new(),
             network: Network::default(),
             toolchains: true,
+            self_test_probe: None,
         }
     }
 
@@ -261,12 +280,36 @@ pub struct PolicyBuilder {
     write_files: Vec<PathBuf>,
     network: Network,
     toolchains: bool,
+    self_test_probe: Option<PathBuf>,
 }
 
 impl PolicyBuilder {
     /// Loopback ports the run owns. Snapshot at spawn time.
     pub fn loopback_ports(mut self, ports: Vec<u16>) -> Self {
         self.network.loopback_ports = ports;
+        self
+    }
+
+    /// Lets the command run local servers and reach them ([`Network::local_server`]), on a
+    /// backend that shares this computer's loopback (macOS Seatbelt).
+    pub fn local_servers(mut self) -> Self {
+        self.network.local_server = true;
+        self
+    }
+
+    /// Loopback ports Tamma itself listens on, which the command never connects to
+    /// ([`Network::tamma_ports`]).
+    pub fn tamma_ports(mut self, ports: Vec<u16>) -> Self {
+        self.network.tamma_ports = ports;
+        self
+    }
+
+    /// Lets the command run local servers in the turn's own network and reach them there
+    /// ([`Network::run_network`], Linux bwrap).
+    #[cfg(target_os = "linux")]
+    pub fn run_network(mut self, network: crate::linux::RunNetworkId) -> Self {
+        self.network.local_server = true;
+        self.network.run_network = Some(network);
         self
     }
 
@@ -293,6 +336,14 @@ impl PolicyBuilder {
     /// own with [`Self::read_only`]).
     pub fn without_home_toolchains(mut self) -> Self {
         self.toolchains = false;
+        self
+    }
+
+    /// Minimal read roots for `Sandbox::start_with`'s `Mode::Noop` self-test: omits home
+    /// toolchains and heavy non-library system trees on Linux while keeping every deny rule.
+    pub(crate) fn for_self_test(mut self, probe: PathBuf) -> Self {
+        self.toolchains = false;
+        self.self_test_probe = Some(probe);
         self
     }
 
@@ -332,7 +383,10 @@ impl PolicyBuilder {
 
         let too_broad =
             |r: &Path| r.parent().is_none() || home.starts_with(r) || state_root.starts_with(r);
-        let mut read_roots = crate::defaults::system_read_roots();
+        let mut read_roots = match &self.self_test_probe {
+            Some(probe) => crate::defaults::self_test_system_read_roots(probe),
+            None => crate::defaults::system_read_roots(),
+        };
         let mut read_links = Vec::new();
         if self.toolchains {
             read_links = crate::defaults::home_toolchain_links(&home);
@@ -543,4 +597,58 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
         env.push(("no_proxy".to_owned(), String::new()));
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_policy_omits_home_toolchains_while_keeping_deny_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("sandbox/self-test/run");
+        let scratch = state.join("sandbox/self-test/tmp");
+        let cargo_bin = home.join(".cargo/bin");
+        let probe = root.join("tammad");
+        for d in [&run, &scratch, &cargo_bin] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(&probe, "probe").expect("write");
+
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home: home.clone(),
+                state_root: state.clone(),
+            },
+        )
+        .for_self_test(probe)
+        .build()
+        .expect("self-test policy");
+
+        assert!(
+            !policy.read_roots().iter().any(|r| r.starts_with(&home)),
+            "self-test policy must not scan home toolchains: {:?}",
+            policy.read_roots()
+        );
+        assert!(policy.read_links().is_empty());
+        assert!(policy.deny_write().contains(&run.join(".git")));
+        assert!(policy.deny_read().contains(&Deny::Path(state)));
+        assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for skipped in ["/opt", "/snap", "/usr", "/usr/share", "/usr/local"] {
+                assert!(
+                    !policy.read_roots().iter().any(|r| r == Path::new(skipped)),
+                    "Linux self-test policy must omit heavy non-library root {skipped}: {:?}",
+                    policy.read_roots()
+                );
+            }
+        }
+    }
 }

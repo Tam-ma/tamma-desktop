@@ -1,10 +1,11 @@
 //! Fail closed on every OS: a backend that does not confine never yields a confined spawn, and
 //! policies that would widen the limits are refused. Neutral temporary folders only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
+use tamma_core::process::Cmd as Command;
 
 use tamma_sandbox::{
     Backend, BackendKind, Check, Policy, PolicyError, ProbeLaunch, Purpose, RunPaths, Sandbox,
@@ -373,5 +374,43 @@ fn denied_prefixes_ignore_letter_case() {
             .build()
             .err(),
         Some(PolicyError::RootInDenied)
+    );
+}
+
+#[test]
+fn all_purposes_keep_their_identity_and_run_folders_in_the_built_policy() {
+    let d = dirs();
+    for (purpose, code) in [
+        (Purpose::AgentCommand, "agent_command"),
+        (Purpose::GitHook, "git_hook"),
+        (Purpose::SetupStep, "setup_step"),
+        (Purpose::DependencyInstall, "dependency_install"),
+    ] {
+        let p = Policy::builder(purpose, paths(&d, &d.run, &d.scratch))
+            .build()
+            .unwrap();
+        assert_eq!(p.purpose(), purpose);
+        assert_eq!(p.purpose().code(), code);
+        assert_eq!(p.home(), d.home);
+        assert_eq!(p.state_root(), d.state);
+        assert_eq!(p.run_root(), d.run);
+        assert_eq!(p.scratch(), d.scratch);
+    }
+    let err = Policy::builder(Purpose::SetupStep, paths(&d, &d.run, &d.scratch))
+        .loopback_ports(vec![0])
+        .build()
+        .unwrap_err();
+    assert_eq!(err.code(), "policy.bad_port");
+}
+
+#[test]
+fn platform_default_uses_the_first_backend_in_the_fallback_order() {
+    let candidates = tamma_sandbox::platform_backends();
+    assert_eq!(
+        tamma_sandbox::platform_backend().map(|b| b.kind()),
+        candidates
+            .first()
+            .map(|b| b.kind())
+            .ok_or(Unavailable::UnsupportedOs)
     );
 }

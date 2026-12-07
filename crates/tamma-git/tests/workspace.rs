@@ -1,4 +1,5 @@
 //! D2-3 acceptance fixtures against real system Git.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -543,6 +544,24 @@ fn integration_provenance_matrix() {
             .integrate(&cp.checkpoint_id, "main", IntegrationMode::FastForward)
             .unwrap();
         assert_eq!(cp_i.boundaries.len(), 1);
+        let payload = fx
+            .workspace()
+            .checkpoint(&cp.checkpoint_id)
+            .unwrap()
+            .event_payload();
+        let boundary = &payload["incoming_boundaries"][0];
+        assert_eq!(
+            boundary["target_oid"],
+            git(&fx.repo, &["rev-parse", "main"])
+        );
+        assert_eq!(boundary["target_ref"], "main");
+        assert_eq!(boundary["conflicted"], false);
+        for key in ["pre", "post"] {
+            assert_eq!(
+                git(wt, &["cat-file", "-t", boundary[key].as_str().unwrap()]),
+                "commit"
+            );
+        }
         assert!(wt.join("incoming.txt").exists());
         write(wt, "agent2.txt", "after integration\n");
         let cp = ws.checkpoint_end(&cp.checkpoint_id).unwrap();
@@ -1150,3 +1169,149 @@ fn prune_still_removes_branches_with_the_old_prefix() {
     assert!(!rec.worktree_path.exists());
     assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
 }
+
+#[test]
+fn original_checkout_resolves_for_active_worktrees_and_fails_closed() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: fx.repo.clone(),
+            workflow_id: "orig-1".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+
+    // Active managed worktree resolves its canonical original checkout.
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    assert_eq!(
+        ws.original_checkout_for_path(&rec.worktree_path, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    // An in-place checkout (not a managed worktree) returns None.
+    assert_eq!(
+        ws.original_checkout_for_path(&fx.repo, Some(&state_root)),
+        None
+    );
+    // Unknown worktree id fails closed.
+    assert_eq!(ws.original_checkout("unknown-id", Some(&state_root)), None);
+
+    // If the original checkout sits inside state_root, fail closed.
+    let parent_as_state = fx.base.clone();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&parent_as_state)),
+        None
+    );
+    // If state_root sits inside the original checkout, fail closed.
+    let state_inside_repo = fx.repo.join(".tamma-state");
+    std::fs::create_dir_all(&state_inside_repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_inside_repo)),
+        None
+    );
+    std::fs::remove_dir(&state_inside_repo).unwrap();
+
+    // A stacked worktree created from another managed worktree still resolves the original
+    // main checkout (never the parent worktree inside state_root).
+    let stacked = ws
+        .create(&CreateRequest {
+            repo_path: rec.worktree_path.clone(),
+            workflow_id: "orig-stacked".into(),
+            base_ref: "HEAD".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(
+        ws.original_checkout(&stacked.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn original_checkout_rejects_post_registration_symlink_and_directory_swap() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Replacing the recorded common dir (`.git`) with a symlink to another repo's `.git`
+    //    must fail closed before querying Git.
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = fx.create(&ws, "pin-common-symlink", "main");
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+
+    let other = fx.base.join("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["config", "user.name", "Tamma Test"]);
+    git(&other, &["config", "user.email", "test@tamma.local"]);
+    write(&other, "secret.txt", "other\n");
+    commit_all(&other, "other-init");
+
+    let moved_git = fx.base.join("moved-git");
+    std::fs::rename(fx.repo.join(".git"), &moved_git).unwrap();
+    symlink(other.join(".git"), fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing common_dir with a symlink to another repo must fail closed"
+    );
+    std::fs::remove_file(fx.repo.join(".git")).unwrap();
+    std::fs::rename(&moved_git, fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+
+    // 2. Replacing the original checkout directory with a symlink to another repo must fail closed.
+    let moved_repo = fx.base.join("moved-repo");
+    std::fs::rename(&fx.repo, &moved_repo).unwrap();
+    symlink(&other, &fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing original checkout with a symlink must fail closed"
+    );
+    std::fs::remove_file(&fx.repo).unwrap();
+
+    // 3. Creating a brand-new repo at the exact same path fails closed via dev/ino pin mismatch.
+    std::fs::create_dir_all(&fx.repo).unwrap();
+    git(&fx.repo, &["init", "-q", "-b", "main"]);
+    git(&fx.repo, &["config", "user.name", "Tamma Test"]);
+    git(&fx.repo, &["config", "user.email", "test@tamma.local"]);
+    write(&fx.repo, "impostor.txt", "impostor\n");
+    commit_all(&fx.repo, "impostor");
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "swapping original checkout for a new directory at the same path must fail closed"
+    );
+}
+
+#[path = "workspace/recovery.rs"]
+mod recovery;
+
+#[path = "workspace/checkpoint_lifecycle.rs"]
+mod checkpoint_lifecycle;
+
+#[path = "workspace/checkout_recovery.rs"]
+mod checkout_recovery;
+
+#[path = "workspace/git_inputs.rs"]
+mod git_inputs;
+
+#[cfg(unix)]
+#[path = "workspace/git_failure.rs"]
+mod git_failure;

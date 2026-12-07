@@ -1,6 +1,7 @@
 //! D2-1 AC1 against the real `tammad` binary: concurrent startup through a filesystem alias
 //! converges on one lock holder, a SIGKILLed owner is replaced cleanly, a duplicate command
 //! after the crash replays its receipt, and SIGTERM drains gracefully.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -135,8 +136,8 @@ fn status_and_stop_subcommands() {
     assert_eq!(first_line(&mut daemon)["status"], "ready");
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
         .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
-        .args(["status", "--home"])
-        .arg(home.dir.path())
+        .env(tamma_core::paths::TAMMA_HOME_ENV, home.dir.path())
+        .arg("status")
         .output()
         .unwrap();
     assert!(out.status.success());

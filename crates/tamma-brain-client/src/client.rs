@@ -56,7 +56,14 @@ impl Default for HttpSettings {
 
 /// Builds the shared pooled client.
 pub fn build_http(settings: &HttpSettings) -> BrainResult<reqwest::Client> {
-    reqwest::Client::builder()
+    build_http_with(reqwest::Client::builder(), settings)
+}
+
+fn build_http_with(
+    builder: reqwest::ClientBuilder,
+    settings: &HttpSettings,
+) -> BrainResult<reqwest::Client> {
+    builder
         .connect_timeout(settings.connect_timeout)
         .timeout(settings.request_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -281,7 +288,11 @@ impl RemoteWorkflowBrain {
         let resp = self.register_device_on(route, label.clone(), None).await?;
         self.check_ack(&resp)?;
         self.store.set_registered_for(route)?;
-        if route.is_chosen_lite() && !self.store.settings()?.registered_on(Engine::Full) {
+        let settings = self.store.settings()?;
+        if route.is_chosen_lite()
+            && settings.tamma_ai_enabled
+            && !settings.registered_on(Engine::Full)
+        {
             match self.register_device_on(Route::Full, label, None).await {
                 Ok(full) if self.check_ack(&full).is_ok() => {
                     self.store.set_registered_for(Route::Full)?;
@@ -492,9 +503,7 @@ impl RemoteWorkflowBrain {
             BrainClientError::Invalid("seat sign-in value is not a valid header".into())
         })?;
         auth.set_sensitive(true);
-        let mut dpop = HeaderValue::from_str(&proof)
-            .map_err(|_| BrainClientError::Protocol("proof is not a valid header".into()))?;
-        dpop.set_sensitive(true);
+        let dpop = dpop_header(&proof);
         let mut req = self
             .http
             .post(format!("{}{}", self.base_url, path))
@@ -553,12 +562,8 @@ impl RemoteWorkflowBrain {
         if !self.seat_is_pinned_one(&bearer) {
             return Err(BrainClientError::Cancelled);
         }
-        let payload = match body {
-            Some(b) => {
-                Some(serde_json::to_vec(b).map_err(|e| BrainClientError::Invalid(e.to_string()))?)
-            }
-            None => None,
-        };
+        // `Value`'s `Display` is its compact JSON encoding: the same bytes as `to_vec`.
+        let payload = body.map(|b| b.to_string().into_bytes());
         match self.seat_once(req, payload.as_deref(), &bearer).await {
             Err(e) if e.is_unauthorized() => {
                 let Some(Bearer::Managed(auth)) = &self.bearer else {
@@ -601,9 +606,7 @@ impl RemoteWorkflowBrain {
             BrainClientError::Invalid("seat sign-in value is not a valid header".into())
         })?;
         auth.set_sensitive(true);
-        let mut dpop = HeaderValue::from_str(&proof)
-            .map_err(|_| BrainClientError::Protocol("proof is not a valid header".into()))?;
-        dpop.set_sensitive(true);
+        let dpop = dpop_header(&proof);
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| BrainClientError::Invalid("unsupported method".into()))?;
         let mut url = format!("{}{}", self.base_url, req.path);
@@ -637,6 +640,14 @@ impl RemoteWorkflowBrain {
         }
         Err(api_error(status.as_u16(), &bytes))
     }
+}
+
+/// A DPoP proof as a sensitive header value. `DeviceIdentity::sign_claims` joins two URL-safe
+/// Base64 strings with `.`, and every one of those characters is allowed in a header.
+fn dpop_header(proof: &str) -> HeaderValue {
+    let mut v = HeaderValue::from_str(proof).expect("a DPoP proof is URL-safe Base64 and `.`");
+    v.set_sensitive(true);
+    v
 }
 
 /// The paths whose engine the seat's tier picks (see [`Route`]).
@@ -827,6 +838,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_signed_proof_is_a_valid_sensitive_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        for i in 0..64u64 {
+            let bearer = format!("seat-{i}");
+            let proof = id.sign_dpop("post", "/v1/runs", &bearer, i, None).unwrap();
+            let header = dpop_header(&proof);
+            assert!(header.is_sensitive());
+            assert_eq!(header.to_str().unwrap(), proof);
+        }
+    }
+
+    #[test]
     fn brain_urls_require_tls_except_loopback() {
         assert_eq!(
             validate_brain_url("https://brain.tamma.dev/", false).unwrap(),
@@ -862,3 +886,7 @@ mod tests {
         assert!(e.is_unauthorized());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/request_encoding.rs"]
+mod request_encoding;

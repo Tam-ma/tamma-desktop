@@ -1,4 +1,5 @@
 //! D2-3 / D2-4 end-to-end tests through the daemon's JSON-RPC entry point.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -335,6 +336,8 @@ async fn pty_rpc_reattach_fencing_and_cleanup() {
     assert_eq!(term["cwd"], wt_path);
     assert_eq!(term["workflow_id"], "wf-term");
     let pid = term["pid"].clone();
+    let telemetry = a.call("daemon.telemetry", json!({})).await.unwrap();
+    assert_eq!(telemetry["pty"], json!({"total":1,"running":1}));
 
     // Client A writes; observer B reads without a lease.
     let lease_a = a
@@ -617,7 +620,13 @@ async fn worktree_setup_result_and_terminal_env() {
         .unwrap();
     assert_eq!(
         setup["payload"],
-        json!({"worktree_id": id, "status": "no-script"})
+        json!({
+            "worktree_id": id,
+            "status": "no-script",
+            "deps": "none",
+            "ecosystem": "none",
+            "outcome": "not_needed",
+        })
     );
 
     let t = c
@@ -739,5 +748,138 @@ async fn worktree_list_reports_status_and_project_links() {
     assert_eq!(still_ok["dirty"], true);
     assert_eq!(still_ok["ahead"], 1);
 
+    let foreign = clean_path.parent().unwrap().join("unclaimed-folder");
+    std::fs::create_dir(&foreign).unwrap();
+    let marker = foreign.join("local-notes");
+    std::fs::write(&marker, "keep").unwrap();
+    let before = c
+        .call("events.replay", json!({"after_seq":"0","limit":128}))
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+    let restarted = home.start().await;
+    let mut c = client(&restarted).await;
+    let events = c
+        .call(
+            "events.replay",
+            json!({"after_seq":before["next_after_seq"],"limit":128}),
+        )
+        .await
+        .unwrap();
+    let repair = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.RECONCILE.SUCCEEDED")
+        .unwrap_or_else(|| panic!("no reconciliation in {events}"));
+    assert!(repair["payload"]["foreign_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|path| path.as_str().is_some_and(
+            |p| std::fs::canonicalize(p).unwrap() == std::fs::canonicalize(&foreign).unwrap()
+        )));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
+    #[cfg(target_os = "linux")]
+    {
+        // A native path in the repair report may be impossible to express on the JSON wire.
+        use std::os::unix::ffi::OsStringExt;
+        let native = foreign.with_file_name(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+        std::fs::rename(&foreign, &native).unwrap();
+        let error = c.call("worktree.reconcile", json!({})).await.unwrap_err();
+        assert_eq!(code(&error), Some(ErrorCode::Internal));
+        assert!(native.join("local-notes").exists());
+        std::fs::rename(native, &foreign).unwrap();
+        let repaired = c.call("worktree.reconcile", json!({})).await.unwrap();
+        assert_eq!(
+            repaired["report"]["foreign_paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn worktree_setup_result_event_reports_deps_without_paths_or_package_names() {
+    let home = Home::new();
+    let (_r, repo) = repo();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"private-app-name"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/super-secret-pkg-name": { "version": "1.0.0", "hasInstallScript": true }
+            }
+        }"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add lockfile"]);
+
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let wt = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-deps-event", "base_ref": "main"}),
+        )
+        .await
+        .unwrap();
+    let id = wt["worktree"]["worktree_id"].as_str().unwrap().to_owned();
+    let wt_path = wt["worktree"]["worktree_path"].as_str().unwrap().to_owned();
+
+    let page = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 128}))
+        .await
+        .unwrap();
+    let setup = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.SETUP.RESULT" && e["payload"]["worktree_id"] == id)
+        .cloned()
+        .unwrap();
+
+    assert_eq!(setup["payload"]["deps"], "none");
+    assert_eq!(setup["payload"]["ecosystem"], "npm");
+    assert_eq!(setup["payload"]["outcome"], "pending");
+    assert_eq!(setup["payload"]["action_id"], "deps.install.scripts");
+    assert_eq!(setup["payload"]["action_level"], 85);
+    assert_eq!(setup["payload"]["script_packages"], 1);
+
+    let serialized = setup.to_string();
+    assert!(
+        !serialized.contains(&repo.to_string_lossy().to_string()),
+        "event leaked repo path: {serialized}"
+    );
+    assert!(
+        !serialized.contains(&wt_path),
+        "event leaked worktree path: {serialized}"
+    );
+    assert!(
+        !serialized.contains("package-lock.json"),
+        "event leaked lockfile filename: {serialized}"
+    );
+    assert!(
+        !serialized.contains("super-secret-pkg-name"),
+        "event leaked package name: {serialized}"
+    );
+    assert!(
+        !serialized.contains("private-app-name"),
+        "event leaked app name: {serialized}"
+    );
+
     daemon.shutdown().await;
 }
+
+#[path = "workspace_pty/integrate.rs"]
+mod integrate;
+
+#[path = "workspace_pty/lease_and_checkpoint.rs"]
+mod lease_and_checkpoint;

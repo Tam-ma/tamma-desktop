@@ -75,6 +75,34 @@ pub struct StoreTelemetry {
     pub writer_queue_capacity: usize,
 }
 
+/// How much the event history holds, for the Storage page. Bytes per family are the stored
+/// payload lengths (what the family's events carry), not pages on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventStats {
+    pub event_count: u64,
+    /// Events recorded at or after each requested cutoff, in the order given.
+    pub since: Vec<EventGrowth>,
+    /// One row per event family (the first segment of the type), largest first.
+    pub families: Vec<EventFamily>,
+}
+
+/// Events recorded since a cutoff.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventGrowth {
+    /// RFC 3339 cutoff (inclusive).
+    pub cutoff: String,
+    pub events: u64,
+    pub payload_bytes: u64,
+}
+
+/// Events of one family (`PROVIDER_RUN`, `WORKFLOW`, …).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFamily {
+    pub family: String,
+    pub events: u64,
+    pub payload_bytes: u64,
+}
+
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_SAMPLES: usize = 4096;
 
@@ -142,3 +170,7 @@ impl StatsState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/rolling_stats.rs"]
+mod rolling_stats;

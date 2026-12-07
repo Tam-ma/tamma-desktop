@@ -17,6 +17,8 @@ use serde_json::{json, Map, Value};
 const MAX_ID: usize = 128;
 const MAX_PATH: usize = 4096;
 const MAX_BODY: usize = 16_000;
+/// Matches `tamma_providers::turns::DENY_REASON_MAX_BYTES`, what the agent receives in full.
+const MAX_DENY_REASON: usize = 2_000;
 const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
@@ -63,11 +65,15 @@ pub struct TutorialTick {
 }
 
 /// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
+/// `AllowAlways` / `DenyAlways` remember the decision for the request's command shape in its
+/// project; tammad refuses them for a request it cannot remember.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
     Deny,
+    AllowAlways,
+    DenyAlways,
 }
 
 impl ApprovalDecisionChoice {
@@ -75,6 +81,8 @@ impl ApprovalDecisionChoice {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
             ApprovalDecisionChoice::Deny => "deny",
+            ApprovalDecisionChoice::AllowAlways => "allow_always",
+            ApprovalDecisionChoice::DenyAlways => "deny_always",
         }
     }
 }
@@ -247,12 +255,26 @@ pub enum DaemonOp {
     OrcApproveStart {
         project_id: String,
         proposal_id: String,
+        /// The test command as the person left or edited it on the start card.
+        #[serde(default)]
+        test_command: Option<String>,
+        /// The lint command as the person left or edited it on the start card (empty: declined).
+        #[serde(default)]
+        lint_command: Option<String>,
+    },
+    OrcDismissStart {
+        project_id: String,
+        proposal_id: String,
     },
     OrcStartProposal {
         project_id: String,
         proposal_id: String,
     },
     WorkflowStatus {
+        workflow_id: String,
+    },
+    /// Where a run's time went, from the event store (`workflow.timing`).
+    WorkflowTiming {
         workflow_id: String,
     },
     WorkflowResume {
@@ -514,6 +536,9 @@ pub enum DaemonOp {
         models: Option<Vec<String>>,
         #[serde(default)]
         default_model: Option<String>,
+        /// The context window Tamma assumes for this account's models; 0 clears it.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     ProviderAcpVerify {
         instance_id: String,
@@ -605,6 +630,22 @@ pub enum DaemonOp {
     ProviderAgyUpdate {
         instance_id: String,
     },
+    /// The provider's official install command for its CLI on this computer (shown first).
+    ProviderCliInstallPlan {
+        driver: String,
+    },
+    /// Runs that command in a terminal, because the person pressed **Install**.
+    ProviderCliInstall {
+        driver: String,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        allow_elevation: bool,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+    },
     ProviderModelsRefresh {
         instance_id: String,
     },
@@ -687,6 +728,66 @@ pub enum DaemonOp {
         value: u8,
         surface: Option<String>,
     },
+    /// The secret scan's hosts for a project (H6): approved hosts and the caller-info warn and
+    /// block lists. Desktop only (tammad refuses agents and the CLI).
+    GovernanceHostsList {
+        project_id: String,
+    },
+    /// The person approves a host for the project, from the approval card or Settings.
+    GovernanceHostsGrant {
+        project_id: String,
+        #[serde(default)]
+        kind: Option<String>,
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        source_request_id: Option<String>,
+    },
+    /// The person revokes an approved host.
+    GovernanceHostsRevoke {
+        project_id: String,
+        entry_id: String,
+    },
+    /// The person takes a site off the warn or block list.
+    GovernanceHostsClear {
+        project_id: String,
+        entry_id: String,
+    },
+    /// Remembered approval decisions (a project's, or every project's). Desktop only.
+    GovernanceMemoryList {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// The person removes a remembered decision; Tamma asks again for that shape.
+    GovernanceMemoryRemove {
+        entry_id: String,
+    },
+    /// Settings → Agents → Juice budget: the project's monthly budget, used and remaining.
+    GovernanceDesignBudgetGet {
+        project_id: String,
+    },
+    /// The person sets the project's monthly Juice budget in US dollars; 0 turns it off.
+    GovernanceDesignBudgetSet {
+        project_id: String,
+        usd: f64,
+    },
+    /// Settings → Storage: the last measured sizes (measured in the background).
+    StorageReport,
+    /// Measure the sizes again, in the background.
+    StorageRefresh,
+    /// What clearing one row would remove, shown before the person confirms.
+    StorageClearPreview {
+        section: String,
+        row: String,
+    },
+    /// The person clears one expendable row after seeing its preview: `token` names that
+    /// preview, so only what it listed may go.
+    StorageClear {
+        section: String,
+        row: String,
+        token: String,
+    },
     /// Whether the automation tutorial is finished (nothing runs by itself until it is).
     GovernanceTutorialStatus,
     /// The action levels the tutorial builds its lists from.
@@ -732,6 +833,13 @@ pub enum DaemonOp {
         switch_back: bool,
         #[serde(default)]
         expected_revision: Option<u64>,
+    },
+    /// Whether agent commands may run local servers (on by default, never asked), and what this
+    /// computer's sandbox gives them.
+    SandboxLocalServerGet,
+    /// The person turns local servers on or off (off restores the plain sandbox).
+    SandboxLocalServerSet {
+        enabled: bool,
     },
     /// Drops a project's own Tamma chat model so it follows the global order again.
     ProjectTammaModelClear {
@@ -795,6 +903,17 @@ pub enum DaemonOp {
     ProjectJevReasoningSet {
         project_id: String,
         enabled: bool,
+    },
+    /// The pre-commit secret check: the global switch and each project's state (codes only).
+    SecretHookStatus,
+    /// "Block secret files in my own commits" for every project.
+    SecretHookSet {
+        enabled: bool,
+    },
+    /// One project's own switch; `None` follows the global one again.
+    ProjectSecretHookSet {
+        project_id: String,
+        enabled: Option<bool>,
     },
     /// The latest repository check for a project (enums and counts only).
     RepoHygieneStatus {
@@ -955,6 +1074,10 @@ pub enum DaemonOp {
         /// A clarity check's answers (`[{questionId, answer}]`), only with `accept`.
         #[serde(default)]
         answers: Option<Vec<ClarificationAnswer>>,
+        /// The test command card: the lint command confirmed with the test command, only
+        /// with `accept` or `request_revision`.
+        #[serde(default)]
+        lint_command: Option<String>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -1232,6 +1355,12 @@ pub enum DaemonOp {
     DevrunsCancel {
         run_id: String,
     },
+    /// Runs a held step again once the person has checked the workspace.
+    DevrunsRetry {
+        run_id: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -1311,6 +1440,26 @@ pub enum DaemonOp {
     DecisionKeyClear {},
     DecisionKeyCheck {},
     DecisionKeyVerify {},
+    // -- Juice design connector: the person's sign-in only. Design calls are made by the
+    // designer role through governed tools, never from the page. There is no key readback op.
+    ConnectorJuiceStatus {},
+    ConnectorJuiceSignInStart {},
+    ConnectorJuiceSignInCancel {},
+    ConnectorJuiceKeySet {
+        key: JuiceKeyInput,
+    },
+    ConnectorJuiceSignOut {},
+}
+
+/// Redacted wrapper for a Juice API key so Debug logs never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JuiceKeyInput(String);
+
+impl std::fmt::Debug for JuiceKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JuiceKey([REDACTED])")
+    }
 }
 
 /// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
@@ -1632,6 +1781,24 @@ fn one() -> u32 {
     1
 }
 
+// The values tammad takes for these fields. A contract test in tammad's own workspace
+// (`crates/tamma-workflows/tests/shell_contract.rs`) reads these lists from this file and checks
+// them against tammad's, so the two can't drift apart again (v0.1.43 refused `dismiss` here).
+/// `requirements.route`: where a held chat message goes.
+const REQUIREMENTS_ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
+/// `requirements.respond`: the choices a requirements wait offers.
+const REQUIREMENTS_CHOICES: &[&str] = &["answer", "proceed", "escalate", "approve", "change"];
+/// `devruns.respond`: the choices a debug or coding run's wait offers.
+const DEVRUNS_CHOICES: &[&str] = &[
+    "answer",
+    "proceed",
+    "more_info",
+    "no_repro",
+    "escalate",
+    "retry",
+    "abort",
+];
+
 fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
@@ -1905,6 +2072,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
         }
+        DaemonOp::WorkflowTiming { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.timing"
+        }
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,
@@ -1920,10 +2091,28 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcApproveStart {
             project_id,
             proposal_id,
+            test_command,
+            lint_command,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            for (key, command) in [
+                ("test_command", test_command),
+                ("lint_command", lint_command),
+            ] {
+                if let Some(command) = command {
+                    m.insert(key.into(), json!(text(key, command, MAX_BODY)?));
+                }
+            }
             "orc.approve_start"
+        }
+        DaemonOp::OrcDismissStart {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.dismiss_start"
         }
         DaemonOp::OrcStartProposal {
             project_id,
@@ -2422,7 +2611,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             binary,
             models,
             default_model,
+            context_tokens,
         } => {
+            if context_tokens.is_some_and(|w| w > 10_000_000) {
+                return Err(bad("context_tokens must be at most 10000000"));
+            }
+            put(&mut m, "context_tokens", *context_tokens);
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }
@@ -2623,6 +2817,24 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.agy.update"
         }
+        DaemonOp::ProviderCliInstallPlan { driver } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            "provider.cli.install.plan"
+        }
+        DaemonOp::ProviderCliInstall {
+            driver,
+            confirmed,
+            allow_elevation,
+            rows,
+            cols,
+        } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("allow_elevation".into(), json!(allow_elevation));
+            put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
+            put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
+            "provider.cli.install"
+        }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.models.refresh"
@@ -2687,7 +2899,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "reason",
                 reason
                     .as_deref()
-                    .map(|r| text("reason", r, 2_000))
+                    .map(|r| text("reason", r, MAX_DENY_REASON))
                     .transpose()?,
             );
             "provider.turn.approval.respond"
@@ -2762,6 +2974,97 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::GovernanceEnvironmentsSet { targets } => {
             m.insert("targets".into(), environment_labels(targets)?);
             "governance.environments.set"
+        }
+        DaemonOp::StorageReport => "storage.report",
+        DaemonOp::StorageRefresh => "storage.refresh",
+        DaemonOp::StorageClearPreview { section, row } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            "storage.clear.preview"
+        }
+        DaemonOp::StorageClear {
+            section,
+            row,
+            token,
+        } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            m.insert("token".into(), json!(id("token", token)?));
+            "storage.clear"
+        }
+        DaemonOp::GovernanceHostsList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.hosts.list"
+        }
+        DaemonOp::GovernanceHostsGrant {
+            project_id,
+            kind,
+            host,
+            port,
+            source_request_id,
+        } => {
+            let kind = kind.as_deref().unwrap_or("secret");
+            if !matches!(kind, "secret" | "lan") {
+                return Err(bad("kind must be secret or lan"));
+            }
+            let host = host.trim();
+            if host.is_empty()
+                || host.len() > 253
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(bad("host must be a host name"));
+            }
+            if port == &Some(0) {
+                return Err(bad("port must be 1-65535"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("kind".into(), json!(kind));
+            m.insert("host".into(), json!(host.to_ascii_lowercase()));
+            put(&mut m, "port", port.map(|p| json!(p)));
+            put(
+                &mut m,
+                "source_request_id",
+                opt_id("source_request_id", source_request_id)?,
+            );
+            "governance.hosts.grant"
+        }
+        DaemonOp::GovernanceHostsRevoke {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.revoke"
+        }
+        DaemonOp::GovernanceHostsClear {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.clear"
+        }
+        DaemonOp::GovernanceMemoryList { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "governance.memory.list"
+        }
+        DaemonOp::GovernanceMemoryRemove { entry_id } => {
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.memory.remove"
+        }
+        DaemonOp::GovernanceDesignBudgetGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.design_budget.get"
+        }
+        DaemonOp::GovernanceDesignBudgetSet { project_id, usd } => {
+            if !(0.0..=10_000.0).contains(usd) {
+                return Err(bad("usd must be 0 to 10000"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("usd".into(), json!(usd));
+            "governance.design_budget.set"
         }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
@@ -2877,6 +3180,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_revision", *expected_revision);
             "provider.routing.switching.set"
         }
+        DaemonOp::SandboxLocalServerGet => "provider.sandbox.local_server",
+        DaemonOp::SandboxLocalServerSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "provider.sandbox.local_server.set"
+        }
         DaemonOp::ProjectTammaModelClear { project_id } => {
             let project = id("project_id", project_id)?;
             m.insert("chain_id".into(), json!(project_tamma_chain(&project)?));
@@ -2950,6 +3258,19 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("enabled".into(), json!(enabled));
             "project.jev_reasoning.set"
+        }
+        DaemonOp::SecretHookStatus => "secret_hook.status",
+        DaemonOp::SecretHookSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "secret_hook.set"
+        }
+        DaemonOp::ProjectSecretHookSet {
+            project_id,
+            enabled,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("enabled".into(), json!(enabled));
+            "project.secret_hook.set"
         }
         DaemonOp::RepoHygieneStatus { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
@@ -3211,6 +3532,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             wait,
             choice,
             answers,
+            lint_command,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -3226,7 +3548,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     if f.chars().count() > 4000 {
                         return Err(bad("feedback must be at most 4000 characters"));
                     }
-                    Some(text("feedback", f, MAX_BODY)?)
+                    let validated = text("feedback", f, MAX_BODY)?;
+                    if validated.trim().is_empty() {
+                        None
+                    } else {
+                        Some(validated)
+                    }
                 }
                 None => None,
             };
@@ -3239,9 +3566,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 }
                 None => None,
             };
-            if resp == "request_revision" && !fb.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(bad("request_revision requires non-empty feedback"));
-            }
+            // `not_done` tasks allow `request_revision` ("Check again" / "Address N review
+            // comments") without feedback; `tammad` enforces non-empty feedback for all other
+            // task kinds where it can inspect the task's subject.
             m.insert("task_id".into(), json!(id("task_id", task_id)?));
             m.insert("expected_revision".into(), json!(expected_revision));
             m.insert(
@@ -3282,6 +3609,17 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     }));
                 }
                 m.insert("answers".into(), json!(out));
+            }
+            if let Some(lint) = lint_command {
+                if !["accept", "request_revision"].contains(&resp) || lint.chars().count() > 4000 {
+                    return Err(bad(
+                        "lint_command must be at most 4000 characters, only with accept or request_revision",
+                    ));
+                }
+                m.insert(
+                    "lint_command".into(),
+                    json!(text("lint_command", lint, MAX_BODY)?),
+                );
             }
             "task.respond"
         }
@@ -3453,7 +3791,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "tracker.linear.doc.reconcile"
         }
         DaemonOp::LawhPublishDocument { document, project } => {
-            let body = serde_json::to_string(&document.body).map_err(|e| bad(e.to_string()))?;
+            let body = document.body.to_string();
             if body.len() > MAX_CONFIG || !document.body.is_object() {
                 return Err(bad(format!(
                     "document body must be a JSON object of at most {MAX_CONFIG} bytes"
@@ -3802,13 +4140,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
             let choice = id("choice", choice)?;
-            if !matches!(
-                choice.as_str(),
-                "answer" | "proceed" | "escalate" | "approve" | "change"
-            ) {
-                return Err(bad(
-                    "choice must be answer, proceed, escalate, approve or change",
-                ));
+            if !REQUIREMENTS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    REQUIREMENTS_CHOICES.join(", ")
+                )));
             }
             m.insert("choice".into(), json!(choice));
             if answers.len() > MAX_REQUIREMENTS_ANSWERS {
@@ -3843,8 +4179,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("message_id".into(), json!(id("message_id", message_id)?));
-            if !matches!(route.as_str(), "answer" | "new_request") {
-                return Err(bad("route must be answer or new_request"));
+            if !REQUIREMENTS_ROUTES.contains(&route.as_str()) {
+                return Err(bad(format!(
+                    "route must be one of {}",
+                    REQUIREMENTS_ROUTES.join(", ")
+                )));
             }
             m.insert("route".into(), json!(route));
             "requirements.route"
@@ -3888,13 +4227,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
             let choice = id("choice", choice)?;
-            if !matches!(
-                choice.as_str(),
-                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort"
-            ) {
-                return Err(bad(
-                    "choice must be answer, proceed, more_info, no_repro, escalate or abort",
-                ));
+            // `retry` tries a step again after the agent's broken shell was fixed; the daemon
+            // takes it only at a wait that offers it, never at a coding run's hand-off (whose
+            // retry comes from its debug run).
+            if !DEVRUNS_CHOICES.contains(&choice.as_str()) {
+                return Err(bad(format!(
+                    "choice must be one of {}",
+                    DEVRUNS_CHOICES.join(", ")
+                )));
             }
             m.insert("choice".into(), json!(choice));
             if answers.len() > MAX_REQUIREMENTS_ANSWERS {
@@ -3922,6 +4262,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DevrunsCancel { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "devruns.cancel"
+        }
+        DaemonOp::DevrunsRetry { run_id, command_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.retry"
         }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
@@ -4043,6 +4388,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
         DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
+        DaemonOp::ConnectorJuiceStatus {} => "connector.juice.status",
+        DaemonOp::ConnectorJuiceSignInStart {} => "connector.juice.sign_in.start",
+        DaemonOp::ConnectorJuiceSignInCancel {} => "connector.juice.sign_in.cancel",
+        DaemonOp::ConnectorJuiceKeySet { key } => {
+            let trimmed = key.0.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(bad("Juice key must be 1-512 printable characters"));
+            }
+            m.insert("key".into(), json!(trimmed));
+            "connector.juice.key.set"
+        }
+        DaemonOp::ConnectorJuiceSignOut {} => "connector.juice.sign_out",
     };
     Ok((method, Value::Object(m)))
 }
@@ -4077,7 +4434,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 12] = [
+const SURFACED_CODE_FAMILIES: [&str; 14] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4091,6 +4448,11 @@ const SURFACED_CODE_FAMILIES: [&str; 12] = [
     "DEVICE.",
     "REMOTE.",
     "SAQR.",
+    // The test command card's refusals (a lint command that isn't one), shown in the UI's
+    // language.
+    "TEST_COMMAND.",
+    // Settings → Storage: a clear refused because the thing is in use or kept for good.
+    "STORAGE.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -4133,6 +4495,7 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
     let raw = match op {
         DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
         DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
+        DaemonOp::ConnectorJuiceKeySet { key } => key.0.trim(),
         DaemonOp::ProviderAccountEnvSet {
             value,
             secret: true,
@@ -4161,22 +4524,18 @@ pub async fn execute_with_client(
 }
 
 #[tauri::command]
-pub async fn pick_account_folder(
-    app: tauri::AppHandle,
+pub async fn pick_account_folder<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
     // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
     #[cfg(target_os = "macos")]
     {
-        let (send, recv) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = send.send(crate::account_env::pick_folder_macos(&options));
-        })
-        .map_err(|e| CommandError {
-            code: "DIALOG.OPEN".into(),
-            message: e.to_string(),
-        })?;
-        recv.await.map_err(|_| picker_closed())
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_folder_macos(&options),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4187,22 +4546,18 @@ pub async fn pick_account_folder(
 /// "Choose the file…" for a tool Tamma didn't find: the person picks the program. Only a path
 /// comes back; it is saved through `provider_account_update` like a typed one (Desktop only).
 #[tauri::command]
-pub async fn pick_tool_binary(
-    app: tauri::AppHandle,
+pub async fn pick_tool_binary<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
     // The native panel can show hidden folders such as `~/.local/bin`; the dialog plugin cannot.
     #[cfg(target_os = "macos")]
     {
-        let (send, recv) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = send.send(crate::account_env::pick_file_macos(&options));
-        })
-        .map_err(|e| CommandError {
-            code: "DIALOG.OPEN".into(),
-            message: e.to_string(),
-        })?;
-        recv.await.map_err(|_| picker_closed())
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_file_macos(&options),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4215,15 +4570,24 @@ pub async fn pick_tool_binary(
         dialog.pick_file(move |file| {
             let _ = send.send(file);
         });
-        let file = recv.await.map_err(|_| picker_closed())?;
-        file.map(|f| {
-            f.into_path().map_err(|e| CommandError {
-                code: "DIALOG.PATH".into(),
-                message: e.to_string(),
-            })
-        })
-        .transpose()
+        picked_path(recv).await
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn pick_on_main_thread(
+    queue: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+    pick: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    queue(Box::new(move || {
+        let _ = send.send(pick());
+    }))
+    .map_err(|e| CommandError {
+        code: "DIALOG.OPEN".into(),
+        message: e.to_string(),
+    })?;
+    recv.await.map_err(|_| picker_closed())
 }
 
 fn picker_closed() -> CommandError {
@@ -4234,8 +4598,8 @@ fn picker_closed() -> CommandError {
 }
 
 /// The plain folder picker (projects, and account folders off macOS).
-async fn pick_folder_with_plugin(
-    app: &tauri::AppHandle,
+async fn pick_folder_with_plugin<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     start: Option<std::path::PathBuf>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
@@ -4247,6 +4611,12 @@ async fn pick_folder_with_plugin(
     dialog.pick_folder(move |folder| {
         let _ = send.send(folder);
     });
+    picked_path(recv).await
+}
+
+async fn picked_path(
+    recv: tokio::sync::oneshot::Receiver<Option<tauri_plugin_dialog::FilePath>>,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
     let folder = recv.await.map_err(|_| picker_closed())?;
     folder
         .map(|f| {
@@ -4287,8 +4657,8 @@ where
 
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
-pub async fn daemon_call(
-    app: tauri::AppHandle,
+pub async fn daemon_call<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     link: Link<'_>,
     op: DaemonOp,
 ) -> Result<Value, CommandError> {
@@ -4389,6 +4759,15 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&bad_route).is_err());
+        // Every route tammad takes passes, Dismiss included: a saved message can be cleared.
+        for route in ["answer", "new_request", "dismiss"] {
+            let routed = op(json!({"op": "requirements_route", "run_id": "r",
+                "message_id": "m", "route": route}))
+            .unwrap();
+            let (method, params) = plan(&routed).unwrap();
+            assert_eq!(method, "requirements.route");
+            assert_eq!(params["route"], route);
+        }
         assert!(op(
             json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
             "choice": "answer", "answered_by": "automation"})
@@ -4414,15 +4793,22 @@ mod tests {
         );
         assert_eq!(params["note"], "NOTE-CANARY");
         assert_eq!(params["command_id"], "c-1");
-        for choice in ["proceed", "more_info", "no_repro", "escalate", "abort"] {
+        for choice in [
+            "proceed",
+            "more_info",
+            "no_repro",
+            "escalate",
+            "retry",
+            "abort",
+        ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
             .unwrap();
             assert!(plan(&ok).is_ok(), "{choice}");
         }
-        // A coding run's `retry` comes only from its debug run, never from the WebView.
-        for choice in ["retry", "expired", "approve", "delete"] {
+        // Closed choices only (the daemon refuses a person's `retry` at a coding hand-off).
+        for choice in ["expired", "approve", "delete"] {
             let bad = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
@@ -4492,6 +4878,10 @@ mod tests {
                 "devruns.cancel",
             ),
             (
+                json!({"op":"devruns_retry","run_id":"dbg-1","command_id":"c1"}),
+                "devruns.retry",
+            ),
+            (
                 json!({"op":"governance_environments_list"}),
                 "governance.environments.list",
             ),
@@ -4500,6 +4890,41 @@ mod tests {
                     {"kind":"ssh","name":"web-1","environment":"dev","read_only_role":true}
                 ]}),
                 "governance.environments.set",
+            ),
+            (
+                json!({"op":"governance_hosts_list","project_id":"p1"}),
+                "governance.hosts.list",
+            ),
+            (json!({"op":"storage_report"}), "storage.report"),
+            (json!({"op":"storage_refresh"}), "storage.refresh"),
+            (
+                json!({"op":"storage_clear_preview","section":"logs","row":"old_logs"}),
+                "storage.clear.preview",
+            ),
+            (
+                json!({"op":"storage_clear","section":"worktrees","row":"worktree:wt-1","token":"0a1b2c"}),
+                "storage.clear",
+            ),
+            (
+                json!({"op":"governance_hosts_grant","project_id":"p1","host":"api.vendor.example",
+                       "port":8443,"source_request_id":"r1"}),
+                "governance.hosts.grant",
+            ),
+            (
+                json!({"op":"governance_hosts_revoke","project_id":"p1","entry_id":"ah-1"}),
+                "governance.hosts.revoke",
+            ),
+            (
+                json!({"op":"governance_hosts_clear","project_id":"p1","entry_id":"ci-1"}),
+                "governance.hosts.clear",
+            ),
+            (
+                json!({"op":"governance_design_budget_get","project_id":"p1"}),
+                "governance.design_budget.get",
+            ),
+            (
+                json!({"op":"governance_design_budget_set","project_id":"p1","usd":20.0}),
+                "governance.design_budget.set",
             ),
             (
                 json!({"op":"repo_hygiene_status","project_id":"p1"}),
@@ -4604,6 +5029,15 @@ mod tests {
             (
                 json!({"op":"project_jev_reasoning_set","project_id":"p","enabled":true}),
                 "project.jev_reasoning.set",
+            ),
+            (json!({"op":"secret_hook_status"}), "secret_hook.status"),
+            (
+                json!({"op":"secret_hook_set","enabled":false}),
+                "secret_hook.set",
+            ),
+            (
+                json!({"op":"project_secret_hook_set","project_id":"p","enabled":null}),
+                "project.secret_hook.set",
             ),
             (json!({"op":"roles_get"}), "provider.roles.get"),
             (
@@ -4756,6 +5190,14 @@ mod tests {
             (
                 json!({"op": "provider_agy_update", "instance_id": "a"}),
                 "provider.account.agy.update",
+            ),
+            (
+                json!({"op": "provider_cli_install_plan", "driver": "acpRegistry:kimi-code"}),
+                "provider.cli.install.plan",
+            ),
+            (
+                json!({"op": "provider_cli_install", "driver": "claudeAgent", "confirmed": true, "rows": 24, "cols": 88}),
+                "provider.cli.install",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),
@@ -4924,6 +5366,17 @@ mod tests {
         );
         let respond = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": "no"})).unwrap();
         assert_eq!(plan(&respond).unwrap().1["decision"], "deny");
+        assert_eq!(
+            MAX_DENY_REASON,
+            tamma_providers::turns::DENY_REASON_MAX_BYTES
+        );
+        let arabic = "ل".repeat(MAX_DENY_REASON / 2);
+        let deny_with = |reason: &str| {
+            let o = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": reason})).unwrap();
+            plan(&o).map(|(_, params)| params)
+        };
+        assert_eq!(deny_with(&arabic).unwrap()["reason"], arabic);
+        assert!(deny_with(&format!("{arabic}x")).is_err());
         let events =
             op(json!({"op": "provider_turn_events", "turn_id": "t", "limit": 5000})).unwrap();
         let (_, params) = plan(&events).unwrap();
@@ -5164,6 +5617,11 @@ mod tests {
             client_error(rpc(json!({"code": "WORKFLOW.VERSION_RETIRED"}))).code,
             "WORKFLOW.VERSION_RETIRED"
         );
+        // A held message already routed: Desktop says "already handled" in the person's words.
+        assert_eq!(
+            client_error(rpc(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))).code,
+            "WORKFLOW.HELD_MESSAGE_GONE"
+        );
         assert_eq!(
             client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,
             "DAEMON.RPC_ERROR"
@@ -5192,6 +5650,22 @@ mod tests {
             let o =
                 op(json!({"op": "governance_environments_set", "targets": [bad_label]})).unwrap();
             assert!(plan(&o).is_err());
+        }
+        for bad_host in [
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": ""}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a b.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "https://a.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "port": 0}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
+            json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
+            json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": 10_000.01}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": -0.5}),
+            json!({"op": "governance_design_budget_set", "project_id": "", "usd": 5}),
+            json!({"op": "governance_design_budget_get", "project_id": ""}),
+        ] {
+            let o = op(bad_host.clone()).unwrap();
+            assert!(plan(&o).is_err(), "{bad_host}");
         }
         let diff = op(json!({"op": "diff_page", "worktree_id": "w"})).unwrap();
         assert!(plan(&diff).is_err(), "needs checkpoint_id or worktree+turn");
@@ -5680,6 +6154,17 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_storage_clear_keeps_its_reason() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "the run is still going".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE"})),
+        }));
+        assert_eq!(err.code, "STORAGE.ACTIVE");
+    }
+
+    #[test]
     fn validates_task_inbox_task_respond_and_document_get_ops() {
         let (m, p) = plan(&op(json!({"op": "document_get", "document_id": "doc-1"})).unwrap())
             .expect("document_get valid");
@@ -5721,13 +6206,29 @@ mod tests {
             .unwrap()
         )
         .is_ok());
-        // request_revision requires non-empty feedback; revision < 1 rejected.
-        assert!(plan(
+        // request_revision without feedback is allowed through host planning for `not_done`
+        // tasks (the daemon enforces non-empty feedback for other task kinds); revision < 1
+        // and oversized feedback are still rejected by the host.
+        let (m, p) = plan(
             &op(json!({
                 "op": "task_respond",
                 "task_id": "task-123",
                 "expected_revision": 1,
                 "response": "request_revision"
+            }))
+            .unwrap(),
+        )
+        .expect("task_respond request_revision without feedback valid for not_done");
+        assert_eq!(m, "task.respond");
+        assert_eq!(p["response"], "request_revision");
+        assert!(p.get("feedback").is_none());
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "request_revision",
+                "feedback": "x".repeat(4001)
             }))
             .unwrap()
         )
@@ -5789,6 +6290,38 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn a_refused_lint_command_keeps_its_code_for_the_card() {
+        let refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32600,
+            message: "The lint command isn't a command Tamma can run.".into(),
+            data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
+        });
+        assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
+    }
+
+    #[test]
+    fn task_respond_carries_a_lint_command_only_with_a_confirm_or_an_edit() {
+        for response in ["accept", "request_revision"] {
+            let (m, p) = plan(
+                &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                           "response": response, "feedback": "npm run test", "lint_command": "npm run lint"}))
+                .unwrap(),
+            )
+            .expect("a lint command with a confirm or an edit is valid");
+            assert_eq!(m, "task.respond");
+            assert_eq!(p["lint_command"], "npm run lint");
+        }
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject",
+                   "lint_command": "npm run lint"}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept",
+                   "feedback": "npm test", "lint_command": "x".repeat(4001)}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
     }
 
     #[test]
@@ -6244,6 +6777,57 @@ mod tests {
     }
 
     #[test]
+    fn juice_ops_map_validate_and_redact_the_key() {
+        let secret = "fixture-not-a-real-juice-key";
+        let set_op = op(json!({ "op": "connector_juice_key_set", "key": format!("  {secret}  ") }))
+            .expect("connector_juice_key_set must parse");
+        let debug_repr = format!("{set_op:?}");
+        assert!(!debug_repr.contains(secret), "{debug_repr}");
+        assert!(debug_repr.contains("JuiceKey([REDACTED])"));
+
+        let (method, params) = plan(&set_op).expect("valid key must plan");
+        assert_eq!(method, "connector.juice.key.set");
+        assert_eq!(params, json!({ "key": secret }));
+
+        for invalid in ["   ", "bad\nsecret_value_123", &"x".repeat(513)] {
+            let parsed = op(json!({ "op": "connector_juice_key_set", "key": invalid })).unwrap();
+            let err = plan(&parsed).expect_err("invalid Juice key must be rejected");
+            assert!(
+                !err.message.contains("secret_value_123") && !err.message.contains(invalid),
+                "validation error must never echo the key"
+            );
+        }
+
+        // A daemon error that repeats the key is scrubbed before it reaches the page.
+        let scrubbed = scrub_op_error(
+            &set_op,
+            CommandError {
+                code: "CONNECTOR.JUICE.SIGN_IN".into(),
+                message: format!("rejected {secret}"),
+            },
+        );
+        assert_eq!(scrubbed.message, "rejected [redacted]");
+
+        for (name, method) in [
+            ("connector_juice_status", "connector.juice.status"),
+            (
+                "connector_juice_sign_in_start",
+                "connector.juice.sign_in.start",
+            ),
+            (
+                "connector_juice_sign_in_cancel",
+                "connector.juice.sign_in.cancel",
+            ),
+            ("connector_juice_sign_out", "connector.juice.sign_out"),
+        ] {
+            let (out, params) = plan(&op(json!({ "op": name })).unwrap()).unwrap();
+            assert_eq!(out, method);
+            assert_eq!(params, json!({}));
+            assert!(op(json!({ "op": name, "key": "x" })).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn decision_key_ops_map_validate_and_redact_secrets() {
         let secret = "fixture-not-a-real-key-one";
         let set_op = op(json!({ "op": "decision_key_set", "key": format!("  {secret}  ") }))
@@ -6320,3 +6904,7 @@ mod tests {
 #[cfg(test)]
 #[path = "daemon_controls_test.rs"]
 mod daemon_controls_test;
+
+#[cfg(test)]
+#[path = "daemon_op_cases.rs"]
+pub(crate) mod daemon_op_cases;

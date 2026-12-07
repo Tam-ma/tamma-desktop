@@ -13,10 +13,10 @@ SOURCE = {
         "litellm_provider": "anthropic", "mode": "chat",
         "input_cost_per_token": 4e-06, "output_cost_per_token": 2e-05,
         "cache_read_input_token_cost": 2e-07, "cache_creation_input_token_cost": 5e-06,
-        "input_cost_per_token_batches": 2e-06,
+        "input_cost_per_token_batches": 2e-06, "max_input_tokens": 200000,
     },
     "claude-opus-5-5-20261001": {
-        "litellm_provider": "anthropic", "mode": "chat",
+        "litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 200000,
         "input_cost_per_token": 4e-06, "output_cost_per_token": 2e-05,
         "cache_read_input_token_cost": 2e-07, "cache_creation_input_token_cost": 5e-06,
     },
@@ -58,6 +58,10 @@ class GeneratorTest(unittest.TestCase):
         self.assertIsNone(astra["cache_write"])
         self.assertEqual(astra["tiers"], [{"above_prompt_tokens": 272000, "input": 16.0, "output": 60.0, "cache_read": None, "cache_write": None}])
         self.assertEqual(self.models["kimi-k3.1-pro"]["aliases"], ["k3.1-pro"])
+
+    def test_context_window_is_kept_when_the_source_has_one(self):
+        self.assertEqual(self.models["claude-opus-5-5"]["context_tokens"], 200000)
+        self.assertNotIn("context_tokens", self.models["gpt-6.2-astra"])
 
     def test_seed_only_fills_gaps_and_version_is_the_snapshot(self):
         self.assertEqual(self.models["claude-opus-5-5"]["input"], 4.0, "the source wins over a seed")

@@ -1,0 +1,229 @@
+//! The workflow engine can lose its connection after the forge has already applied a change.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used)]
+mod common;
+use common::{Fx, GH_TOKEN_A};
+use serde_json::{json, Value};
+
+const REPO: &str = "team/app";
+const HEAD: &str = "1111111111111111111111111111111111111111";
+
+fn project() -> Fx {
+    let fx = Fx::new();
+    fx.bind_github("gh", GH_TOKEN_A);
+    fx.fake.gh_set_branch(REPO, "main", &"0".repeat(40));
+    fx.fake.gh_set_branch(REPO, "fix", HEAD);
+    fx
+}
+
+fn create() -> Value {
+    json!({"repo":REPO,"head":"fix","base":"main","title":"Fix","command_id":"open-1"})
+}
+
+fn merge(number: u64) -> Value {
+    json!({"repo":REPO,"number":number,"expected_head_sha":HEAD,"command_id":"merge-1"})
+}
+
+#[test]
+fn a_lost_create_reply_reconciles_the_provider_pr_and_restores_the_local_branch_link() {
+    let mut fx = project();
+    fx.fake.lose_after_apply("POST /repos/team/app/pulls");
+    assert!(fx.err("forge.pr.create", create()).is_uncertain());
+    let uncertain_again = fx.err("forge.pr.create", create());
+    assert!(uncertain_again.stable_code() == Some(tamma_connectors::error::codes::UNCERTAIN));
+    fx.restart();
+    let recovered = fx.svc.reconcile_workflow_effect("open-1").unwrap();
+    let link = fx.svc.cached_pr_for_branch("fix").unwrap().unwrap();
+    assert!(recovered["reconciled"] == true && recovered["repo"] == REPO);
+    assert!(recovered["pr"]["number"] == link.number && recovered["pr"]["url"] == link.url);
+}
+
+#[test]
+fn settled_and_uncertain_merges_recover_the_same_target_without_repeating_the_merge() {
+    for lost in [false, true] {
+        let mut fx = project();
+        let pr = fx.call("forge.pr.create", create());
+        let number = pr["pr"]["number"].as_u64().unwrap();
+        let check = fx
+            .fake
+            .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
+        let polled = fx.call("forge.ci.checks", json!({"repo":REPO,"number":number}));
+        assert!(polled["latest"][0]["name"] == "build");
+        fx.fake.set_offline(true);
+        let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
+        assert!(cached["stale"] == true && cached["pr"]["head_sha"] == HEAD);
+        assert!(cached["readiness"]["blockers"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        fx.fake.set_offline(false);
+        fx.fake.gh_complete_check(check, "success");
+        if lost {
+            fx.fake.lose_after_apply("/merge");
+            assert!(fx.err("forge.pr.merge", merge(number)).is_uncertain());
+        } else {
+            assert!(fx.call("forge.pr.merge", merge(number))["merged"] == true);
+        }
+        fx.restart();
+        fx.fake.set_offline(!lost);
+        let result = fx.svc.reconcile_workflow_effect("merge-1").unwrap();
+        assert!(result["reconciled"] == true && result["merged"] == true);
+        assert!(result["head"] == HEAD && result["base"] == "main");
+        assert!(
+            result["repo"] == REPO && result["pr_number"] == number && result["account_id"] == "gh"
+        );
+        assert_eq!(fx.fake.gh_pr(REPO, number).unwrap().merge_attempts, 1);
+    }
+}
+
+#[test]
+fn rediscovered_pr_creation_is_still_available_after_another_restart() {
+    let mut fx = project();
+    fx.fake.lose_after_apply("POST /repos/team/app/pulls");
+    assert!(fx.err("forge.pr.create", create()).is_uncertain());
+    fx.restart();
+    let first = fx.svc.reconcile_workflow_effect("open-1").unwrap();
+    fx.restart();
+    fx.fake.set_offline(true);
+    let replay = fx.svc.reconcile_workflow_effect("open-1");
+    assert!(
+        replay.is_some_and(|value| value["pr"]["number"] == first["pr"]["number"]),
+        "a settled workflow effect lost its PR receipt"
+    );
+}
+
+#[test]
+fn incomplete_stack_and_forge_requests_do_not_modify_the_remote() {
+    let fx = project();
+    let repo = common::stacked_repo(fx.dir.path());
+    let created = fx.call(
+        "stack.create",
+        json!({"repo_path":repo,"trunk":"main","legs":[{"branch":"feat-a"},{"branch":"feat-b"}]}),
+    );
+    let id = &created["stack"]["stack_id"];
+    for (method, params, reason) in [
+        ("stack.merge", json!({"stack_id":id}), "no forge account"),
+        (
+            "stack.merge",
+            json!({"stack_id":id,"account_id":"gh"}),
+            "no linked forge repository",
+        ),
+        ("stack.status", json!({"stack_id":"missing"}), "not found"),
+        ("forge.pr.create", json!({"stack_id":id}), "repo"),
+        (
+            "forge.pr.create",
+            json!({"head":"fix","base":"main"}),
+            "repo",
+        ),
+        ("forge.pr.read", json!({"repo":REPO}), "number"),
+        (
+            "forge.ci.rerun",
+            json!({"repo":REPO,"job_id":"17"}),
+            "refresh forge.ci.checks",
+        ),
+    ] {
+        let refusal = fx.err(method, params);
+        assert!(
+            refusal.message.contains(reason),
+            "{method} should identify the missing input"
+        );
+    }
+    for branch in ["main", "feat-a", "feat-b"] {
+        fx.fake
+            .gh_set_branch(REPO, branch, &common::rev(&repo, branch));
+    }
+    let only = fx.call(
+        "forge.pr.create",
+        json!({"repo":REPO,"stack_id":id,"head":"feat-b","title":"Selected leg"}),
+    );
+    assert!(only["created"].as_array().unwrap().len() == 1);
+    let pr = &only["created"][0]["pr"];
+    assert!(pr["title"] == "Selected leg" && pr["head_ref"] == "feat-b");
+}
+
+#[test]
+fn incomplete_advertisements_refuse_the_workflow_push_before_any_pack_is_sent() {
+    use std::sync::Arc;
+    use tamma_connectors::{
+        http::HttpResponse, null_sink, testing::Scripted, Connectors, ConnectorsConfig,
+    };
+    let fx = project();
+    let repo = common::stacked_repo(fx.dir.path());
+    let transport = Arc::new(Scripted::new());
+    let mut cfg = ConnectorsConfig::new(fx.dir.path().join("connectors"));
+    cfg.transport = transport.clone();
+    cfg.vault = Some(fx.vault.clone());
+    let svc = Connectors::open(cfg, null_sink()).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for (wire, reason) in [
+        ("xxx", "malformed git packet length"),
+        ("0009a", "truncated git packet"),
+        ("0000", "remote base branch is missing"),
+    ] {
+        transport.on("GET", "info/refs", HttpResponse::new(200, wire));
+        let err = svc
+            .push_workflow_branch(
+                "gh",
+                REPO,
+                &git,
+                &repo,
+                "refs/heads/tamma/fixture",
+                HEAD,
+                "main",
+            )
+            .err()
+            .unwrap();
+        assert!(err.message == reason);
+    }
+    assert!(transport.requests().iter().all(|req| req.method == "GET"));
+}
+
+#[test]
+fn legacy_merge_receipts_restore_the_missing_head_from_the_cached_pr() {
+    let fx = project();
+    let opened = fx.call("forge.pr.create", create());
+    let number = opened["pr"]["number"].as_u64().unwrap();
+    fx.call("forge.pr.merge", merge(number));
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    db.execute("UPDATE receipts SET response=json_remove(response,'$.head','$.base','$.expected_head_sha') WHERE command_id='merge-1'",[]).unwrap();
+    let result = fx.svc.reconcile_workflow_effect("merge-1").unwrap();
+    assert!(result["head"] == HEAD && result["base"] == "main" && result["pr_number"] == number);
+}
+
+#[test]
+fn merged_pull_requests_are_identified_by_the_issues_that_link_to_them() {
+    let fx = project();
+    let pr = fx.call("forge.pr.create", create());
+    let n = pr["pr"]["number"].as_u64().unwrap();
+    fx.fake.gh_add_issue(REPO, 100, "Issue", "body", &[]);
+    fx.fake.gh_link_issue_pr(REPO, 100, n);
+    let list = fx.call("tracker.issue.search", json!({"repo":REPO}));
+    assert!(list["items"].as_array().unwrap().len() == 1 && list["items"][0]["key"] == "#100");
+    fx.fake.gh_merge_externally(REPO, n);
+    let issue = fx.call("tracker.issue.read", json!({"repo":REPO,"number":100}));
+    let linked = &issue["issue"]["linked_prs"][0];
+    assert!(linked["reference"] == format!("{REPO}#{n}") && linked["state"] == "merged");
+}
+
+#[test]
+fn restack_previews_a_leg_with_a_missing_parent_using_its_recorded_base() {
+    let fx = Fx::new();
+    let repo = common::stacked_repo(fx.dir.path());
+    let created = fx.call(
+        "stack.create",
+        json!({"repo_path":repo,"trunk":"main","legs":[{"branch":"feat-a"}]}),
+    );
+    let id = &created["stack"]["stack_id"];
+    let tip = common::rev(&repo, "feat-a");
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    db.execute(
+        "UPDATE stack_legs SET parent_branch='absent' WHERE stack_id=?1",
+        [id.as_str().unwrap()],
+    )
+    .unwrap();
+    let preview = fx.call("stack.restack", json!({"stack_id":id,"dry_run":true}));
+    assert!(preview["dry_run"] == true && preview["plan"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(common::rev(&repo, "feat-a"), tip);
+}

@@ -2,6 +2,7 @@
 //! Tamma Desktop identity portal, automatic device registration on the mock Brain, silent
 //! seat refresh (before expiry and after a `401`), sign-out revocation, and strict
 //! non-disclosure of the device code, seat value and refresh value.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -681,6 +682,7 @@ async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_fi
     let before = seat_files(&brain_dir);
     let svc = reopen(&r, true);
     let status = svc.status().unwrap();
+    assert!(svc.borrowed_seat());
     assert_eq!(status["borrowed_seat"], true);
     assert_eq!(status["signed_in"], true);
     assert_eq!(status["device_registered"], true);
@@ -798,4 +800,39 @@ async fn a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_40
     assert!(r.auth.presented_refresh().is_empty());
     assert_eq!(seat_files(&brain_dir), before);
     assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
+}
+
+#[tokio::test]
+async fn real_free_user_browser_sign_in_auto_registers_on_lite_and_runs() {
+    let r = rig(
+        MockAuthOptions {
+            seat_tier: tamma_brain_client::protocol::SeatTier::Free,
+            tamma_ai_enabled: true,
+            email: Some("free@example.com".into()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let done = signed_in(&r).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["seat_tier"], "free", "{done}");
+    assert_eq!(done["tamma_ai_enabled"], true, "{done}");
+    assert_eq!(done["device_registered"], true, "{done}");
+    assert_eq!(done["email"], "free@example.com", "{done}");
+    assert_eq!(r.brain.count("/v1/devices/register"), 1);
+    assert_eq!(r.brain.count("/v1/lite/devices/register"), 0);
+
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["signed_in"], true, "{st}");
+    assert_eq!(st["seat_tier"], "free", "{st}");
+    assert_eq!(st["tamma_ai_entitled"], true, "{st}");
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(st["engine_choosable"], false, "{st}");
+    assert_eq!(st["device_registered"], true, "{st}");
+
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(r.brain.count("/v1/workflows/start"), 1);
+    assert_eq!(r.brain.count("/v1/lite/workflows/start"), 0);
 }

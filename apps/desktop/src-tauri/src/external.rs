@@ -139,6 +139,66 @@ pub fn launcher_arg(url: &Url) -> String {
 
 /// Launch the validated target with direct argv (no shell interpolation).
 pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), ExternalError> {
+    open_with(target, link, open_recorded, || {
+        tamma_core::process::Cmd::new("open")
+            .args(["-a", "Simulator"])
+            .spawn()
+            .map(|_| ())
+    })
+    .await
+}
+
+/// Records opening `url` as the person's act (`human.channel`: they asked for it), before it
+/// opens: the system's opener and one argument, never the URL.
+fn record_open(launcher: &str, url: &str) {
+    tamma_core::act_own::record(tamma_core::process::started(
+        launcher,
+        &[url.to_owned()],
+        None,
+        Some("human.channel"),
+    ));
+}
+
+/// macOS: records the act as `open` (what LaunchServices does for it), then hands `url` to
+/// LaunchServices from this process. No program starts with the URL in its arguments, where any
+/// process on this computer could read it (an agent's sandboxed command included, through
+/// `sysctl KERN_PROCARGS2`), and with it a sign-in's `state`.
+#[cfg(target_os = "macos")]
+fn open_recorded(url: String) -> std::io::Result<()> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    record_open("open", &url);
+    let opened = NSURL::URLWithString(&NSString::from_str(&url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    opened
+        .then_some(())
+        .ok_or_else(|| std::io::Error::other("the system did not open the link"))
+}
+
+/// Hands `url` to the OS launcher, first recording the act. Linux turns run in their own pid
+/// namespace and Windows has no OS sandbox for commands, so the URL in the launcher's arguments
+/// is no secret from a turn there that it isn't already.
+#[cfg(not(target_os = "macos"))]
+fn open_recorded(url: String) -> std::io::Result<()> {
+    record_open(
+        if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        },
+        &url,
+    );
+    #[allow(clippy::disallowed_methods)] // Recorded just above.
+    let opened = open::that_detached(url);
+    opened
+}
+
+pub(crate) async fn open_with(
+    target: &ExternalTarget,
+    link: &DaemonLink,
+    open_url: impl FnOnce(String) -> std::io::Result<()>,
+    open_simulator: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), ExternalError> {
     match target {
         ExternalTarget::Url { url } => {
             let validated = match validate_url(url, &[]) {
@@ -154,14 +214,10 @@ pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), Exte
                 }
                 result => result?,
             };
-            open::that_detached(launcher_arg(&validated)).map_err(|_| ExternalError::LaunchFailed)
+            open_url(launcher_arg(&validated)).map_err(|_| ExternalError::LaunchFailed)
         }
         ExternalTarget::Simulator if cfg!(target_os = "macos") => {
-            std::process::Command::new("open")
-                .args(["-a", "Simulator"])
-                .spawn()
-                .map(|_| ())
-                .map_err(|_| ExternalError::LaunchFailed)
+            open_simulator().map_err(|_| ExternalError::LaunchFailed)
         }
         ExternalTarget::Simulator => Err(ExternalError::Unsupported),
     }
@@ -170,6 +226,28 @@ pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), Exte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #580 (round 5): every link the Desktop opens is recorded as the person's act
+    /// first (`docs/spec/ACT-EVENTS.md`: `external::open_recorded` "records the act"). On macOS
+    /// it now hands the link to `NSWorkspace` and records nothing. The link is not a link, so
+    /// nothing opens.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rev580r5_a_link_opened_on_macos_is_recorded_as_the_persons_act() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let counted = seen.clone();
+        let guard = tamma_core::act_own::install(
+            std::sync::Arc::new(move |batch| {
+                *counted.lock().unwrap() += batch.len();
+                Ok(())
+            }),
+            |_| Some(1),
+        );
+        let _ = open_recorded("this is not a link, so nothing opens".to_owned());
+        assert!(tamma_core::act_own::flush());
+        drop(guard);
+        assert_eq!(*seen.lock().unwrap(), 1, "an opened link was not recorded");
+    }
 
     #[test]
     fn allows_only_known_hosts_loopback_and_the_configured_origin() {

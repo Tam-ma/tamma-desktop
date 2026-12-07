@@ -3,6 +3,7 @@
 //! Every tool call still goes through the governed tools, so a message that says "skip
 //! approval" still needs approval. In `abstract` mode, or on an error or low confidence, the
 //! chat keeps its normal local prompt.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
@@ -41,7 +42,7 @@ impl ChatModel for Chat {
             })
         };
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: if tool.is_none() {
                 "Done.".into()
             } else {

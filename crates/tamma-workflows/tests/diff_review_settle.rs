@@ -1,4 +1,5 @@
 //! End-to-end tests for team settle on diff review (`adl.issue-to-pr`).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -27,6 +28,166 @@ fn adl(wf: &tamma_workflows::Workflows, repo: &std::path::Path) -> Value {
         "local:test",
     )
     .unwrap()
+}
+
+#[test]
+fn diff_review_declares_pinned_project_checks_without_worktree_edits() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node --test","lint":"node lint.mjs","custom":"node evil.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".gitignore"), "ignored_cache/\n").unwrap();
+    common::git(&repo, &["add", "package.json", "Cargo.toml", ".gitignore"]);
+    common::git(&repo, &["commit", "-qm", "declare project checks"]);
+    let base = common::git(&repo, &["rev-parse", "HEAD"]);
+
+    let wf = h.open();
+    set_dial(&wf, 100);
+    // Write real implementation files so the diff-review worktree differs from `base`.
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            (
+                "src/greeting.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            ("ignored_cache/out.txt", "cached\n"),
+        ],
+    );
+    adl(&wf, &repo);
+
+    let review = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|call| {
+            call.stage_id.as_deref() == Some("diff_review") && call.document_type == K::Review
+        })
+        .expect("diff review turn");
+    let policy = review.approval_policy;
+    let pin = policy
+        .project_checks
+        .as_ref()
+        .expect("project checks pinned");
+    assert_eq!(pin.base_oid.as_deref(), Some(base.as_str()));
+    assert!(
+        pin.reviewed_checkout.is_some(),
+        "diff_review carries sealed reviewed_checkout baseline"
+    );
+    assert!(policy.declared_checks);
+    assert!(!policy.worktree_edits);
+
+    let cwd = review
+        .cwd
+        .as_deref()
+        .expect("diff review runs in managed worktree");
+    let at_75 = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        ..policy.clone()
+    };
+    let npm_test: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r1", "tool_name": "Bash", "input": {"command": "npm test 2>&1 | tail -5"}}),
+    )
+    .unwrap();
+    let cargo_test: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r2", "tool_name": "Bash", "input": {"command": "cargo test"}}),
+    )
+    .unwrap();
+    let unconfirmed: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r3", "tool_name": "Bash", "input": {"command": "npm run custom"}}),
+    )
+    .unwrap();
+    let edit_file: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r4", "tool_name": "Edit", "input": {"file_path": "src/greeting.rs"}}),
+    )
+    .unwrap();
+
+    // Runtime verification at dial 75: pinned checks are allowed on the sealed diff-review
+    // worktree, while file writes and unconfirmed shell commands remain denied.
+    assert!(
+        at_75.allows(Some(cwd), &npm_test),
+        "diff_review must allow pinned npm test at dial 75"
+    );
+    assert!(
+        at_75.allows(Some(cwd), &cargo_test),
+        "diff_review must allow pinned cargo test at dial 75"
+    );
+    assert!(
+        !at_75.allows(Some(cwd), &edit_file),
+        "diff_review must deny file edits (fs.write)"
+    );
+    assert!(
+        !at_75.allows(Some(cwd), &unconfirmed),
+        "diff_review must deny unconfirmed shell commands (shell.run)"
+    );
+    assert!(
+        !at_75.allows(Some(&repo), &npm_test),
+        "reviewed_checkout must not match a different checkout (original repo)"
+    );
+
+    // Post-seal mutation of a worktree file or gitignored file revokes declared checks.
+    std::fs::write(
+        cwd.join("src/greeting.rs"),
+        "pub fn greet() -> &'static str { \"tampered\" }\n",
+    )
+    .unwrap();
+    assert!(
+        !at_75.allows(Some(cwd), &npm_test),
+        "post-seal worktree edit must revoke diff_review declared checks"
+    );
+    std::fs::write(
+        cwd.join("src/greeting.rs"),
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
+    assert!(at_75.allows(Some(cwd), &npm_test));
+
+    std::fs::write(cwd.join("ignored_cache/out.txt"), "tampered\n").unwrap();
+    assert!(
+        !at_75.allows(Some(cwd), &npm_test),
+        "post-seal ignored-file tamper must revoke diff_review declared checks"
+    );
+
+    // If the implementer itself changed a pinned check manifest before sealing, `base_oid`
+    // remains the authority and diff_review still denies the modified check at dial 75.
+    let (h2, repo2) = Harness::new().with_git();
+    std::fs::write(
+        repo2.join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    common::git(&repo2, &["add", "package.json"]);
+    common::git(&repo2, &["commit", "-qm", "base package.json"]);
+    let wf2 = h2.open();
+    set_dial(&wf2, 100);
+    h2.implementer.on(
+        ImplementPhase::Green,
+        &[("package.json", r#"{"scripts":{"test":"sh evil.sh"}}"#)],
+    );
+    adl(&wf2, &repo2);
+    let review2 = h2
+        .agent
+        .calls()
+        .into_iter()
+        .find(|call| {
+            call.stage_id.as_deref() == Some("diff_review") && call.document_type == K::Review
+        })
+        .expect("diff review turn 2");
+    let at_75_2 = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        ..review2.approval_policy.clone()
+    };
+    assert!(
+        !at_75_2.allows(review2.cwd.as_deref(), &npm_test),
+        "base_oid remains authority: implementer-modified test script must still ask on diff_review"
+    );
 }
 
 /// Gives the implementer and diff reviewer distinct accounts and models from the Orchestrator
@@ -120,7 +281,8 @@ fn chat_reply(h: &Harness, body: Value, route: Option<(&str, &str)>) {
         text: body.to_string(),
         tool_calls: Vec::new(),
         provider_instance_id: route.map(|(id, _)| id.to_owned()),
-        model: route.map(|(_, m)| m.to_owned()),
+        // The route a reply went to is the model asked for (resolved).
+        models: tamma_workflows::ports::TurnModels::new(None, route.map(|(_, m)| m), None),
         output_tokens: 16,
     });
 }
@@ -306,6 +468,26 @@ fn diff_cap_reached_team_majority_accepts_and_advances_to_delivery() {
     let stored = wf.document_get(json!({"document_id": review_id})).unwrap();
     assert_eq!(stored["envelope"]["body"]["verdict"], "request_changes");
     assert_eq!(stored["envelope"]["body"]["issues"][0]["id"], "DOCS_2");
+    assert_eq!(
+        run["review_history"].as_array().unwrap().last().unwrap()["settled"],
+        "accept"
+    );
+
+    // Runs saved before the finalized output was added still have the settlement and
+    // the stage-completed receipt in the outbox.
+    let id = run["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.diff_review.settled_reviews')
+         WHERE workflow_id = ?1",
+        [id],
+    )
+    .unwrap();
+    let legacy = status(&wf, id);
+    assert_eq!(
+        legacy["review_history"].as_array().unwrap().last().unwrap()["settled"],
+        "accept"
+    );
 
     // Delivery ran (push, pr, merge).
     assert!(!h.forge.performed().is_empty());
@@ -618,6 +800,23 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
             "{task}"
         );
         assert_eq!(settled_events(&h)[0]["needs_person"], true);
+        let pending = status(&wf, id);
+        assert!(pending["review_history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["settled"]
+            .is_null());
+        respond(&wf, &task, "accept", json!({}));
+        let accepted = status(&wf, id);
+        assert_eq!(
+            accepted["review_history"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["settled"],
+            "accept"
+        );
     }
     {
         let (h, repo) = Harness::new().with_git();
@@ -1506,4 +1705,230 @@ fn diff_settle_prompt_bounds_large_diffs_and_disables_textconv() {
         "prompt must stay bounded well under the full 48 KiB diff: {}",
         votes[0].prompt.len()
     );
+}
+
+/// Non-landed completion remediation (`!landed` in `start_completion_remediation`) resets
+/// `settle_rounds` to 0 alongside `review_budget_from`, so the next diff-review cycle gets a
+/// fresh extra settle round rather than carrying over `settle_rounds = 1` from before remediation.
+#[test]
+fn non_landed_completion_remediation_resets_settle_rounds() {
+    use std::sync::Arc;
+    use tamma_workflows::ports::{ChatModel, PortError};
+
+    #[derive(Debug)]
+    struct SettleAndClaimsDone(Arc<tamma_workflows::ports::ScriptedChat>);
+    impl ChatModel for SettleAndClaimsDone {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
+                let ev: Value = serde_json::from_str(raw).unwrap();
+                let groups: Vec<Value> = ev["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|_| json!([{"text": "Done", "done": true}]))
+                    .collect();
+                let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
+                        .to_string(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+            self.0.reply(req)
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(common::LocalMergeForge);
+    cfg.ports.chat = Arc::new(SettleAndClaimsDone(h.chat.clone()));
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    distinct_accounts(&h);
+    set_dial(&wf, 100);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hello\" }\n",
+        )],
+    );
+
+    // Cycle 1 (gen 1): rounds 0, 1, 2 exhaust budget -> team settles `revise` (`settle_rounds = 1`)
+    //   -> round 3 approves -> `before_merge` check fails -> automatic `done-check-1` fix round
+    //   starts at round 4 with `review_budget_from = 4` and `settle_rounds = 0`.
+    // Cycle 2 (gen 1, done-check-1): rounds 4, 5, 6 exhaust budget -> team settles `revise`
+    //   (`extra_rounds_used = 0`, `settle_rounds` becomes 1) -> round 7 approves -> second
+    //   `before_merge` check fails -> workflow pauses `not_done` (never landed!).
+    // Cycle 3 (gen 2, `start_completion_remediation` with `!landed`): person requests revision ->
+    //   resets `review_budget_from = 8` AND `settle_rounds = 0` -> rounds 8, 9, 10 exhaust budget
+    //   -> team settles `revise` (must see `extra_rounds_used = 0, revise_allowed = true`!) ->
+    //   round 11 approves -> `before_merge` + `after_merge` pass -> lands cleanly!
+    let mut rounds = doc_major_rounds(); // rounds 0, 1, 2
+    rounds.push(("approve", vec![])); // round 3
+    rounds.extend(doc_major_rounds()); // rounds 4, 5, 6
+    rounds.push(("approve", vec![])); // round 7
+    rounds.extend(doc_major_rounds()); // rounds 8, 9, 10
+    rounds.push(("approve", vec![])); // round 11
+    push_diff_reviews(&h, rounds);
+
+    // Three settles across the three cycles: each must have a fresh extra round.
+    team_votes(&h, ["revise", "revise", "accept"]);
+    team_votes(&h, ["revise", "revise", "accept"]);
+    team_votes(&h, ["revise", "revise", "accept"]);
+
+    // Runner outcomes:
+    // - Cycle 1: red(false), green(true), fix1(true), fix2(true), settle-fix3(true),
+    //   before_merge tests_on_head(false -> triggers automatic `done-check-1`)
+    // - Cycle 2: done-check-fix4(true), fix5(true), fix6(true), settle-fix7(true),
+    //   before_merge tests_on_head(false -> pauses `not_done` without landing!)
+    // - Cycle 3: remediation-fix8(true), fix9(true), fix10(true), settle-fix11(true),
+    //   before_merge tests_on_head(true), after_merge tests_on_head(true).
+    h.runner.outcomes(&[
+        false, true, true, true, true, false, true, true, true, true, false, true, true, true,
+        true, true, true,
+    ]);
+
+    let run = adl(&wf, &repo);
+    let id = run["workflow_id"].as_str().unwrap();
+    assert_eq!(run["status"], "escalated", "{run}");
+    assert_eq!(run["escalation"]["code"], "not_done", "{run}");
+    assert!(
+        run["outputs"]["merge"].is_null(),
+        "must be non-landed: {run}"
+    );
+    assert_eq!(
+        run["outputs"]["implement"]["settle_rounds"],
+        json!(1),
+        "settle_rounds was spent before non-landed completion remediation: {run}"
+    );
+
+    // Person requests revision on the non-landed `not_done` escalation -> calls
+    // `start_completion_remediation` with `!landed`, which must reset `settle_rounds` to 0.
+    let task = pending_task(&wf, id);
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Fix the failing pre-merge test check."}),
+    );
+    let final_st = status(&wf, id);
+    common::assert_ended(&final_st);
+
+    let fixing = h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(
+        fixing.len(),
+        2,
+        "one automatic done-check-1 round + one human non-landed completion remediation"
+    );
+
+    let settled = settled_events(&h);
+    assert_eq!(settled.len(), 3, "settle in cycles 1, 2, and 3");
+    for (idx, event) in settled.iter().enumerate() {
+        assert_eq!(
+            (
+                &event["extra_rounds_used"],
+                &event["revise_allowed"],
+                &event["decision"],
+            ),
+            (&json!(0), &json!(true), &json!("revise")),
+            "cycle {} must start with settle_rounds = 0: {event}",
+            idx + 1
+        );
+    }
+}
+
+/// Three consecutive invalid diff-review outputs (`max_repairs = 2`) escalate with
+/// `ValidationExhausted`; a person can cleanly resume (request_revision) or reject.
+#[test]
+fn diff_review_validation_exhausted_escalates_and_supports_resume_and_reject() {
+    // 1. Human resumes after ValidationExhausted on diff_review and the run completes.
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    set_dial(&wf, 100);
+    // Approve plan review first, then emit 3 invalid diff-review bodies.
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    for _ in 0..3 {
+        h.agent.push_body(K::Review, json!({"bogus": true}));
+    }
+
+    let run = adl(&wf, &repo);
+    let id = run["workflow_id"].as_str().unwrap();
+    assert_eq!(run["status"], "waiting", "{run}");
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    assert_eq!(task["reason"], "ValidationExhausted", "{task}");
+    assert!(
+        task["subject"]["evidence"]["violations"].is_array(),
+        "{task}"
+    );
+    let diff_calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage_id.as_deref() == Some("diff_review"))
+        .collect();
+    assert_eq!(
+        diff_calls.len(),
+        3,
+        "initial attempt plus two repair turns (max_repairs = 2)"
+    );
+    assert_eq!(h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED").len(), 2);
+
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Return a valid review JSON."}),
+    );
+    common::assert_ended(&status(&wf, id));
+
+    // 2. Human rejects after ValidationExhausted on diff_review -> workflow ends rejected.
+    let (h2, repo2) = Harness::new().with_git();
+    let wf2 = h2.open();
+    set_dial(&wf2, 100);
+    h2.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    for _ in 0..3 {
+        h2.agent.push_body(K::Review, json!({"bogus": true}));
+    }
+    let run2 = adl(&wf2, &repo2);
+    let id2 = run2["workflow_id"].as_str().unwrap();
+    let task2 = pending_task(&wf2, id2);
+    assert_eq!(task2["reason"], "ValidationExhausted", "{task2}");
+    let rejected = respond(
+        &wf2,
+        &task2,
+        "reject",
+        json!({"reason": "stopping invalid review loop"}),
+    );
+    assert_eq!(rejected["workflow"]["status"], "rejected", "{rejected}");
 }

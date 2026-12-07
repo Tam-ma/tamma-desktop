@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StoredEvent } from "../ipc/types";
-import { applyStoredEvents, codingStatusLines, codingWaitText, MAX_DCB_LOG, runApprovalCount, runChipText, seqGreater } from "./projection";
+import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
 
 let n = 0;
@@ -65,6 +65,14 @@ describe("live projection", () => {
     const many = Array.from({ length: MAX_DCB_LOG + 20 }, (_, i) => ev("UNKNOWN.THING.HAPPENED", {}, String(100 + i)));
     applyStoredEvents(s, many, false, fx);
     expect(s.dcb.length).toBe(MAX_DCB_LOG);
+  });
+
+  it("marks a project completed from either spelling of its id", () => {
+    const s = live();
+    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { project_id: "p1", completed: true }, "1")], false, []);
+    expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(true);
+    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { projectId: "p1", completed: false }, "2")], false, []);
+    expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(false);
   });
 
   it("ignores malformed payloads instead of guessing", () => {
@@ -199,21 +207,118 @@ describe("live projection", () => {
     expect(s.workflowRuns["wf-1"]!.codingWait).toBeUndefined();
   });
 
+  it("shows the stage sub-thread waiting on you only while something is asked of the person", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    const dev = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", parentRunId: null, status: "active", ...payload })], false, fx);
+    const stage = { subThreadId: "wf-1:implement", workflowId: "wf-1", projectId: "shop", agent: "implementer", title: "Implement" };
+    const sub = () => s.subThreads.find((t) => t.id === "wf-1:implement")!;
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    applyStoredEvents(s, [ev("SUBTHREAD.SPAWN.RECORDED", { ...stage, status: "running" })], false, fx);
+    // As an older daemon says it: the run waits on its own coding run, then the sub-thread "waits".
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "start" } });
+    expect(sub().status).toBe("running");
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting" })], false, fx);
+    expect(sub().status).toBe("running");
+    dev("DEVRUN.RUN.STEPPED", { stage: "red" });
+    expect(sub().status).toBe("running");
+
+    // The coding run asks you something: now it waits on you, until you answer.
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "no_root_cause" });
+    expect(sub().status).toBe("waiting");
+    dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
+    expect(sub().status).toBe("running");
+    // Its own debug hand-off is not a question for you.
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug" });
+    expect(sub().status).toBe("running");
+
+    // A task gate (a decision for you) still waits on you, and resuming clears it.
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "test_command" });
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting" })], false, fx);
+    expect(sub().status).toBe("waiting");
+    work("WORKFLOW.RUN.RESUMED", { status: "running", stage_id: "implement" });
+    expect(sub().status).toBe("running");
+  });
+
+  it("shows the stage sub-thread waiting on you while its busy coding run waits on a tool approval", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const stage = { subThreadId: "wf-1:implement", workflowId: "wf-1", projectId: "shop", agent: "implementer", title: "Implement" };
+    const sub = () => s.subThreads.find((t) => t.id === "wf-1:implement")!;
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("SUBTHREAD.SPAWN.RECORDED", { ...stage, status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "green" } })], false, fx);
+    expect(sub().status).toBe("running");
+
+    // The daemon says the stage waits on you (a tool approval): taken as given, though the
+    // run still looks busy on its own coding run.
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting", waitingOn: "person" })], false, fx);
+    expect(sub().status).toBe("waiting");
+    expect(s.projects.find((p) => p.id === "shop")!.status).toBe("waiting_decision");
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "running", waitingOn: "coding" })], false, fx);
+    expect(sub().status).toBe("running");
+
+    // The live approvals: a coding turn's runs under `wf-1:coding`, which no sub-thread has.
+    const runs = s.workflowRuns;
+    const coding = [{ projectId: "shop", subThreadId: "wf-1:coding" }];
+    expect(subThreadWaitsOnApproval(sub(), runs, [])).toBe(false);
+    expect(subThreadWaitsOnApproval(sub(), runs, coding)).toBe(true);
+    expect(subThreadWaitsOnApproval(sub(), runs, [{ projectId: "shop", subThreadId: "wf-1:debug" }])).toBe(true);
+    // Another run's approval, or another project's, is not this stage's.
+    expect(subThreadWaitsOnApproval(sub(), runs, [{ projectId: "shop", subThreadId: "wf-10:coding" }])).toBe(false);
+    expect(subThreadWaitsOnApproval(sub(), runs, [{ projectId: "home", subThreadId: "wf-1:coding" }])).toBe(false);
+    // Only the run's current stage waits on it; a stage that is done does not.
+    expect(subThreadWaitsOnApproval({ ...sub(), id: "wf-1:plan" }, runs, coding)).toBe(false);
+    expect(subThreadWaitsOnApproval({ ...sub(), status: "done" }, runs, coding)).toBe(false);
+  });
+
+  it("forgets a cancelled debug hand-off's question: its coding run works on", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    const debug = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: "cod-1", status: "active", ...payload })], false, fx);
+    const stage = { subThreadId: "wf-1:implement", workflowId: "wf-1", projectId: "shop", agent: "implementer", title: "Implement" };
+    const sub = () => s.subThreads.find((t) => t.id === "wf-1:implement")!;
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    applyStoredEvents(s, [ev("SUBTHREAD.SPAWN.RECORDED", { ...stage, status: "running" })], false, fx);
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "green" } });
+    debug("DEVRUN.RUN.WAITING", { stage: "intake", reasonCode: "clarify" });
+    expect(sub().status).toBe("waiting");
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toBeDefined();
+
+    debug("DEVRUN.RUN.CANCELLED", { stage: "intake", status: "cancelled" });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toBeUndefined();
+    expect(sub().status).toBe("running");
+    expect(s.projects.find((p) => p.id === "shop")!.status).toBe("running");
+  });
+
+  it("refreshes requirements when a held message is resolved", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [ev("REQUIREMENTS.ROUTE.RESOLVED", { projectId: "shop", runId: "req-1", messageId: "m-1", route: "dismiss" })], false, fx);
+    expect(fx).toContainEqual({ type: "requirements.refresh", projectId: "shop" });
+  });
+
   it("says from workflow.status whether a coding run is busy, stalled or waits for you", () => {
     expect(codingStatusLines({ status: "waiting" } as never)).toEqual([]);
     const coding = { kind: "coding", step: "red", running: true, waiting_for_person: false, pending_approvals: 0, stalled: false };
-    expect(codingStatusLines({ waiting_on: "coding", coding })).toEqual(["Coding, not waiting for you: writing failing tests"]);
+    expect(codingStatusLines({ waiting_on: "coding", coding })).toEqual(["Coding — writing failing tests"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, pending_approvals: 1 } })).toEqual(["Waiting for you: 1 tool approval"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, pending_approvals: 2 } })).toEqual(["Waiting for you: 2 tool approvals"]);
-    expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, waiting_for_person: true } })).toEqual(["Waiting for you: the coding run asks you something"]);
+    expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, waiting_for_person: true } })).toEqual(["Coding is waiting for your answer"]);
     expect(codingStatusLines({ waiting_on: "stalled", coding: { ...coding, running: false, stalled: true, stalled_reason: "call_failed" } })).toEqual([
-      "Stopped: a step could not start and nothing is running it. Resume the run to try again.",
+      "A step couldn’t start. Resume work to try again.",
     ]);
     // A debug hand-off says debugging.
     const debug = { ...coding, kind: "debug", step: "reproduce" };
-    expect(codingStatusLines({ waiting_on: "coding", coding: debug })).toEqual(["Debugging, not waiting for you: reproducing the bug"]);
+    expect(codingStatusLines({ waiting_on: "coding", coding: debug })).toEqual(["Debugging — reproducing the bug"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...debug, running: false, waiting_for_person: true } })).toEqual([
-      "Waiting for you: the debugging run asks you something",
+      "Debugging is waiting for your answer",
     ]);
   });
 
@@ -238,7 +343,7 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "no_root_cause" });
     expect(run().codingWait).toBeUndefined();
     expect(run().codingAsks).toEqual({ kind: "coding", step: "green" });
-    expect(runChipText(run(), 0)).toBe("waiting");
+    expect(runChipText(run(), 0)).toBe("Waiting");
     expect(project().status).toBe("waiting_decision");
     dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
@@ -276,7 +381,7 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.STALLED", { stage: "red", reasonCode: "call_failed" });
     expect(run().codingWait).toBeUndefined();
     expect(run().codingStalled).toEqual({ kind: "coding", step: "red" });
-    expect(runChipText(run(), 0)).toBe("coding stopped · resume to try again");
+    expect(runChipText(run(), 0)).toBe("Coding paused · resume to try again");
     expect(project().status).toBe("waiting_decision");
 
     // The next call that goes through steps it on: coding again.
@@ -290,6 +395,15 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
     expect(run().codingStalled).toBeUndefined();
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+
+    // The person runs a held step again: coding again at once, not at the retried turn's end.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "call_failed" });
+    fx.length = 0;
+    dev("DEVRUN.RUN.RETRIED", { stage: "green", retriedBy: "person" });
+    expect(run().codingStalled).toBeUndefined();
+    expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+    expect(project().status).toBe("running");
+    expect(fx).toContainEqual({ type: "devruns.refresh", projectId: "shop" });
   });
 
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {
@@ -306,7 +420,7 @@ describe("live projection", () => {
 
     work("wf-2", { waiting_on: "stalled", coding: { kind: "coding", step: "green" } });
     expect(s.workflowRuns["wf-2"]!.codingStalled).toEqual({ kind: "coding", step: "green" });
-    expect(runChipText(s.workflowRuns["wf-2"]!, 0)).toBe("coding stopped · resume to try again");
+    expect(runChipText(s.workflowRuns["wf-2"]!, 0)).toBe("Coding paused · resume to try again");
     applyStoredEvents(s, [ev("DEVRUN.RUN.STEPPED", { runId: "cod-2", kind: "coding", projectId: "shop", workId: "wf-2", parentRunId: null, stage: "green" })], false, fx);
     expect(s.workflowRuns["wf-2"]!.codingStalled).toBeUndefined();
     expect(s.workflowRuns["wf-2"]!.codingWait).toEqual({ kind: "coding", step: "green" });
@@ -381,6 +495,55 @@ describe("live projection", () => {
     expect(fx.at(-1)).toMatchObject({ type: "notice", level: "info", message: "GLM Work is available again" });
   });
 
+  it("deduplicates doubled provider prefixes in limit and recovery notices", () => {
+    expect(formatAccountDisplayName("claude", "claude-Hamza")).toBe("claude-Hamza");
+    expect(formatAccountDisplayName("claude", "Claude")).toBe("Claude");
+    expect(formatAccountDisplayName("claude", "claude_work")).toBe("claude_work");
+    expect(formatAccountDisplayName("claude", "Claude Code")).toBe("Claude Code");
+    expect(formatAccountDisplayName("claude", "claude:pro")).toBe("claude:pro");
+    expect(formatAccountDisplayName("claude", "claude/team")).toBe("claude/team");
+    expect(formatAccountDisplayName("claude", "claude(personal)")).toBe("claude(personal)");
+    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM Work");
+    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai Team");
+    expect(formatAccountDisplayName("Pi", "")).toBe("Pi");
+    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi pipeline");
+
+    const s = live();
+    const fx: Effect[] = [];
+    const resets = new Date(2026, 11, 1, 23, 39).getTime();
+
+    applyStoredEvents(
+      s,
+      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets })],
+      false,
+      fx,
+    );
+    const hamzaNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).toMatch(/^claude-Hamza is out until \w{3} 23:39$/);
+    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).not.toContain("claude claude-Hamza");
+
+    applyStoredEvents(
+      s,
+      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-plain", provider: "claude", account: "Claude", notice: "out", resetsAt: resets })],
+      false,
+      fx,
+    );
+    const plainNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(plainNotice?.type === "notice" && plainNotice.message).toMatch(/^Claude is out until \w{3} 23:39$/);
+
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex-work", provider: "codex", account: "codex-work", status: "active" }),
+        ev("PROVIDER.QUOTA.RECOVERED", { accountId: "claude-hamza", switchedFrom: "codex-work", provider: "claude", account: "claude-Hamza" }),
+      ],
+      false,
+      fx,
+    );
+    const recoveredNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(recoveredNotice).toMatchObject({ type: "notice", level: "info", message: "Quota recovered — switched back to claude-Hamza" });
+  });
+
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {
     const s = live();
     const fx: Effect[] = [];
@@ -422,6 +585,39 @@ it("replays a late steer mirror with its correlated acknowledgement and reply", 
   expect(s.threads["p"]).toMatchObject([{ agentReply: "Updated the plan" }, { agentReply: "" }]);
   expect(s.steerReceipts["one"]).toBeDefined();
   expect(s.steerReceipts["two"]).toBeUndefined();
+});
+
+it("reads an older thread that stored session, tool, usage and rate-limit chunks like a newer one", () => {
+  // Turns no longer store these streamed chunks (each has its own record); threads from before
+  // still hold them, and they change nothing that is shown.
+  const stage = { subThreadId: "w:plan", projectId: "p", agent: "planner", workflowId: "w" };
+  const turn = (older: boolean) => [
+    ev("SUBTHREAD.SPAWN.RECORDED", stage),
+    ...(older
+      ? [
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "session_started", native_thread_id: "native-1" } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "tool_call_started", call_id: "c1", name: "Edit", input: { bytes: 10 } } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "tool_call_completed", call_id: "c1", is_error: false, output: { bytes: 2 } } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "usage_updated", input_tokens: 4, output_tokens: 1 } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "rate_limit_observed", status: "allowed", window_id: "session", utilization: 0.25 } }),
+        ]
+      : []),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "steer_delivered", message_id: "one" } }),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "turn_finished", consumed_steers: ["one"], result: { output: "Updated the plan" } } }),
+    ev("SUBTHREAD.STEER.SUBMITTED", { ...stage, steerEventId: "one", text: "Include tests" }),
+  ];
+  const run = (old: boolean) => {
+    const s = live();
+    applyStoredEvents(s, turn(old), false, []);
+    return s;
+  };
+  const older = run(true);
+  const newer = run(false);
+  expect(older.threads["p"]).toMatchObject([{ agentReply: "Updated the plan" }]);
+  expect(older.threads).toEqual(newer.threads);
+  expect(older.steerReceipts).toEqual(newer.steerReceipts);
+  expect(older.quota).toEqual(newer.quota);
+  expect(older.accounts).toEqual(newer.accounts);
 });
 
 it("keeps both review rounds under plain numbered conversation titles", () => {

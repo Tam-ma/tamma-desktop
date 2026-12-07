@@ -1,6 +1,7 @@
 //! No brief or prompt Desktop owns tells an agent to decide an open requirement point: only
 //! the person settles one (see `tamma_workflows::open_points`). Role prompts come from
 //! Tamma-owned runtime config and are not in this repository.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;

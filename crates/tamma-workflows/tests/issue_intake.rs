@@ -1,5 +1,6 @@
 //! Work on an issue: intake, the up-front automation verdict, progress on the issue, closing
 //! only after the completion check says "done", and start-work triggers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -972,37 +973,6 @@ fn every_pause_is_posted_on_the_issue() {
     assert_eq!(pauses, 2);
 }
 
-/// Merges the run's branch into the project's `main` (local only, no remote).
-#[derive(Debug)]
-struct LocalMerge;
-
-impl tamma_workflows::ports::Forge for LocalMerge {
-    fn skip(
-        &self,
-        req: &tamma_workflows::ports::EffectRequest,
-    ) -> Result<Option<Value>, tamma_workflows::ports::PortError> {
-        Ok(matches!(
-            req.action_key.as_str(),
-            "effect:git.push" | "effect:forge.pr.create"
-        )
-        .then(|| json!({"mode": "local", "skipped": req.action_key})))
-    }
-
-    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
-        None
-    }
-
-    fn perform(
-        &self,
-        req: &tamma_workflows::ports::EffectRequest,
-    ) -> Result<Value, tamma_workflows::ports::PortError> {
-        let repo = req.repo_path.as_deref().unwrap();
-        let head = req.head.as_deref().unwrap();
-        common::git(repo, &["merge", "--ff-only", head]);
-        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
-    }
-}
-
 /// Tamma's completion check: every asked-for item is done, or one is still missing.
 #[derive(Debug)]
 struct CompletionReview {
@@ -1033,7 +1003,7 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
         }
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(tamma_workflows::ports::ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],
@@ -1052,7 +1022,7 @@ fn open_real(
     issues: Arc<dyn tamma_workflows::issues::IssueTracker>,
 ) -> Workflows {
     let mut cfg = h.config();
-    cfg.ports.forge = Arc::new(LocalMerge);
+    cfg.ports.forge = Arc::new(common::LocalMergeForge);
     cfg.ports.chat = review.clone();
     let events = h.events.clone();
     let wf = common::open_after_tutorial(

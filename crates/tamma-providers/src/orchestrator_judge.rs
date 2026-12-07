@@ -1,0 +1,295 @@
+//! The Orchestrator's model judges an agent's ask the rules could not prove safe.
+//!
+//! [`crate::orchestrator_route::route`] decides every clear ask itself, with no model call. An
+//! ask it marks `unclear` ([`tamma_decide::decision::RouteRule::Unclear`]) comes here. The judge runs one model turn on the
+//! Orchestrator's model through an [`ApprovalJudge`] port (`HubChat` in the daemon), on a key
+//! of its own for each ask ([`judge_key`]), never the Orchestrator's chat `orc-<project>`. The
+//! chat stays free for the person, and switching its provider or model is never refused
+//! because a judge holds it.
+//!
+//! The turn runs on a background thread. Only the asking agent's turn waits for it, and for at
+//! most the deadline. The tool call is shown to the model as data.
+//!
+//! The model never grants anything on its own authority. It says what the call IS: for each
+//! part the rules could not read, the named actions from the action map, with the paths and
+//! hosts each touches ([`map_reply`]). The engine classifies that list as it would any call:
+//! every action, path and host within the dial runs; anything above the dial, always-ask or
+//! out of the step's scope goes to the person. So does a list the model could not give, one
+//! that leaves out a part, path or host of the call, a reply that is not the list, a failed
+//! turn, or no reply by the deadline. A judged decision is never remembered.
+//!
+//! The prompt and the reading of the reply live in [`tamma_decide::orchestrator::judge`],
+//! shared with `tamma-shell-reader`; this module runs the model turn.
+use crate::orchestrator_route::Ask;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tamma_decide::decision::{JudgeOutcome, JudgeRecord};
+pub(crate) use tamma_decide::orchestrator::judge::fenced;
+#[cfg(test)]
+use tamma_decide::orchestrator::judge::{
+    glob_write_probes, targets_in, Target, MAX_ACTIONS, MAX_GLOB_DEPTH, MAX_GLOB_ENTRIES,
+    MAX_GLOB_WRITE_PROBES, MAX_TARGETS,
+};
+pub use tamma_decide::orchestrator::judge::{Mapped, MAX_JUDGED_INPUT_BYTES};
+
+/// How long the asking turn waits on the judge before the person is asked.
+pub const JUDGE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How often the wait checks that the asking turn is still running.
+const POLL: Duration = Duration::from_millis(50);
+
+/// One judge turn: the project, the turn key and the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeRequest {
+    pub project_id: String,
+    /// This ask's own turn key ([`judge_key`]).
+    pub key: String,
+    pub prompt: String,
+}
+
+/// The model's reply to a judge turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JudgeReply {
+    pub text: String,
+    /// The model that answered, when the provider reported it.
+    pub model: Option<String>,
+}
+
+/// Runs a judge turn on the Orchestrator's model.
+///
+/// Implementations run one turn with no tools on `request.key` and block until it ends. The
+/// caller runs them on a background thread and bounds the wait, so they need no deadline of
+/// their own. `stopped` says the asking turn gave up before the turn started: a [`cancel`]
+/// sent then found no turn to stop, so an implementation registers the key first, then checks
+/// `stopped`, so the cancel reaches either the check or the registered turn.
+///
+/// [`cancel`]: ApprovalJudge::cancel
+pub trait ApprovalJudge: Send + Sync {
+    fn judge(
+        &self,
+        request: &JudgeRequest,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<JudgeReply, String>;
+    /// Stops the judge turn on `key`: the asking turn stopped waiting for it.
+    fn cancel(&self, key: &str);
+}
+
+/// The most judge turns that run at once for one attached judge.
+pub const MAX_RUNNING_JUDGES: usize = 4;
+
+/// A judge attached to the turns: the port, how long an asking turn waits on it, and how many
+/// of its turns may run at once.
+pub struct Attached {
+    port: Arc<dyn ApprovalJudge>,
+    deadline: Duration,
+    running: Arc<AtomicUsize>,
+    cap: usize,
+}
+
+impl Attached {
+    pub fn new(port: Arc<dyn ApprovalJudge>, deadline: Duration) -> Self {
+        Self::with_cap(port, deadline, MAX_RUNNING_JUDGES)
+    }
+
+    pub fn with_cap(port: Arc<dyn ApprovalJudge>, deadline: Duration, cap: usize) -> Self {
+        Self {
+            port,
+            deadline,
+            running: Arc::default(),
+            cap,
+        }
+    }
+}
+
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("deadline", &self.deadline)
+            .field("running", &self.running)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A fresh turn key for one judge turn: `orc-judge-<uuid>`. Never the Orchestrator's chat key
+/// (`orc-<project>`), and never the key of another ask.
+pub fn judge_key() -> String {
+    format!(
+        "{}{}",
+        crate::hub::JUDGE_KEY_PREFIX,
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// The judge's prompt for `ask`, or why it is not shown to the model: an input too large to
+/// show whole (`TooLarge`), or one holding a secret or hidden characters (`Withheld`)
+/// ([`tamma_decide::orchestrator::judge::prompt`]).
+pub fn prompt(ask: &Ask<'_>) -> Result<String, JudgeOutcome> {
+    ask.with_shared(tamma_decide::orchestrator::judge::prompt)
+}
+
+/// Reads the model's reply to `ask` and classifies it
+/// ([`tamma_decide::orchestrator::judge::map_reply`]).
+pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
+    ask.with_shared(|shared| tamma_decide::orchestrator::judge::map_reply(shared, text))
+}
+
+/// Whether the call holds a value the model could not map
+/// ([`tamma_decide::orchestrator::judge::cannot_place`]).
+fn cannot_place(ask: &Ask<'_>) -> bool {
+    ask.with_shared(tamma_decide::orchestrator::judge::cannot_place)
+}
+
+/// The call the engine classifies for `host` ([`tamma_decide::orchestrator::judge::host_call`]).
+#[cfg(test)]
+fn host_call(host: &str, sends: bool) -> Option<tamma_decide::orchestrator::judge::Synthetic> {
+    tamma_decide::orchestrator::judge::host_call(host, sends)
+}
+
+/// Judges an unclear ask. Runs `judge` on a background thread and waits at most `deadline`,
+/// or until `cancelled` says the asking turn ended. With no judge attached, or a tool input
+/// the model may not see as is ([`prompt`]), the person answers at once.
+pub fn run(
+    attached: Option<&Attached>,
+    ask: &Ask<'_>,
+    project_id: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> JudgeRecord {
+    let started = Instant::now();
+    let record = |outcome, model, reason: &str| JudgeRecord {
+        outcome,
+        model,
+        reason: Some(reason.to_owned()),
+        actions: Vec::new(),
+        delay_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        guidance: None,
+    };
+    let Some(attached) = attached else {
+        return record(
+            JudgeOutcome::Unavailable,
+            None,
+            "no model is attached to map it",
+        );
+    };
+    let prompt = match prompt(ask) {
+        Ok(prompt) => prompt,
+        Err(JudgeOutcome::TooLarge) => {
+            return record(
+                JudgeOutcome::TooLarge,
+                None,
+                "the call is too large to show the model whole",
+            );
+        }
+        Err(outcome) => {
+            return record(
+                outcome,
+                None,
+                "the call holds a secret or hidden characters, so the model is not shown it",
+            );
+        }
+    };
+    if cannot_place(ask) {
+        return record(
+            JudgeOutcome::UnseeableValue,
+            None,
+            "the call holds a value nobody can see before it runs",
+        );
+    }
+    match model_turn(attached, prompt, project_id, cancelled, started) {
+        Ok(reply) => {
+            let mapped = map_reply(ask, &reply.text);
+            JudgeRecord {
+                actions: mapped.actions,
+                reason: mapped.reason,
+                ..record(mapped.outcome, reply.model, "")
+            }
+        }
+        Err((outcome, why)) => record(outcome, None, why),
+    }
+}
+
+/// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own
+/// ([`judge_key`]), and waits at most the deadline, or until `cancelled` says the asking turn
+/// ended. `Err` holds the outcome and the engine's reason when no reply came: `Busy`,
+/// `TimedOut` or `Failed`.
+pub(crate) fn model_turn(
+    attached: &Attached,
+    prompt: String,
+    project_id: &str,
+    cancelled: &dyn Fn() -> bool,
+    started: Instant,
+) -> Result<JudgeReply, (JudgeOutcome, &'static str)> {
+    // A place among the running judge turns, held until the turn itself ends.
+    let running = attached.running.clone();
+    if running.fetch_add(1, Ordering::SeqCst) >= attached.cap {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return Err((
+            JudgeOutcome::Busy,
+            "too many judge turns are running already",
+        ));
+    }
+    let place = Place(running);
+    let key = judge_key();
+    let request = JudgeRequest {
+        project_id: project_id.to_owned(),
+        key: key.clone(),
+        prompt,
+    };
+    let judge = attached.port.clone();
+    // Set before the turn is cancelled, so a judge turn that starts after the cancel was sent
+    // is told to stop when it registers.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop_seen = stopped.clone();
+    let (tx, rx) = mpsc::channel();
+    // A thread that could not start drops `tx` (and the place), and the wait below reads that
+    // as a failure.
+    let _ = std::thread::Builder::new()
+        .name("orc-judge".into())
+        .spawn(move || {
+            let _place = place;
+            // The asking turn may have stopped waiting: nobody reads a late reply.
+            let _ = tx.send(judge.judge(&request, &|| stop_seen.load(Ordering::SeqCst)));
+        });
+    let until = started + attached.deadline;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        // The asking turn ended: it stops waiting as it would at the deadline, and the judge
+        // turn is stopped.
+        let gave_up = if left.is_zero() {
+            Some("the model did not answer in time")
+        } else if cancelled() {
+            Some("the asking turn ended before the model answered")
+        } else {
+            None
+        };
+        if let Some(why) = gave_up {
+            stopped.store(true, Ordering::SeqCst);
+            attached.port.cancel(&key);
+            return Err((JudgeOutcome::TimedOut, why));
+        }
+        match rx.recv_timeout(left.min(POLL)) {
+            Ok(Ok(reply)) => return Ok(reply),
+            Ok(Err(_)) => return Err((JudgeOutcome::Failed, "the judge turn failed")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err((JudgeOutcome::Failed, "the judge turn ended without a reply"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// A place among an attached judge's running turns, given back when dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub mod triage;
+
+#[cfg(test)]
+mod tests;

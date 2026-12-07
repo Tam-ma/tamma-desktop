@@ -7,10 +7,20 @@ pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 pub mod env_facts;
+pub mod git_write;
+pub mod host_disk;
+pub mod local_hosts;
 mod matcher;
 mod normalize;
+pub(crate) use normalize::inline_code_flag;
+mod plat_path;
+mod read_meter;
+pub mod risky_services;
+mod tracked;
 
 pub use normalize::{DataHeredocs, PlainStage};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use read_meter::{measure_reads, Reads};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -36,13 +46,24 @@ pub use env_facts::{
     environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
     EnvFacts, EnvFactsContext,
 };
+pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
-    shell_plain_list, shell_without_data_heredocs, Classification, FactSet, MatchContext,
-    PartDecision, ShellCheckResult, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
+    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
+    shell_flat_text, shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts,
+    shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet,
+    MatchContext, OpaqueCause, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers,
+    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
+pub use risky_services::{
+    classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
+    is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
+    match_risky_by_port, ListenerFacts, LocalServiceClass, NetTargetEvent, PortClass, PortRange,
+    RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
+    RISKY_SERVICES,
+};
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
@@ -943,13 +964,14 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 282);
+        assert_eq!(m.actions.len(), 332);
         assert_eq!(m.plumbing.len(), 6);
-        assert_eq!(m.facts.len(), 35);
+        assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        // 41 before dial-75, plus shell.opaque (code built at run time is never auto-allowed).
-        assert_eq!(always_ask_count, 42);
+        // 61: #584's shell.invalid and shell.oversize, and #587's shell.run.elevated
+        // (supervisor's ruling).
+        assert_eq!(always_ask_count, 61);
 
         let locked: Vec<&str> = m
             .actions
@@ -960,11 +982,46 @@ mod tests {
         assert_eq!(
             locked,
             vec![
+                "net.request.local.tamma",
+                "net.request.tamma_token",
+                "shell.invalid",
+                "shell.oversize",
+                "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "governance.change",
             ]
         );
+    }
+
+    /// `shell.run.unsandboxed` stays in the shipped matrix at level 101 for the
+    /// `ACT.SANDBOX.BYPASSED` record (`honored: false`) and Codex permission-widening asks,
+    /// without appearing in the tutorial's locked-action list (TAM-96).
+    #[test]
+    fn shell_run_unsandboxed_stays_in_matrix_without_being_locked() {
+        let m = shipped_matrix();
+        let a = m
+            .action_by_id("shell.run.unsandboxed")
+            .expect("shell.run.unsandboxed is in the shipped matrix");
+        assert_eq!(a.level, ALWAYS_HUMAN);
+        assert!(!a.locked);
+        assert!(!m
+            .overrides
+            .locked
+            .iter()
+            .any(|id| id == "shell.run.unsandboxed"));
+        for stricter_than in ["shell.run", "shell.run.elevated", "shell.run.sandboxed"] {
+            let other = m.action_by_id(stricter_than).expect(stricter_than);
+            assert!(
+                a.level >= other.level,
+                "shell.run.unsandboxed ({}) must be at least as strict as {stricter_than} ({})",
+                a.level,
+                other.level
+            );
+        }
+        assert_eq!(a.app, "shell");
+        assert!(a.verb.contains(&ActionVerb::Execute));
+        assert!(a.where_.contains(&ActionWhere::Any));
     }
 
     #[test]
@@ -1003,6 +1060,8 @@ mod tests {
             "governance.change",
             "fs.write.agent_permissions",
             "account.credentials.change",
+            "net.request.local.tamma",
+            "net.request.tamma_token",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),
@@ -1153,5 +1212,47 @@ aliases = ["platform-task:governance.policy.update"]
             ActionMatrix::from_toml(&bad),
             Err(MatrixError::LockedActionNotAlwaysAsk { id, level: 90 }) if id == "governance.change"
         ));
+    }
+
+    #[test]
+    fn orc_ask_and_history_tools_are_catalogued_in_v2_matrix() {
+        let m = shipped_matrix();
+        let ask = m.action_by_id("orc.ask").expect("orc.ask exists");
+        assert_eq!(ask.level, 15);
+        assert_eq!(ask.traits.group, "planning-and-analysis");
+        assert_eq!(ask.traits.scope, ActionScope::Project);
+        assert!(ask.traits.flags.contains(&MatrixFlag::ReadOnly));
+        assert_eq!(m.canonical_action_id("tool:orc.ask"), Some("orc.ask"));
+        for rule in [
+            "mcp__tamma__tamma_ask_orchestrator",
+            "mcp__tamma__tamma_ask_orchestrator_reply",
+            "rpc(orc.agent.request)",
+            "rpc(orc.agent.reply)",
+        ] {
+            assert!(
+                ask.match_rules.iter().any(|r| r == rule),
+                "orc.ask missing match rule {rule}"
+            );
+        }
+
+        let data_read = m.action_by_id("data.read").expect("data.read exists");
+        assert_eq!(data_read.level, 1);
+        assert_eq!(
+            m.canonical_action_id("tool:chat.history"),
+            Some("data.read")
+        );
+        assert_eq!(
+            m.canonical_action_id("tool:thread.history"),
+            Some("data.read")
+        );
+        for rule in [
+            "mcp__tamma__tamma_chat_history",
+            "mcp__tamma__tamma_thread_history",
+        ] {
+            assert!(
+                data_read.match_rules.iter().any(|r| r == rule),
+                "data.read missing match rule {rule}"
+            );
+        }
     }
 }

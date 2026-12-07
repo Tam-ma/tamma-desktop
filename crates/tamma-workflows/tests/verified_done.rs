@@ -3,6 +3,7 @@
 //!
 //! Each gate has a passing and a failing case; the Tamma chat model in these tests always
 //! claims everything asked for is done.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -10,41 +11,13 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{git, Harness};
+use common::{git, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{
-    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError,
+    Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, ImplementPhase, PortError,
+    ScriptedAgent,
 };
 use tamma_workflows::{WorkflowEvent, Workflows};
-
-/// A local merge: a real `git merge --ff-only` into the base branch.
-#[derive(Debug)]
-struct LocalMergeForge;
-
-impl Forge for LocalMergeForge {
-    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
-        if matches!(
-            req.action_key.as_str(),
-            "effect:git.push" | "effect:forge.pr.create"
-        ) {
-            return Ok(Some(
-                json!({"mode": "local", "skipped": req.action_key, "reason": "no remote"}),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
-        None
-    }
-
-    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
-        let repo = req.repo_path.as_deref().unwrap();
-        let head = req.head.as_deref().unwrap();
-        git(repo, &["merge", "--ff-only", head]);
-        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
-    }
-}
 
 /// Tamma's chat model, claiming every item and plan task is done.
 #[derive(Debug)]
@@ -55,7 +28,7 @@ impl ChatModel for ClaimsDone {
         let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
             // An Orchestrator turn: it tries to start the work again.
             return Ok(ChatReply {
-                model: None,
+                models: Default::default(),
                 text: "Starting it again.".into(),
                 tool_calls: vec![tamma_workflows::ports::ToolCall {
                     tool: "workflow.start".into(),
@@ -74,7 +47,7 @@ impl ChatModel for ClaimsDone {
             .collect();
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],
@@ -85,7 +58,12 @@ impl ChatModel for ClaimsDone {
 }
 
 fn open(h: &Harness) -> Workflows {
+    open_with_agent(h, h.agent.clone())
+}
+
+fn open_with_agent(h: &Harness, agent: Arc<dyn Agent>) -> Workflows {
     let mut cfg = h.config();
+    cfg.ports.agent = agent;
     cfg.ports.forge = Arc::new(LocalMergeForge);
     cfg.ports.chat = Arc::new(ClaimsDone);
     let events = h.events.clone();
@@ -216,7 +194,8 @@ fn failed(s: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["ok"] != true)
+        // The reason of a check skipped until earlier ones pass (`done_gates::SKIPPED`).
+        .filter(|c| c["ok"] != true && c["reason"] != "Skipped until earlier checks pass.")
         .map(|c| c["id"].as_str().unwrap().to_owned())
         .collect()
 }
@@ -271,6 +250,22 @@ fn all_done(s: &Value) {
 /// Not done: held for the person, never `completed`, saying which checks failed in its
 /// status, its events and the thread. Returns the not-done question.
 fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(h, wf, s, checks, "")
+}
+
+/// [`not_done`] after a repair round that ended with the same work open: the message says
+/// the same work is still open after that round.
+fn not_done_unchanged(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(
+        h,
+        wf,
+        s,
+        checks,
+        " (the same work is still open after the last repair round)",
+    )
+}
+
+fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -> Value {
     assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
     assert_eq!(s["status"], "escalated", "{s}");
     assert_eq!(s["escalation"]["code"], "not_done", "{s}");
@@ -279,7 +274,7 @@ fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
         assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("Not done: {}", failed.join(", ")));
+    assert_eq!(message, format!("Not done: {}{suffix}", failed.join(", ")));
     let id = id_of(s);
     let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
     let last = events
@@ -288,6 +283,14 @@ fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
         .find(|e| e["workflow_id"] == id.as_str())
         .unwrap();
     assert_eq!(last["failed_checks"], json!(failed));
+    // A not-done run says what started it: the person's request (`input.original_request`).
+    assert_eq!(last["origin"], "orchestrator", "{last}");
+    // Every run here is a person's request, so every completion check says so too. (A run
+    // held by the pre-merge check records no `WORKFLOW.COMPLETION.CHECKED`, only the
+    // not-done event above.)
+    for c in &h.events_of("WORKFLOW.COMPLETION.CHECKED") {
+        assert_eq!(c["origin"], "orchestrator", "{c}");
+    }
     assert!(
         !h.event_types()
             .iter()
@@ -412,6 +415,12 @@ fn a_test_failing_on_the_landed_commit_is_not_done_although_the_model_says_done(
         .iter()
         .all(|i| i["done"] == true));
     not_done(&h, &wf, &s, &["tests_on_base"]);
+    // Checked after the merge: the completion check names what started the run.
+    let checked = h.events_of("WORKFLOW.COMPLETION.CHECKED");
+    assert!(
+        !checked.is_empty() && checked.iter().all(|c| c["origin"] == "orchestrator"),
+        "{checked:?}"
+    );
     let ev = evidence(&h, &id_of(&s));
     assert_eq!(ev["commands"][0]["exit_code"], 1);
     assert!(ev["excerpts"][0]["excerpt"]
@@ -489,12 +498,8 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
     assert!(!summary.contains("npm"), "{summary}");
 
     // A person confirms it for this commit: it runs and the run is done.
-    let after = answer(
-        &wf,
-        &id_of(&s),
-        "request_revision",
-        "Confirm the new test script.",
-    );
+    assert_eq!(task["options"][0]["label"], "Confirm and re-check");
+    let after = answer(&wf, &id_of(&s), "accept", "");
     // It runs before the merge and again on the landed commit.
     assert_eq!(checked(&h), 2);
     all_done(&after);
@@ -589,6 +594,55 @@ fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
     }
 }
 
+#[test]
+fn landed_test_count_feedback_adds_tests_and_verifies_the_new_commit() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(ImplementPhase::Fix, &[("tests/paging.rs",
+        "#[test]\nfn paging_first_page() { assert_eq!(2, 1 + 1); }\n#[test]\nfn paging_last_page() { assert_eq!(3, 1 + 2); }\n")]);
+    h.runner
+        .outcomes(&[false, true, true, true, true, true, true]);
+    let started = start(&h, &wf, &repo, Start::default());
+    let id = id_of(&started);
+    let merge = common::pending_task(&wf, &id);
+    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    // The initial suite passed before merge. A new request arrives while merge is waiting,
+    // so completion is the first time the test count must satisfy it.
+    wf.record_turn_input(&id, "test-count", "Also add 2 new tests for paging.")
+        .unwrap();
+    common::respond(&wf, &merge, "accept", json!({}));
+    let held = status(&wf, &id);
+    let task = not_done(&h, &wf, &held, &["test_count"]);
+    assert_eq!(task["subject"]["failed_checks"], json!(["test_count"]));
+    assert_eq!(held["outputs"]["completion_test_cache"]["passed"], true);
+    let calls_before = h.runner.calls().len();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let again = answer(
+        &wf,
+        &id,
+        "request_revision",
+        "Write the missing paging tests.",
+    );
+    all_done(&again);
+    assert!(repo.join("tests/paging.rs").is_file());
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h.implementer.calls().iter().any(|call| {
+        call.phase == ImplementPhase::Fix
+            && call.diagnosis.as_ref().is_some_and(|review| {
+                review["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue["id"] == "test_count")
+            })
+    }));
+}
+
 // --- 2. Every acceptance criterion has evidence. ------------------------------------------
 
 const REQUIREMENTS: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Admins receive the file by mail\n\n## Out of scope\n\n- PDF\n";
@@ -652,18 +706,24 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
             "No passing test or recorded manual check for AC-2."
         );
         assert!(task["summary"].as_str().unwrap().contains("AC-2"));
+        // The card names the criterion with its wording; events never carry it.
+        assert_eq!(
+            task["subject"]["open"],
+            json!({"acceptance": ["AC-2: Admins receive the file by mail"]})
+        );
         nothing_leaks(&h, &["Admins receive the file by mail", "tests/export.rs"]);
 
         // A note that names no criterion records nothing, nor one that says it was not checked.
         let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
-        not_done(&h, &wf, &again, &["acceptance"]);
+        // That round ended with AC-2 still open: the person hears so.
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
         let again = answer(
             &wf,
             &id_of(&s),
             "request_revision",
             "I did not check AC-2 and cannot confirm it.",
         );
-        not_done(&h, &wf, &again, &["acceptance"]);
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
         // Naming it records the manual check, kept here with who made it.
         let after = answer(
             &wf,
@@ -852,13 +912,49 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
     h.runner.outcomes(&[false, true, true, false, true]);
     let s = start(&h, &wf, &repo, Start::default());
     let task = not_done(&h, &wf, &s, &["tests_on_base"]);
-    let after = wf
-        .workflow_resume(
-            json!({"workflow_id": id_of(&s), "force_retest": true}),
+    assert_eq!(task["subject"]["failed_checks"], json!(["tests_on_base"]));
+    assert!(task["summary"].as_str().unwrap().contains("tests_on_base:"));
+    assert_eq!(
+        task["options"],
+        json!([
+            {"id": "request_revision", "label": "Check again", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Stop run", "votes": 0, "recommended": false},
+        ])
+    );
+    let published = h.events_of("LAWH.DECISION.PUBLISHED");
+    let card = published
+        .iter()
+        .find(|e| e["decisionId"] == task["task_id"])
+        .unwrap();
+    assert_eq!(card["options"], task["options"]);
+    let mut cached = s["outputs"]["completion_test_cache"].clone();
+    assert_eq!(cached["passed"], false);
+    cached["passed"] = json!(true);
+    cached["results"] = json!([]);
+    db(&h).execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.completion_test_cache', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id_of(&s), cached.to_string()],
+    ).unwrap();
+    let calls_before = h.runner.calls().len();
+    let error = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"], "expected_revision": task["revision"],
+                "command_id": "legacy-accept", "response": "accept",
+            }),
             "local:test",
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("No commands need confirmation"));
+    assert_eq!(not_done_task(&wf, &id_of(&s))["task_id"], task["task_id"]);
+    let after = answer(&wf, &id_of(&s), "request_revision", "");
     all_done(&after);
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h
+        .implementer
+        .calls()
+        .iter()
+        .any(|call| call.phase == ImplementPhase::Fix));
     // The question it answered is gone.
     let open: Vec<Value> = wf.task_inbox(json!({"workflow_id": id_of(&s)})).unwrap()["tasks"]
         .as_array()
@@ -904,13 +1000,41 @@ fn fix_turns(h: &Harness) -> Vec<tamma_workflows::ports::ImplementRequest> {
         .collect()
 }
 
+#[derive(Debug)]
+struct ReviewEvidence {
+    agent: Arc<ScriptedAgent>,
+    snapshots: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl Agent for ReviewEvidence {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if let Some(diff) = req.subject.as_ref().filter(|s| s.kind == "diff") {
+            let dir = req
+                .approval_policy
+                .read_roots
+                .iter()
+                .find(|p| p.ends_with("evidence"))
+                .expect("review evidence root");
+            self.snapshots.lock().unwrap().push((
+                diff.revision.clone(),
+                dir.join("done-evidence.json").exists(),
+            ));
+        }
+        self.agent.run(req)
+    }
+}
+
 /// The fixer reads the done checks' evidence and Tamma's own check output from the run's
 /// evidence folder, a read root of its turn; neither the folder nor its content reaches an
 /// event.
 #[test]
 fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
     let (h, repo) = Harness::new().with_git();
-    let wf = open(&h);
+    let agent = Arc::new(ReviewEvidence {
+        agent: h.agent.clone(),
+        snapshots: Default::default(),
+    });
+    let wf = open_with_agent(&h, agent.clone());
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.implementer.on(
@@ -921,6 +1045,12 @@ fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
     h.runner.outcomes(&[false, true, false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
     all_done(&s);
+    let snapshots = agent.snapshots.lock().unwrap();
+    let [(first, false), (second, false)] = snapshots.as_slice() else {
+        panic!("unexpected review evidence: {snapshots:?}");
+    };
+    assert_ne!(first, second);
+    assert_eq!(s["outputs"]["premerge_check"]["revision"], second.as_str());
     let id = id_of(&s);
     let dir = wf.run_evidence(&id).unwrap();
     assert_eq!(
@@ -942,17 +1072,26 @@ fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
         checks.iter().any(|c| c.contains("test result:")),
         "{checks:?}"
     );
-    // The fix turn had the folder as a read root, and its prompt says where it is.
+    // The fix turn had the evidence folder and original checkout as read roots, and its prompt
+    // says where the evidence folder is.
+    let canonical_repo = tamma_core::paths::canonicalize(&repo).unwrap();
     let fixes = fix_turns(&h);
     assert_eq!(fixes.len(), 1);
     assert_eq!(
         fixes[0].approval_policy.read_roots,
-        std::slice::from_ref(&dir)
+        vec![dir.clone(), canonical_repo.clone()]
     );
     assert!(fixes[0]
         .render_prompt()
         .contains(&dir.display().to_string()));
-    nothing_leaks(&h, &[&dir.display().to_string(), "/runs/"]);
+    nothing_leaks(
+        &h,
+        &[
+            &dir.display().to_string(),
+            &canonical_repo.display().to_string(),
+            "/runs/",
+        ],
+    );
 }
 
 #[test]
@@ -1061,11 +1200,15 @@ fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_pe
     assert_eq!(runs(), before, "no run started from a wake-up");
     nothing_leaks(&h, &["test result: FAILED"]);
 
-    // The person has it checked again once the tests pass: it merges and is done.
+    // The person's response starts a repair and re-verifies the result before merge.
     let after = answer(&wf, &id_of(&s), "request_revision", "Check again.");
     all_done(&after);
     assert_ne!(git(&repo, &["rev-parse", "HEAD"]), main_before);
-    assert_eq!(fix_turns(&h).len(), 1, "no second automatic round");
+    assert_eq!(
+        fix_turns(&h).len(),
+        2,
+        "one automatic fix and one requested by the person"
+    );
 }
 
 // --- Acceptance tests are named with their criterion's id. ---------------------------------
@@ -1107,6 +1250,12 @@ fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
         .filter(|c| c.document_type == K::Plan)
         .collect();
     assert_eq!(plans.len(), 2, "one repair turn");
+    // The first draft is told the rule covers a criterion a command checks, too.
+    let first = plans[0].render_prompt();
+    assert!(
+        first.contains("That holds for a criterion a command checks too"),
+        "{first}"
+    );
     let codes: Vec<&str> = plans[1]
         .violations
         .iter()

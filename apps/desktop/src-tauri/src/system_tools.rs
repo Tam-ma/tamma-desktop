@@ -28,9 +28,6 @@ pub struct SystemToolDetection {
     pub installed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
-    /// Where Tamma looked when the tool wasn't found.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
     pub checked_at_ms: i64,
 }
 
@@ -204,6 +201,24 @@ fn resolve_windows_program_files(
     None
 }
 
+fn chromium_in_applications(applications: &Path, excluded: &[PathBuf]) -> Option<PathBuf> {
+    for candidate in [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ] {
+        let p = applications.join(candidate);
+        if p.is_file() {
+            if let Some(allowed) = allowed_path(p, excluded) {
+                return Some(allowed);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_chromium_in_env(
     env: &[(String, String)],
     excluded: &[PathBuf],
@@ -211,19 +226,8 @@ fn resolve_chromium_in_env(
     is_macos: bool,
 ) -> Option<PathBuf> {
     if is_macos {
-        for candidate in [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
-                if let Some(allowed) = allowed_path(p, excluded) {
-                    return Some(allowed);
-                }
-            }
+        if let Some(p) = chromium_in_applications(Path::new("/Applications"), excluded) {
+            return Some(p);
         }
     }
     if is_windows {
@@ -308,11 +312,6 @@ pub fn detect_system_tools_in_env(
     is_macos: bool,
 ) -> Vec<SystemToolDetection> {
     let checked = now_ms();
-    let searched_dirs: Vec<String> = crate::providers::search_dirs(env, is_windows)
-        .into_iter()
-        .filter(|d| !tamma_core::tool_path::inside_any(d, excluded))
-        .map(|d| d.display().to_string())
-        .collect();
 
     ids.iter()
         .map(|id| {
@@ -323,7 +322,6 @@ pub fn detect_system_tools_in_env(
                     binary_name,
                     installed: true,
                     binary_path: Some(path.display().to_string()),
-                    searched: Vec::new(),
                     checked_at_ms: checked,
                 },
                 None => SystemToolDetection {
@@ -331,7 +329,6 @@ pub fn detect_system_tools_in_env(
                     binary_name,
                     installed: false,
                     binary_path: None,
-                    searched: searched_dirs.clone(),
                     checked_at_ms: checked,
                 },
             }
@@ -365,7 +362,7 @@ pub async fn detect_system_tools(
         _ => CORE_SYSTEM_TOOLS.to_vec(),
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::ipc::spawn_blocking(move || {
         let env = live_env();
         let excluded = excluded_roots(&env);
         detect_system_tools_in_env(
@@ -397,7 +394,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn finds_installed_tools_and_reports_searched_dirs_when_missing() {
+    fn finds_installed_tools_and_reports_missing_ones() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -439,7 +436,6 @@ mod tests {
             results[0].binary_path,
             Some(bin.join("git").display().to_string())
         );
-        assert!(results[0].searched.is_empty());
 
         assert!(results[1].installed);
         assert_eq!(results[1].id, "node");
@@ -447,12 +443,10 @@ mod tests {
         assert!(!results[2].installed);
         assert_eq!(results[2].id, "npm");
         assert_eq!(results[2].binary_path, None);
-        assert!(results[2].searched.contains(&bin.display().to_string()));
 
         assert!(!results[3].installed);
         assert_eq!(results[3].id, "gh");
         assert_eq!(results[3].binary_path, None);
-        assert!(results[3].searched.contains(&bin.display().to_string()));
     }
 
     #[cfg(unix)]
@@ -674,3 +668,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "system_tool_lookup_tests.rs"]
+mod lookup_tests;

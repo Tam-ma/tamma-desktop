@@ -8,6 +8,7 @@
 //!
 //! Covers: live delivery, held delivery for an offline computer (and the later retry), and a
 //! relay rejection reaching the sender at once with plain-English copy.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -55,6 +56,12 @@ struct Mailbox {
     allowlist: HashMap<String, String>,
     devices: HashMap<String, UnboundedSender<Message>>,
     held: Vec<HeldFrame>,
+    /// Device ids the host revoked with an explicit `allowlist.revoke`.
+    revoked: Vec<String>,
+    /// The allowlist generation last synced.
+    generation: u64,
+    /// How many of the next `allowlist.*` messages are lost (neither applied nor confirmed).
+    lose_control: usize,
 }
 
 #[derive(Default)]
@@ -249,6 +256,11 @@ impl TestRelay {
                 };
                 self.with(|s| {
                     let mb = s.mailboxes.entry(handle.to_owned()).or_default();
+                    let control = v["t"].as_str().is_some_and(|t| t.starts_with("allowlist."));
+                    if control && mb.lose_control > 0 {
+                        mb.lose_control -= 1;
+                        return;
+                    }
                     match v["t"].as_str() {
                         Some("allowlist.sync") => {
                             mb.allowlist = v["devices"]
@@ -262,6 +274,17 @@ impl TestRelay {
                                     )
                                 })
                                 .collect();
+                            mb.generation = v["generation"].as_u64().unwrap();
+                            let ok = json!({"t":"allowlist.ok","generation":mb.generation});
+                            let _ = tx.send(Message::text(ok.to_string()));
+                        }
+                        Some("allowlist.revoke") => {
+                            let device = v["deviceId"].as_str().unwrap().to_owned();
+                            mb.allowlist.remove(&device);
+                            mb.revoked.push(device);
+                            let ok =
+                                json!({"t":"allowlist.ok","generation":mb.generation,"revoked":1});
+                            let _ = tx.send(Message::text(ok.to_string()));
                         }
                         Some("hold.sync") => {
                             mb.synced = true;
@@ -632,10 +655,11 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
     let completed = client_a
         .call(
             "device.peer.complete",
-            json!({"pairingId": challenge["pairingId"], "sas": sas, "label": "Studio"}),
+            json!({"pairingId": challenge["pairingId"], "sas": sas}),
         )
         .await
         .unwrap();
+    assert_eq!(completed["label"], "Paired computer");
     let device = completed["deviceId"].as_str().unwrap().to_owned();
 
     // B's mailbox is the thumbprint of B's signing key, which A pinned at pairing.
@@ -776,4 +800,125 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
 
     daemon_a.shutdown().await;
     daemon_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_tells_the_relay_at_once() {
+    let relay = TestRelay::start().await;
+    let home = Home::new();
+    let daemon = start_fast(&home).await;
+    let mut client = client(&daemon).await;
+    sign_in_subject(&mut client, "usr_relay_001").await;
+    let device = pair_without_relay_key(&mut client, &relay.origin).await;
+    let handle = {
+        let relay = relay.clone();
+        let device = device.clone();
+        let mut found = None;
+        eventually("the host to register the device on the relay", || {
+            found = relay.with(|s| {
+                s.mailboxes
+                    .iter()
+                    .find(|(_, m)| m.allowlist.contains_key(&device) && m.synced)
+                    .map(|(h, _)| h.clone())
+            });
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    };
+    client
+        .call("device.revoke", json!({"deviceId": device}))
+        .await
+        .unwrap();
+    // An explicit `allowlist.revoke`, not only the next allowlist sync.
+    eventually("the relay to hear the revoke", || {
+        relay.with(|s| s.mailboxes[&handle].revoked.contains(&device))
+    })
+    .await;
+    assert!(!relay.knows_device(&handle, &device));
+}
+
+/// Pairs a phone over the relay and waits until the relay knows it: (relay handle, device id).
+async fn relay_device(relay: &TestRelay, client: &mut Client) -> (String, String) {
+    sign_in_subject(client, "usr_relay_001").await;
+    let device = pair_without_relay_key(client, &relay.origin).await;
+    let mut found = None;
+    eventually("the host to register the device on the relay", || {
+        found = relay.with(|s| {
+            s.mailboxes
+                .iter()
+                .find(|(_, m)| m.allowlist.contains_key(&device) && m.synced)
+                .map(|(h, _)| h.clone())
+        });
+        found.is_some()
+    })
+    .await;
+    (found.unwrap(), device)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_revoke_is_sent_again() {
+    let relay = TestRelay::start().await;
+    let home = Home::new();
+    let daemon = start_fast(&home).await;
+    let mut client = client(&daemon).await;
+    let (handle, device) = relay_device(&relay, &mut client).await;
+    // The revoke and the allowlist sync after it are both lost.
+    relay.with(|s| s.mailboxes.get_mut(&handle).unwrap().lose_control = 2);
+    client
+        .call("device.revoke", json!({"deviceId": device}))
+        .await
+        .unwrap();
+    eventually("the host to send the revoke again", || {
+        relay.with(|s| {
+            let mb = &s.mailboxes[&handle];
+            mb.lose_control == 0 && mb.revoked.contains(&device)
+        })
+    })
+    .await;
+    assert!(!relay.knows_device(&handle, &device));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_route_does_not_hold_back_a_revoke() {
+    let relay = TestRelay::start().await;
+    let home = Home::new();
+    let daemon = start_fast(&home).await;
+    let mut client = client(&daemon).await;
+    let (handle, device) = relay_device(&relay, &mut client).await;
+    // Another device's frame takes 8 s to route (a slow command stand-in).
+    let slow = tamma_saqr::keys::DeviceKeys::generate().device_id;
+    tammad::ipc::delay_relay_routing_for_tests(&slow, 8_000);
+    let header = tamma_saqr::envelope::FrameHeader {
+        v: 1,
+        host_id: handle.clone(),
+        device_id: slow,
+        frame_type: tamma_saqr::envelope::FrameType::Command,
+        holdable: false,
+        command_id: None,
+        dedupe_key: None,
+    };
+    let frame = tamma_saqr::envelope::encode_envelope(&header, &[3, 0, 0]).unwrap();
+    // The host routes it (and so waits): it decodes and names this host.
+    assert_eq!(decode_envelope(&frame).unwrap().header.host_id, handle);
+    let host = relay.with(|s| s.mailboxes[&handle].host.clone().unwrap());
+    host.send(Message::binary(frame)).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = std::time::Instant::now();
+    client
+        .call("device.revoke", json!({"deviceId": device}))
+        .await
+        .unwrap();
+    eventually("the relay to hear the revoke", || {
+        relay.with(|s| s.mailboxes[&handle].revoked.contains(&device))
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the revoke waited {:?} behind a slow route",
+        started.elapsed()
+    );
+    daemon.shutdown().await;
 }

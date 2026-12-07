@@ -114,7 +114,7 @@ describe("Settings → Projects worktree list", () => {
     expect(within(row1).getByTestId("worktree-dirty-dot")).toBeVisible();
     expect(within(row1).getByTestId("worktree-ahead-behind")).toHaveTextContent("↑3 ↓1");
     expect(within(row1).getByTestId("worktree-size")).toHaveTextContent("2.0 MB");
-    expect(within(row1).getByTestId("worktree-run")).toHaveTextContent("Run run-7");
+    expect(within(row1).getByTestId("worktree-run")).toHaveTextContent("Request run-7");
     const prBtn = within(row1).getByTestId("worktree-pr");
     expect(prBtn).toHaveTextContent("PR #19");
     await userEvent.click(prBtn);

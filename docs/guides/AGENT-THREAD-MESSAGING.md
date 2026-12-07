@@ -18,19 +18,23 @@ Tamma provides these tools through the local `tamma mcp` server:
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `tamma_thread_list` | `project_id?`, `root_thread_id?`, `work_state?`, `limit?` | Find threads. `limit` defaults to 200 and can be 1–1000. |
-| `tamma_thread_read` | `thread_id` | Read one thread's metadata, message metadata, attempts, context, outputs, approvals, and related state. |
-| `tamma_thread_messages` | `thread_id`, `before_ordinal?`, `limit?` | Read a paged transcript, newest first. `limit` defaults to 50 and can be 1–100. |
+| `tamma_thread_list` | `project_id?`, `root_thread_id?`, `work_state?`, `limit?` | Find threads. When called with an agent token, strictly scoped to the agent's own project (passing another `project_id` is rejected). `limit` defaults to 200 and can be 1–1000. |
+| `tamma_thread_read` | `thread_id` | Read one thread's metadata, message metadata, attempts, context, outputs, approvals, and related state. Strictly project-scoped when called with an agent token. |
+| `tamma_thread_messages` | `thread_id`, `before_ordinal?`, `limit?` | Read a paged transcript, newest first, with secret redaction. Strictly project-scoped when called with an agent token. `limit` defaults to 50 and can be 1–100. |
 | `tamma_thread_send` | `thread_id`, `text`, `mode?` | Send `text` to another thread. `mode` is `auto`, `queue`, or `steer`; the default is `auto`. |
 | `tamma_thread_wait` | `thread_id`, `timeout_ms?`, `after_message_id?` | Wait for work to drain, for a terminal or waiting state, or for the deadline. |
+| `tamma_chat_history` | `before_seq?`, `limit?` | Read the project's chat history between the person and Tamma (the Orchestrator), newest first, redacted and strictly scoped to the caller's own project. `limit` defaults to 50 (1–100). |
+| `tamma_thread_history` | `thread_id?`, `predecessor?`, `workflow_id?`, `before_ordinal?`, `limit?` | Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in the caller's project. Omit `thread_id` or set `predecessor: true` to read your predecessor/parent thread's history. |
+| `tamma_ask_orchestrator` | `question`, `request_id?`, `options?`, `context?`, `needs_user_intent?` | Ask the project's Orchestrator (Tamma) a question mid-work and receive a context-grounded reply, or escalate to **Needs you** when human intent is required (`orc.ask`, level 15). |
+| `tamma_ask_orchestrator_reply` | `request_id`, `timeout_ms?` | Check or wait (0–600,000 ms) for the reply to a previous `tamma_ask_orchestrator` call (for example after it escalated to **Needs you**). |
 
-The send and wait tools appear only when all of these are true:
+The credentialed agent tools (`tamma_thread_send`, `tamma_thread_wait`, `tamma_chat_history`, `tamma_thread_history`, `tamma_ask_orchestrator`, `tamma_ask_orchestrator_reply`, and the built-in issue/watch/git tools) appear only when all of these are true:
 
 - Agent messaging was enabled when the current attempt started.
 - The MCP process received a nonempty agent credential for the attempt.
 - The MCP tool policy allows the tool.
 
-The read tools remain available without that credential. Use `tools/list` to check what the current session exposes.
+The base read tools (`tamma_thread_list`, `tamma_thread_read`, `tamma_thread_messages`) remain available without a credential for read-only non-agent callers; whenever an agent credential is present, `tamma-mcp` automatically attaches it so the daemon strictly enforces same-project scoping on every read. Use `tools/list` to check what the current session exposes.
 
 The JSON below shows tool arguments and the JSON text returned by the daemon. IDs and contents are illustrative; field names and result shapes match the implementation. Some examples omit unrelated fields.
 
@@ -250,6 +254,22 @@ With `after_message_id`, the work check includes that message and later transcri
 
 `last_attempt` is the latest attempt, or `null` if the thread has none. Its `output` is limited to 8,192 bytes. A timeout is a normal result with `timed_out: true`, not a tool error. Inspect the thread and wait again if needed.
 
+### Read project chat history: `tamma_chat_history` (`chat.history`)
+
+Reads `orc_messages` (`channel = 'chat'`) strictly for the caller's own project (`project_id` is derived from the agent token and cannot be supplied as an argument). Messages are returned newest-first (`seq DESC`) with secret redaction (`16 KiB` per message, `192 KiB` per page) and an exclusive `next_before_seq` cursor. Governed by `data.read` (level 1, read-only).
+
+### Read full thread & predecessor history: `tamma_thread_history` (`thread.history`)
+
+Reads a thread's full paged transcript (messages, attempt outputs up to `16 KiB`, thread metadata, and redacted `ProviderHub` switch lineage when present) strictly within the caller's own project. Both the Orchestrator and sub-agents can call it; sub-agents can omit `thread_id` or set `predecessor: true` to read their parent/fork predecessor thread's history in the same project. Cross-project `thread_id` or `workflow_id` lookups are rejected. Governed by `data.read` (level 1, read-only).
+
+### Ask the Orchestrator mid-work: `tamma_ask_orchestrator` & `tamma_ask_orchestrator_reply` (`orc.ask`)
+
+Allows a running agent (either a workflow turn or a delegated thread bound by `agent_token`) to ask its project's Orchestrator a question mid-work and continue once answered. Governed by `orc.ask` (level 15, read-only):
+
+- Pass `question` and optional `request_id` (auto-generated UUID if omitted), `options` (up to 8 strings or `{label, text, recommended}` objects), `context` (redacted and fenced as untrusted data), and `needs_user_intent` (`true` always escalates to **Needs you**).
+- When within the project's dial and no human intent is needed, Tamma answers using a bounded, redacted excerpt of the project's recent chat with the person plus the fenced context.
+- When escalated (`state: "needs_you"`), the person answers in Tamma Desktop (`task.respond`) and the agent retrieves or waits for the reply with `tamma_ask_orchestrator_reply` (`request_id`, optional `timeout_ms` `0–600,000`).
+
 ## What the receiving agent sees
 
 The daemon labels peer input before giving it to the receiving model:
@@ -304,7 +324,7 @@ tamma config resolve --section agents
 | Wait output | Latest-attempt output is capped at 8,192 bytes. |
 | MCP result | Pretty-printed tool result text is capped at 256 KiB. Narrow the query if the server says it truncated the result. |
 | Sender identity | The daemon derives the sender from the attempt credential. Clients cannot supply `sender_kind`, `sender_thread_id`, `sender_attempt_id`, or other unknown sender fields. |
-| Scope | Same-project sends are on by default. Cross-project sends are off by default and require both configuration and governance approval. |
+| Scope | Thread history reads (`thread.list`, `thread.get`, `thread.messages`, `thread.tree`, `thread.history`) and `chat.history` are strictly scoped to the agent's own project (`THREAD.SCOPE_MISMATCH` on cross-project access). Same-project sends are on by default; cross-project sends are off by default and require both configuration and governance approval. |
 | Self operations | An agent cannot send to or wait on its own thread. |
 
 Tool results are scrubbed for credential-shaped fields and secret-looking strings before they reach the agent.

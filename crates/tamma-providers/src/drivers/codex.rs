@@ -25,10 +25,11 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -277,12 +278,11 @@ impl RpcLauncher for ProcessLauncher {
         let (resolved, args) =
             crate::detect::launch_target(program, &launch.args, &env, cfg!(windows))
                 .map_err(not_started)?;
-        let mut cmd = Command::new(resolved);
+        let mut cmd = Cmd::new(resolved);
+        // The agent CLI for a turn.
+        cmd.act_as("model.turn");
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut cmd,
-            crate::detect::WINDOWS_CREATE_NO_WINDOW,
-        );
+        cmd.creation_flags(crate::detect::WINDOWS_CREATE_NO_WINDOW);
         cmd.args(args)
             .env_clear()
             .envs(&launch.env)
@@ -292,7 +292,7 @@ impl RpcLauncher for ProcessLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&launch.agent_pids)?;
-        let mut child = cmd.spawn().map_err(not_started)?;
+        let mut child = cmd.spawn_retrying().map_err(not_started)?;
         let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -720,6 +720,9 @@ pub struct RpcLimits {
     pub exit_grace: Duration,
     /// How long an idle persistent process is kept for reuse.
     pub idle_ttl: Duration,
+    /// How long a model-list check waits for an ACP agent that settles its catalog after
+    /// `session/new` (a `config_option_update`).
+    pub catalog_grace: Duration,
 }
 
 impl Default for RpcLimits {
@@ -730,6 +733,7 @@ impl Default for RpcLimits {
             request_timeout: Duration::from_secs(30),
             exit_grace: Duration::from_secs(5),
             idle_ttl: Duration::from_secs(10 * 60),
+            catalog_grace: Duration::from_secs(5),
         }
     }
 }
@@ -772,8 +776,12 @@ pub(crate) fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 /// Emits the terminal event for `result`.
 pub(crate) fn finish_turn(
     exec: &TurnExecutionContext,
-    result: Result<TurnOutcome, ProviderError>,
+    mut result: Result<TurnOutcome, ProviderError>,
 ) -> Result<TurnOutcome, ProviderError> {
+    let saw_tools = exec.saw_tool_activity();
+    if let Ok(o) = &mut result {
+        o.tool_activity |= saw_tools;
+    }
     match &result {
         Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
@@ -953,6 +961,21 @@ pub fn codex_usage_reported(breakdown: &Value) -> crate::driver::UsageReported {
     )
 }
 
+/// The app server's approval requests and the tool each one is for the gate.
+pub(crate) const APPROVAL_TOOLS: &[(&str, &str)] = &[
+    ("item/commandExecution/requestApproval", "shell"),
+    ("item/fileChange/requestApproval", "apply_patch"),
+    ("item/permissions/requestApproval", "permissions"),
+];
+
+/// The tool an app-server approval request is for, when `method` is one.
+fn approval_tool(method: &str) -> Option<&'static str> {
+    APPROVAL_TOOLS
+        .iter()
+        .find(|(m, _)| *m == method)
+        .map(|(_, tool)| *tool)
+}
+
 const TOOL_ITEMS: &[&str] = &[
     "commandExecution",
     "fileChange",
@@ -961,6 +984,16 @@ const TOOL_ITEMS: &[&str] = &[
     "webSearch",
     "imageView",
     "collabAgentToolCall",
+];
+
+/// The `codex exec --json` item types that are tool calls. The others are `agent_message`,
+/// `reasoning`, `todo_list` and `error`, which run no tool.
+const EXEC_TOOL_ITEMS: &[&str] = &[
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "collab_tool_call",
+    "web_search",
 ];
 
 /// Tool name and input for a Codex tool item.
@@ -1014,6 +1047,13 @@ fn content_text(v: &Value) -> String {
     }
 }
 
+/// A completed Codex command's exit status (`exitCode`), when it has one.
+fn tool_exit_code(item: &Value) -> Option<i32> {
+    item.get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok())
+}
+
 /// Output text and error flag for a completed Codex tool item.
 fn tool_result(item: &Value) -> (String, bool) {
     let status = str_at(item, "status").unwrap_or("completed");
@@ -1060,7 +1100,6 @@ fn tool_result(item: &Value) -> (String, bool) {
 pub fn codex_decision(decision: &ApprovalDecision) -> &'static str {
     match decision {
         ApprovalDecision::AllowOnce => "accept",
-        ApprovalDecision::AllowSession => "acceptForSession",
         ApprovalDecision::Deny { .. } => "decline",
     }
 }
@@ -1157,6 +1196,7 @@ impl CodexTurn {
                             call_id: id,
                             name,
                             input,
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 } else if str_at(item, "type") == Some("agentMessage") {
@@ -1184,6 +1224,7 @@ impl CodexTurn {
                                     call_id: id.clone(),
                                     name,
                                     input,
+                                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                                 });
                             }
                             if self.tools_done.insert(id.clone()) {
@@ -1195,6 +1236,7 @@ impl CodexTurn {
                                         TOOL_OUTPUT_BUDGET,
                                     ),
                                     is_error,
+                                    exit_code: tool_exit_code(item),
                                 });
                             }
                         }
@@ -1451,6 +1493,7 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
+        no_native_agents: bool,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
         // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
@@ -1464,6 +1507,12 @@ impl CodexDriver {
         let mut config = codex_mcp_config(servers);
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
             config.insert("model_reasoning_effort".into(), json!(level));
+        }
+        // An Orchestrator turn's sub-agents run on threads of their own: Codex starts none.
+        if no_native_agents {
+            for feature in ["features.multi_agent", "features.multi_agent_v2"] {
+                config.insert(feature.into(), json!(false));
+            }
         }
         if !config.is_empty() {
             p["config"] = Value::Object(config);
@@ -1492,7 +1541,13 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(ctx, model, servers, req.options.as_ref());
+        let mut params = Self::thread_params(
+            ctx,
+            model,
+            servers,
+            req.options.as_ref(),
+            req.no_native_agents,
+        );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -1671,6 +1726,7 @@ impl CodexDriver {
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,
             single_request: false,
+            tool_activity: false,
         });
         let reusable = conn.alive();
         (result, reusable)
@@ -1688,14 +1744,8 @@ impl CodexDriver {
         exec: &TurnExecutionContext,
     ) {
         match method {
-            "item/commandExecution/requestApproval"
-            | "item/fileChange/requestApproval"
-            | "item/permissions/requestApproval" => {
-                let tool_name = match method {
-                    "item/commandExecution/requestApproval" => "shell",
-                    "item/fileChange/requestApproval" => "apply_patch",
-                    _ => "permissions",
-                };
+            m if approval_tool(m).is_some() => {
+                let tool_name = approval_tool(m).unwrap_or_default();
                 let mut input = params.clone();
                 if tool_name == "apply_patch"
                     && !st.foreign(params)
@@ -1716,7 +1766,9 @@ impl CodexDriver {
                     input,
                     tool_use_id: str_at(params, "itemId").map(str::to_owned),
                     suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                 };
+                crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
                 let decision = if interrupted_at.is_some() || st.foreign(params) {
@@ -1724,7 +1776,6 @@ impl CodexDriver {
                 } else {
                     exec.decide(&req)
                 };
-                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, json!({"decision": codex_decision(&decision)}));
             }
             "item/tool/requestUserInput" => {
@@ -1772,6 +1823,9 @@ impl CodexDriver {
             }
             Acquire::NoAppServer(e) => return Err(e),
         };
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
         if reusable {
             self.release(ctx, conn);
@@ -1853,6 +1907,9 @@ impl CodexDriver {
             agent_pids: ctx.agent_pids.clone(),
         };
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         conn.close_stdin();
         let started = Instant::now();
         let mut kept = String::new();
@@ -1888,12 +1945,13 @@ impl CodexDriver {
                         });
                     }
                 }
-                "item.started" if item_ty != "agent_message" && item_ty != "reasoning" => {
+                "item.started" if EXEC_TOOL_ITEMS.contains(&item_ty) => {
                     if tools.insert(item_id.clone()) {
                         exec.sink.on_event(TurnEvent::ToolCallStarted {
                             call_id: item_id,
                             name: item_ty.to_owned(),
                             input: item.clone(),
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 }
@@ -1909,7 +1967,9 @@ impl CodexDriver {
                                 .on_event(TurnEvent::ThinkingDelta { text: t.into() });
                         }
                     }
-                    _ => {
+                    // Only a real tool call counts as one: an `error` item (such as missing
+                    // model metadata) or a plan update is no work done.
+                    t if EXEC_TOOL_ITEMS.contains(&t) => {
                         let output = str_at(item, "aggregated_output")
                             .map_or_else(|| item.to_string(), str::to_owned);
                         let is_error = str_at(item, "status") == Some("failed")
@@ -1921,8 +1981,13 @@ impl CodexDriver {
                             call_id: item_id,
                             output: tamma_core::redact::sanitize(&output, TOOL_OUTPUT_BUDGET),
                             is_error,
+                            exit_code: item
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok()),
                         });
                     }
+                    _ => {}
                 },
                 _ => {}
             }
@@ -2150,7 +2215,14 @@ impl ProviderDriver for CodexDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -2284,14 +2356,27 @@ mod shared_folder_tests {
             AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
             assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
             assert_eq!(p["approvalPolicy"], "on-request");
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None)
+        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false)
             .get("sandbox")
             .is_none());
     }
+
+    #[test]
+    fn an_orchestrator_turn_turns_codex_sub_agents_off() {
+        let (_tmp, ctx) = ctx(AccountHome::Isolated);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
+        assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(p.get("config").is_none(), "{p}");
+    }
 }
+
+#[cfg(test)]
+mod notification_tests;

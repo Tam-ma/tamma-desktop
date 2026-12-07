@@ -3,7 +3,8 @@
 //!
 //! Secrets never appear in plaintext rows: the host identity and per-device envelope secrets
 //! are stored wrapped (XChaCha20-Poly1305) under a key derived (HKDF, `local-storage` purpose)
-//! from the local root key file `saqr.key` (mode 0600), with the row identity as AAD.
+//! from the local root key, which lives in the OS keychain (see [`crate::root_key`]), with the row
+//! identity as AAD.
 //! Invitation tokens are stored only as SHA-256 hashes.
 
 use std::path::Path;
@@ -16,6 +17,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::error::{Result, SaqrError};
+use crate::root_key::RootKeyStore;
 use crate::util::random_bytes;
 
 const SCHEMA: &str = "
@@ -120,6 +122,8 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     )?;
     ensure_column(&conn, "pairing_requests", "remote_host_id", "TEXT")?;
     ensure_column(&conn, "pairing_requests", "account_subject", "TEXT")?;
+    // SHA-256 of method + canonical params; null on rows written before it existed.
+    ensure_column(&conn, "receipts", "request_digest", "TEXT")?;
     Ok(conn)
 }
 
@@ -146,20 +150,54 @@ impl std::fmt::Debug for RootKey {
 }
 
 impl RootKey {
-    pub(crate) fn load_or_create(dir: &Path) -> Result<RootKey> {
-        let path = dir.join("saqr.key");
-        if let Ok(bytes) = std::fs::read(&path) {
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| SaqrError::internal("saqr.key has the wrong length"))?;
-            return Ok(RootKey(Zeroizing::new(arr)));
+    fn from_bytes(bytes: &[u8]) -> Result<RootKey> {
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| SaqrError::internal("the Saqr root key has the wrong length"))?;
+        Ok(RootKey(Zeroizing::new(arr)))
+    }
+
+    /// Loads the root key from `keys`, creating it on first use. A `saqr.key` file left in `dir`
+    /// by an older build is moved into `keys` (saved, read back, then deleted). A store that
+    /// can't be read fails the open; no key is created and the file, if any, stays put.
+    pub(crate) fn load(dir: &Path, keys: &dyn RootKeyStore) -> Result<RootKey> {
+        let legacy = dir.join(LEGACY_KEY_FILE);
+        let _ = std::fs::remove_file(dir.join("saqr.key.tmp"));
+        if let Some(stored) = keys.load()? {
+            let key = RootKey::from_bytes(&stored)?;
+            // A file that outlived its move (deleting it failed last time) is a stale copy.
+            if let Ok(bytes) = std::fs::read(&legacy).map(Zeroizing::new) {
+                if bytes.as_slice() == key.0.as_slice() {
+                    remove_legacy(&legacy);
+                } else {
+                    tracing::warn!(
+                        "saqr: an old root key file differs from the keychain; left as is"
+                    );
+                }
+            }
+            return Ok(key);
         }
-        let fresh = Zeroizing::new(random_bytes::<32>());
-        let tmp = dir.join("saqr.key.tmp");
-        std::fs::write(&tmp, fresh.as_slice())?;
-        restrict_file(&tmp);
-        std::fs::rename(&tmp, &path)?;
-        Ok(RootKey(fresh))
+        let key = match std::fs::read(&legacy).map(Zeroizing::new) {
+            Ok(bytes) => RootKey::from_bytes(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                RootKey(Zeroizing::new(random_bytes::<32>()))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        keys.save(key.0.as_slice())?;
+        // The file goes only once the keychain is known to hold the same key.
+        match keys.load()? {
+            Some(saved) if saved.as_slice() == key.0.as_slice() => {}
+            _ => {
+                return Err(SaqrError::internal(
+                    "the keychain did not keep the Saqr root key",
+                ))
+            }
+        }
+        if legacy.exists() {
+            remove_legacy(&legacy);
+        }
+        Ok(key)
     }
 
     fn wrap_key(&self, context: &str) -> Zeroizing<[u8; 32]> {
@@ -169,7 +207,7 @@ impl RootKey {
             format!("tamma-saqr/v1/local-storage\0{context}").as_bytes(),
             okm.as_mut_slice(),
         )
-        .unwrap_or_else(|_| unreachable!());
+        .expect("invariant: 32 bytes is below HKDF-SHA256 output limit");
         okm
     }
 
@@ -185,7 +223,7 @@ impl RootKey {
                     aad: context.as_bytes(),
                 },
             )
-            .map_err(|_| SaqrError::internal("local wrap failed"))?;
+            .expect("invariant: XChaCha20Poly1305 encryption of fixed-size keys is infallible");
         let mut out = nonce.to_vec();
         out.extend_from_slice(&ct);
         Ok(out)
@@ -206,19 +244,19 @@ impl RootKey {
             )
             .map(Zeroizing::new)
             .map_err(|_| {
-                SaqrError::internal("wrapped secret failed authentication (wrong saqr.key?)")
+                SaqrError::internal("wrapped secret failed authentication (wrong root key?)")
             })
     }
 }
 
-#[cfg(unix)]
-fn restrict_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
+/// The root key file older builds kept next to `saqr.sqlite`.
+const LEGACY_KEY_FILE: &str = "saqr.key";
 
-#[cfg(not(unix))]
-fn restrict_file(_path: &Path) {}
+fn remove_legacy(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        tracing::warn!("saqr: the old root key file could not be deleted; retrying next start");
+    }
+}
 
 pub(crate) fn meta_get(conn: &Connection, k: &str) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
@@ -247,4 +285,79 @@ pub(crate) fn meta_bump(conn: &Connection, k: &str) -> Result<u64> {
 
 pub(crate) fn meta_u64(conn: &Connection, k: &str) -> Result<u64> {
     Ok(meta_get(conn, k)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod root_key_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::root_key::MemoryRootKeyStore;
+
+    #[test]
+    fn a_new_root_key_goes_to_the_keychain_and_never_to_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = RootKey::load(dir.path(), &keys).unwrap();
+        assert_eq!(keys.load().unwrap().unwrap().as_slice(), key.0.as_slice());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let again = RootKey::load(dir.path(), &keys).unwrap();
+        assert_eq!(again.0.as_slice(), key.0.as_slice());
+    }
+
+    #[test]
+    fn an_old_key_file_moves_into_the_keychain_and_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = [7u8; 32];
+        std::fs::write(dir.path().join(LEGACY_KEY_FILE), old).unwrap();
+        std::fs::write(dir.path().join("saqr.key.tmp"), old).unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = RootKey::load(dir.path(), &keys).unwrap();
+        assert_eq!(key.0.as_slice(), &old);
+        assert_eq!(keys.load().unwrap().unwrap().as_slice(), &old);
+        assert!(!dir.path().join(LEGACY_KEY_FILE).exists());
+        assert!(!dir.path().join("saqr.key.tmp").exists());
+    }
+
+    #[test]
+    fn a_locked_keychain_fails_the_open_and_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(LEGACY_KEY_FILE);
+        std::fs::write(&file, [7u8; 32]).unwrap();
+        let keys = MemoryRootKeyStore::default();
+        keys.set_locked(true);
+        assert!(RootKey::load(dir.path(), &keys).is_err());
+        assert!(
+            file.exists(),
+            "the only copy of the key stays until the keychain has it"
+        );
+        keys.set_locked(false);
+        RootKey::load(dir.path(), &keys).unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_locked_keychain_never_mints_a_replacement_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = RootKey::load(dir.path(), &keys).unwrap();
+        keys.set_locked(true);
+        assert!(RootKey::load(dir.path(), &keys).is_err());
+        keys.set_locked(false);
+        assert_eq!(
+            RootKey::load(dir.path(), &keys).unwrap().0.as_slice(),
+            key.0.as_slice()
+        );
+    }
+
+    #[test]
+    fn a_stale_copy_of_a_moved_key_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = RootKey::load(dir.path(), &keys).unwrap();
+        let file = dir.path().join(LEGACY_KEY_FILE);
+        std::fs::write(&file, key.0.as_slice()).unwrap();
+        RootKey::load(dir.path(), &keys).unwrap();
+        assert!(!file.exists());
+    }
 }

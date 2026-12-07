@@ -1076,7 +1076,7 @@ fn runs_more(program: &str, args: &[String]) -> bool {
 /// Whether a wildcard segment can match a name. On POSIX shells a `*` or `?` skips names that
 /// start with `.` (only a pattern that starts with one matches them); on Windows it doesn't.
 /// A class counts as matching anything.
-fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
     let dot_rule = !windows && name.starts_with('.') && !pattern.starts_with('.');
     if pattern.contains(['[', '{']) {
         return !dot_rule;
@@ -1084,13 +1084,32 @@ fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
     if dot_rule {
         return false;
     }
+    // Two pointers and the last `*` to fall back to: linear in the pattern for each name
+    // position, never a split of the name tried for every `*` (`*****…x`).
     fn go(p: &[char], n: &[char]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some(('*', rest)) => (0..=n.len()).any(|k| go(rest, &n[k..])),
-            Some(('?', rest)) => !n.is_empty() && go(rest, &n[1..]),
-            Some((c, rest)) => n.first() == Some(&unliteral_char(*c)) && go(rest, &n[1..]),
+        let (mut pi, mut ni) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while ni < n.len() {
+            match p.get(pi) {
+                Some('*') => {
+                    star = Some((pi, ni));
+                    pi += 1;
+                }
+                Some(c) if *c == '?' || unliteral_char(*c) == n[ni] => {
+                    pi += 1;
+                    ni += 1;
+                }
+                _ => match star {
+                    Some((sp, sn)) => {
+                        star = Some((sp, sn + 1));
+                        pi = sp + 1;
+                        ni = sn + 1;
+                    }
+                    None => return false,
+                },
+            }
         }
+        p[pi..].iter().all(|c| *c == '*')
     }
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let n: Vec<char> = name.chars().collect();
@@ -1337,11 +1356,19 @@ struct Walk<'a> {
     /// The folders `pushd` left (`popd` goes back to the last).
     stack: Vec<Vec<PathBuf>>,
     reach: Cell<WalkReach>,
+    /// The first path refused, for the decision record (never put in it as written).
+    hit: std::cell::RefCell<Option<PathBuf>>,
 }
 
 impl Walk<'_> {
     fn raise(&self, r: WalkReach) {
         self.reach.set(self.reach.get().max(r));
+    }
+
+    /// Refuses a path in Tamma's data, keeping the first one refused.
+    fn refuse_at(&self, p: &Path) {
+        self.hit.borrow_mut().get_or_insert_with(|| p.to_path_buf());
+        self.raise(WalkReach::Refuse);
     }
 
     /// The command's folder is no longer known: a person decides (unless contained by a
@@ -1685,7 +1712,7 @@ impl Walk<'_> {
                 }
             }
             if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
-                self.raise(WalkReach::Refuse);
+                self.refuse_at(p);
             }
         }
     }
@@ -2290,7 +2317,7 @@ impl Walk<'_> {
             }
             for c in self.cwds.clone() {
                 if self.under(&c) {
-                    self.raise(WalkReach::Refuse);
+                    self.refuse_at(&c);
                 } else if self.holds(&c) {
                     self.raise(WalkReach::Ask);
                 }
@@ -2369,6 +2396,7 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+#[cfg(test)]
 /// What `command`, run in `cwd`, does with Tamma's data (see the module docs).
 ///
 /// When `sandbox_verified` is `false`, any opaque or unfollowed shell construct returns
@@ -2390,7 +2418,20 @@ pub(crate) fn reach_for(
     bash: bool,
     sandbox_verified: bool,
 ) -> Reach {
-    let read = |escapes: bool| {
+    reach_with_hit(command, cwd, fence, windows, bash, sandbox_verified).0
+}
+
+/// [`reach_for`], with the first path a POSIX reading refused (for the decision record).
+pub(crate) fn reach_with_hit(
+    command: &str,
+    cwd: Option<&Path>,
+    fence: &Fence<'_>,
+    windows: bool,
+    bash: bool,
+    sandbox_verified: bool,
+) -> (Reach, Option<PathBuf>) {
+    let hit = std::cell::RefCell::new(None);
+    let read_text = |text: &str, escapes: bool| {
         let mut walk = Walk {
             fence,
             windows,
@@ -2402,14 +2443,24 @@ pub(crate) fn reach_for(
             prev: None,
             stack: Vec::new(),
             reach: Cell::new(WalkReach::Clear),
+            hit: std::cell::RefCell::new(None),
         };
-        walk.run(command);
+        walk.run(text);
+        if let Some(p) = walk.hit.take() {
+            hit.borrow_mut().get_or_insert(p);
+        }
         walk.reach.get()
     };
-    if !windows {
+    let read = |escapes: bool| read_text(command, escapes);
+    let reach = if !windows {
         to_reach(read(true), sandbox_verified)
     } else if bash {
-        to_reach(read(false).max(read(true)), sandbox_verified)
+        // Git Bash's own reading, and the one where every `\\` it would drop is a separator
+        // (`C:\x` read as `C:\x`, not `C:x`). Quoted text and escapes such as `\"` and `\$`
+        // inside double quotes mean what Git Bash makes of them in both.
+        let literal = tamma_core::win_path::literal_backslash_reading(command)
+            .map_or(WalkReach::Clear, |t| read_text(&t, true));
+        to_reach(read(true).max(literal), sandbox_verified)
     } else {
         // cmd, PowerShell or a shell Tamma can't name: their own reading, and what a POSIX
         // reading refuses too (a tool may run Git Bash under another name).
@@ -2419,7 +2470,8 @@ pub(crate) fn reach_for(
         } else {
             to_reach(literal, sandbox_verified)
         }
-    }
+    };
+    (reach, hit.into_inner())
 }
 
 /// Unsandboxed [`reach_for`] (fail-closed on all opaque constructs).
@@ -2437,6 +2489,20 @@ pub(crate) fn reach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `?` takes one character, `*` any run, and a trailing `*` may match nothing; no
+    /// pattern makes the match try every split of the name.
+    #[test]
+    fn a_wildcard_segment_matches_as_a_glob() {
+        assert!(glob_match("secrets.?ml", "secrets.yml", true));
+        assert!(glob_match("secrets.yml*", "secrets.yml", true));
+        assert!(!glob_match("secrets.yml*x", "secrets.yml", true));
+        assert!(!glob_match(
+            &format!("c{}q", "*".repeat(40)),
+            "credentials.json",
+            true
+        ));
+    }
 
     const WT: &str = "/home/u/.tamma/worktrees/r1";
     const PROJECT: &str = "/home/u/code/p";
@@ -2750,6 +2816,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn double_quoted_windows_prefixes_keep_the_literal_reading() {
+        let bash = |command| windows_reads(command, WIN_WT)[0];
+        assert_eq!(
+            bash(r#"cat "\\?\C:\Users\x\.tamma\tamma.db""#),
+            Reach::Refuse
+        );
+        for command in [
+            r#"cat "\\.\pipe\tamma-example""#,
+            r#"cat "\\localhost\share\file.txt""#,
+        ] {
+            assert!(bash(command) >= Reach::Ask, "{command}");
+        }
+    }
+
     /// The escapes from the Windows re-check, on every platform: each asks or is refused, under
     /// every reading.
     #[test]
@@ -2983,6 +3064,7 @@ mod tests {
             prev: None,
             stack: Vec::new(),
             reach: Cell::new(WalkReach::Clear),
+            hit: std::cell::RefCell::new(None),
         };
         walk.run(command);
         to_reach(walk.reach.get(), false)

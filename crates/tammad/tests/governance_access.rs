@@ -1,5 +1,6 @@
 //! Security tests: only a USER session may change governance, policy, overrides,
 //! approval decisions, or Fast-decisions / workflow consent.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -103,6 +104,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         ),
         ("orc.approve_start", json!({"proposal_id": "prop-1"})),
         (
+            "orc.dismiss_start",
+            json!({"project_id": "p1", "proposal_id": "prop-1"}),
+        ),
+        (
             "orc.start_proposal",
             json!({"project_id": "p1", "proposal_id": "prop-1"}),
         ),
@@ -174,6 +179,16 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.account.agy.update",
             json!({"instance_id": "work"}),
         ),
+        // Installing a provider's tool, even confirmed and allowed administrator rights, and
+        // reading its plan (whether Tamma is an administrator, where npm is).
+        (
+            "provider.cli.install",
+            json!({"driver": "claudeAgent", "confirmed": true, "allow_elevation": true}),
+        ),
+        (
+            "provider.cli.install.plan",
+            json!({"driver": "claudeAgent"}),
+        ),
         // The sign-ins on this computer, with their emails.
         ("provider.signins.detect", json!({})),
         // Who does each kind of work: the roles page and the routing chains it is made of.
@@ -207,6 +222,11 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         (
             "provider.routing.switching.set",
             json!({"mode": "auto_within_tier", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false}),
+        ),
+        // Turning local servers on or off (the off switch for `net.listen.local`).
+        (
+            "provider.sandbox.local_server.set",
+            json!({"enabled": true}),
         ),
         // A pick for one turn: the message box's account, model and options, a turn's own
         // starting entry, and a thread's live switch.
@@ -741,6 +761,14 @@ elif mode == "signins":
     print(json.dumps(attempt(None, "provider.signins.detect", {{}})))
 elif mode == "start_proposal":
     print(json.dumps(attempt(None, "orc.start_proposal", {{"project_id": "default", "proposal_id": "prop-1"}})))
+elif mode == "install":
+    out = {{}}
+    for method, params in [
+        ("provider.cli.install", {{"driver": "claudeAgent", "confirmed": True, "allow_elevation": True}}),
+        ("provider.cli.install.plan", {{"driver": "claudeAgent"}}),
+    ]:
+        out[method] = attempt(None, method, params)
+    print(json.dumps(out))
 elif mode == "prompts":
     out = {{}}
     for method, params in [
@@ -780,6 +808,7 @@ r_home = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "
 r_signins = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "signins"], text=True))
 r_start_proposal = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "start_proposal"], text=True))
 r_prompts = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "prompts"], text=True))
+r_install = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "install"], text=True))
 
 report = {{
     "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
@@ -794,6 +823,7 @@ report = {{
     "signins": r_signins,
     "start_proposal": r_start_proposal,
     "prompts": r_prompts,
+    "install": r_install,
 }}
 with open({report_path:?}, "w") as f:
     json.dump(report, f)
@@ -903,6 +933,13 @@ print(json.dumps({{
         assert_eq!(
             report["prompts"][method]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
             "an agent may never rewrite the prompts agents run with: {method} {report}"
+        );
+    }
+
+    for method in ["provider.cli.install", "provider.cli.install.plan"] {
+        assert_eq!(
+            report["install"][method]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+            "an agent may never install software as the person, or read the install plan: {method} {report}"
         );
     }
 

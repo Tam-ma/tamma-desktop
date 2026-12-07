@@ -140,7 +140,7 @@ The id is the `dev-…` `device_id` from `device.json`.
 
 ### 5.2 Every action records its computer
 
-- **Store columns.** A new nullable `device_id` column goes on `dcb_events` and `command_receipts` (store migration `0005`; old rows stay null). `NewEvent` and `AppendRequest` gain the same field.
+- **Store columns.** A new nullable `device_id` column goes on `dcb_events` and `command_receipts` (store migration `0006`; `0005` is the append-only no-replace guard; old rows stay null). `NewEvent` and `AppendRequest` gain the same field.
 - **Request context.** Domain writes don't append events directly: they write per-crate outbox rows (`tamma-workflows`, `tamma-threads`, `tamma-connectors`) that are drained into the store under internal principals. So the computer id is threaded through:
   1. The IPC and Saqr layers build a request context with `origin_device_id`.
   2. It is passed into the domain calls.
@@ -941,7 +941,7 @@ Phases 4 and 5 are independent and can swap order.
    - Tests: two daemons pair over loopback; wrong code (one attempt used, no offline test possible); expiry; 5-attempt limit; one side rejects; a public peer address refused; the code never appears in logs.
 2. **Computer id and attribution.**
    - `device_id` exposed on its own.
-   - Migration `0005` and `NewEvent.device_id`.
+   - Migration `0006` and `NewEvent.device_id`.
    - `origin_device_id` threaded through the workflows, threads and connectors outboxes.
    - The answered fields from §5.2.
    - `computer_name()` removed from `device.list` and `peer_connect`.
@@ -1013,7 +1013,7 @@ These exist today, independent of this design. Each can be filed and fixed on it
 | Respond paths record `answered_by: "person"` with no computer, and thread approvals record no `answered_by` at all | `tamma-workflows` requirements and devruns drivers, `tamma-threads` approvals | §5.2 |
 | `devruns_resume` never calls `/workflows/active`, so server-side dev runs aren't reconciled after a restart | `crates/tamma-workflows/src/devruns/driver.rs` | Call it, as `requirements_resume` does |
 | Log redaction doesn't remove emails or home-folder paths | `crates/tamma-core/src/redact.rs` | P-b |
-| The seat, `device.key` and `saqr.key` are 0600 files, not keychain items | `crates/tamma-brain-client/src/device.rs`, `crates/tamma-saqr` | P-a, P-c |
+| The seat and `device.key` are 0600 files, not keychain items (`saqr.key` has moved into the keychain: `crates/tamma-saqr/src/root_key.rs`, `crates/tammad/src/saqr_key.rs`) | `crates/tamma-brain-client/src/device.rs` | P-c |
 
 ## 15. Rules check
 

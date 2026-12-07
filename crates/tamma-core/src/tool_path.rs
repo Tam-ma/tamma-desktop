@@ -22,6 +22,7 @@
 //! system `Path`, then the user's, with `%VARS%` expanded), read again on every refresh, and the
 //! fixed folders are the Windows install folders ([`windows_tool_dirs`]).
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -339,7 +340,9 @@ impl WindowsFolders {
 ///   `%LOCALAPPDATA%\mise\shims`).
 /// - Per-user installs under `%LOCALAPPDATA%\Programs`: Node, and Codex's installer
 ///   (`OpenAI\Codex\bin\codex.exe`).
-/// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.cargo\bin`.
+/// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.kimi-code\bin` (Kimi Code's installer,
+///   `kimi.exe`; it adds the folder to the person's `PATH`, which a running Tamma doesn't see
+///   until the registry is read again), `%USERPROFILE%\.cargo\bin`.
 pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     let folders = &folders.local_only();
     let mut dirs = Vec::new();
@@ -408,6 +411,7 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     }
     if let Some(home) = home {
         dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".kimi-code").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
     }
     dirs
@@ -494,6 +498,64 @@ pub enum EnvScope {
 pub trait EnvRegistry: Send + Sync + std::fmt::Debug {
     /// The named variable (case is ignored), or `None` when it isn't set.
     fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue>;
+}
+
+/// The environment Windows keeps in the registry, read-only: `HKCU\Environment` and
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, raw (a
+/// `REG_EXPAND_SZ` value's `%VARS%` are expanded by [`registry_path`] and [`registry_var`]).
+/// Both the daemon and the app read it, so a program installed after the app started (its
+/// folder added to `Path`, which Explorer's copy may not have yet) is found by both.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRegistry;
+
+#[cfg(windows)]
+impl EnvRegistry for SystemRegistry {
+    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue> {
+        use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        let (root, subkey) = match scope {
+            EnvScope::User => (HKEY_CURRENT_USER, "Environment"),
+            EnvScope::System => (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        };
+        // `get_raw_value` asks again with a larger buffer while Windows answers
+        // `ERROR_MORE_DATA` (winreg 0.56, `RegKey::get_raw_value`), so a value an installer
+        // makes longer between the size query and the read is read whole, not lost.
+        let raw = winreg::RegKey::predef(root)
+            .open_subkey_with_flags(subkey, KEY_READ)
+            .ok()?
+            .get_raw_value(name)
+            .ok()?;
+        let expand = match raw.vtype {
+            RegType::REG_SZ => false,
+            RegType::REG_EXPAND_SZ => true,
+            _ => return None,
+        };
+        reg_string(&raw.bytes).map(|value| RegValue { value, expand })
+    }
+}
+
+/// A registry string's UTF-16 bytes as text, its terminating NULs dropped; `None` for one with
+/// a NUL inside (it would cut the value short, and can't go in an environment) or over 1 MiB.
+pub fn reg_string(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 2 << 20 {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    (!units.contains(&0)).then(|| String::from_utf16_lossy(&units))
 }
 
 /// An environment held in memory: for tests, which must never write the person's registry.
@@ -803,33 +865,62 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
 /// short (8.3) names expanded ([`long_form`]), and with its links resolved; a folder that is
 /// gone (or can't be expanded or resolved) is dropped.
 pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
-    if !lexically_usable(entry) {
-        return false;
+    entry_skip_reason(entry, excluded).is_none()
+}
+
+/// Why [`usable_entry`] refuses `entry`, written as the log reads it (`folder missing`, or
+/// `skipped: …` naming the check that failed), or `None` when it may be searched. These are
+/// [`usable_entry`]'s checks, in its order: the reason is always the one that refused it.
+pub fn entry_skip_reason(entry: &Path, excluded: &[PathBuf]) -> Option<Cow<'static, str>> {
+    if let Some(why) = lexical_skip_reason(entry) {
+        return Some(format!("skipped: {why}").into());
     }
     let Some(long) = long_form(entry) else {
-        return false;
+        return Some(
+            "skipped: its short (8.3) name can't be expanded, or leads through a link".into(),
+        );
     };
-    if !lexically_usable(&long) {
-        return false;
+    if let Some(why) = lexical_skip_reason(&long) {
+        return Some(format!("skipped: its long name is {why}").into());
     }
     let facts = folder_facts(entry);
     let Some(real) = facts.real.as_deref() else {
-        return false;
+        return Some("folder missing".into());
     };
-    lexically_usable(real)
-        && !inside_any_with(entry, Some(real), excluded)
-        && !facts.writable_by_others
+    if let Some(why) = lexical_skip_reason(real) {
+        return Some(format!("skipped: it leads to {}, which is {why}", real.display()).into());
+    }
+    if inside_any_with(entry, Some(real), excluded) {
+        return Some("skipped: Tamma's own folder or a task's worktree".into());
+    }
+    if facts.writable_by_others {
+        return Some("skipped: other accounts on this computer can change this folder".into());
+    }
+    None
 }
 
 /// The checks in [`usable_entry`] that read nothing from disk: local and absolute, no `.` or
 /// `..`, no `node_modules`, and not a folder of one shell or another app.
 pub fn lexically_usable(path: &Path) -> bool {
-    is_local_absolute(path)
-        && !path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        && !in_node_modules(path)
-        && !not_the_persons(path)
+    lexical_skip_reason(path).is_none()
+}
+
+/// Which of [`lexically_usable`]'s checks `path` fails, in its order, or `None`.
+pub fn lexical_skip_reason(path: &Path) -> Option<&'static str> {
+    if !is_local_absolute(path) {
+        Some("not a full path on this computer (relative, a network share or a device)")
+    } else if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        Some("a path with `.` or `..` in it")
+    } else if in_node_modules(path) {
+        Some("inside a project's node_modules")
+    } else if not_the_persons(path) {
+        Some("not the person's own install (a shell session's folder or another app's copy)")
+    } else {
+        None
+    }
 }
 
 /// Whether `path` is absolute and on this computer. On Windows only a drive path (`C:\…`, or
@@ -1000,13 +1091,19 @@ struct FolderFacts {
     writable_by_others: bool,
 }
 
+type FolderFactsCache =
+    std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (std::time::Instant, FolderFacts)>>>;
+
 /// [`FolderFacts`] for `dir`, read again when older than [`FOLDER_FACTS_AGE`].
 fn folder_facts(dir: &Path) -> FolderFacts {
+    static CACHE: FolderFactsCache = std::sync::Mutex::new(None);
+    folder_facts_in(dir, &CACHE)
+}
+
+fn folder_facts_in(dir: &Path, cache: &FolderFactsCache) -> FolderFacts {
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use std::time::Instant;
-    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, FolderFacts)>>> = Mutex::new(None);
-    if let Some((at, facts)) = CACHE
+    if let Some((at, facts)) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -1026,7 +1123,7 @@ fn folder_facts(dir: &Path) -> FolderFacts {
     if facts.real.is_none() {
         return facts;
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() >= 4096 {
         cache.retain(|_, (at, _)| at.elapsed() < FOLDER_FACTS_AGE);
@@ -1240,8 +1337,51 @@ pub fn split(path: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// One spelling for a `PATH` folder: separators at the end removed (the root of a drive or of
+/// the file system kept as it is), so `C:\Program Files\dotnet\` from the registry and
+/// `C:\Program Files\dotnet` from the inherited `PATH` are one entry. A name that isn't
+/// Unicode is kept as written.
+pub fn normalized_entry(entry: &Path) -> PathBuf {
+    match entry.to_str() {
+        Some(text) => PathBuf::from(trim_end_separators(text, cfg!(windows))),
+        None => entry.to_path_buf(),
+    }
+}
+
+/// Whether two [`normalized_entry`] folders are the same `PATH` entry: on Windows regardless
+/// of letter case, as Windows compares names.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => same_entry_text(a, b, cfg!(windows)),
+        _ => a == b,
+    }
+}
+
+fn trim_end_separators(text: &str, windows: bool) -> &str {
+    let separators: &[char] = if windows { &['\\', '/'] } else { &['/'] };
+    let trimmed = text.trim_end_matches(separators);
+    if trimmed.is_empty() {
+        // `/` (or `\`): the root itself.
+        return &text[..text.len().min(1)];
+    }
+    if windows && trimmed.len() == 2 && trimmed.ends_with(':') && text.len() > 2 {
+        // `C:\`: a drive's root (`C:` alone means that drive's current folder).
+        return &text[..3];
+    }
+    trimmed
+}
+
+fn same_entry_text(a: &str, b: &str, windows: bool) -> bool {
+    if windows {
+        a == b || a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 /// The merged `PATH`: the login shell's entries first (the person's own order), then the
-/// inherited ones, then the known folders that exist. Each entry once, and only
+/// inherited ones, then the known folders that exist. Each folder once, however it is written
+/// ([`normalized_entry`], [`same_entry`]: the first spelling is kept), and only
 /// [`usable_entry`] ones.
 pub fn merge(
     login: Option<&str>,
@@ -1251,7 +1391,8 @@ pub fn merge(
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut add = |p: PathBuf| {
-        if usable_entry(&p, excluded) && !out.contains(&p) {
+        let p = normalized_entry(&p);
+        if !out.iter().any(|o| same_entry(o, &p)) && usable_entry(&p, excluded) {
             out.push(p);
         }
     };
@@ -1312,8 +1453,8 @@ pub fn login_shell_path(
     base_env: &[(&str, String)],
     timeout: Duration,
 ) -> LoginShell {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use crate::process::Cmd;
+    use std::process::Stdio;
     use std::time::Instant;
 
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -1325,7 +1466,7 @@ pub fn login_shell_path(
         return LoginShell::Failed("an earlier login shell is still running");
     }
     let script = format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'");
-    let mut cmd = Command::new(shell);
+    let mut cmd = Cmd::new(shell);
     cmd.args(["-l", "-c", &script])
         .env_clear()
         .envs(base_env.iter().map(|(k, v)| (*k, v.as_str())))
@@ -1550,7 +1691,18 @@ impl Resolver {
         excluded: &[PathBuf],
         registry: Option<Arc<dyn EnvRegistry>>,
     ) -> Option<Resolver> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self::from_vars(process_var, excluded, registry)
+    }
+
+    /// [`Self::from_process`] with the variables read by `var` (unset when empty) instead of
+    /// this process's: a check that the registry, not the `PATH` a process was started with,
+    /// supplies a folder.
+    pub fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+        excluded: &[PathBuf],
+        registry: Option<Arc<dyn EnvRegistry>>,
+    ) -> Option<Resolver> {
+        let var = |k: &str| var(k).filter(|v| !v.is_empty());
         let inherited = var("PATH");
         if cfg!(windows) {
             return registry.map(|registry| Resolver {
@@ -1975,6 +2127,22 @@ mod tests {
     }
 
     #[test]
+    fn merge_keeps_each_folder_once_whatever_its_trailing_separator() {
+        let tmp = tempfile::tempdir_in(neutral_temp_root().unwrap()).unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let with_slash = format!("{}/", tools.display());
+        let merged = merge(
+            Some(&with_slash),
+            Some(&format!("{}:{with_slash}", tools.display())),
+            std::slice::from_ref(&tools),
+            &[],
+        );
+        assert_eq!(merged, vec![tools.clone()]);
+    }
+
+    #[test]
     fn merge_drops_relative_project_and_tamma_folders() {
         let tmp = neutral_tempdir();
         let open = tmp.path().join("open");
@@ -2072,9 +2240,14 @@ mod tests {
         // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
         write_exec(
             &shell,
-            "#!/bin/sh\necho 'profile says hi'\nPATH=/home/dev/.local/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+            "#!/bin/sh\necho 'profile says hi'\nPATH=\"$FIXTURE_TOOLS\":/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
         );
-        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(5));
+        let got = login_shell_path(
+            &shell,
+            tmp.path(),
+            &[("FIXTURE_TOOLS", "/home/dev/.local/bin".into())],
+            Duration::from_secs(5),
+        );
         assert_eq!(
             got,
             LoginShell::Found("/home/dev/.local/bin:/usr/bin".into())
@@ -2442,6 +2615,55 @@ mod tests {
 mod registry_tests {
     use super::*;
 
+    #[test]
+    fn a_folder_written_two_ways_is_one_path_entry() {
+        // Windows: a separator at the end and letter case don't make another folder.
+        assert_eq!(
+            trim_end_separators(r"C:\Program Files\dotnet\", true),
+            r"C:\Program Files\dotnet"
+        );
+        assert_eq!(trim_end_separators(r"C:\Tools//", true), r"C:\Tools");
+        assert_eq!(trim_end_separators(r"C:\", true), r"C:\");
+        assert_eq!(trim_end_separators(r"C:\\", true), r"C:\");
+        assert_eq!(trim_end_separators(r"C:", true), r"C:");
+        assert!(same_entry_text(
+            r"c:\program files\dotnet",
+            r"C:\Program Files\DotNet",
+            true
+        ));
+        assert!(same_entry_text(r"C:\Ünïcode\BIN", r"c:\ünïcode\bin", true));
+        assert!(!same_entry_text(r"C:\Tools", r"C:\Tools2", true));
+        // Elsewhere case matters, and `/` is the root.
+        assert_eq!(
+            trim_end_separators("/usr/local/bin/", false),
+            "/usr/local/bin"
+        );
+        assert_eq!(trim_end_separators("/", false), "/");
+        assert_eq!(trim_end_separators("//", false), "/");
+        assert!(!same_entry_text("/opt/Bin", "/opt/bin", false));
+    }
+
+    /// On Windows a folder written with another letter case or a separator at the end is the
+    /// same `PATH` entry: kept once, in the spelling seen first.
+    #[cfg(windows)]
+    #[test]
+    fn merge_keeps_a_windows_folder_once_whatever_its_case_or_trailing_separator() {
+        let tmp = tempfile::tempdir_in(neutral_temp_root().unwrap()).unwrap();
+        let tools = dunce::canonicalize(tmp.path()).unwrap().join("Tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let written = tools.display().to_string();
+        let upper_with_slash = format!("{}\\", written.to_uppercase());
+        let lower_with_slashes = format!("{}//", written.to_lowercase());
+        let merged = merge(
+            Some(&upper_with_slash),
+            Some(&format!("{written};{lower_with_slashes}")),
+            std::slice::from_ref(&tools),
+            &[],
+        );
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0], PathBuf::from(written.to_uppercase()));
+    }
+
     fn env(name: &str) -> Option<String> {
         match name.to_ascii_uppercase().as_str() {
             "USERPROFILE" => Some(r"C:\Users\dev".into()),
@@ -2468,6 +2690,41 @@ mod registry_tests {
             r"%NOPEC:\Users\dev"
         );
         assert_eq!(expand_env_strings("no vars", &lookup), "no vars");
+    }
+
+    #[test]
+    fn registry_strings_are_read_as_utf16_without_their_terminator() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert_eq!(
+            reg_string(&utf16("C:\\Tools;%USERPROFILE%\\bin\0\0")).as_deref(),
+            Some("C:\\Tools;%USERPROFILE%\\bin")
+        );
+        assert_eq!(
+            reg_string(&utf16("caf\u{e9}")).as_deref(),
+            Some("caf\u{e9}")
+        );
+        assert_eq!(reg_string(&[]).as_deref(), Some(""));
+        // A NUL inside would cut the value short.
+        assert_eq!(reg_string(&utf16("C:\\a\0C:\\b")), None);
+        assert_eq!(reg_string(&vec![b'a'; (2 << 20) + 2]), None);
+    }
+
+    /// Read-only: the machine's `Path` is always set, and the person's own variables are read.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_environment_reads() {
+        let system = SystemRegistry.get(EnvScope::System, "Path").unwrap();
+        assert!(
+            system.value.to_ascii_lowercase().contains("system32"),
+            "{system:?}"
+        );
+        assert_eq!(
+            SystemRegistry.get(EnvScope::User, "TAMMA_NO_SUCH_VARIABLE"),
+            None
+        );
+        assert_eq!(SystemRegistry.get(EnvScope::User, ""), None);
+        let path = registry_path(&SystemRegistry, &process_var).unwrap();
+        assert!(path.to_ascii_lowercase().contains("system32"), "{path}");
     }
 
     #[test]
@@ -2623,6 +2880,7 @@ mod windows_tests {
             local.join(r"Programs\OpenAI\Codex\bin"),
             local.join("Programs"),
             home.join(r".opencode\bin"),
+            home.join(r".kimi-code\bin"),
             home.join(r".cargo\bin"),
         ];
         assert_eq!(windows_tool_dirs(&folders(&root)), want);
@@ -3139,6 +3397,19 @@ mod manager_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_node_folder_containing_the_path_separator_leaves_the_callers_path_intact() {
+        let tmp = neutral_tempdir();
+        let folder = dir(&tmp.path().canonicalize().unwrap().join("node:tools"));
+        file(&folder.join("node"));
+        let inherited = "/usr/bin:/bin";
+        assert_eq!(
+            with_own_node_first(inherited, &folder.join("tool"), &[]),
+            inherited
+        );
+    }
+
     /// The app (or the daemon) was started before fnm or nvm-windows was installed: their
     /// folders are read from the registry, never from this process alone.
     #[test]
@@ -3391,3 +3662,7 @@ mod windows_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tool_cache_recovery.rs"]
+mod tool_cache_recovery;

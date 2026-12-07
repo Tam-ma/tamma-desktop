@@ -5,6 +5,7 @@
 //! start a run (`orc.approve_start`) without Tamma Desktop. It never sets a project's test
 //! command itself. Agent processes never may, Desktop folders still need Desktop's session,
 //! and a seal file written after start opens nothing.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -142,6 +143,23 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
     });
     assert_eq!(
         gate_on(&mut kit, "task.respond", respond).await.as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
+    // A kit answers Tamma's debugging questions, but never runs a held step again: the hold
+    // stands until a person has checked what the last turn did to the workspace.
+    assert_eq!(
+        gate_on(
+            &mut kit,
+            "devruns.respond",
+            json!({"run_id": "run-missing", "wait_id": "wait-1", "choice": "escalate"}),
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        gate_on(&mut kit, "devruns.retry", json!({"run_id": "run-missing"}))
+            .await
+            .as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
     );
 

@@ -1,6 +1,7 @@
 //! The plan review converges: every stage sees the person's request and their clarity-check
 //! answers, the reviewer judges the plan against that scope with its earlier issues in hand,
 //! and a person's "request revision" after the rounds ran out keeps the open issues.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -841,12 +842,12 @@ fn an_answered_issue_comes_back_only_with_a_reason() {
 // the reviewer vote in that order. A strict majority decides unless there is a red flag; a
 // red flag, a tie or too few valid votes hands the decision to the Orchestrator.
 
-/// A chat reply. `answered_by` overrides who answered (account, model); otherwise the scripted
-/// chat says the pinned account and model answered, or `scripted` / `scripted-chat` for the
-/// Orchestrator.
+/// A chat reply. `answered_by` overrides who answered (account, and the model its provider
+/// reported); otherwise the scripted chat says the reply went to the pinned account and model,
+/// or `scripted` / `scripted-chat` for the Orchestrator.
 fn chat_reply(h: &Harness, text: Value, answered_by: Option<(&str, &str)>) {
     h.chat.push(tamma_workflows::ports::ChatReply {
-        model: answered_by.map(|(_, m)| m.to_owned()),
+        models: tamma_workflows::ports::TurnModels::new(None, None, answered_by.map(|(_, m)| m)),
         text: text.to_string(),
         tool_calls: Vec::new(),
         provider_instance_id: answered_by.map(|(i, _)| i.to_owned()),
@@ -1263,6 +1264,8 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
         "the review itself is kept as written"
     );
     assert_eq!(last["issues"][0]["id"], "DOCS_2");
+    let finalized = common::status(&wf, id);
+    assert_eq!(finalized["review_history"][2]["settled"], "accept");
 
     let h = Harness::new();
     let wf = h.open();
@@ -1274,6 +1277,13 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["kind"], "acceptance", "{task}");
     assert_eq!(settled(&h)[0]["needs_person"], true);
+    let id = s["workflow_id"].as_str().unwrap();
+    assert!(common::status(&wf, id)["review_history"][2]["settled"].is_null());
+    respond(&wf, &task, "accept", json!({}));
+    assert_eq!(
+        common::status(&wf, id)["review_history"][2]["settled"],
+        "accept"
+    );
 }
 
 /// One member's red flag on an open issue hands the decision to the Orchestrator, even
@@ -1940,4 +1950,373 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
         capped >= 3,
         "both flows' plan stages and the diff review stage are reviewed"
     );
+}
+
+#[test]
+fn one_person_approval_settles_a_rounds_exhausted_plan() {
+    let h = Harness::new();
+    let wf = h.open();
+    for n in 0..3 {
+        h.agent.push(
+            K::Review,
+            review(
+                "request_changes",
+                vec![issue(
+                    &format!("R{n}"),
+                    "blocking",
+                    "Specify the reset window.",
+                )],
+            ),
+        );
+    }
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted");
+    // The approved document must settle directly. If any producer is called, fail
+    // at its journal boundary so the regression does not get stuck retrying.
+    h.faults.arm("lifecycle.produce.after_commit", 1);
+    respond(&wf, &task, "accept", json!({}));
+    assert_eq!(calls_of(&h, K::Review).len(), 3);
+    let after = status(&wf, id);
+    assert!(after["accepted"]["plan"].is_string(), "{after}");
+}
+
+#[test]
+fn person_approval_and_issue_text_survive_a_plan_review_round() {
+    let h = Harness::new();
+    let wf = h.open();
+    let question = "May the limiter use a fixed UTC window?";
+    let answer = "Use a sliding window measured from the oldest request.";
+    let issue_text = "Specify how the sliding window expires requests.";
+    h.agent.push_body(K::Plan, json!({"needsPerson": question}));
+    h.agent.push(
+        K::Review,
+        review("request_changes", vec![issue("R9", "major", issue_text)]),
+    );
+    let started = start_from_chat(&wf);
+    let task = pending_task(&wf, started["workflow_id"].as_str().unwrap());
+    respond(&wf, &task, "accept", json!({"feedback": answer}));
+    let producers = calls_of(&h, K::Plan);
+    assert!(producers[1].render_prompt().contains(answer));
+    let revision = producers[2].render_prompt();
+    assert!(revision.contains(answer), "{revision}");
+    assert!(
+        revision.contains(issue_text) && revision.contains("R9"),
+        "{revision}"
+    );
+    let reviewers = calls_of(&h, K::Review);
+    assert!(reviewers.len() >= 2);
+    for reviewer in reviewers {
+        assert!(reviewer.render_prompt().contains(answer));
+    }
+}
+
+#[test]
+fn a_repeated_clarification_uses_the_persons_existing_reply() {
+    let h = Harness::new();
+    let wf = h.open();
+    let ambiguity = json!({"score":0.8, "threshold":0.5, "recommendation":"clarify",
+        "ambiguities":[{"id":"a1","kind":"requirement","impact":"high",
+            "description":"Is the limit per account or per key?"}]});
+    h.agent.push_body(K::AmbiguityAssessment, ambiguity.clone());
+    h.agent.push_body(K::AmbiguityAssessment, ambiguity);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id":"adl.plan", "issue_id":"local-8271d147-8508-4112-85a5-e51fd0d00879",
+                "project_id":"proj", "input":{"original_request":REQUEST}
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    let card = pending_task(&wf, id);
+    let reply = "Apply the limit once per account.";
+    respond(&wf, &card, "request_revision", json!({"feedback":reply}));
+    assert_ne!(pending_task(&wf, id)["kind"], "clarification");
+    assert_eq!(card["title"], "Clarify requirements");
+    for kind in [K::Plan, K::Review] {
+        assert!(calls_of(&h, kind)[0].render_prompt().contains(reply));
+    }
+}
+
+#[test]
+fn plan_revision_recovers_required_review_text_when_ephemeral_notes_were_lost() {
+    let h = Harness::new();
+    let wf = h.open();
+    let text = "Describe how duplicate keys preserve their original ordering.";
+    h.agent.push(
+        K::Review,
+        review("request_changes", vec![issue("R9", "major", text)]),
+    );
+    h.agent.push_body(K::Plan, plan_with("Draft plan", &[]));
+    h.agent.push_body(
+        K::Plan,
+        json!({"needsPerson": "Should the existing sort stay stable?"}),
+    );
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let card = pending_task(&wf, id);
+    assert_eq!(card["reason"], "NeedsPerson", "{card}");
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE lifecycle_runs SET context = json_set(context, '$.notes', json('[]'))
+         WHERE workflow_id = ?1 AND stage_id = 'plan'",
+        [id],
+    )
+    .unwrap();
+    // Interrupt after the producer turn so the test measures exactly the first prompt.
+    h.faults.arm("lifecycle.produce.after_commit", 1);
+    let _ = wf.task_respond(
+        json!({
+            "task_id": card["task_id"], "expected_revision": card["revision"],
+            "command_id": "restore-review-notes", "response": "request_revision",
+            "feedback": "Yes, retain stable ordering."
+        }),
+        "local:test",
+    );
+    let revision = calls_of(&h, K::Plan).pop().unwrap().render_prompt();
+    assert!(
+        revision.contains("R9 [major]") && revision.contains(text),
+        "{revision}"
+    );
+}
+
+#[test]
+fn plan_only_completion_repair_supersedes_the_old_plan_review() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::Review,
+        review(
+            "approve",
+            vec![issue("R9", "major", "Describe resetting the rate window.")],
+        ),
+    );
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        started["escalation"]["failed_checks"],
+        json!(["review"]),
+        "{started}"
+    );
+    let prior_generation = started["review_history"][0]["generation"].as_i64().unwrap();
+    respond(&wf, &pending_task(&wf, id), "request_revision", json!({}));
+    let fixed = status(&wf, id);
+    let history = fixed["review_history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[0]["stage"], history[1]["stage"]);
+    assert_eq!(history[0]["generation"], prior_generation);
+    assert_eq!(history[1]["generation"], prior_generation + 1);
+    let review = fixed["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "review")
+        .unwrap();
+    assert_eq!(review["ok"], true, "{fixed}");
+}
+
+/// Recovering from `ValidationExhausted` (via either `request_revision` or `accept`) must not
+/// spend the stage's regular `max_rounds` review budget.
+#[test]
+fn validation_exhausted_recovery_does_not_spend_review_rounds() {
+    for decision in ["request_revision", "accept"] {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        // Round 0: 3 invalid plan drafts (initial + 2 repairs) -> ValidationExhausted.
+        for _ in 0..3 {
+            h.agent.push_body(K::Plan, json!({"bogus": true}));
+        }
+        // After human recovery (round 1), reviewer requests changes twice (the full max_rounds = 2
+        // budget) and approves on the third review without triggering settle or RoundsExhausted.
+        for n in 0..2 {
+            h.agent.push(
+                K::Review,
+                review(
+                    "request_changes",
+                    vec![issue(&format!("REV_{n}"), "major", "Clarify rollback.")],
+                ),
+            );
+        }
+        h.agent.push(K::Review, review("approve", vec![]));
+
+        let started = start_from_chat(&wf);
+        let id = started["workflow_id"].as_str().unwrap();
+        let task = pending_task(&wf, id);
+        assert_eq!(task["reason"], "ValidationExhausted", "{decision}: {task}");
+
+        let payload = if decision == "request_revision" {
+            json!({"feedback": "Emit a valid plan JSON."})
+        } else {
+            json!({})
+        };
+        respond(&wf, &task, decision, payload);
+        common::assert_ended(&status(&wf, id));
+
+        assert!(
+            h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty(),
+            "{decision}: ValidationExhausted retry must not spend regular review budget"
+        );
+        assert_eq!(
+            calls_of(&h, K::Review).len(),
+            3,
+            "{decision}: both regular revision rounds plus final approval must run"
+        );
+    }
+}
+
+/// When a reviewed stage has `spec.settle.is_none()`, exhausting `max_rounds` escalates directly
+/// with `LifecycleOutcome::RoundsExhausted` (no settle turn) and a person's `request_revision`
+/// starts a fresh review budget.
+#[test]
+fn spec_without_settler_escalates_rounds_exhausted_and_resets_budget_on_revision() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    // Pause at ambiguity clarification so we can clear `settle` on the persisted `plan` stage
+    // before it runs (testing the `spec.settle.is_none()` branch directly in lifecycle.rs).
+    h.agent.push_body(
+        K::AmbiguityAssessment,
+        json!({
+            "score": 0.8,
+            "threshold": 0.5,
+            "recommendation": "clarify",
+            "ambiguities": [{
+                "id": "a1",
+                "kind": "requirement",
+                "impact": "high",
+                "description": "Confirm window type."
+            }]
+        }),
+    );
+    // Rounds 0, 1, 2 exhaust the initial budget -> RoundsExhausted #1.
+    // Rounds 3, 4, 5 exhaust the person's fresh budget -> RoundsExhausted #2.
+    // Round 6 approves after second person revision.
+    for n in 0..6 {
+        h.agent.push(
+            K::Review,
+            review(
+                "request_changes",
+                vec![issue(&format!("NS_{n}"), "major", "Add failure recovery.")],
+            ),
+        );
+    }
+    h.agent.push(K::Review, review("approve", vec![]));
+
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let clarify = pending_task(&wf, id);
+    assert_eq!(clarify["kind"], "clarification", "{clarify}");
+
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let raw_graph: String = db
+        .query_row(
+            "SELECT graph FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut graph: Value = serde_json::from_str(&raw_graph).unwrap();
+    let mut cleared = false;
+    for stage in graph.as_array_mut().unwrap() {
+        if stage["spec"]["stage_id"] == "plan" {
+            stage["spec"]["settle"] = Value::Null;
+            cleared = true;
+        }
+    }
+    assert!(cleared, "plan stage not found in graph: {graph}");
+    db.execute(
+        "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![id, graph.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    respond(
+        &wf,
+        &clarify,
+        "accept",
+        json!({"answers": [{"questionId": "a1", "answer": "Sliding window."}]}),
+    );
+
+    // 1. Initial budget exhausted (rounds 0, 1, 2 -> 3 reviews) -> RoundsExhausted without settle.
+    let esc1 = pending_task(&wf, id);
+    assert_eq!(esc1["kind"], "escalation", "{esc1}");
+    assert_eq!(esc1["reason"], "RoundsExhausted", "{esc1}");
+    assert!(
+        esc1["subject"]["evidence"]["settle"].is_null(),
+        "no settler should have run: {esc1}"
+    );
+    assert!(h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty());
+    assert!(h.chat.calls().is_empty());
+    assert_eq!(calls_of(&h, K::Review).len(), 3);
+
+    // 2. Person requests revision -> fresh review budget (rounds 3, 4, 5 -> 3 more reviews).
+    respond(
+        &wf,
+        &esc1,
+        "request_revision",
+        json!({"feedback": "Address failure recovery thoroughly."}),
+    );
+    let esc2 = pending_task(&wf, id);
+    assert_eq!(esc2["reason"], "RoundsExhausted", "{esc2}");
+    assert_eq!(
+        calls_of(&h, K::Review).len(),
+        6,
+        "fresh review budget must allow full max_rounds revisions before escalating again"
+    );
+    assert!(h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty());
+
+    // 3. Second person revision -> round 6 approves and workflow finishes cleanly.
+    respond(
+        &wf,
+        &esc2,
+        "request_revision",
+        json!({"feedback": "Final pass."}),
+    );
+    common::assert_ended(&status(&wf, id));
+    assert_eq!(calls_of(&h, K::Review).len(), 7);
+}
+
+/// Every later stage gets the plan whole, so its size is bounded where it is accepted: a plan
+/// over the bound goes back to the planner with a violation that says what is too big, and is
+/// never stored.
+#[test]
+fn an_oversized_plan_is_sent_back_and_never_stored() {
+    let h = Harness::new();
+    let wf = h.open();
+    let tasks: Vec<Value> = (1..=60)
+        .map(|n| {
+            json!({"id": format!("T{n}"), "title": format!("Step {n}"), "files": ["src/a.rs"],
+                   "testIntent": "t".repeat(2000), "dependsOn": []})
+        })
+        .collect();
+    let oversized = json!({"summary": "Too long.", "tasks": tasks});
+    assert!(oversized.to_string().len() > tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES);
+    h.agent.push_body(K::Plan, oversized);
+    let s = start_from_chat(&wf);
+    common::assert_ended(&s);
+    let repairs = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
+    assert!(
+        repairs
+            .iter()
+            .any(|r| r["violation_codes"] == json!(["PLAN.TOO_LARGE"])),
+        "{repairs:?}"
+    );
+    let plans = calls_of(&h, K::Plan);
+    let repair = plans[1].render_prompt();
+    assert!(
+        repair.contains("PLAN.TOO_LARGE") && repair.contains("at most 48 KiB"),
+        "{repair}"
+    );
+    let stored = wf
+        .document_list(json!({"document_type": "plan"}))
+        .unwrap()
+        .to_string();
+    assert!(!stored.contains("Too long."), "{stored}");
 }

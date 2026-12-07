@@ -1,4 +1,5 @@
 //! D2-4 acceptance fixtures on native Unix PTYs.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -542,4 +543,48 @@ fn process_tree_exit_cleanup() {
     );
     sup.remove(t2.id()).unwrap();
     assert!(matches!(sup.get(t2.id()), Err(PtyError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn login_spawn_associates_process_output_with_the_registered_workflow() {
+    let (_dir, cwd) = workspace();
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let terminal = sup
+        .spawn_login(
+            cwd,
+            SpawnRequest {
+                argv: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s/%s' \"$FIXTURE\" \"$TAMMA_TERMINAL_ID\"".into(),
+                ]),
+                env: vec![("FIXTURE".into(), "login-test".into())],
+                workflow_id: Some("login-run".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let expected = format!("login-test/{}", terminal.id());
+    let mut output = terminal.subscribe();
+    tokio::time::timeout(WAIT, async {
+        while !terminal.output_closed() || terminal.exit().is_none() {
+            output.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("login command finished");
+    assert_eq!(
+        terminal.read(None, sup.config().max_bytes).data,
+        expected.as_bytes()
+    );
+    assert_eq!(terminal.workflow_id(), Some("login-run"));
+    let info = sup.list().pop().unwrap();
+    assert_eq!(info.session_generation, sup.session_generation());
+    assert_eq!(info.epoch, terminal.epoch());
+    assert_eq!(info.pid, terminal.pid());
+    sup.remove(terminal.id()).unwrap();
+    assert!(matches!(sup.get(terminal.id()), Err(PtyError::NotFound(_))));
 }

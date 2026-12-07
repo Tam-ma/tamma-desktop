@@ -6,7 +6,7 @@
 //! `#[ignore]`d: `cargo test -p tamma-providers --test dial75_policy_replay -- --ignored`. Set
 //! `TAMMA_REPLAY_OUT` to a file path to write one line per command (both layers' decisions)
 //! for a before/after diff. The tabby run and the governance check over every row run in CI.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fmt::Write as _;
@@ -171,6 +171,7 @@ fn bash(cmd: &str) -> ApprovalRequest {
         input: json!({ "command": cmd }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     }
 }
 

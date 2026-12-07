@@ -57,7 +57,7 @@ fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
 pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, RpcError> {
     let internal = |e: String| RpcError::new(ErrorCode::Internal, e);
     let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED)
-        .map_err(|e| internal(e.to_string()))?;
+        .expect("TURN_USAGE_RECORDED is a valid event type");
     let key = format!("{}|{}", store.store_id(), store.db_path().display());
     let head = store.head().map_err(|e| internal(e.to_string()))?;
     let (mut after, mut records) = match record_cache().get(&key) {
@@ -167,6 +167,34 @@ mod tests {
                 single_request: false,
             }
         ))
+    }
+
+    #[test]
+    fn an_interrupted_usage_reader_preserves_the_last_committed_total() {
+        if !crate::test_support::isolated(|_| {}) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(
+            &dir.path().join("t.db"),
+            &dir.path().join("blobs"),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let event = NewEvent::new(
+            EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED).unwrap(),
+            record("one", "reviewer", None, Some(12)),
+        );
+        store.append(AppendRequest::events(vec![event])).unwrap();
+        let saved = turn_records(&store).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(std::thread::spawn(|| {
+            let _cache = record_cache();
+            panic!("fixture reader stopped");
+        })
+        .join()
+        .is_err());
+        assert!(Arc::ptr_eq(&saved, &turn_records(&store).unwrap()));
     }
 
     #[test]

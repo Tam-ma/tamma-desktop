@@ -62,11 +62,16 @@ pub enum Command {
     Quotas(QuotasArgs),
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
+    /// What Tamma keeps on this computer and how much room each part takes.
+    Storage(StorageArgs),
     /// Workflows and the durable thread tree.
     #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
+    /// Where a run's time went: phases and steps, waits, repairs, delays, and each turn's
+    /// agent, account and model (read-only, from the event store).
+    Timing(TimingArgs),
     /// Export selected decision batches as a local, anonymized evaluation corpus.
     ExportDecisions {
         /// Private JSON index of consenting operations and their labels.
@@ -75,6 +80,12 @@ pub enum Command {
         /// Confirm permission to export these selected observations.
         #[arg(long)]
         consent: bool,
+    },
+    /// List shell commands Tamma could not read (unknown, opaque or unmapped), by shape and count.
+    WatchCommands {
+        /// Read exported `events.json` files instead of the local event store.
+        #[arg(long)]
+        from: Vec<PathBuf>,
     },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
@@ -128,6 +139,34 @@ pub enum Command {
     Unattended {
         #[command(subcommand)]
         action: UnattendedAction,
+    },
+    /// The checks Tamma's Git hooks run. Git runs these; there is no need to run them by hand.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// The pre-commit hooks Tamma installs in your projects to block secret files.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Stop a commit whose staged files look like secrets (names only, never contents).
+    PreCommit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// Remove Tamma's pre-commit hook from every project, leaving your own hook lines. Run it
+    /// before you move Tamma to the Trash on macOS; the Windows uninstaller runs it for you.
+    Remove {
+        /// Every project's hook (required).
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -526,6 +565,28 @@ pub struct CostArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub action: Option<StorageAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageAction {
+    /// Measure everything again, in the background.
+    Refresh,
+    /// Clear one expendable row (`tamma storage` lists them). Shows what goes first.
+    Clear {
+        /// The section, e.g. `logs`.
+        section: String,
+        /// The row, e.g. `old_logs` or `worktree:<id>`.
+        row: String,
+        /// Skip the confirmation (required when stdin is not a terminal or with --json).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct ThreadsArgs {
     #[command(subcommand)]
     pub action: Option<ThreadsAction>,
@@ -595,6 +656,12 @@ pub struct ReplayArgs {
     /// Stop after N events.
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct TimingArgs {
+    /// Workflow (run) id.
+    pub workflow_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -995,7 +1062,7 @@ pub struct AttachArgs {
     /// Resume the stream after this sequence (no events at or before it are replayed twice).
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
-    /// Take the single-writer lease of this D2 terminal for the session.
+    /// Claim an unheld workflow terminal lease for the session.
     #[arg(long, value_name = "TERMINAL_ID")]
     pub pty: Option<String>,
     /// Verify the attachment and print it instead of opening the TUI.
@@ -1141,6 +1208,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["replay"]).is_err());
+        match parse(&["timing", "wf-1"]).unwrap().command {
+            Some(Command::Timing(t)) => assert_eq!(t.workflow_id, "wf-1"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["timing"]).is_err());
         let cli = parse(&["inbox", "--state", "all"]).unwrap();
         assert!(
             matches!(cli.command, Some(Command::Inbox(InboxArgs { ref state, action: None })) if state == "all")

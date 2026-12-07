@@ -33,6 +33,7 @@ pub const LIMIT_RESET_DETECTED: &str = "PROVIDER.LIMIT.RESET_DETECTED";
 pub const FAILOVER_SWITCHED: &str = "PROVIDER.FAILOVER.SWITCHED";
 pub const FAILOVER_TRIGGERED: &str = "PROVIDER.FAILOVER.TRIGGERED";
 pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";
+pub const ROUTE_SWITCHED: &str = "PROVIDER_FAILOVER.ROUTE.SWITCHED";
 pub const ROUTING_SELECTED: &str = "PROVIDER_FAILOVER.SELECT.SUCCEEDED";
 pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
 /// Work moved on to the next ranked account because its account ran out of usage
@@ -50,6 +51,10 @@ pub const ROLES_SET_UP: &str = "PROVIDER_FAILOVER.ROLES_SETUP.COMPLETED";
 /// been offered (metadata: account id, work roles, chains revision).
 pub const ROLES_ACCOUNT_APPENDED: &str = "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED";
 pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
+/// A turn completed. `model` and `requestedModel` are the requested model; `resolvedModel` is
+/// what Tamma asked the tool for (`resolvedModelSource` says how it was known); `actualModel` is
+/// present only when the tool reported the model it ran; `modelSource` is the source of the
+/// usage record's model. None of these is filled from another ([`crate::model_kinds`]).
 pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
 pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
 pub const CREDIT_REDEEMED: &str = "QUOTA.CREDIT.SUCCEEDED";
@@ -60,9 +65,14 @@ pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
 pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
 /// One per completed turn: usage and API-equivalent cost ([`crate::turn_usage::TurnUsageRecord`]).
 pub const TURN_USAGE_RECORDED: &str = "COST.TURN.RECORDED";
-/// Run history: which account and model actually did a role's turn (metadata only). Not a
-/// `PROVIDER.*` type: those merge-patch into the account read model.
+/// Run history: which account did a role's turn, with its `requestedModel`, `resolvedModel` and
+/// `actualModel` (reported only) (metadata only). Not a `PROVIDER.*` type: those merge-patch
+/// into the account read model.
 pub const ROLE_RESOLVED: &str = "PROVIDER_RUN.ROLE.RESOLVED";
+/// A tool call's approval card was put to a person (`requestId`, `turnId`, the call's
+/// `toolCallId`, the gate's `actionId` and `level`, and how long it may wait). The answer is
+/// the `DECISION.AUDIT.MADE` with the same `requestId`, so the wait is the time between them.
+pub const APPROVAL_REQUESTED: &str = tamma_core::act_events::APPROVAL_REQUESTED;
 /// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
 /// `PROVIDER.*` type would merge-patch text deltas into the account read model.
 pub const TURN_STREAMED: &str = "PROVIDER_RUN.TURN.STREAMED";

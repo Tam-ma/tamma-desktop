@@ -209,18 +209,28 @@ impl OwnScope {
             slugs: &slugs,
         };
         if let Some(command) = command_of(req) {
-            // Two coarse layers first, then the per-command parser.
-            if let Some(key) = indirect(&command, 0) {
-                return Some(key);
+            // Windows: Git Bash drops an unquoted `\` that cmd, PowerShell and native
+            // programs keep. Each reading is checked; a refusal in either stands.
+            let literal = cfg!(windows)
+                .then(|| tamma_core::win_path::literal_backslash_reading(&command))
+                .flatten();
+            for text in std::iter::once(command.as_str()).chain(literal.as_deref()) {
+                // Two coarse layers first, then the per-command parser.
+                if let Some(key) = indirect(text, 0) {
+                    return Some(key);
+                }
+                if let Some(key) = check.raw_outside(base.as_deref(), text) {
+                    return Some(key);
+                }
+                let mut sh = Shell {
+                    dir: base.clone(),
+                    ..Shell::default()
+                };
+                if let Some(key) = check.script(&mut sh, text, 0) {
+                    return Some(key);
+                }
             }
-            if let Some(key) = check.raw_outside(base.as_deref(), &command) {
-                return Some(key);
-            }
-            let mut sh = Shell {
-                dir: base,
-                ..Shell::default()
-            };
-            return check.script(&mut sh, &command, 0);
+            return None;
         }
         if is_read_tool(&req.tool_name) {
             return None;
@@ -372,11 +382,78 @@ fn fragments(text: &str) -> Vec<&str> {
         if piece.contains("://") || piece.starts_with("git@") {
             vec![piece]
         } else {
-            piece.split(':').collect()
+            // Windows: the colon of a drive (`C:\x`, `C:/x`, `C:x`) does not split a path, and a
+            // drive path inside a word (`url.C:/a/.insteadOf`) is a piece of its own too.
+            if cfg!(windows) {
+                let mut out = split_colons_keeping_drives(piece);
+                out.extend(drive_paths(piece));
+                out
+            } else {
+                piece.split(':').collect()
+            }
         }
     })
     .filter(|f| !f.is_empty())
     .collect()
+}
+
+/// Split at colons while preserving drive paths. A leading drive-relative path stays whole
+/// because another colon may belong to its stream name.
+fn split_colons_keeping_drives(piece: &str) -> Vec<&str> {
+    if is_drive_path(piece) && !matches!(piece.as_bytes()[2], b'\\' | b'/') {
+        return vec![piece];
+    }
+    let b = piece.as_bytes();
+    let drive_colon = |p: usize| {
+        p >= 1
+            && b[p - 1].is_ascii_alphabetic()
+            && (p == 1 || !b[p - 2].is_ascii_alphanumeric())
+            && matches!(b.get(p + 1), Some(b'\\' | b'/'))
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (p, _) in piece.match_indices(':') {
+        if !drive_colon(p) {
+            out.push(&piece[start..p]);
+            start = p + 1;
+        }
+    }
+    out.push(&piece[start..]);
+    out
+}
+
+/// Every `X:\…` or `X:/…` inside `piece` (a drive letter, a colon and a separator), up to
+/// the next colon that starts another one.
+fn drive_paths(piece: &str) -> Vec<&str> {
+    let b = piece.as_bytes();
+    let starts: Vec<usize> = (0..b.len().saturating_sub(2))
+        .filter(|&i| {
+            b[i].is_ascii_alphabetic()
+                && b[i + 1] == b':'
+                && matches!(b[i + 2], b'\\' | b'/')
+                && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        })
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &at)| {
+            let end = starts
+                .get(n + 1)
+                .map_or(b.len(), |&next| next.saturating_sub(1).max(at));
+            &piece[at..end]
+        })
+        .collect()
+}
+
+/// A word that spells a Windows path: a backslash or a drive prefix. Only on Windows.
+fn windows_path_word(w: &str) -> bool {
+    cfg!(windows) && (w.contains('\\') || is_drive_path(w))
+}
+
+fn is_drive_path(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 fn slug_like(f: &str) -> bool {
@@ -435,6 +512,12 @@ impl Check<'_> {
         }
         let dotted = f.contains('/') && f.split('/').any(|s| s == "..");
         if f.starts_with(['/', '~']) || f.starts_with("..") || dotted {
+            return self.outside(&Loc::Path(place(base, f)));
+        }
+        // Windows: `C:\x`, `\\host\share`, `\x`, and `..` between backslashes.
+        if windows_path_word(f)
+            && (f.starts_with('\\') || is_drive_path(f) || f.split(['\\', '/']).any(|s| s == ".."))
+        {
             return self.outside(&Loc::Path(place(base, f)));
         }
         false
@@ -952,7 +1035,9 @@ fn locations(dir: Option<&Path>, env: &[(String, String)], program: &str, argv: 
     let mut prev: Option<&str> = None;
     for (n, w) in argv.iter().enumerate() {
         if n == 0 {
-            if w.contains('/') && !SYSTEM_PROGRAMS.iter().any(|s| w.starts_with(s)) {
+            if (w.contains('/') || windows_path_word(w))
+                && !SYSTEM_PROGRAMS.iter().any(|s| w.starts_with(s))
+            {
                 l.all.push(Loc::Path(place(dir, w)));
             }
             prev = Some(w);
@@ -1009,7 +1094,7 @@ fn word(dir: Option<&Path>, w: &str, gitish: bool, out: &mut Vec<Loc>) {
         out.push(loc);
     } else if w.contains('$') || w.contains('`') {
         out.push(Loc::Path(None));
-    } else if w.contains('/') || w.starts_with('~') || w == ".." {
+    } else if w.contains('/') || w.starts_with('~') || w == ".." || windows_path_word(w) {
         out.push(Loc::Path(place(dir, w)));
     }
 }
@@ -1239,6 +1324,9 @@ fn place(dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
     if raw.contains('$') || raw.contains('`') {
         return None;
     }
+    if cfg!(windows) {
+        return place_windows(dir, raw);
+    }
     let p = if raw == "~" {
         home()?
     } else if let Some(rest) = raw.strip_prefix("~/") {
@@ -1253,16 +1341,60 @@ fn place(dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
     Some(landing(&p))
 }
 
+/// [`place`] on Windows: `C:\`, `C:/`, `\\?\C:\`, UNC and mixed separators are one path;
+/// `C:x`, a rooted `\x` or `/x`, device paths and `\\?\` with `..` are not placed. The
+/// output devices stay what they are.
+fn place_windows(dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    if is_sink(Path::new(raw)) || raw.eq_ignore_ascii_case("nul") {
+        return Some(PathBuf::from(raw));
+    }
+    let p = if raw == "~" {
+        home()?
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home()?.join(rest)
+    } else if raw.starts_with('~') {
+        return None;
+    } else {
+        let base = match dir {
+            Some(d) => Some(tamma_core::win_path::WinPath::parse(d.to_str()?)?),
+            None => None,
+        };
+        PathBuf::from(
+            tamma_core::win_path::resolve(raw, base.as_ref())?
+                .path
+                .to_string(),
+        )
+    };
+    Some(landing(&p))
+}
+
 /// Output-only devices a read may redirect into.
 fn is_sink(p: &Path) -> bool {
     ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"]
         .iter()
         .any(|s| p == Path::new(s))
         || p.starts_with("/dev/fd")
+        || (cfg!(windows) && p.as_os_str().eq_ignore_ascii_case("nul"))
 }
 
 fn owns(folders: &[PathBuf], p: &Path) -> bool {
+    if cfg!(windows) {
+        return p.to_str().is_some_and(|p| {
+            folders
+                .iter()
+                .any(|f| f.to_str().is_some_and(|f| owns_windows(f, p)))
+        });
+    }
     p.is_absolute() && folders.iter().any(|f| p.starts_with(f))
+}
+
+/// `p` is `folder` or inside it, both read as Windows paths (ASCII case ignored).
+fn owns_windows(folder: &str, p: &str) -> bool {
+    use tamma_core::win_path::WinPath;
+    match (WinPath::parse(folder), WinPath::parse(p)) {
+        (Some(f), Some(p)) => p.starts_with(&f),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1280,6 +1412,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
@@ -1457,8 +1590,10 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let a2 = f.a2.to_string_lossy();
-        let wt_s = wt.to_string_lossy();
+        // Spelled with `/`, which every Windows shell reads the same way (an unquoted `\` is
+        // `C:x` to Git Bash: it can't be placed, so it is refused).
+        let a2 = f.a2.to_string_lossy().replace('\\', "/");
+        let wt_s = wt.to_string_lossy().replace('\\', "/");
         for r in [
             write(&f.a.join("src.rs")),
             write(&f.a2.join("src.rs")),
@@ -1645,6 +1780,82 @@ mod tests {
             format!("git -C {b} log"),
             "gh pr create --head t3/my-branch --title \"fix\" --body hi".into(),
             "echo ok>notes.txt 2>&1".into(),
+        ] {
+            assert!(
+                !policy.refused(Some(&f.a), &shell(command.clone())),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_drive_paths_are_kept_whole_and_compared_without_case() {
+        assert_eq!(drive_paths(r"C:\Users\x"), vec![r"C:\Users\x"]);
+        assert_eq!(drive_paths("url.C:/a/.insteadOf"), vec!["C:/a/.insteadOf"]);
+        assert_eq!(drive_paths(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
+        assert!(drive_paths("s:a:b:").is_empty());
+        assert!(drive_paths("HEAD:src/a.rs").is_empty());
+        let split = split_colons_keeping_drives;
+        assert_eq!(split(r"C:\Users\x"), vec![r"C:\Users\x"]);
+        assert_eq!(split("url.C:/a/.insteadOf"), vec!["url.C:/a/.insteadOf"]);
+        assert_eq!(split(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
+        assert_eq!(split("s:a:b:"), vec!["s:a:b:"]);
+        assert_eq!(split("HEAD:src/a.rs"), vec!["HEAD", "src/a.rs"]);
+        assert_eq!(split(r"x:C:\a"), vec![r"x:C:\a"]);
+        assert_eq!(drive_paths(r"x:C:\a"), vec![r"C:\a"]);
+        assert_eq!(split("D:notes.txt"), vec!["D:notes.txt"]);
+        assert!(owns_windows(r"C:\run", r"c:\RUN\src"));
+        assert!(owns_windows(r"C:\run", r"C:\run"));
+        assert!(!owns_windows(r"C:\run", r"C:\runner"));
+        assert!(!owns_windows(r"C:\run", r"C:\run\..\other"));
+        assert!(!owns_windows(r"C:\run", r"\\localhost\C$\run"));
+        assert!(!owns_windows(r"C:\run", r"\\?\C:\run\..\other"));
+        assert!(!owns_windows(r"C:\run", "relative"));
+    }
+
+    /// On Windows every spelling of another project is refused, and every spelling of the
+    /// project's own folder is its own. An unquoted `\` is `C:x` to Git Bash, so it can't be
+    /// placed: a write through it is refused too.
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_another_project_are_refused() {
+        let f = fixture();
+        let policy = orch(&f);
+        let b = f.b.to_string_lossy().into_owned();
+        let a = f.a.to_string_lossy().into_owned();
+        let fwd = |s: &str| s.replace('\\', "/");
+        let unc = format!(r"\\localhost\{}$\{}", &a[..1], &a[3..]);
+        let verbatim_up = format!(r"\\?\{a}\..\b");
+        for command in [
+            "rm D:notes.txt".into(),
+            "cp src.rs D:notes.txt".into(),
+            "git fetch D:other main".into(),
+            "D:tool.exe".into(),
+            format!("echo hi > {b}\\notes.txt"),
+            format!("echo hi > '{b}\\notes.txt'"),
+            format!("echo hi > \"{}\"", fwd(&b).to_ascii_uppercase() + "/x"),
+            format!("echo hi > '{a}\\..\\b\\x'"),
+            format!("echo hi > '{verbatim_up}\\x'"),
+            format!("echo hi > '{unc}\\x'"),
+            format!("git fetch '{b}' main"),
+            format!("git fetch {b} main"),
+            format!("find '{b}' -name '*.md' -delete"),
+            format!("'{b}\\test.exe' -f x"),
+            format!("echo hi > '{}:hidden'", fwd(&b)),
+        ] {
+            let (outcome, _) = decide(&policy, &f.a, &shell(command.clone()));
+            assert_eq!(outcome, DecisionOutcome::Refuse, "{command}");
+        }
+        for command in [
+            format!("echo hi > '{a}\\notes.txt'"),
+            format!("echo hi > {}/notes.txt", fwd(&a).to_ascii_uppercase()),
+            format!(
+                "echo hi > '{}'",
+                fwd(&a).to_ascii_lowercase() + "/notes.txt"
+            ),
+            format!("echo hi > '{}'", fwd(&a) + "/notes.txt. "),
+            "echo hi > nul".into(),
+            "echo hi 2> NUL".into(),
         ] {
             assert!(
                 !policy.refused(Some(&f.a), &shell(command.clone())),

@@ -1,12 +1,14 @@
 //! D9-3: four-layer resolution with field-level provenance, validation (with line numbers),
 //! TOML / JSON round-trip, atomic local writes with generation fencing, governance floors,
 //! context mounts and pinned workflow versions.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::json;
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 fn write(p: &std::path::Path, body: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -896,5 +898,453 @@ fn a_folder_without_git_is_added_and_left_alone() {
     assert_eq!(
         err_code(&t, "project.add", json!({"path": sub.to_string_lossy()})),
         "PROJECT.NOT_REPO_ROOT"
+    );
+}
+
+#[test]
+fn only_the_designer_role_has_the_design_tool_unless_the_person_says_otherwise() {
+    use tamma_threads::config::builtin::{ALIASES, DESIGNER_ROLE, DESIGN_TOOL};
+    let fx = Fx::new();
+    let t = fx.threads();
+    // Built in: the designer (under either of its names) and nobody else.
+    let roles = ok(&t, "config.resolve", json!({"section": "roles"}));
+    let roles = roles["value"].as_object().unwrap();
+    assert!(roles.len() >= 10);
+    for id in roles.keys() {
+        assert_eq!(
+            t.role_allows_tool(id, DESIGN_TOOL),
+            id == DESIGNER_ROLE,
+            "{id}"
+        );
+    }
+    for (alias, to) in ALIASES {
+        assert_eq!(
+            t.role_allows_tool(alias, DESIGN_TOOL),
+            *to == DESIGNER_ROLE,
+            "{alias}"
+        );
+    }
+    assert!(!t.role_allows_tool("no-such-role", DESIGN_TOOL));
+    assert!(!t.role_allows_tool("", DESIGN_TOOL));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, "no_such_tool"));
+    // The designer's other tools are unchanged.
+    assert!(t.role_allows_tool(DESIGNER_ROLE, "file_read"));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, "file_edit"));
+
+    // A repository cannot hand the tool to its own roles.
+    write(
+        &fx.repo.join(".tamma/agents/reviewer.toml"),
+        "allowed_tools = [\"file_read\", \"design_generate\"]\n",
+    );
+    assert!(!t.role_allows_tool("reviewer", DESIGN_TOOL));
+
+    // The person can: their own configuration gives it to another role, or takes it away.
+    write(
+        &fx.home.join("agents/reviewer.toml"),
+        "allowed_tools = [\"file_read\", \"design_generate\"]\n",
+    );
+    write(
+        &fx.home.join("agents/ux-designer.toml"),
+        "denied_tools = [\"design_generate\"]\n",
+    );
+    let t = fx.threads();
+    assert!(t.role_allows_tool("reviewer", DESIGN_TOOL));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, DESIGN_TOOL));
+    assert!(!t.role_allows_tool("ux_designer", DESIGN_TOOL));
+
+    // A configuration that does not load allows nothing.
+    write(
+        &fx.home.join("agents/planner.toml"),
+        "max_turns = \"many\"\n",
+    );
+    assert!(!fx.threads().role_allows_tool("reviewer", DESIGN_TOOL));
+}
+
+#[test]
+fn saving_a_decision_cleans_retired_runtime_rows_and_local_keys() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    for (key, value) in [
+        ("decisions.retired_point", "false"),
+        ("decisions", r#"{"retired_point":false,"act_enabled":true}"#),
+    ] {
+        db.execute("INSERT INTO config_runtime (project_key,path,value,updated_at) VALUES ('global',?1,?2,'2026-01-01T00:00:00Z')",rusqlite::params![key,value]).unwrap();
+    }
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope":"runtime","path":"decisions.context_mode","value":"full"}),
+    );
+    let saved = ok(
+        &fx.threads(),
+        "config.resolve",
+        json!({"section":"decisions"}),
+    );
+    assert_eq!(saved["value"]["act_enabled"], true);
+    assert_eq!(saved["value"]["context_mode"], "full");
+    assert!(saved["value"].get("retired_point").is_none());
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM config_runtime WHERE path='decisions.retired_point'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
+    let local = fx.repo.join(".tamma/local.toml");
+    std::fs::write(
+        &local,
+        "[decisions]\nretired_point = true\nact_enabled = false\n",
+    )
+    .unwrap();
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path":fx.repo_str(),"scope":"local","path":"config.max_depth","value":5}),
+    );
+    let doc: toml::Table = std::fs::read_to_string(local).unwrap().parse().unwrap();
+    assert_eq!(doc["decisions"]["act_enabled"].as_bool(), Some(false));
+    assert!(doc["decisions"].get("retired_point").is_none());
+}
+
+#[test]
+fn standalone_validation_reports_candidate_errors_without_changing_effective_settings() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let before = ok(&t, "config.resolve", json!({"section":"config"}));
+    let result = ok(
+        &t,
+        "config.validate",
+        json!({"format":"json","content":r#"{"config":{"max_depth":99}}"#}),
+    );
+    assert_eq!(result["valid"], false);
+    assert!(result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["path"] == "config.max_depth"));
+    let after = ok(&t, "config.resolve", json!({"section":"config"}));
+    assert_eq!(before["value"], after["value"]);
+    assert_eq!(before["generation"], after["generation"]);
+}
+
+#[test]
+fn manifest_commands_offer_the_first_preview_script_and_reconfirm_changed_script_definitions() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let manifest = fx.repo.join("package.json");
+    let publish = |version: &str, preview: &str, test: &str| {
+        write(
+            &manifest,
+            &json!({"version": version, "scripts": {
+                "preview": preview, "dev": "vite", "test": test
+            }})
+            .to_string(),
+        );
+    };
+    let suggested = || {
+        ok(
+            &t,
+            "config.resolve",
+            json!({"repo_path": fx.repo_str(), "section": "project"}),
+        )["suggested"]
+            .clone()
+    };
+    publish("1.0.0", " ", "vitest");
+    assert_eq!(suggested()["preview_command"], json!([npm, "run", "dev"]));
+    let argv = [npm, "run", "test"].map(str::to_owned);
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&argv),
+        LintAnswer::Unasked,
+    )
+    .unwrap();
+    let project = || t.workflow_project_config(&fx.repo).unwrap();
+    let confirmed = project()["test_command_fingerprint"].clone();
+    assert_eq!(confirmed.as_str().unwrap().len(), 64);
+    publish("1.1.0", " ", "vitest");
+    assert_eq!(project()["test_command_current_fingerprint"], confirmed);
+    publish("1.1.0", " ", "vitest run");
+    let changed = project();
+    assert_ne!(changed["test_command_current_fingerprint"], confirmed);
+    assert_eq!(changed["test_command_fingerprint"], confirmed);
+    publish("1.1.0", "vite preview", "vitest run");
+    assert_eq!(
+        suggested()["preview_command"],
+        json!([npm, "run", "preview"])
+    );
+}
+
+#[test]
+fn scalar_sections_can_be_read_as_json_but_cannot_be_exported_as_toml_documents() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let request = |format| json!({"section": "decisions.consent", "format": format});
+    let value = ok(&t, "config.resolve", request("json"));
+    assert_eq!(value["value"], false);
+    let error = t
+        .call("config.resolve", "test", request("toml"))
+        .unwrap_err();
+    assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams);
+    assert!(error.message.starts_with("not representable as TOML:"));
+}
+
+#[test]
+fn studio_validate_rejects_non_integer_thresholds_and_duplicate_task_models() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let repo = fx.repo_str();
+    let validate_json = |candidate: serde_json::Value| {
+        ok(
+            &t,
+            "config.validate",
+            json!({
+                "repo_path": repo,
+                "format": "json",
+                "content": candidate.to_string(),
+            }),
+        )
+    };
+
+    // Fractional thresholds (both JSON and TOML) and non-numeric values fail with CONFIG.INVALID_VALUE.
+    for candidate in [
+        json!({"config":{"studio":{"switching":{"failoverAtPct":80.5},"review":{"minApprovals":1.5}}}}),
+        json!({"config":{"studio":{"switching":{"failoverAtPct":80.0},"review":{"minApprovals":1.0}}}}),
+        json!({"config":{"studio":{"switching":{"failoverAtPct":"80"},"review":{"minApprovals":"1"}}}}),
+    ] {
+        let response = validate_json(candidate);
+        let paths: Vec<_> = response["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CONFIG.INVALID_VALUE")
+            .filter_map(|d| d["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"config.studio.switching.failoverAtPct")
+                && paths.contains(&"config.studio.review.minApprovals"),
+            "{paths:?}"
+        );
+        assert_eq!(response["valid"], false);
+    }
+
+    let toml_fractional = ok(
+        &t,
+        "config.validate",
+        json!({
+            "repo_path": repo,
+            "format": "toml",
+            "content": "[config.studio.switching]\nfailoverAtPct = 80.5\n[config.studio.review]\nminApprovals = 1.5\n",
+        }),
+    );
+    assert_eq!(toml_fractional["valid"], false);
+    let toml_paths: Vec<_> = toml_fractional["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "CONFIG.INVALID_VALUE")
+        .filter_map(|d| d["path"].as_str())
+        .collect();
+    assert!(
+        toml_paths.contains(&"config.studio.switching.failoverAtPct")
+            && toml_paths.contains(&"config.studio.review.minApprovals"),
+        "{toml_paths:?}"
+    );
+
+    // Boundary integers remain accepted.
+    let valid_bounds = validate_json(
+        json!({"config":{"studio":{"switching":{"failoverAtPct":50},"review":{"minApprovals":0}}}}),
+    );
+    assert_eq!(valid_bounds["valid"], true, "{valid_bounds}");
+    let valid_upper = validate_json(
+        json!({"config":{"studio":{"switching":{"failoverAtPct":100},"review":{"minApprovals":3}}}}),
+    );
+    assert_eq!(valid_upper["valid"], true, "{valid_upper}");
+
+    // Duplicate task models are rejected; distinct accounts for the same model remain valid.
+    let dup = validate_json(
+        json!({"config":{"studio":{"tasks":{"review":["provider/model","provider/model"]}}}}),
+    );
+    let dup_diags: Vec<_> = dup["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["code"] == "CONFIG.INVALID_VALUE" && d["path"] == "config.studio.tasks.review"
+        })
+        .collect();
+    assert_eq!(dup_diags.len(), 1, "{dup}");
+    assert_eq!(dup["valid"], false);
+
+    let distinct = validate_json(
+        json!({"config":{"studio":{"tasks":{"review":["provider/model#a","provider/model#b"]}}}}),
+    );
+    assert_eq!(distinct["valid"], true, "{distinct}");
+}
+
+#[test]
+fn an_unrepresentable_local_edit_preserves_the_active_file_and_generation() {
+    let fx = Fx::new();
+    let threads = fx.threads();
+    let edit = |value| json!({"repo_path":fx.repo_str(),"scope":"local","path":"project.revision","value":value});
+    ok(&threads, "config.set_local", edit(json!(3)));
+    let query = || {
+        ok(
+            &threads,
+            "config.resolve",
+            json!({"repo_path":fx.repo_str(),"section":"project"}),
+        )
+    };
+    let before = query();
+    let path = fx.repo.join(".tamma/local.toml");
+    let file = std::fs::read(&path).unwrap();
+    let error = threads
+        .call("config.set_local", "test", edit(json!([null])))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("local config cannot be written as TOML:"),
+        "the TOML write error is reported"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), file);
+    let after = query();
+    assert_eq!(after["generation"], before["generation"]);
+    assert_eq!(after["value"]["revision"], 3);
+}
+
+#[test]
+fn every_applied_project_revision_is_readable_after_the_service_reopens() {
+    let fx = Fx::new();
+    let service = fx.threads();
+    let edit = |revision: u64| {
+        json!({
+            "repo_path":fx.repo_str(), "scope":"local", "path":"project.revision", "value":revision
+        })
+    };
+    let read = || {
+        let reopened = fx.threads();
+        ok(
+            &reopened,
+            "config.resolve",
+            json!({"repo_path":fx.repo_str(),"section":"project"}),
+        )
+    };
+    let original = i64::MAX as u64;
+    ok(&service, "config.set_local", edit(original));
+    let before = read();
+    assert_eq!(before["value"]["revision"].as_u64(), Some(original));
+
+    match service.call("config.set_local", "test", edit(u64::MAX)) {
+        Ok(applied) => {
+            assert_eq!(applied["applied"], true);
+            assert_eq!(read()["value"]["revision"].as_u64(), Some(u64::MAX));
+        }
+        Err(_) => {
+            let unchanged = read();
+            assert_eq!(unchanged["generation"], before["generation"]);
+            assert_eq!(unchanged["value"], before["value"]);
+        }
+    }
+}
+
+#[test]
+fn a_project_folder_stays_registered_when_git_is_unavailable() {
+    use std::{path::PathBuf, process::Command, sync::Arc};
+    use tamma_threads::{Threads, ThreadsConfig};
+
+    const CASE: &str = "TAMMA_THREADS_TEST_WITHOUT_GIT";
+    if let Some(path) = std::env::var_os(CASE) {
+        let dir = PathBuf::from(path);
+        let folder = dir.join("notes");
+        let t = Threads::open(
+            ThreadsConfig::new(dir.join("state/threads")),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let project = ok(&t, "project.add", json!({"path":folder}));
+        let id = project["project_id"].as_str().unwrap();
+        let params = json!({"project_id":id});
+        assert_eq!(
+            err_code(&t, "project.git_init", params.clone()),
+            "GIT.NOT_FOUND"
+        );
+        assert_eq!(ok(&t, "project.git_status", params)["git"], false);
+        assert!(t
+            .project_folders()
+            .unwrap()
+            .iter()
+            .any(|(project, _, _)| project == id));
+        assert!(!folder.join(".git").exists());
+        #[cfg(target_os = "linux")]
+        {
+            use std::{
+                ffi::OsStr,
+                os::unix::{ffi::OsStrExt, fs::symlink},
+            };
+            let before = t.project_folders().unwrap();
+            let parent = dir.join(OsStr::from_bytes(b"notes-\xff"));
+            let child = parent.join("public");
+            std::fs::create_dir_all(&child).unwrap();
+            for (alias, target, error) in [
+                ("project", &parent, "Invalid folder name"),
+                ("nested", &child, "Folder path must be UTF-8"),
+            ] {
+                let path = dir.join(alias);
+                symlink(target, &path).unwrap();
+                let result = t
+                    .call("project.add", "test", json!({"path":path}))
+                    .unwrap_err();
+                assert_eq!(result.message, error);
+            }
+            assert_eq!(t.project_folders().unwrap(), before);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The project folder moves after the initial check and before registration.
+            // Git discovery runs between those operations, giving the fixture a deterministic boundary.
+            let incoming = dir.join("incoming");
+            std::fs::create_dir(&incoming).unwrap();
+            let bin = dir.join("empty-bin");
+            let git = bin.join("git");
+            std::fs::write(&git, b"#!/bin/sh\n/bin/mv \"$TAMMA_THREADS_TEST_WITHOUT_GIT/incoming\" \"$TAMMA_THREADS_TEST_WITHOUT_GIT/renamed\"\nexit 1\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let before = t.project_folders().unwrap();
+            let error = t
+                .call("project.add", "test", json!({"path":incoming}))
+                .unwrap_err();
+            assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams);
+            assert!(dir.join("renamed").is_dir());
+            assert_eq!(
+                error.message,
+                std::fs::canonicalize(incoming).unwrap_err().to_string()
+            );
+            assert_eq!(t.project_folders().unwrap(), before);
+        }
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("tamma-project")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir(dir.path().join("notes")).unwrap();
+    std::fs::create_dir(dir.path().join("empty-bin")).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_project_folder_stays_registered_when_git_is_unavailable",
+        ])
+        .env(CASE, dir.path())
+        .env("PATH", dir.path().join("empty-bin"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
     );
 }

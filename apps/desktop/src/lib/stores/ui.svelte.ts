@@ -13,6 +13,7 @@ import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
 import { i18n } from "../i18n/i18n.svelte";
+import { DESIGN_BUDGET_SETTING } from "../lawh/escalation";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
@@ -77,11 +78,6 @@ export function isRightTabEnabled(tab: RightTab, experimental: readonly string[]
   const flag = EXPERIMENTAL_RIGHT_TABS[tab];
   if (!flag) return true;
   return experimental.some((f) => f.trim().toLowerCase() === flag);
-}
-
-/** Visible right-pane tabs in display order for the active host experimental flags. */
-export function visibleRightTabs(experimental: readonly string[] = i18n.experimental): RightTab[] {
-  return RIGHT_TABS.filter((tab) => isRightTabEnabled(tab, experimental));
 }
 
 /** Resolve a requested or persisted right-pane tab to a visible tab. */
@@ -163,6 +159,10 @@ export class UiStore {
   /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
   settingsSection = $state<SettingsSectionId>("providers");
   settingsPage = $state<string>("accounts");
+  /** A provider whose add-account dialog Settings opens next (`addProviderAccount`), then clears. */
+  pendingProviderAdd = $state<string | null>(null);
+  /** The project whose Juice budget Settings shows next (`openDesignBudget`), then clears. */
+  pendingBudgetProject = $state<string | null>(null);
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
@@ -180,6 +180,8 @@ export class UiStore {
   focusCheckpointRequest = $state(0);
   /** Lawh decision to highlight in the Reading Room / right pane. */
   focusDecision = $state<string | null>(null);
+  /** Bumped on every request to show `focusDecision`, so asking for the same card again scrolls to it again. */
+  focusDecisionRequest = $state(0);
 
   /** Orc stream row to scroll to (⌘K task jump); cleared once handled. */
   jumpTarget = $state<string | null>(null);
@@ -361,6 +363,13 @@ export class UiStore {
     this.setRightTab(tab);
   }
 
+  /** Open the Decisions pane on this decision's card. */
+  openDecision(decisionId: string): void {
+    this.focusDecision = decisionId;
+    this.focusDecisionRequest += 1;
+    this.openRight("lawh");
+  }
+
   openCheckpoint(checkpointId: string): void {
     this.focusCheckpoint = checkpointId;
     this.focusCheckpointRequest += 1;
@@ -392,6 +401,24 @@ export class UiStore {
       return;
     }
     this.showSettings(section, page);
+  }
+
+  /**
+   * Settings → Providers with the add-account dialog open for `driver`: where a tool Tamma
+   * didn't find is chosen by its file (Welcome's "Choose the file…").
+   */
+  addProviderAccount(driver: string): void {
+    this.pendingProviderAdd = driver;
+    this.showSettings("providers", "accounts");
+  }
+
+  /**
+   * Settings → Agents → Juice budget for `projectId`: where a card that asked before a design
+   * links, so the budget shown is the card's project's, whichever project is active.
+   */
+  openDesignBudget(projectId: string): void {
+    this.pendingBudgetProject = projectId;
+    this.showSettings(DESIGN_BUDGET_SETTING.section, DESIGN_BUDGET_SETTING.page);
   }
 
   /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */

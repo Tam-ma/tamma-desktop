@@ -147,6 +147,9 @@ pub const FAULT_POINTS: &[&str] = &[
     "effect.after_dispatch",
     "schedule.after_claim",
     "cancel.remote_check",
+    "workflow.auto_continue.before_resume",
+    "workflow.auto_continue.resume",
+    "workflow.failed.remove",
 ];
 
 impl Faults {
@@ -189,6 +192,8 @@ impl Faults {
 pub struct WorkflowsConfig {
     /// `TAMMA_HOME/workflows`.
     pub dir: PathBuf,
+    /// `TAMMA_HOME` when opened from a daemon state root.
+    pub state_root: Option<PathBuf>,
     pub ports: Ports,
     pub clock: Arc<dyn Clock>,
     pub faults: Arc<Faults>,
@@ -199,12 +204,16 @@ pub struct WorkflowsConfig {
     pub requirements: crate::requirements::RequirementsConfig,
     /// Debug and coding runs behind implement stages.
     pub devruns: crate::devruns::DevRunsConfig,
+    /// This computer's secret and identity HMACs for the curl/wget secret scan (set by
+    /// `tammad` from the keychain; `None` in tests and without a keychain).
+    pub net_digests: Option<Arc<tamma_decide::netscan::Digests>>,
 }
 
 impl WorkflowsConfig {
     pub fn new(dir: PathBuf, agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         WorkflowsConfig {
             dir,
+            state_root: None,
             ports: Ports::with_agent_pids(agent_pids),
             clock: Arc::new(SystemClock),
             faults: Faults::new(),
@@ -212,6 +221,7 @@ impl WorkflowsConfig {
             resume_on_recover: true,
             requirements: crate::requirements::RequirementsConfig::default(),
             devruns: crate::devruns::DevRunsConfig::default(),
+            net_digests: None,
         }
     }
 
@@ -219,7 +229,9 @@ impl WorkflowsConfig {
         root: &tamma_core::StateRoot,
         agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
-        Self::new(root.path().join("workflows"), agent_pids)
+        let mut cfg = Self::new(root.path().join("workflows"), agent_pids);
+        cfg.state_root = Some(root.path().to_path_buf());
+        cfg
     }
 }
 
@@ -230,6 +242,8 @@ pub type ProjectRepos = Arc<dyn Fn(&str) -> Result<Vec<PathBuf>> + Send + Sync>;
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+/// Asks the host to wake a workflow or devrun after `delay_ms` milliseconds.
+pub type DelayedKicker = Arc<dyn Fn(String, u64) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
 pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
 
@@ -298,13 +312,31 @@ pub struct Workflows {
     /// Resolves a stage's SaaS role+action prompt (installed by the host).
     pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
     kicker: Mutex<Option<Kicker>>,
+    delayed_kicker: Mutex<Option<DelayedKicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
+    /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
+    /// runs inside the turn that asked for it).
+    pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
+    thread_switch: Mutex<Option<Arc<dyn crate::tools::ThreadSwitchSource>>>,
+    /// The Juice connector behind the designer's tools (installed by the host).
+    pub(crate) design: Mutex<Option<Arc<tamma_connectors::juice::Juice>>>,
+    /// Workflow id → the question its design step must ask before it goes on: one of its
+    /// Juice calls ended in something only the person can clear.
+    pub(crate) design_stops: Mutex<HashMap<String, crate::design_tools::DesignStop>>,
+    /// Held across a design's budget check, the Juice call and its spend record, so two
+    /// designs at once cannot both fit in the last of a budget.
+    pub(crate) design_spend: Mutex<()>,
+    /// Spend ids of the creates live in this process, from the reserve to their own settle:
+    /// start-up recovery leaves these rows to the create that owns them.
+    pub(crate) design_in_flight: Mutex<std::collections::HashSet<String>>,
+    models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
+    pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
@@ -366,11 +398,20 @@ impl Workflows {
             project_repos: Mutex::new(None),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
+            delayed_kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
             waker: Mutex::new(None),
+            side_quest_runner: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
+            thread_switch: Mutex::new(None),
+            design: Mutex::new(None),
+            design_stops: Mutex::new(HashMap::new()),
+            design_spend: Mutex::new(()),
+            design_in_flight: Mutex::new(std::collections::HashSet::new()),
+            models: Mutex::new(None),
+            thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -480,6 +521,17 @@ impl Workflows {
         source(repo, entry.role, entry.action).map(Some)
     }
 
+    /// Installs the project-scoped sub-agent switch port.
+    pub fn set_thread_switch_source(&self, source: Arc<dyn crate::tools::ThreadSwitchSource>) {
+        *lock(&self.thread_switch) = Some(source);
+    }
+
+    pub(crate) fn thread_switch_source(&self) -> Result<Arc<dyn crate::tools::ThreadSwitchSource>> {
+        lock(&self.thread_switch)
+            .clone()
+            .ok_or_else(|| WorkflowError::invalid("No thread switch source is available."))
+    }
+
     /// Where Tamma's `providers.limits` tool reads account limits.
     pub fn set_limits_source(&self, source: Arc<dyn crate::tools::LimitsSource>) {
         *lock(&self.limits) = Some(source);
@@ -493,6 +545,32 @@ impl Workflows {
             Some(hub) => hub,
             None => Arc::new(crate::tools::NoLimits),
         }
+    }
+
+    /// Overrides the provider hub as the source of account model catalogs.
+    pub fn set_models_source(&self, source: Arc<dyn crate::tools::ModelsSource>) {
+        *lock(&self.models) = Some(source);
+    }
+
+    pub(crate) fn models_source(&self) -> Option<Arc<dyn crate::tools::ModelsSource>> {
+        lock(&self.models).clone().or_else(|| {
+            self.cfg
+                .ports
+                .hub
+                .clone()
+                .map(|hub| hub as Arc<dyn crate::tools::ModelsSource>)
+        })
+    }
+
+    /// Installs the thread-history port used by `thread.history` (the daemon wires `Threads`).
+    pub fn set_thread_history_source(&self, source: Arc<dyn crate::tools::ThreadHistorySource>) {
+        *lock(&self.thread_history) = Some(source);
+    }
+
+    pub(crate) fn thread_history_source(
+        &self,
+    ) -> Option<Arc<dyn crate::tools::ThreadHistorySource>> {
+        lock(&self.thread_history).clone()
     }
 
     /// Installs the issue sources behind the `issue.*` tools and alert watchers.
@@ -514,6 +592,20 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Installs a delayed wake scheduler used by cloud and devrun exponential backoff waits.
+    pub fn set_delayed_kicker(&self, kicker: DelayedKicker) {
+        *lock(&self.delayed_kicker) = Some(kicker);
+    }
+
+    /// Requests a delayed background wake after `delay_ms` milliseconds (no-op without a host
+    /// scheduler; periodic `backoff_tick` still sweeps due waits).
+    pub(crate) fn kick_after(&self, id: &str, delay_ms: u64) {
+        let kicker = lock(&self.delayed_kicker).clone();
+        if let Some(k) = kicker {
+            k(id.to_owned(), delay_ms);
+        }
     }
 
     /// Test harnesses only: on this engine (which has no test command card to ask the person
@@ -694,6 +786,18 @@ impl Workflows {
         })
     }
 
+    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
+    /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
+    /// back into this service from it.
+    pub fn with_finished_runs<T>(
+        &self,
+        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
+    ) -> T {
+        let conn = lock(&self.conn);
+        f(&crate::evidence::finished_ids(&conn))
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)
@@ -792,16 +896,25 @@ impl Workflows {
         })
     }
 
-    /// Restart recovery: re-delivers the outbox, boots the resident orchestrator, marks
-    /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
-    /// workflows that were mid-stage when the daemon stopped.
+    /// Restart recovery: re-delivers the outbox, settles Juice spends left pending, boots the
+    /// resident orchestrator, marks interrupted schedule claims `unknown`, redelivers pending
+    /// acceptance requests and drives workflows that were mid-stage when the daemon stopped.
     pub fn recover(&self) -> Result<Value> {
         crate::design_snapshot::sweep(&self.cfg.dir);
         self.flush();
+        // Juice creates whose spend was never settled may have been charged: settle each now.
+        let design_spends = match self.settle_pending_design_spends() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "settling pending Juice spends failed");
+                0
+            }
+        };
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
         let help_answered = self.recover_help_answers()?;
+        let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
         let requirements = if self.cfg.resume_on_recover {
@@ -827,6 +940,23 @@ impl Workflows {
             0
         };
         if self.cfg.resume_on_recover {
+            if let Err(e) = self.backoff_tick() {
+                tracing::warn!(error = %e, "backoff recovery tick failed");
+            }
+            if let Err(e) = self.rearm_pending_backoffs() {
+                tracing::warn!(error = %e, "re-arming pending backoff wakes failed");
+            }
+            // A failed run Tamma was about to continue by itself when the daemon stopped.
+            match self.auto_continues_pending() {
+                Ok(pending) => {
+                    for wf in pending {
+                        if let Err(e) = self.auto_continue(&wf) {
+                            tracing::warn!(workflow_id = %wf, error = %e, "auto-continue failed");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "listing runs to continue failed"),
+            }
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
                     Ok(status) => {
@@ -841,9 +971,11 @@ impl Workflows {
         }
         Ok(serde_json::json!({
             "orc": orc,
+            "design_spends_settled": design_spends,
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,
+            "side_quests_interrupted": side_quests_interrupted,
             "wakes_redelivered": wakes,
             "resumed": resumed,
             "requirements_open": requirements,
@@ -992,6 +1124,25 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn finished_runs_are_read_with_the_database_held() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-done", "completed");
+        insert_workflow(&wf, "wf-failed", "failed");
+        insert_workflow(&wf, "wf-live", "waiting");
+        let seen = wf.with_finished_runs(|runs| {
+            // No run can start, resume or finish while the caller looks.
+            assert!(wf.conn.try_lock().is_err());
+            runs.clone()
+        });
+        let want: std::collections::HashSet<String> =
+            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        assert_eq!(seen, want);
+        assert_eq!(wf.finished_run_ids(), want);
+        // Released afterwards.
+        assert!(wf.conn.try_lock().is_ok());
     }
 
     #[allow(clippy::too_many_arguments)]

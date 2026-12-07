@@ -42,6 +42,7 @@ mod acl;
 mod ffi;
 mod job;
 pub(crate) mod launcher;
+mod pipes;
 mod sid;
 mod spawn;
 mod token;
@@ -50,9 +51,10 @@ mod token;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
 pub use acl::WalkStats;
+pub use pipes::{spawn_with_pipes, PipeEnds, PipedChild};
 pub use sid::ProfileMode;
 
 use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
@@ -91,11 +93,11 @@ impl Backend for AppContainer {
         Ok(())
     }
 
-    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable> {
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable> {
         if !policy.network().allowed_ports().is_empty() || !policy.write_files().is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        let mut cmd = Command::new(probe.program());
+        let mut cmd = Cmd::new(probe.program());
         cmd.args([MARKER, VERSION, LAUNCH, "--profile", self.profile.code()]);
         let pairs: [(&str, &Path); 4] = [
             ("--state-root", policy.state_root()),

@@ -13,8 +13,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use crate::daemon_link::Link;
 use crate::daemon_ops::{self, ConnectorSecretInput, DaemonOp};
@@ -31,9 +32,6 @@ pub struct GhCliStatus {
     pub logged_in: bool,
     pub login: Option<String>,
     pub host: String,
-    /// Where `gh` was looked for, when it wasn't found.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -53,13 +51,15 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
 /// Runs `cmd` with a hard deadline, draining stdout and stderr on background threads so large
 /// output cannot deadlock pipes, and killing + reaping the child on timeout.
 pub fn run_command_with_timeout(
-    cmd: &mut Command,
+    cmd: &mut Cmd,
     timeout: Duration,
 ) -> Result<Output, CommandRunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.group_spawn().map_err(CommandRunError::Spawn)?;
+    let mut child = cmd
+        .spawn_std(|c| c.group_spawn())
+        .map_err(CommandRunError::Spawn)?;
 
     let stdout_pipe = child.inner().stdout.take();
     let stderr_pipe = child.inner().stderr.take();
@@ -207,8 +207,8 @@ pub fn parse_gh_auth_status(output: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
-fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -> Command {
-    let mut cmd = Command::new(gh_bin);
+fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -> Cmd {
+    let mut cmd = Cmd::new(gh_bin);
     cmd.args(args);
     // Programs gh starts by name (git, a credential helper) come only from usable folders.
     let path = tamma_core::tool_path::current_path().or_else(|| {
@@ -223,7 +223,6 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
         // Programs gh starts by name (git, a browser helper) never come from the working folder.
@@ -234,16 +233,11 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -
 
 fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
     let Some(gh_bin) = resolve_gh_binary_in_env(env, cfg!(windows)) else {
-        let searched = providers::search_dirs(env, cfg!(windows))
-            .into_iter()
-            .map(|d| d.display().to_string())
-            .collect();
         return GhCliStatus {
             available: false,
             logged_in: false,
             login: None,
             host: host.to_owned(),
-            searched,
         };
     };
     let mut cmd = build_gh_command(&gh_bin, &["auth", "status", "--hostname", host], env);
@@ -258,7 +252,6 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
                 logged_in: out.status.success() && parsed_logged_in,
                 login: if out.status.success() { login } else { None },
                 host: host.to_owned(),
-                searched: Vec::new(),
             }
         }
         Err(_) => GhCliStatus {
@@ -266,7 +259,6 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
             logged_in: false,
             login: None,
             host: host.to_owned(),
-            searched: Vec::new(),
         },
     }
 }
@@ -342,7 +334,7 @@ fn read_gh_token_if_confirmed_in_env(
 #[tauri::command]
 pub async fn gh_cli_status(host: Option<String>) -> Result<GhCliStatus, CommandError> {
     let host = normalize_gh_host(host.as_deref())?;
-    tokio::task::spawn_blocking(move || check_gh_cli_sync(&host))
+    crate::ipc::spawn_blocking(move || check_gh_cli_sync(&host))
         .await
         .map_err(|_| {
             err(
@@ -370,7 +362,7 @@ pub async fn connector_connect_gh_cli(
     let host_clean = normalize_gh_host(host.as_deref())?;
     let host_for_read = host_clean.clone();
     let secret =
-        tokio::task::spawn_blocking(move || read_gh_token_if_confirmed(confirmed, &host_for_read))
+        crate::ipc::spawn_blocking(move || read_gh_token_if_confirmed(confirmed, &host_for_read))
             .await
             .map_err(|_| {
                 err(
@@ -400,6 +392,9 @@ pub async fn connector_connect_gh_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Unix timeout tests start a program.
+    #[cfg(unix)]
+    use tamma_core::process::Cmd as Command;
 
     #[test]
     fn parses_modern_and_legacy_gh_auth_status() {
@@ -519,4 +514,25 @@ github.com
         ];
         assert_eq!(resolve_gh_binary_in_env(&env, true), Some(gh_exe));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn github_helpers_inherit_the_sanitized_process_path_without_an_override() {
+    let name = "connectors::github_helpers_inherit_the_sanitized_process_path_without_an_override";
+    if crate::daemon_ops::daemon_op_cases::run_in_fixture(name) {
+        return;
+    }
+    let path = std::env::var("PATH").unwrap();
+    let binary = PathBuf::from(&path).join("gh");
+    let cmd = build_gh_command(&binary, &["auth", "status"], &[]);
+    let helpers = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(helpers, std::ffi::OsStr::new(&path));
+    assert_eq!(cmd.get_program(), binary);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["auth", "status"]);
 }

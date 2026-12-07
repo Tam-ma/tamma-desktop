@@ -618,7 +618,7 @@ fn sign_in(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn_retrying().map_err(|e| {
         failed(
             ErrorKind::Unavailable,
             &format!("could not start agy: {}", e.kind()),
@@ -739,16 +739,14 @@ mod tests {
     /// The program used as `BROWSER` in tests: a script that behaves like [`helper_run`].
     #[cfg(unix)]
     fn test_helper(dir: &std::path::Path) -> BrowserHelper {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("link-helper");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n[ \"${HELPER_ENV}\" = 1 ] && [ $# = 1 ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$1\" >&2\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         BrowserHelper::new(path)
     }
 
@@ -911,9 +909,7 @@ mod tests {
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         assert!(helper.preflight(&browser, &env, &pids));
         let noisy = dir.path().join("noisy");
-        std::fs::write(&noisy, "#!/bin/sh\necho opened\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tamma_core::spawn_retry::write_executable(&noisy, "#!/bin/sh\necho opened\n").unwrap();
         let noisy = BrowserHelper::new(noisy);
         assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env, &pids));
     }
@@ -943,6 +939,10 @@ mod tests {
     /// The same rules on every platform: checked here for both.
     #[test]
     fn browser_is_a_plain_path_or_nothing() {
+        assert_eq!(
+            BrowserHelper::this_program().unwrap().program,
+            std::env::current_exe().unwrap()
+        );
         assert!(browser_path_ok("/opt/tamma/tammad", false));
         assert!(browser_path_ok(
             "/Applications/Tamma.app/Contents/MacOS/tammad",
@@ -987,6 +987,16 @@ mod tests {
 
     /// Which path `BROWSER` gets: the program's own, else its short form, else a copy, and the
     /// copy is made only when needed.
+    #[test]
+    fn injected_short_path_is_used_for_its_matching_program() {
+        let name = std::path::Path::new("fixture program");
+        set_short_path_lookup(|p| {
+            (p == std::path::Path::new("fixture program")).then(|| PathBuf::from("fixture-short"))
+        });
+        assert_eq!(short_path(name).as_deref(), Some("fixture-short"));
+        assert!(short_path(std::path::Path::new("fixture-other")).is_none());
+    }
+
     #[test]
     fn the_browser_path_is_picked_in_order() {
         let never = || -> Option<String> { panic!("no copy is needed") };

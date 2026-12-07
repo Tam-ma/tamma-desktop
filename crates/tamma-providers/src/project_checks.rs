@@ -19,7 +19,17 @@ const SCRIPTS: [&str; 3] = ["test", "lint", "build"];
 /// The Cargo subcommands that count as the project's own checks.
 const CARGO_CHECKS: [&str; 4] = ["test", "build", "check", "clippy"];
 /// Root files that change how npm, pnpm or yarn run a script.
-const NODE_FILES: [&str; 4] = [".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"];
+const NODE_FILES: [&str; 9] = [
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
+    "pnpmfile.js",
+    "pnpmfile.cjs",
+    "pnpmfile.mjs",
+    "pnpm-workspace.yaml",
+];
 /// `package.json` fields besides the scripts that change what a script runs.
 const PACKAGE_FIELDS: [&str; 2] = ["packageManager", "config"];
 /// Directories never walked or pinned (build output, installed packages, Git's own data).
@@ -75,11 +85,18 @@ pub struct ProjectChecks {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_oid: Option<String>,
     /// Baseline fingerprint of gitignored entries present in the worktree when a read-only turn
-    /// captured its clean base (`path -> fingerprint`). When `base_oid` is set, read-only declared
-    /// checks require `Some(baseline)` and fail closed whenever `None` or whenever any ignored
-    /// file or directory is added, removed, or modified relative to this baseline.
+    /// captured its clean base (`path -> fingerprint`). When `base_oid` is set and
+    /// `reviewed_checkout` is `None`, read-only declared checks require `Some(baseline)` and fail
+    /// closed whenever `None` or whenever any ignored file or directory is added, removed, or
+    /// modified relative to this baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_baseline: Option<BTreeMap<String, String>>,
+    /// Sealed implementation checkout state for a read-only diff-review turn. When set alongside
+    /// `base_oid`, read-only declared checks require the live worktree to still match the exact
+    /// sealed commit, `HEAD`, real index tree, and gitignored baseline captured at seal time,
+    /// while check manifests and configs remain pinned at `base_oid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_checkout: Option<Box<ReviewedCheckout>>,
     /// The package manager the pinned lockfiles name, when the pinned tree had a
     /// `package.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,7 +468,7 @@ fn safe_git_command(
     cwd: &Path,
     args: &[&str],
     raw_env: &[(String, String)],
-) -> Option<std::process::Command> {
+) -> Option<tamma_core::process::Cmd> {
     let mut env: Vec<(String, String)> = raw_env
         .iter()
         .filter(|(k, _)| !SCRUBBED_GIT_ENV.iter().any(|s| k.eq_ignore_ascii_case(s)))
@@ -480,7 +497,7 @@ fn safe_git_output_with_env(
     raw_env: &[(String, String)],
 ) -> Option<(i32, Vec<u8>)> {
     let mut cmd = safe_git_command(cwd, args, raw_env)?;
-    let out = cmd.output().ok()?;
+    let out = cmd.output_retrying().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
@@ -849,12 +866,102 @@ fn capture_clean_ignored_baseline_with_env(
     base_oid: &str,
     raw_env: &[(String, String)],
 ) -> Option<BTreeMap<String, String>> {
+    capture_checkout_baseline(root, base_oid, None, raw_env)
+}
+
+fn is_full_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Worktree and index state captured at a sealed implementation checkpoint. Check manifests and
+/// configuration remain pinned separately at the run's `base_oid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedCheckout {
+    commit: String,
+    head: String,
+    index_tree: String,
+    ignored: BTreeMap<String, String>,
+}
+
+impl ReviewedCheckout {
+    /// Captures the sealed checkout state at `root` for reviewed commit `commit`, worktree `head`,
+    /// and real index tree `index_tree`. Fail-closed (`None`) if any OID is malformed, unsafe Git
+    /// filters or index flags exist, the live worktree does not match `commit`, or ignored files
+    /// cannot be fingerprinted within bounds.
+    pub fn capture(root: &Path, commit: &str, head: &str, index_tree: &str) -> Option<Self> {
+        if !is_full_hex_oid(commit) || !is_full_hex_oid(head) || !is_full_hex_oid(index_tree) {
+            return None;
+        }
+        let mut checkout = Self {
+            commit: commit.to_owned(),
+            head: head.to_owned(),
+            index_tree: index_tree.to_owned(),
+            ignored: BTreeMap::new(),
+        };
+        checkout.ignored = checkout.live_baseline(root)?;
+        Some(checkout)
+    }
+
+    /// Reviewed commit OID sealed in this checkout baseline.
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// True when `root` still matches the exact sealed commit, `HEAD`, real index tree, and
+    /// gitignored baseline captured at seal time.
+    pub fn matches(&self, root: &Path) -> bool {
+        if !is_full_hex_oid(&self.commit)
+            || !is_full_hex_oid(&self.head)
+            || !is_full_hex_oid(&self.index_tree)
+        {
+            return false;
+        }
+        self.live_baseline(root).as_ref() == Some(&self.ignored)
+    }
+
+    fn live_baseline(&self, root: &Path) -> Option<BTreeMap<String, String>> {
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        capture_checkout_baseline(root, &self.head, Some(self), &env)
+    }
+}
+
+fn capture_checkout_baseline(
+    root: &Path,
+    expected_head: &str,
+    reviewed: Option<&ReviewedCheckout>,
+    raw_env: &[(String, String)],
+) -> Option<BTreeMap<String, String>> {
     // 1. Refuse before running `git status` if any clean/process filter or fsmonitor hook exists.
     let allowed_filters = inspect_git_filters_with_env(root, raw_env)?;
-    // 2. Verify `HEAD` equals the pinned `base_oid`.
+    // 1b. For reviewed checkouts, verify `root` is the exact worktree top-level so repo-relative
+    //     paths from `git status` always resolve under `root`.
+    if reviewed.is_some() {
+        let (_, top_bytes) = safe_git_output_with_env(
+            root,
+            &[
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            &[0],
+            raw_env,
+        )?;
+        let top = std::str::from_utf8(&top_bytes).ok()?.trim();
+        let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
+        let canonical_top = tamma_core::paths::canonicalize(Path::new(top)).ok()?;
+        if canonical_root != canonical_top {
+            return None;
+        }
+    }
+    // 2. Verify `HEAD` equals `expected_head`.
     let (_, head_bytes) = safe_git_output_with_env(
         root,
         &[
+            "--no-replace-objects",
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -866,7 +973,7 @@ fn capture_clean_ignored_baseline_with_env(
         &[0],
         raw_env,
     )?;
-    if std::str::from_utf8(&head_bytes).ok()?.trim() != base_oid {
+    if std::str::from_utf8(&head_bytes).ok()?.trim() != expected_head {
         return None;
     }
     // 3. Reject any `assume-unchanged` (lowercase letter) or `skip-worktree` (`S`) index entry.
@@ -890,14 +997,110 @@ fn capture_clean_ignored_baseline_with_env(
             return None;
         }
     }
+    // 3b. For a sealed reviewed checkout, the reviewed commit records the working files without
+    //     moving `HEAD` or mutating the real index. Verify `reviewed.commit` is a real commit,
+    //     check the real index against `reviewed.index_tree`, and load `reviewed.commit` into a
+    //     private index so `git status` catches any post-seal edit, deletion, mode change, or new
+    //     untracked file.
+    let review_index = if let Some(reviewed) = reviewed {
+        let commit_spec = format!("{}^{{commit}}", reviewed.commit);
+        let (_, commit_bytes) = safe_git_output_with_env(
+            root,
+            &[
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &commit_spec,
+            ],
+            &[0],
+            raw_env,
+        )?;
+        if std::str::from_utf8(&commit_bytes).ok()?.trim() != reviewed.commit {
+            return None;
+        }
+        safe_git_output_with_env(
+            root,
+            &[
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "diff-index",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--end-of-options",
+                &reviewed.index_tree,
+                "--",
+            ],
+            &[0],
+            raw_env,
+        )?;
+        let dir = tempfile::tempdir().ok()?;
+        let mut read_tree = safe_git_command(
+            root,
+            &[
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "-c",
+                "core.splitIndex=false",
+                "read-tree",
+                "--end-of-options",
+                &reviewed.commit,
+            ],
+            raw_env,
+        )?;
+        let index = dir.path().join("index");
+        if !read_tree
+            .env("GIT_INDEX_FILE", &index)
+            .status_retrying()
+            .ok()?
+            .success()
+        {
+            return None;
+        }
+        // A gitlink does not pin the live contents of a submodule checkout.
+        let entries = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?
+            .env("GIT_INDEX_FILE", &index)
+            .output_retrying()
+            .ok()?;
+        if !entries.status.success()
+            || entries
+                .stdout
+                .split(|b| *b == 0)
+                .any(|e| e.starts_with(b"160000 "))
+        {
+            return None;
+        }
+        Some(dir)
+    } else {
+        None
+    };
     // 4. Inspect tracked modifications, untracked files, and gitignored entries in one pass,
     //    explicitly clearing any remaining configured filter commands as defense-in-depth.
     let mut status_owned: Vec<String> = vec![
+        "--no-replace-objects".into(),
         "-c".into(),
         "core.fsmonitor=false".into(),
         "-c".into(),
         "core.untrackedCache=false".into(),
     ];
+    if reviewed.is_some() {
+        status_owned.extend(["-c".into(), "core.ignoreStat=false".into()]);
+        #[cfg(unix)]
+        status_owned.extend(["-c".into(), "core.filemode=true".into()]);
+    }
     for name in &allowed_filters {
         for suffix in ["clean", "process", "smudge"] {
             status_owned.push("-c".into());
@@ -916,9 +1119,26 @@ fn capture_clean_ignored_baseline_with_env(
         .map(str::to_owned),
     );
     let status_refs: Vec<&str> = status_owned.iter().map(String::as_str).collect();
-    let (_, status_bytes) = safe_git_output_with_env(root, &status_refs, &[0], raw_env)?;
+    let status_bytes = if let Some(dir) = &review_index {
+        let out = safe_git_command(root, &status_refs, raw_env)?
+            .args(["--no-renames", "--ignore-submodules=none"])
+            .env("GIT_INDEX_FILE", dir.path().join("index"))
+            .output_retrying()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        out.stdout
+    } else {
+        safe_git_output_with_env(root, &status_refs, &[0], raw_env)?.1
+    };
     let mut ignored = BTreeMap::new();
     for entry in status_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        // In the private index the entire sealed reviewed diff appears staged against `HEAD`
+        // (`X` in {A, M, D, T}) with a clean worktree match (`Y == ' '`).
+        if reviewed.is_some() && matches!(entry, [b'A' | b'M' | b'D' | b'T', b' ', b' ', _, ..]) {
+            continue;
+        }
         let path_bytes = entry.strip_prefix(b"!! ")?;
         if ignored.len() >= MAX_IGNORED_ENTRIES {
             return None;
@@ -950,6 +1170,129 @@ pub fn worktree_clean_at_base(
         return false;
     };
     live == *expected
+}
+
+/// The answer to "is the checkout clean at its pinned commit" ([`worktree_clean_at_base`] or
+/// [`ReviewedCheckout::matches`]) for the approval being decided. That check starts `git` four
+/// times, and one approval asks it from every place that needs the turn's test commands, in its
+/// approval event and again in its decision. Each approval checks once; the next one checks
+/// again, so an edit made between them, by anything, is seen. Within the approval it is checked
+/// again after a tool call that may write started or ended (a call running alongside), and
+/// nothing is kept while one runs. A read (`Read`, `Grep`, `Glob` ...) leaves it as it was.
+/// Asked outside an approval, it is always checked.
+///
+/// Clones share the answer (a turn's effective policies are clones of its policy). It is never
+/// serialized, and it is no part of a policy's equality.
+#[derive(Debug, Clone, Default)]
+pub struct CheckoutMemo(std::sync::Arc<std::sync::Mutex<MemoState>>);
+
+#[derive(Debug, Default)]
+struct MemoState {
+    last: Option<Remembered>,
+    /// Tool calls that may write and have not ended.
+    writing: std::collections::BTreeSet<String>,
+    /// Moves on each change, so an answer checked across one is not kept.
+    generation: u64,
+    /// The approval request being decided ([`CheckoutMemo::asking`]).
+    asking: Option<String>,
+}
+
+#[derive(Debug)]
+struct Remembered {
+    request: String,
+    root: std::path::PathBuf,
+    base_oid: String,
+    baseline: Option<BTreeMap<String, String>>,
+    reviewed: Option<ReviewedCheckout>,
+    clean: bool,
+}
+
+impl PartialEq for CheckoutMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CheckoutMemo {}
+
+impl CheckoutMemo {
+    fn state(&self) -> std::sync::MutexGuard<'_, MemoState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn forget(state: &mut MemoState) {
+        state.last = None;
+        state.generation += 1;
+    }
+
+    /// The turn starts deciding approval request `request_id`.
+    pub fn asking(&self, request_id: &str) {
+        self.state().asking = Some(request_id.to_owned());
+    }
+
+    /// A tool call started: one that may write is checked again after.
+    pub fn tool_started(&self, call_id: &str, name: &str) {
+        let name = name.to_ascii_lowercase();
+        if crate::env_access::READ_TOOLS.contains(&name.as_str()) {
+            return;
+        }
+        let mut state = self.state();
+        state.writing.insert(call_id.to_owned());
+        Self::forget(&mut state);
+    }
+
+    /// A tool call ended.
+    pub fn tool_completed(&self, call_id: &str) {
+        let mut state = self.state();
+        if state.writing.remove(call_id) {
+            Self::forget(&mut state);
+        }
+    }
+
+    /// Whether `root` is clean at `base_oid`: as checked for this approval, or checked now
+    /// with `check`.
+    pub fn clean(
+        &self,
+        root: &Path,
+        base_oid: &str,
+        baseline: Option<&BTreeMap<String, String>>,
+        reviewed: Option<&ReviewedCheckout>,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        let generation = {
+            let state = self.state();
+            if let (Some(last), Some(asking)) = (state.last.as_ref(), state.asking.as_ref()) {
+                if last.request == *asking
+                    && last.root == root
+                    && last.base_oid == base_oid
+                    && last.baseline.as_ref() == baseline
+                    && last.reviewed.as_ref() == reviewed
+                {
+                    return last.clean;
+                }
+            }
+            state.generation
+        };
+        let clean = check();
+        let mut state = self.state();
+        if let Some(request) = state
+            .asking
+            .clone()
+            .filter(|_| state.writing.is_empty() && state.generation == generation)
+        {
+            state.last = Some(Remembered {
+                request,
+                root: root.to_path_buf(),
+                base_oid: base_oid.to_owned(),
+                baseline: baseline.cloned(),
+                reviewed: reviewed.cloned(),
+                clean,
+            });
+        }
+        clean
+    }
 }
 
 #[cfg(test)]
@@ -1289,5 +1632,230 @@ mod tests {
             !marker.exists(),
             "global clean filter must never execute via index .gitattributes fallback"
         );
+    }
+
+    #[test]
+    fn reviewed_checkout_matches_sealed_diff_and_rejects_post_seal_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, ".gitignore", "ignored.txt\nignored_dir/\n");
+        write(
+            root,
+            "package.json",
+            r#"{"scripts": {"test": "node --test"}}"#,
+        );
+        write(root, "src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+        write(root, "deleted.txt", "gone soon\n");
+        let head = init_git_repo(root);
+
+        write(root, "ignored.txt", "keep\n");
+        write(root, "ignored_dir/cache.txt", "v1\n");
+
+        // Simulate implementer edits without moving HEAD or mutating the real index.
+        write(root, "src/lib.rs", "pub fn v() -> u32 { 2 }\n");
+        write(root, "src/new.rs", "pub fn added() {}\n");
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+
+        let git_out = |args: &[&str], index: Option<&Path>| -> String {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+            if let Some(idx) = index {
+                cmd.env("GIT_INDEX_FILE", idx);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        let index_tree = git_out(&["write-tree"], None);
+        let idx_dir = tempfile::tempdir().unwrap();
+        let tmp_index = idx_dir.path().join("index");
+        std::fs::copy(root.join(".git/index"), &tmp_index).unwrap();
+        git_out(&["add", "-A"], Some(&tmp_index));
+        let sealed_tree = git_out(&["write-tree"], Some(&tmp_index));
+        let commit = git_out(
+            &["commit-tree", &sealed_tree, "-p", &head, "-m", "sealed"],
+            None,
+        );
+
+        // Clean-at-base guard rejects the modified worktree, while ReviewedCheckout matches it.
+        assert!(capture_clean_ignored_baseline(root, &head).is_none());
+        let reviewed = ReviewedCheckout::capture(root, &commit, &head, &index_tree)
+            .expect("capture sealed reviewed checkout");
+        assert_eq!(reviewed.commit(), commit);
+        assert!(reviewed.matches(root));
+        assert!(
+            !reviewed.matches(&root.join("src")),
+            "subdirectory must not match top-level reviewed checkout"
+        );
+        assert!(
+            ReviewedCheckout::capture(root, "not-an-oid", &head, &index_tree).is_none(),
+            "malformed OID must fail closed"
+        );
+
+        // 1. Post-seal edit to a sealed file fails closed.
+        write(root, "src/new.rs", "pub fn added() { /* tampered */ }\n");
+        assert!(!reviewed.matches(root));
+        write(root, "src/new.rs", "pub fn added() {}\n");
+        assert!(reviewed.matches(root));
+
+        // 2. Post-seal untracked file fails closed.
+        write(root, "extra.txt", "surprise\n");
+        assert!(!reviewed.matches(root));
+        std::fs::remove_file(root.join("extra.txt")).unwrap();
+        assert!(reviewed.matches(root));
+
+        // 3. Recreating a file that was deleted in the sealed diff fails closed.
+        write(root, "deleted.txt", "resurrected\n");
+        assert!(!reviewed.matches(root));
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        assert!(reviewed.matches(root));
+
+        // 4. Mutating the real index after seal fails closed.
+        git_out(&["add", "src/lib.rs"], None);
+        assert!(!reviewed.matches(root));
+        git_out(&["reset", "-q"], None);
+        assert!(reviewed.matches(root));
+
+        // 5. Tampering with a gitignored file or ignored directory fails closed.
+        write(root, "ignored.txt", "tampered\n");
+        assert!(!reviewed.matches(root));
+        write(root, "ignored.txt", "keep\n");
+        assert!(reviewed.matches(root));
+        write(root, "ignored_dir/cache.txt", "v2\n");
+        assert!(!reviewed.matches(root));
+    }
+
+    /// Asks `memo` whether `root` is clean, and says whether it had to check.
+    fn checks(
+        memo: &CheckoutMemo,
+        root: &Path,
+        base: &str,
+        baseline: Option<&BTreeMap<String, String>>,
+        reviewed: Option<&ReviewedCheckout>,
+    ) -> bool {
+        let mut checked = false;
+        assert!(memo.clean(root, base, baseline, reviewed, || {
+            checked = true;
+            true
+        }));
+        checked
+    }
+
+    fn repo(tmp: &tempfile::TempDir) -> (std::path::PathBuf, String) {
+        let root = tmp.path().join("repo");
+        write(&root, "a.txt", "a\n");
+        let base = init_git_repo(&root);
+        (root, base)
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_the_same_question_in_the_same_approval_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let baseline = BTreeMap::from([("dist".to_owned(), "x".to_owned())]);
+        let other_baseline = BTreeMap::new();
+        let memo = CheckoutMemo::default();
+        let ask = |base: &str, baseline, reviewed| checks(&memo, &root, base, baseline, reviewed);
+        memo.asking("r1");
+        assert!(ask(&base, Some(&baseline), None));
+        assert!(!ask(&base, Some(&baseline), None), "the same question");
+        assert!(
+            ask(&"0".repeat(40), Some(&baseline), None),
+            "another commit"
+        );
+        assert!(ask(&base, Some(&baseline), None));
+        assert!(ask(&base, Some(&other_baseline), None), "another baseline");
+        let reviewed = ReviewedCheckout {
+            commit: base.clone(),
+            head: base.clone(),
+            index_tree: base.clone(),
+            ignored: BTreeMap::new(),
+        };
+        assert!(
+            ask(&base, Some(&other_baseline), Some(&reviewed)),
+            "a sealed checkout"
+        );
+        assert!(!ask(&base, Some(&other_baseline), Some(&reviewed)));
+        memo.asking("r2");
+        assert!(
+            ask(&base, Some(&other_baseline), Some(&reviewed)),
+            "the next approval"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_its_own_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let other = tmp.path().join("other");
+        write(&other, "a.txt", "a\n");
+        init_git_repo(&other);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &other, &base, None, None));
+    }
+
+    #[test]
+    fn asked_outside_an_approval_it_is_always_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &root, &base, None, None));
+    }
+
+    #[test]
+    fn a_call_that_may_write_is_checked_again_after_and_nothing_is_kept_while_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        assert!(checks(&memo, &root, &base, None, None));
+        memo.tool_started("bash-1", "Bash");
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &root, &base, None, None), "still running");
+        memo.tool_completed("bash-1");
+        assert!(checks(&memo, &root, &base, None, None), "it ended");
+        assert!(!checks(&memo, &root, &base, None, None));
+        memo.tool_started("read-1", "Read");
+        memo.tool_completed("read-1");
+        assert!(
+            !checks(&memo, &root, &base, None, None),
+            "a read writes nothing"
+        );
+    }
+
+    #[test]
+    fn an_answer_checked_across_a_change_is_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        // A call that may write starts and ends while the check runs.
+        assert!(memo.clean(&root, &base, None, None, || {
+            memo.tool_started("bash-1", "Bash");
+            memo.tool_completed("bash-1");
+            true
+        }));
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(!checks(&memo, &root, &base, None, None));
+        // One that was running when the check started ends during it.
+        memo.tool_started("bash-2", "Bash");
+        assert!(memo.clean(&root, &base, None, None, || {
+            memo.tool_completed("bash-2");
+            true
+        }));
+        assert!(checks(&memo, &root, &base, None, None));
     }
 }

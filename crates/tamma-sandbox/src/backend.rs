@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
 use crate::policy::Policy;
 use crate::probe::Check;
@@ -34,6 +34,38 @@ impl BackendKind {
             BackendKind::LinuxBwrap => "linux_bwrap",
             BackendKind::LinuxLandlock => "linux_landlock",
             BackendKind::Windows => "windows",
+        }
+    }
+}
+
+/// What a policy's local servers ([`crate::Network::local_server`]) reach on a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalServerReach {
+    /// The turn has its own network with its own loopback (Linux bwrap's network namespace),
+    /// which every command of the turn joins ([`crate::Sandbox::start_run_network`]). A server
+    /// one command starts is reachable from the next; nothing outside can reach it, and the
+    /// commands still can't reach this computer's loopback, so the sentinel check runs as for
+    /// any other spawn. Without the turn's network each command has a private one of its own.
+    Private,
+    /// The command shares this computer's network (macOS Seatbelt). It may listen on any port
+    /// (Seatbelt can't name the port the kernel picks for `listen(0)`, and checks only the port,
+    /// never the address, so a server listening on all addresses can be reached from the local
+    /// network while it is up) and connect to any port on this computer's loopback (so also to
+    /// other services listening there), over TCP and UDP, and use Unix sockets in the run and
+    /// scratch folders. The sentinel check, which proves loopback is out of reach, is skipped
+    /// for such a spawn; the file checks still run.
+    HostLoopback,
+    /// The backend can't give local servers (Linux Landlock and seccomp alone, Windows
+    /// AppContainer). A policy that asks for them is refused, never run without its limits.
+    Unsupported,
+}
+
+impl LocalServerReach {
+    pub fn code(self) -> &'static str {
+        match self {
+            LocalServerReach::Private => "private",
+            LocalServerReach::HostLoopback => "host_loopback",
+            LocalServerReach::Unsupported => "unsupported",
         }
     }
 }
@@ -156,7 +188,12 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// the returned command's environment and then sets it, the working folder and stdio; a
     /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
     /// stdout must reach the caller unchanged: the probe's report is its first line.
-    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable>;
+
+    /// What local servers ([`crate::Network::local_server`]) reach under this backend.
+    fn local_server(&self) -> LocalServerReach {
+        LocalServerReach::Unsupported
+    }
 
     /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
     /// self-test calls it for its own throwaway run. Default: nothing to remove.

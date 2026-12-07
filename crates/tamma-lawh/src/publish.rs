@@ -589,7 +589,7 @@ impl Lawh {
             let path = path.as_str().unwrap_or_default().to_owned();
             let bytes = bodies
                 .get(&path)
-                .ok_or_else(|| LawhError::internal("missing body"))?;
+                .expect("invariant: needed paths come from the published manifest");
             self.publish_upload(ctx, &upload_id, &path, bytes)?;
         }
         let mut out = self.publish_commit(ctx, &upload_id, None)?;

@@ -139,13 +139,31 @@ fn files_of(
 ) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     files.insert("README.txt".to_owned(), README.to_owned());
+    let completed_stages = &wf.graph[..wf.stage_index.min(wf.graph.len())];
+    let head = completed_stages.iter().rev().find_map(|stage| match stage {
+        crate::engine::StageDef::Implement { stage_id, .. } => {
+            wf.outputs.get(stage_id)?.get("head")?.as_str()
+        }
+        _ => None,
+    });
+    let current = |value: &Value| head.is_none_or(|head| value["revision"] == head);
+    // Completion verifies the landed commit, which can differ from the reviewed head.
+    let after_merge = wf.stage_index >= wf.graph.len()
+        || completed_stages.iter().any(|stage| matches!(
+            stage,
+            crate::engine::StageDef::Effect { action_key, .. } if action_key == "effect:forge.pr.merge"
+        ));
     for (stage, v) in &wf.outputs {
-        if stage == "done_evidence" {
+        if stage == "done_evidence" || (stage == "premerge_check" && !current(v)) {
             continue;
         }
         commands_in(&part(stage), v, 3, &mut files);
     }
-    if let Some(done) = wf.outputs.get("done_evidence").filter(|d| !d.is_null()) {
+    if let Some(done) = wf
+        .outputs
+        .get("done_evidence")
+        .filter(|d| !d.is_null() && (after_merge || current(d)))
+    {
         files.insert(
             "done-evidence.json".to_owned(),
             serde_json::to_string_pretty(done)?,
@@ -374,8 +392,14 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
 }
 
 /// What a turn is told about the run's records (`None` without a folder).
+/// Uses the policy's explicit `evidence_dir` (and requires it to be present in `read_roots`),
+/// never guessing from path suffixes so an original checkout ending in `runs/<id>/evidence` is
+/// never misidentified as Tamma's own records.
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.read_roots.first()?;
+    let dir = policy
+        .evidence_dir
+        .as_deref()
+        .filter(|d| policy.read_roots.iter().any(|r| r == d))?;
     Some(format!(
         "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
@@ -491,11 +515,34 @@ impl Workflows {
         remove_run_temp_dir(&self.cfg.dir, run_id);
     }
 
+    /// A private folder of Tamma's for the run's baseline checkouts
+    /// (`<workflows_dir>/runs/<run_id>/baseline`): never the agent's scratch folder.
+    pub(crate) fn run_baseline_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
+        if !plain(run_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid run id for the baseline folder",
+            ));
+        }
+        tamma_core::private_dir::ensure_private_dir(&self.cfg.dir, &["runs", run_id, "baseline"])
+    }
+
+    /// Removes [`Self::run_baseline_dir`], if present.
+    pub(crate) fn remove_run_baseline_dir(&self, run_id: &str) {
+        if plain(run_id) {
+            let _ = tamma_core::private_dir::remove_private_dir(
+                &self.cfg.dir,
+                &["runs", run_id, "baseline"],
+            );
+        }
+    }
+
     /// Removes all private temporary folders belonging to `workflow_id`: both its
     /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
     /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
     pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
         self.remove_run_temp_dir(workflow_id);
+        self.remove_run_baseline_dir(workflow_id);
         if let Some(ws) = self.cfg.ports.workspace.as_ref() {
             if let Ok(rows) = ws.list(None) {
                 for row in rows.into_iter().filter(|r| r.workflow_id == workflow_id) {
@@ -571,30 +618,17 @@ impl Workflows {
         false
     }
 
+    /// Every run this database knows to be finished: workflows in a terminal status and
+    /// debugging or coding runs that are done. A run that isn't listed may still be running
+    /// (or isn't a workflow at all), so callers must treat it as active.
+    pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
+        self.read(|c| Ok(finished_ids(c))).unwrap_or_default()
+    }
+
     /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
     /// and managed worktree scratch folders for any run already in a terminal database state.
     pub(crate) fn reconcile_terminal_temp_dirs(&self) {
-        let terminal: std::collections::HashSet<String> = self
-            .read(|c| {
-                let mut ids = std::collections::HashSet::new();
-                let mut stmt = c.prepare(
-                    "SELECT workflow_id FROM workflows
-                     WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
-                )?;
-                for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                    ids.insert(id?);
-                }
-                if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'")
-                {
-                    if let Ok(rows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
-                        for id in rows.flatten() {
-                            ids.insert(id);
-                        }
-                    }
-                }
-                Ok(ids)
-            })
-            .unwrap_or_default();
+        let terminal = self.finished_run_ids();
         if terminal.is_empty() {
             return;
         }
@@ -632,6 +666,17 @@ impl Workflows {
         revisions(&wf, record.as_ref().map(|r| r.resolved_base_oid.as_str()))
     }
 
+    /// The canonical path of the project's original checkout for a workflow's active worktree,
+    /// or `None` when the run is not in a managed worktree or fails closed.
+    pub fn run_original_checkout(&self, workflow_id: &str) -> Option<PathBuf> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok()?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = crate::engine::existing_checkout(ws, &wf).ok().flatten()?;
+        self.original_checkout_for(ws, &record)
+    }
+
     /// Keeps one output Tamma measured during a Tamma AI step (`live/<name>.txt`) for the
     /// later steps of the run, and rebuilds the folder with it.
     pub fn keep_live_evidence(&self, workflow_id: &str, name: &str, text: &str) -> Option<PathBuf> {
@@ -644,6 +689,26 @@ impl Workflows {
         }
         self.run_evidence(workflow_id)
     }
+}
+
+/// The finished runs in `c` (see [`Workflows::finished_run_ids`]); empty when they can't be
+/// read, so nothing a run owns is treated as finished.
+pub(crate) fn finished_ids(c: &Connection) -> std::collections::HashSet<String> {
+    let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut ids = std::collections::HashSet::new();
+        let mut stmt = c.prepare(
+            "SELECT workflow_id FROM workflows
+             WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
+        )?;
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+        if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'") {
+            ids.extend(dstmt.query_map([], |r| r.get::<_, String>(0))?.flatten());
+        }
+        Ok(ids)
+    };
+    read().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -841,6 +906,39 @@ mod tests {
         ] {
             assert!(kept.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn evidence_note_selects_only_explicit_evidence_dir_even_when_checkout_matches_suffix() {
+        let orig = PathBuf::from("/home/dev/project");
+        let only_orig = tamma_providers::approvals::ReadPolicy {
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+        assert!(note(&only_orig).is_none());
+
+        // Regression: an original checkout whose path happens to end in `runs/<id>/evidence`
+        // MUST NOT be misidentified as Tamma's own records when `evidence_dir` is absent.
+        let spoofed_checkout = PathBuf::from("/home/dev/workspace/runs/wf-1/evidence");
+        let checkout_with_evidence_suffix = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: None,
+            read_roots: vec![spoofed_checkout.clone()],
+            ..Default::default()
+        };
+        assert!(note(&checkout_with_evidence_suffix).is_none());
+
+        // When both an explicit `evidence_dir` and a suffix-matching original checkout are
+        // present, `note` describes ONLY the explicit `evidence_dir`.
+        let ev = PathBuf::from("/home/dev/.tamma/workflows/runs/wf-1/evidence");
+        let both = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: Some(ev.clone()),
+            read_roots: vec![spoofed_checkout.clone(), orig, ev.clone()],
+            ..Default::default()
+        };
+        let text = note(&both).expect("evidence note");
+        assert!(text.contains(&ev.display().to_string()));
+        assert!(!text.contains(&spoofed_checkout.display().to_string()));
+        assert!(!text.contains("/home/dev/project"));
     }
 
     #[test]

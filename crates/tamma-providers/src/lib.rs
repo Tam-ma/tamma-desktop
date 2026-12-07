@@ -30,6 +30,8 @@
 //! * [`roles`] — the kinds of work (roles) and their ranked accounts, and how independent a
 //!   reviewer is from the author.
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
+#![deny(unsafe_code)]
 
 mod account_folder;
 pub mod account_history;
@@ -37,8 +39,10 @@ mod acp_catalog;
 pub mod antigravity_usage;
 pub mod approvals;
 pub mod chains;
+pub mod cli_install;
 pub mod clock;
 mod codex_overlay;
+mod continuation;
 pub mod cost;
 pub mod credits;
 pub mod detect;
@@ -54,7 +58,11 @@ pub mod ids;
 pub mod launch_env;
 pub mod lease;
 pub mod limits;
+pub mod local_service;
 pub mod mcp_config;
+pub mod model_kinds;
+pub mod orchestrator_judge;
+pub mod orchestrator_route;
 pub mod own_scope;
 mod persist;
 pub mod plan_sources;
@@ -62,17 +70,25 @@ pub mod pricing;
 pub mod probers;
 pub mod profiles;
 pub mod project_checks;
+mod record_command;
+mod record_text;
 pub mod registry;
 pub mod roles;
 pub mod run_ports;
+pub mod sandbox;
 pub mod session_usage;
 pub mod setup;
+pub mod shell_git_guard;
 mod shell_reach;
+mod shell_tally;
 pub mod sign_ins;
 pub mod suggestions;
+pub mod tool_actions;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;
+#[cfg(windows)]
+mod win_elevation;
 
 pub use error::HubError;
 pub use events::{EventSink, ProviderEvent};

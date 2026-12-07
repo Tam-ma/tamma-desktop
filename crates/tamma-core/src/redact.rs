@@ -25,6 +25,7 @@ fn token_patterns() -> &'static [Regex] {
     PATTERNS.get_or_init(|| {
         [
             r"tamma_agent_[0-9a-f]{64}",
+            r"tamma_turn_[0-9a-f]{64}",
             // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
             // Stripe secret and restricted keys (`sk_live_...`, `rk_test_...`).
             r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
@@ -52,22 +53,16 @@ fn token_patterns() -> &'static [Regex] {
 
 fn bearer_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/\-]{8,}=*").unwrap_or_else(|_| {
-            // The literal pattern is valid; this branch is unreachable.
-            Regex::new("$^").unwrap_or_else(|_| unreachable!())
-        })
-    })
+    RE.get_or_init(|| compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/\-]{8,}=*"))
 }
 
 /// Returns whether a field/key name matches the sensitive credential key pattern.
 pub fn is_sensitive_key(key: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(
+        compile(
             r"(?i)(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)",
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     });
     re.is_match(key)
 }
@@ -80,10 +75,9 @@ fn sensitive_key_pattern() -> &'static Regex {
         // log lines escape inner quotes, so match both `"` and `\"` delimiters.
         // Exclude `{`, `[`, `]` from the unquoted value branch so structured JSON containers
         // are left intact for inner-field scrubbing.
-        Regex::new(
+        compile(
             r#"(?i)((?:\\?")?(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*|\binv)(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&{\[\]]+)"#,
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     })
 }
 
@@ -179,8 +173,9 @@ pub fn sk_key_tail(after_prefix: &str) -> usize {
     sk_parts(after_prefix).1
 }
 
-/// Replaces `sk-` keys with [`REDACTED`]. With `word_start`, a key must start a word, so
-/// `disk-usage-...` is never touched.
+/// Replaces `sk-` keys with [`REDACTED`]. Never matches mid-identifier after an alphanumeric
+/// character (so `task-<uuid>` and `disk-<id>` are preserved). With `word_start`, also skips
+/// matches preceded by `_` or `-`.
 fn redact_sk_keys(input: &str, word_start: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last = 0;
@@ -188,11 +183,8 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
         if at < last {
             continue;
         }
-        let joined = input[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
-        if word_start && joined {
+        let prev = input[..at].chars().next_back();
+        if prev.is_some_and(|c| c.is_alphanumeric() || (word_start && matches!(c, '_' | '-'))) {
             continue;
         }
         let after = &input[at + prefix.len()..];
@@ -210,6 +202,58 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
     }
     out.push_str(&input[last..]);
     out
+}
+
+/// Whether `input` holds a well-known credential shape anywhere, including after a `_` or `-`
+/// (`thr-<token>`, `thr_sk_live_…`) or a percent-encoded separator (`a%2F<token>`), which
+/// [`redact_known_tokens`] leaves alone because a credential there does not start a word. A
+/// shape that needs a word start still needs one not glued to a letter or digit, so
+/// `network_test_…` is never read as a key. For names, not prose. One pass of a regex set
+/// (linear time) over the name and its percent-decoding, plus the `sk-` scan.
+///
+/// Known gap: a token glued to a letter or digit (`x<AKIA…>`, `v1<JWT>`, `ab<sk_live_…>`,
+/// `ab<sk-…>`) is not seen, the price of never reading an ordinary word as a key.
+pub fn contains_known_token(input: &str) -> bool {
+    static SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let after_separator: Vec<String> = token_patterns()
+            .iter()
+            .map(|re| {
+                let p = re.as_str();
+                let p = p
+                    .strip_prefix(r"\b")
+                    .map_or_else(|| p.to_owned(), |rest| format!("(?:^|[^A-Za-z0-9]){rest}"));
+                p.replace(r"\b", "")
+            })
+            .collect();
+        regex::RegexSet::new(after_separator).expect("redaction patterns are valid literals")
+    });
+    let found = |text: &str| set.is_match(text) || redact_sk_keys(text, false) != text;
+    found(input) || (input.contains('%') && found(&percent_decoded(input)))
+}
+
+/// `input` with each `%XX` escape read as its byte (lossy UTF-8); other text as it is.
+fn percent_decoded(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
@@ -248,8 +292,11 @@ pub const HOME_REDACTED: &str = crate::homes::HOME;
 /// Replacement for this computer's account name outside a path.
 pub const USER_REDACTED: &str = "[USER]";
 
+/// Compiles one of this module's fixed patterns. Every caller passes a literal, so this cannot
+/// fail at run time; if a pattern were ever broken it panics (and every redaction test with it)
+/// rather than falling back to a pattern that matches nothing and silently stops redacting.
 fn compile(pattern: &str) -> Regex {
-    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    Regex::new(pattern).expect("redaction patterns are valid literals")
 }
 
 /// An email address: a plain (Unicode) or quoted local part, `@` or its URL encoding `%40`, and
@@ -495,8 +542,10 @@ pub struct Personal {
     homes: crate::homes::Homes,
     /// The account name, when it is distinctive enough to replace on its own.
     user: Option<String>,
-    /// Cheap check that a line might hold anything to scrub.
-    hint: Regex,
+    /// Cheap check that a line might hold anything to scrub. `None` when the pattern built from
+    /// this computer's names could not be compiled (for example, past the regex size limit):
+    /// then every line is checked, so a bad hint can only cost time, never skip scrubbing.
+    hint: Option<Regex>,
 }
 
 impl Personal {
@@ -533,7 +582,7 @@ impl Personal {
         Personal {
             homes: crate::homes::Homes::new(homes),
             user,
-            hint: compile(&format!("(?i){}", words.join("|"))),
+            hint: Regex::new(&format!("(?i){}", words.join("|"))).ok(),
         }
     }
 
@@ -554,7 +603,7 @@ impl Personal {
 
     /// See [`redact_personal`].
     pub fn scrub<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !self.hint.is_match(input) {
+        if self.hint.as_ref().is_some_and(|hint| !hint.is_match(input)) {
             return Cow::Borrowed(input);
         }
         let out = match self.homes.scrub(input, crate::homes::Rules::Logs) {
@@ -645,6 +694,186 @@ pub fn truncate_to_budget(input: &str, budget: usize) -> std::borrow::Cow<'_, st
 /// Redacts, then enforces the byte budget.
 pub fn sanitize(input: &str, budget: usize) -> String {
     truncate_to_budget(&redact(input), budget).into_owned()
+}
+
+/// Strips ASCII/Unicode control characters (preserving `\n` and `\t`) and Unicode BiDi
+/// override/isolate formatting characters that can spoof prompt or terminal layout.
+pub fn strip_control_and_bidi(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            if c == '\n' || c == '\t' {
+                return true;
+            }
+            if c.is_control() {
+                return false;
+            }
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+/// Replacement for non-home local filesystem absolute paths in [`redact_local_paths`].
+pub const LOCAL_PATH_REDACTED: &str = "[LOCAL_PATH]";
+
+fn http_url_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| compile(r#"(?i)https?://(?:\[[0-9a-f:.]+\])?[^\s"'`<>)\]}]+"#))
+}
+
+fn unix_local_path_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(r#"(?:file://)?/[^\s"'`<>()\[\]{},;:=/?]+(?:/[^\s"'`<>()\[\]{},;=/]+)+"#)
+    })
+}
+
+fn windows_local_path_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(
+            r#"(?i)(?:file:///)?[A-Z]:(?:\\{1,2}|/)[^\s"'`<>()\[\]{},;]+|\\\\[A-Za-z0-9._\-]+\\[^\s"'`<>()\[\]{},;]+"#,
+        )
+    })
+}
+
+fn path_joined_before(text: &str, at: usize) -> bool {
+    let Some(prev) = text[..at].chars().next_back() else {
+        return false;
+    };
+    if !(prev.is_alphanumeric() || matches!(prev, '.' | '_' | '-' | '/' | ':' | '~')) {
+        return false;
+    }
+    let prev_at = at - prev.len_utf8();
+    escape_tail(text, prev_at) == 0
+}
+
+fn http_url_spans(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
+    http_url_pattern()
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn inside_any_span(pos: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+/// Scrubs non-home local absolute paths (general multi-segment Unix paths such as `/etc/...`,
+/// `/data/team/repo`, Windows `C:\...`, and UNC shares) while leaving relative repo paths
+/// (`src/app.rs`, `vendor/model`), `~/...`, and full `http://` / `https://` URLs (including
+/// path-like query parameters) intact.
+pub fn redact_local_paths(input: &str) -> Cow<'_, str> {
+    let out = apply(Cow::Borrowed(input), |t| {
+        if !t.contains('/') {
+            return None;
+        }
+        let urls = http_url_spans(t);
+        replace_matches(
+            t,
+            unix_local_path_pattern(),
+            |text, caps| {
+                let m = caps.get(0)?;
+                let start = m.start() + escape_tail(text, m.start());
+                if inside_any_span(start, &urls) || path_joined_before(text, start) {
+                    return None;
+                }
+                Some((start, m.end()))
+            },
+            LOCAL_PATH_REDACTED,
+        )
+    });
+    apply(out, |t| {
+        if !t.contains(':') && !t.contains("\\\\") {
+            return None;
+        }
+        let urls = http_url_spans(t);
+        replace_matches(
+            t,
+            windows_local_path_pattern(),
+            |text, caps| {
+                let m = caps.get(0)?;
+                let start = m.start() + escape_tail(text, m.start());
+                if inside_any_span(start, &urls) || path_joined_before(text, start) {
+                    return None;
+                }
+                Some((start, m.end()))
+            },
+            LOCAL_PATH_REDACTED,
+        )
+    })
+}
+
+fn strip_key_control_and_bidi(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+/// Defense-in-depth sanitizer for history/transcript text returned to agents or models:
+/// scrubs secrets/tokens, scrubs personal/local home paths and contacts, scrubs non-home
+/// local absolute paths, strips control and BiDi spoofing characters (preserving `\n` and `\t`),
+/// and enforces the UTF-8 byte budget.
+pub fn sanitize_history_text(input: &str, budget: usize) -> String {
+    let redacted = redact(input);
+    let personal = redact_personal(&redacted);
+    let paths = redact_local_paths(&personal);
+    let cleaned = strip_control_and_bidi(&paths);
+    truncate_to_budget(&cleaned, budget).into_owned()
+}
+
+/// Recursively scrubs a JSON value for history outputs: strips control/BiDi characters from
+/// object keys, redacts values under credential-shaped keys (replacing them with [`REDACTED`]),
+/// and applies [`sanitize_history_text`] to every string value.
+pub fn scrub_history_json(value: serde_json::Value, string_budget: usize) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let clean_key = strip_key_control_and_bidi(&k);
+                    let normalized_key: String =
+                        clean_key.chars().filter(|c| !c.is_whitespace()).collect();
+                    if is_sensitive_key(&clean_key)
+                        || is_sensitive_key(&normalized_key)
+                        || is_sensitive_key(&k)
+                    {
+                        (clean_key, serde_json::Value::String(REDACTED.to_owned()))
+                    } else {
+                        (clean_key, scrub_history_json(v, string_budget))
+                    }
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(|v| scrub_history_json(v, string_budget))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(sanitize_history_text(&s, string_budget))
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +995,9 @@ mod tests {
         }
         let word = ["task", "live", "reporting"].join("_");
         assert_eq!(redact_known_tokens(&word), word);
+        let task_id = "task-019d4f2a-1234-7abc-89de-0123456789ab";
+        assert_eq!(redact(task_id), task_id);
+        assert_eq!(redact_known_tokens(task_id), task_id);
         assert!(
             out.contains(&format!("my key is {REDACTED} and ({REDACTED})")),
             "{out}"
@@ -1015,4 +1247,83 @@ mod tests {
         let big = "x".repeat(DEFAULT_LOG_BUDGET * 2);
         assert!(sanitize(&big, DEFAULT_LOG_BUDGET).len() <= DEFAULT_LOG_BUDGET);
     }
+
+    #[test]
+    fn history_sanitization_scrubs_local_paths_and_json_keys() {
+        let input = "cfg=/etc/secret.conf sock=/var/run/daemon.sock tmp=/tmp/work/out \
+             unicode=/tmp/資料 \
+             rel_eq=src/lib.rs=/tmp/private \
+             opt=/opt/tools/bin/run priv=/private/var/db/x custom=/data/team/repo \
+             win=D:\\Secrets\\creds.txt unc=\\\\fileserver\\share\\doc \
+             keep_rel=src/lib.rs keep_pair=vendor/model \
+             keep_url=https://example.com/opt/docs/guide \
+             keep_query=https://example.com/view?path=/etc/config&dir=/data/team/repo \
+             keep_ipv6=http://[::1]/view?path=/data/team/repo \
+             keep_tilde=~/repo/main.rs";
+        let out = sanitize_history_text(input, 4096);
+        for leaked in [
+            "/etc/secret.conf",
+            "/var/run/daemon.sock",
+            "/tmp/work/out",
+            "/tmp/資料",
+            "/tmp/private",
+            "/opt/tools/bin/run",
+            "/private/var/db/x",
+            "custom=/data/team/repo",
+            "D:\\Secrets\\creds.txt",
+            "\\\\fileserver\\share\\doc",
+        ] {
+            assert!(!out.contains(leaked), "local path leaked: {leaked}");
+        }
+        assert!(out.contains(LOCAL_PATH_REDACTED));
+        for kept in [
+            "src/lib.rs",
+            "vendor/model",
+            "https://example.com/opt/docs/guide",
+            "https://example.com/view?path=/etc/config&dir=/data/team/repo",
+            "http://[::1]/view?path=/data/team/repo",
+            "~/repo/main.rs",
+        ] {
+            assert!(out.contains(kept), "non-local path/url broken: {kept}");
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("tok\u{202E}en".into(), serde_json::json!("raw-secret-val"));
+        obj.insert("tok\ten".into(), serde_json::json!("tabbed-secret-val"));
+        obj.insert(
+            "api \n key".into(),
+            serde_json::json!("spaced-newline-secret"),
+        );
+        obj.insert("safe\x07_key".into(), serde_json::json!("/data/team/repo"));
+        let scrubbed = scrub_history_json(serde_json::Value::Object(obj), 4096);
+        let map = scrubbed.as_object().expect("json object");
+        assert_eq!(map.get("token"), Some(&serde_json::json!("[REDACTED]")));
+        assert!(map.get("tok\u{202E}en").is_none());
+        assert!(map.get("tok\ten").is_none());
+        assert_eq!(map.get("api  key"), Some(&serde_json::json!("[REDACTED]")));
+        let safe_val = map
+            .get("safe_key")
+            .and_then(|v| v.as_str())
+            .expect("cleaned key present");
+        assert!(!safe_val.contains("/data/team/repo"));
+        assert!(safe_val.contains(LOCAL_PATH_REDACTED));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_hint_too_large_to_compile_still_scrubs_every_line() {
+    // A home folder name long enough that the case-insensitive hint exceeds the regex size limit.
+    let long_name = "k".repeat(400_000);
+    let home = format!("/home/{long_name}");
+    let personal = Personal::new(&[home.as_str()], Some("alice-example"));
+    assert!(
+        personal.hint.is_none(),
+        "the oversized hint must not compile"
+    );
+    let line = "sent to someone@example.org by alice-example";
+    let out = personal.scrub(line);
+    assert!(!out.contains("someone@example.org"), "{out}");
+    assert!(!out.contains("alice-example"), "{out}");
+    assert!(out.contains(EMAIL_REDACTED), "{out}");
 }
