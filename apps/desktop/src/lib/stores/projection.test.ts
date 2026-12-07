@@ -469,6 +469,18 @@ describe("live projection", () => {
     expect(s.workflowRuns["wf-1"]!.codingWait).toBeUndefined();
   });
 
+  it("re-reads the limits when an account is changed or removed and when the Orchestrator reports a provider problem", () => {
+    const reads = (type: string, payload: Record<string, unknown>) => {
+      const fx: Effect[] = [];
+      applyStoredEvents(live(), [ev(type, payload)], false, fx);
+      return fx.filter((e) => e.type === "limits.read").length;
+    };
+    expect(reads("PROVIDER.ACCOUNT.UPDATED", { accountId: "glm", enabled: false })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.REMOVED", { accountId: "glm" })).toBe(1);
+    expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "x", author: "orc", messageId: "m1", kind: "provider.health", providerHealth: { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "Work" } } })).toBe(1);
+    expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "hi", author: "orc", messageId: "m2" })).toBe(0);
+  });
+
   it("keeps an account's run-out state but never raises a banner: the Orchestrator tells the person in the chat", () => {
     const s = live();
     const fx: Effect[] = [];

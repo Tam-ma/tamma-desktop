@@ -138,6 +138,34 @@ impl Workflows {
         self.read(|conn| last_state(conn, account_id))
     }
 
+    /// The last state the Orchestrator reported for every account it reported on, so a
+    /// restart still knows which accounts were left with an issue (and says when they are
+    /// back).
+    pub fn provider_notice_states(&self) -> Result<Vec<(String, String)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT correlation_id, body FROM orc_messages
+                 WHERE kind = ?1 AND seq IN (
+                     SELECT MAX(seq) FROM orc_messages WHERE kind = ?1 GROUP BY correlation_id
+                 )",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![KIND], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (Some(id), body) = row? else { continue };
+                let state = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|b| b["state"].as_str().map(str::to_owned));
+                if let Some(state) = state {
+                    out.push((id, state));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Posts `notice` to the chat of the project the person last wrote in, unless the last
     /// notice for that account reported the same state, or nobody has chatted yet. Returns
     /// the message id when posted.

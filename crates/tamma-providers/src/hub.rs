@@ -2666,6 +2666,15 @@ impl HubState {
             "cannot_run" => Some(HealthIssue::CannotRun),
             "exhausted" => Some(HealthIssue::Out),
             "cooldown" => Some(HealthIssue::Unreachable),
+            // The limits say it is used up even when no turn has hit the wall yet (what the
+            // status bar shows as out).
+            _ if u.is_some_and(|u| {
+                crate::limits::status(u, &inst.plan_limits, now).state
+                    == crate::limits::LimitState::Out
+            }) =>
+            {
+                Some(HealthIssue::Out)
+            }
             _ => None,
         }
     }
@@ -5497,17 +5506,22 @@ impl ProviderHub {
             "instance_id": inst.instance_id,
             "status": st.account_status(inst, now),
             "credential_generation": u.credential_generation,
+            "enabled": inst.enabled,
             "check_enabled": inst.enabled && inst.state == InstanceState::Active,
             "checked_at_ms": u.last_checked_ms.max(u.passive_observed_ms),
             "last_success_ms": u.last_success_ms,
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            // An account that cannot run says so (and why) instead of any older reason.
-            "unavailable": u.cannot_run.as_ref().map_or_else(
-                || json!(u.unavailable),
-                |code| json!({"reason": "cannot_run", "code": code}),
-            ),
+            // An account that cannot run says so (and why) instead of any older reason; a
+            // signed-out account says it needs sign-in even before a usage check noticed.
+            "unavailable": match &u.cannot_run {
+                Some(code) => json!({"reason": "cannot_run", "code": code}),
+                None if inst.state == InstanceState::AuthRequired => {
+                    json!(Unavailability::AuthRequired)
+                }
+                None => json!(u.unavailable),
+            },
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,

@@ -2537,7 +2537,15 @@ export function applyStoredEvents(
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
     // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
-    const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
+    // Also when an account is changed (turned off, signed out) or removed, and when the
+    // Orchestrator reports a provider problem, so the status bar agrees with the chat.
+    const limitsChanged =
+      ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" ||
+      ev.type.startsWith("PROVIDER.LIMIT.") ||
+      ev.type.startsWith("PROVIDER.QUOTA.") ||
+      ev.type === "PROVIDER.ACCOUNT.UPDATED" ||
+      ev.type === "PROVIDER.ACCOUNT.REMOVED" ||
+      (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {

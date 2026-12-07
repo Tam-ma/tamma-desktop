@@ -132,3 +132,35 @@ fn the_dedupe_survives_a_restart() {
     assert!(wf.post_provider_notice(&out(None)).unwrap().is_none());
     assert_eq!(health_messages(&h).len(), 1);
 }
+
+#[test]
+fn the_last_state_of_every_account_is_kept_for_a_restart() {
+    let h = Harness::new();
+    let wf = h.open();
+    assert!(wf.provider_notice_states().unwrap().is_empty());
+    chat(&h, &wf, "proj");
+    assert!(wf.post_provider_notice(&out(None)).unwrap().is_some());
+    let back = ProviderNotice::Back {
+        account: named("kimi-code"),
+        switched_back: false,
+    };
+    assert!(wf.post_provider_notice(&back).unwrap().is_some());
+    let gemini = ProviderNotice::Issue(AccountHealth {
+        account: named("gemini-ultra"),
+        enabled: true,
+        issue: Some(HealthIssue::Unreachable),
+        resets_at_ms: None,
+        fallback: None,
+    });
+    assert!(wf.post_provider_notice(&gemini).unwrap().is_some());
+    let wf = h.open();
+    let mut states = wf.provider_notice_states().unwrap();
+    states.sort();
+    assert_eq!(
+        states,
+        vec![
+            ("gemini-ultra".into(), "unreachable".into()),
+            ("kimi-code".into(), "back".into()),
+        ]
+    );
+}

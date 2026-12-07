@@ -6,7 +6,7 @@ import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
 import { usage } from "../../stores/usage.svelte";
-import type { LimitAccount } from "../../usage/limits";
+import { normalizeQuotaSnapshot, type LimitAccount } from "../../usage/limits";
 import { healthKind, healthRows, issueCount } from "../../usage/provider-health";
 import StatusBar from "./StatusBar.svelte";
 
@@ -54,6 +54,23 @@ describe("provider health model", () => {
     expect(healthRows([{ ...accounts[0]!, status: "removed" }])).toEqual([]);
     expect(issueCount(healthRows([accounts[0]!, accounts[5]!]))).toBe(0);
   });
+
+  it("calls a turned-off or signed-out account what the Orchestrator calls it", () => {
+    // Turned off wins over whatever it last said: the Orchestrator never tells about it.
+    expect(healthKind(acct("x", "kimi", "x", { enabled: false, status: "exhausted", limit: out(resets) }))).toBe("off");
+    expect(healthKind(acct("x", "codex", "x", { enabled: false, reason: "auth_required", checkEnabled: false }))).toBe("off");
+    const [off, signedOut] = normalizeQuotaSnapshot({
+      accounts: [
+        { instance_id: "glm", status: "cooldown", enabled: false, check_enabled: false, windows: [] },
+        { instance_id: "codex", status: "standby", enabled: true, check_enabled: false, unavailable: { reason: "auth_required" }, windows: [] },
+      ],
+    });
+    expect(off).toMatchObject({ id: "glm", enabled: false });
+    expect(healthKind(off!)).toBe("off");
+    expect(signedOut).toMatchObject({ id: "codex", enabled: true, reason: "auth_required" });
+    expect(healthKind(signedOut!)).toBe("sign_in");
+    expect(issueCount(healthRows([off!, signedOut!]))).toBe(1);
+  });
 });
 
 describe("status bar provider health", () => {
@@ -61,6 +78,7 @@ describe("status bar provider health", () => {
     Object.assign(daemon.state, initialDaemonState());
     daemon.connection.native = false;
     vi.spyOn(daemon, "request").mockResolvedValue(null);
+    vi.spyOn(usage, "refresh").mockResolvedValue();
   });
   afterEach(() => {
     cleanup();
@@ -133,6 +151,39 @@ describe("status bar provider health", () => {
     await userEvent.click(await screen.findByTestId("provider-health-settings"));
     expect(ui.settingsOpen).toBe(true);
     expect(ui.settingsSection).toBe("providers");
+  });
+
+  it("re-reads the limits when opened, at most every half minute", async () => {
+    usage.snapshot = accounts;
+    render(StatusBar);
+    const button = screen.getByTestId("provider-health");
+    await userEvent.click(button);
+    await screen.findByTestId("provider-health-popover");
+    expect(usage.refresh).toHaveBeenCalledTimes(1);
+    expect(usage.refresh).toHaveBeenCalledWith({ force: true });
+    await userEvent.click(button);
+    await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+    await userEvent.click(button);
+    await screen.findByTestId("provider-health-popover");
+    expect(usage.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each account name in its own direction in an Arabic switch line", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    usage.snapshot = accounts;
+    daemon.state.failover = [{ id: "f1", at: Date.now(), from: "kimi", to: "claude-msd", reason: "exhausted", task: "" }];
+    render(StatusBar);
+    await userEvent.click(screen.getByTestId("provider-health"));
+    const line = within(await screen.findByTestId("provider-health-switch")).getAllByTestId("provider-health-switch-name");
+    expect(line.map((b) => [b.tagName, b.textContent])).toEqual([
+      ["BDI", "kimi-code"],
+      ["BDI", "claude-msd"],
+    ]);
+    // The line itself follows the app's (right-to-left) direction, not its first name's.
+    const span = line[0]!.parentElement!;
+    expect(span.hasAttribute("dir")).toBe(false);
+    expect(span.textContent?.trim()).toBe("kimi-code ← claude-msd");
   });
 
   it("speaks Arabic", async () => {

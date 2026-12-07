@@ -43,6 +43,8 @@ pub(crate) enum Signal {
         to: String,
         reason: String,
     },
+    /// The hub and the Orchestrator are open: handle what waited, look at known issues.
+    Wake,
 }
 
 /// The account signals one hub event carries (empty for events about no account).
@@ -85,6 +87,11 @@ fn issue_state(state: &str) -> bool {
 
 /// Decides what is news. Pure: the caller supplies the account's health, the last state the
 /// Orchestrator reported for it (read once per account) and the time.
+///
+/// Planning ([`Tracker::observe`], [`Tracker::switched`]) changes nothing the person was
+/// told; only [`Tracker::record_posted`], called once the notice is in the chat, does. So a
+/// notice that could not be posted (nobody has chatted yet, a store error) is planned again
+/// on the next look, and a recovery is never "back" from an issue the person did not hear of.
 #[derive(Debug, Default)]
 pub(crate) struct Tracker {
     /// The issue last reported (or known) per account (lowercased id).
@@ -93,6 +100,12 @@ pub(crate) struct Tracker {
     seeded: HashSet<String>,
     /// When each (account, state) was last posted.
     posted: HashMap<(String, String), i64>,
+    /// Accounts with an issue that could not be posted yet: looked at again.
+    unposted: HashSet<String>,
+}
+
+fn key_of(notice: &ProviderNotice) -> String {
+    notice.account().account_id.to_ascii_lowercase()
 }
 
 impl Tracker {
@@ -104,19 +117,22 @@ impl Tracker {
         }
     }
 
-    /// Whether `state` may be posted for `key` now (not within [`DEBOUNCE_MS`] of the same
-    /// one); records it when so.
-    fn fresh(&mut self, key: &str, state: &str, now: i64) -> bool {
-        let slot = (key.to_owned(), state.to_owned());
-        if self
-            .posted
-            .get(&slot)
-            .is_some_and(|at| now - at < DEBOUNCE_MS)
-        {
-            return false;
+    /// What the Orchestrator last reported for every account, read at start: an account
+    /// left with an issue before a restart is still told "back" when it recovers.
+    pub(crate) fn hydrate(&mut self, states: impl IntoIterator<Item = (String, String)>) {
+        for (id, state) in states {
+            let key = id.to_ascii_lowercase();
+            self.seed(&key, || Some(state));
         }
-        self.posted.insert(slot, now);
-        true
+    }
+
+    /// Whether `state` may be posted for `key` now (not within [`DEBOUNCE_MS`] of the same
+    /// one).
+    fn fresh(&self, key: &str, state: &str, now: i64) -> bool {
+        !self
+            .posted
+            .get(&(key.to_owned(), state.to_owned()))
+            .is_some_and(|at| now - at < DEBOUNCE_MS)
     }
 
     /// The account's health now: an issue it was not reported with, or the end of one.
@@ -129,6 +145,7 @@ impl Tracker {
     ) -> Option<ProviderNotice> {
         let key = h.account.account_id.to_ascii_lowercase();
         self.seed(&key, last);
+        self.unposted.remove(&key);
         if !h.enabled {
             // Turned off by the person: nothing to tell, and nothing to be "back" from.
             self.announced.remove(&key);
@@ -137,18 +154,16 @@ impl Tracker {
         match h.issue {
             Some(issue) => {
                 let state = issue.as_str();
-                if self.announced.get(&key).map(String::as_str) == Some(state) {
-                    return None;
-                }
-                self.announced.insert(key.clone(), state.to_owned());
-                self.fresh(&key, state, now)
-                    .then(|| ProviderNotice::Issue(h.clone()))
+                (self.announced.get(&key).map(String::as_str) != Some(state)
+                    && self.fresh(&key, state, now))
+                .then(|| ProviderNotice::Issue(h.clone()))
             }
             None => {
-                self.announced.remove(&key)?;
-                self.fresh(&key, "back", now).then(|| ProviderNotice::Back {
-                    account: h.account.clone(),
-                    switched_back,
+                (self.announced.contains_key(&key) && self.fresh(&key, "back", now)).then(|| {
+                    ProviderNotice::Back {
+                        account: h.account.clone(),
+                        switched_back,
+                    }
                 })
             }
         }
@@ -158,7 +173,7 @@ impl Tracker {
     /// otherwise hear about: ahead of a limit or after errors, from an account with no issue
     /// of its own (an issue's notice already says where the work went).
     pub(crate) fn switched(
-        &mut self,
+        &self,
         from: &AccountHealth,
         to: NamedAccount,
         reason: &str,
@@ -167,19 +182,54 @@ impl Tracker {
         if !matches!(reason, "preemptive" | "error") || !from.enabled || from.issue.is_some() {
             return None;
         }
-        let key = from.account.account_id.to_ascii_lowercase();
-        let state = format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase());
-        self.fresh(&key, &state, now)
-            .then(|| ProviderNotice::Switched {
-                from: from.account.clone(),
-                to,
-                reason: reason.to_owned(),
-            })
+        let notice = ProviderNotice::Switched {
+            from: from.account.clone(),
+            to,
+            reason: reason.to_owned(),
+        };
+        self.fresh(&key_of(&notice), &notice.state(), now)
+            .then_some(notice)
     }
 
-    /// Accounts with an issue reported, to look at again.
-    fn with_issue(&self) -> Vec<String> {
-        self.announced.keys().cloned().collect()
+    /// `notice` is in the chat (or the chat already says it): what the person now knows.
+    pub(crate) fn record_posted(&mut self, notice: &ProviderNotice, now: i64) {
+        let key = key_of(notice);
+        self.unposted.remove(&key);
+        match notice {
+            ProviderNotice::Issue(h) => {
+                if let Some(issue) = h.issue {
+                    self.announced
+                        .insert(key.clone(), issue.as_str().to_owned());
+                }
+            }
+            ProviderNotice::Back { .. } => {
+                self.announced.remove(&key);
+            }
+            ProviderNotice::Switched { .. } => {}
+        }
+        self.posted.insert((key, notice.state()), now);
+    }
+
+    /// `notice` could not be posted: an issue is looked at again (and posted once the person
+    /// has a chat), nothing is recorded as told.
+    pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
+        if matches!(notice, ProviderNotice::Issue(_)) {
+            self.unposted.insert(key_of(notice));
+        }
+    }
+
+    /// Accounts to look at again: an issue was reported (to say when it is back) or is
+    /// waiting to be.
+    fn to_recheck(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .announced
+            .keys()
+            .chain(self.unposted.iter())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 }
 
@@ -191,10 +241,17 @@ struct Slots {
 
 /// The background notifier: [`Notifier::sender`] goes into the hub's event sink, and
 /// [`Notifier::attach`] gives the thread the hub and the Orchestrator once both are open.
-#[derive(Clone)]
 pub(crate) struct Notifier {
     slots: Arc<Slots>,
-    tx: Arc<Mutex<Option<Sender<Signal>>>>,
+    tx: Mutex<Option<Sender<Signal>>>,
+    /// Wakes the thread once attached, so what came in while opening is handled at once.
+    wake: Mutex<Option<Sender<Signal>>>,
+}
+
+fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 impl Notifier {
@@ -209,24 +266,26 @@ impl Notifier {
         if spawned.is_err() {
             tracing::warn!("provider health notices: cannot start their thread");
         }
+        let tx = spawned.is_ok().then_some(tx);
         Notifier {
             slots,
-            tx: Arc::new(Mutex::new(spawned.is_ok().then_some(tx))),
+            wake: Mutex::new(tx.clone()),
+            tx: Mutex::new(tx),
         }
     }
 
     /// A sender for the hub's event sink (`None` when the thread could not start). The
-    /// notifier keeps none itself, so the thread ends with the hub.
+    /// notifier keeps none itself past [`Notifier::attach`], so the thread ends with the hub.
     pub(crate) fn sender(&self) -> Option<Sender<Signal>> {
-        self.tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        take(&self.tx)
     }
 
     pub(crate) fn attach(&self, hub: &Arc<ProviderHub>, workflows: &Arc<Workflows>) {
         let _ = self.slots.hub.set(Arc::downgrade(hub));
         let _ = self.slots.workflows.set(Arc::downgrade(workflows));
+        if let Some(wake) = take(&self.wake) {
+            let _ = wake.send(Signal::Wake);
+        }
     }
 }
 
@@ -238,6 +297,7 @@ fn now_ms() -> i64 {
 
 fn run(slots: &Slots, rx: &Receiver<Signal>) {
     let mut tracker = Tracker::default();
+    let mut hydrated = false;
     let mut waiting: Vec<Signal> = Vec::new();
     loop {
         let signal = match rx.recv_timeout(RECHECK) {
@@ -250,27 +310,60 @@ fn run(slots: &Slots, rx: &Receiver<Signal>) {
             slots.workflows.get().and_then(Weak::upgrade),
         ) else {
             // Opening: keep what came in until the Orchestrator is there (bounded).
-            if let Some(s) = signal {
+            if let Some(s) = signal.filter(|s| *s != Signal::Wake) {
                 if waiting.len() < 256 {
                     waiting.push(s);
                 }
             }
             continue;
         };
+        if !hydrated {
+            match wf.provider_notice_states() {
+                Ok(states) => {
+                    tracker.hydrate(states);
+                    hydrated = true;
+                }
+                Err(e) => tracing::warn!(error = %e, "could not read the provider notices told"),
+            }
+        }
         let mut batch = std::mem::take(&mut waiting);
         match signal {
+            Some(Signal::Wake) | None => {
+                batch.extend(tracker.to_recheck().into_iter().map(|id| Signal::Account {
+                    id,
+                    switched_back: false,
+                }));
+            }
             Some(s) => batch.push(s),
-            None => batch.extend(tracker.with_issue().into_iter().map(|id| Signal::Account {
-                id,
-                switched_back: false,
-            })),
         }
         for s in batch {
             if let Some(notice) = decide(&mut tracker, &hub, &wf, s) {
-                if let Err(e) = wf.post_provider_notice(&notice) {
-                    tracing::warn!(error = %e, "could not post a provider notice to the chat");
-                }
+                post(&mut tracker, &wf, &notice);
             }
+        }
+    }
+}
+
+/// Posts `notice` and records it only once it is in the chat.
+fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
+    let now = now_ms();
+    match wf.post_provider_notice(notice) {
+        Ok(Some(_)) => tracker.record_posted(notice, now),
+        // The chat already says this (the store's own dedupe): the person knows.
+        Ok(None)
+            if wf
+                .provider_notice_last(&notice.account().account_id)
+                .ok()
+                .flatten()
+                == Some(notice.state()) =>
+        {
+            tracker.record_posted(notice, now);
+        }
+        // Nobody has chatted yet: say it once they have.
+        Ok(None) => tracker.not_posted(notice),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not post a provider notice to the chat");
+            tracker.not_posted(notice);
         }
     }
 }
@@ -284,6 +377,7 @@ fn decide(
     let last = |id: &str| wf.provider_notice_last(id).ok().flatten();
     let now = now_ms();
     match signal {
+        Signal::Wake => None,
         Signal::Account { id, switched_back } => {
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
@@ -327,33 +421,125 @@ mod tests {
         None
     }
 
+    /// Plans and, as when the post succeeds, records what was told.
+    fn tell(
+        t: &mut Tracker,
+        h: &AccountHealth,
+        switched_back: bool,
+        last: impl FnOnce() -> Option<String>,
+        now: i64,
+    ) -> Option<ProviderNotice> {
+        let n = t.observe(h, switched_back, last, now)?;
+        t.record_posted(&n, now);
+        Some(n)
+    }
+
+    fn switch(
+        t: &mut Tracker,
+        from: &AccountHealth,
+        to: NamedAccount,
+        reason: &str,
+        now: i64,
+    ) -> Option<ProviderNotice> {
+        let n = t.switched(from, to, reason, now)?;
+        t.record_posted(&n, now);
+        Some(n)
+    }
+
+    #[test]
+    fn an_issue_from_before_the_first_chat_is_told_once_the_person_chats() {
+        let mut t = Tracker::default();
+        let out = health("kimi-code", Some(HealthIssue::Out));
+        // No chat yet: the post returns nothing, so nothing is recorded as told.
+        let n = t.observe(&out, false, none, 0).expect("planned");
+        t.not_posted(&n);
+        assert_eq!(t.to_recheck(), vec!["kimi-code".to_owned()]);
+        // Still nobody to tell on the next look.
+        let n = t.observe(&out, false, none, 60_000).expect("planned again");
+        t.not_posted(&n);
+        // The person chats: the next look posts it, once.
+        let n = t.observe(&out, false, none, 120_000).expect("told now");
+        assert!(matches!(n, ProviderNotice::Issue(_)));
+        t.record_posted(&n, 120_000);
+        assert_eq!(t.observe(&out, false, none, 180_000), None);
+    }
+
+    #[test]
+    fn a_recovery_before_the_first_chat_is_never_a_phantom_back() {
+        let mut t = Tracker::default();
+        let n = t
+            .observe(
+                &health("gemini", Some(HealthIssue::Unreachable)),
+                false,
+                none,
+                0,
+            )
+            .expect("planned");
+        t.not_posted(&n);
+        // It recovers before anyone heard of it: no "back", and nothing left to look at.
+        assert_eq!(
+            t.observe(&health("gemini", None), false, none, 60_000),
+            None
+        );
+        assert!(t.to_recheck().is_empty());
+        assert_eq!(
+            t.observe(&health("gemini", None), true, none, 120_000),
+            None
+        );
+    }
+
+    #[test]
+    fn an_issue_told_before_a_restart_is_still_told_back() {
+        let mut t = Tracker::default();
+        t.hydrate([
+            ("Gemini".to_owned(), "unreachable".to_owned()),
+            ("kimi-code".to_owned(), "back".to_owned()),
+        ]);
+        // The cooldown ended while Tamma was closed: the recheck finds it and says so.
+        assert_eq!(t.to_recheck(), vec!["gemini".to_owned()]);
+        assert!(matches!(
+            tell(
+                &mut t,
+                &health("gemini", None),
+                false,
+                || Some("x".into()),
+                0
+            ),
+            Some(ProviderNotice::Back { .. })
+        ));
+        assert_eq!(
+            tell(&mut t, &health("kimi-code", None), false, none, 1),
+            None
+        );
+    }
+
     #[test]
     fn an_issue_is_told_once_with_the_fallback_and_its_end_once() {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
-        let Some(ProviderNotice::Issue(h)) = t.observe(&out, false, none, 0) else {
+        let Some(ProviderNotice::Issue(h)) = tell(&mut t, &out, false, none, 0) else {
             panic!("out is news");
         };
         assert_eq!(h.fallback.unwrap().account_id, "claude-msd");
         // Repeated health checks: nothing new.
         for i in 1..10 {
-            assert_eq!(t.observe(&out, false, none, i * 60_000), None);
+            assert_eq!(tell(&mut t, &out, false, none, i * 60_000), None);
         }
         let back = health("kimi-code", None);
         assert_eq!(
-            t.observe(&back, true, none, 3_600_000),
+            tell(&mut t, &back, true, none, 3_600_000),
             Some(ProviderNotice::Back {
                 account: named("kimi-code"),
                 switched_back: true
             })
         );
-        assert_eq!(t.observe(&back, false, none, 3_700_000), None);
+        assert_eq!(tell(&mut t, &back, false, none, 3_700_000), None);
     }
 
     #[test]
     fn an_account_that_was_never_reported_is_not_back() {
         let mut t = Tracker::default();
-        assert_eq!(t.observe(&health("codex", None), false, none, 0), None);
+        assert_eq!(tell(&mut t, &health("codex", None), false, none, 0), None);
     }
 
     #[test]
@@ -368,7 +554,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let n = t.observe(&health("codex", Some(issue)), false, none, i as i64);
+            let n = tell(&mut t, &health("codex", Some(issue)), false, none, i as i64);
             assert!(matches!(n, Some(ProviderNotice::Issue(ref h)) if h.issue == Some(issue)));
         }
     }
@@ -378,28 +564,28 @@ mod tests {
         let mut t = Tracker::default();
         let down = health("gemini", Some(HealthIssue::Unreachable));
         let up = health("gemini", None);
-        assert!(t.observe(&down, false, none, 0).is_some());
-        assert!(t.observe(&up, false, none, 60_000).is_some());
+        assert!(tell(&mut t, &down, false, none, 0).is_some());
+        assert!(tell(&mut t, &up, false, none, 60_000).is_some());
         // Down and up again within the debounce window: quiet.
-        assert_eq!(t.observe(&down, false, none, 120_000), None);
-        assert_eq!(t.observe(&up, false, none, 180_000), None);
+        assert_eq!(tell(&mut t, &down, false, none, 120_000), None);
+        assert_eq!(tell(&mut t, &up, false, none, 180_000), None);
         // Much later it is news again.
-        assert!(t.observe(&down, false, none, DEBOUNCE_MS + 1).is_some());
+        assert!(tell(&mut t, &down, false, none, DEBOUNCE_MS + 1).is_some());
     }
 
     #[test]
     fn a_restart_does_not_repeat_what_was_reported() {
         let mut t = Tracker::default();
         let out = health("kimi-code", Some(HealthIssue::Out));
-        assert_eq!(t.observe(&out, false, || Some("out".into()), 0), None);
+        assert_eq!(tell(&mut t, &out, false, || Some("out".into()), 0), None);
         // …and its end is still told.
         assert!(matches!(
-            t.observe(&health("kimi-code", None), false, none, 1),
+            tell(&mut t, &health("kimi-code", None), false, none, 1),
             Some(ProviderNotice::Back { .. })
         ));
         // A reported "back" does not make the next issue old news.
         let mut t = Tracker::default();
-        assert!(t.observe(&out, false, || Some("back".into()), 0).is_some());
+        assert!(tell(&mut t, &out, false, || Some("back".into()), 0).is_some());
     }
 
     #[test]
@@ -407,7 +593,7 @@ mod tests {
         let mut t = Tracker::default();
         let mut off = health("glm", Some(HealthIssue::Out));
         off.enabled = false;
-        assert_eq!(t.observe(&off, false, none, 0), None);
+        assert_eq!(tell(&mut t, &off, false, none, 0), None);
     }
 
     #[test]
@@ -415,17 +601,23 @@ mod tests {
         let mut t = Tracker::default();
         let kimi = health("kimi-code", None);
         assert!(matches!(
-            t.switched(&kimi, named("claude-msd"), "preemptive", 0),
+            switch(&mut t, &kimi, named("claude-msd"), "preemptive", 0),
             Some(ProviderNotice::Switched { ref reason, .. }) if reason == "preemptive"
         ));
         assert_eq!(
-            t.switched(&kimi, named("claude-msd"), "preemptive", 1),
+            switch(&mut t, &kimi, named("claude-msd"), "preemptive", 1),
             None
         );
-        assert_eq!(t.switched(&kimi, named("claude-msd"), "manual", 2), None);
-        assert_eq!(t.switched(&kimi, named("claude-msd"), "exhausted", 3), None);
+        assert_eq!(
+            switch(&mut t, &kimi, named("claude-msd"), "manual", 2),
+            None
+        );
+        assert_eq!(
+            switch(&mut t, &kimi, named("claude-msd"), "exhausted", 3),
+            None
+        );
         let out = health("kimi-code", Some(HealthIssue::Out));
-        assert_eq!(t.switched(&out, named("claude-msd"), "error", 4), None);
+        assert_eq!(switch(&mut t, &out, named("claude-msd"), "error", 4), None);
     }
 
     #[test]

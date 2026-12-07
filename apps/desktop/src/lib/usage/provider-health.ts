@@ -27,10 +27,13 @@ const ORDER: Record<HealthKind, number> = { sign_in: 0, out: 1, unreachable: 2, 
 const SIGN_IN_CODES = new Set(["agy_sign_in_unconfirmed"]);
 
 export function healthKind(a: LimitAccount): HealthKind {
+  // Turned off by the person: not an issue, whatever it last said (as the Orchestrator sees it).
+  if (a.enabled === false) return "off";
   if (a.reason === "auth_required" || (a.code && SIGN_IN_CODES.has(a.code))) return "sign_in";
   if (a.reason === "cannot_run" || a.status === "cannot_run") return "cannot_run";
   if (a.status === "exhausted" || a.limit?.state === "out") return "out";
   if (a.status === "cooldown") return "unreachable";
+  // Checks stopped for another reason than sign-in (the service says that one as a reason).
   if (a.checkEnabled === false) return "off";
   if (a.limit?.state === "near") return "near";
   return "ok";

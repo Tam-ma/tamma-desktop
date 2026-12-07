@@ -20,6 +20,15 @@
   let open = $state(false);
   let panel = $state<HTMLElement | null>(null);
 
+  /** Opening re-reads the limits, at most every half minute. */
+  const OPEN_READ_MS = 30_000;
+  let lastOpenRead = 0;
+  function opened(next: boolean): void {
+    if (!next || Date.now() - lastOpenRead < OPEN_READ_MS) return;
+    lastOpenRead = Date.now();
+    void usage.refresh({ force: true });
+  }
+
   const rows = $derived(healthRows(usage.accounts));
   const issues = $derived(issueCount(rows));
   const switches = $derived(daemon.state.failover.slice(-3).reverse());
@@ -56,6 +65,16 @@
     return formatAccountDisplayName(a.provider, "label" in a ? a.label : a.account) || id;
   }
 
+  /** "{from} → {to}" in the app's language, split so each account name sits in its own bdi. */
+  function switchParts(from: string, to: string): { text: string; name: boolean }[] {
+    const names: Record<string, string> = { from: accountName(from), to: accountName(to) };
+    const template = i18n.t("providerHealth.switch", { from: "\u0000from\u0000", to: "\u0000to\u0000" });
+    return template
+      .split("\u0000")
+      .filter((t) => t !== "")
+      .map((t) => (t in names ? { text: names[t]!, name: true } : { text: t, name: false }));
+  }
+
   function time(at: number): string {
     return new Intl.DateTimeFormat(i18n.locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(at));
   }
@@ -69,7 +88,7 @@
   const label = $derived(issues > 0 ? i18n.t("providerHealth.label.issues", { count: issues }) : i18n.t("providerHealth.label.ok"));
 </script>
 
-<Popover.Root bind:open>
+<Popover.Root bind:open onOpenChange={opened}>
   <Popover.Trigger
     class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg data-[state=open]:bg-active {issues > 0 ? 'text-warn' : 'text-ok'}"
     aria-label={label}
@@ -90,7 +109,7 @@
       side="top"
       sideOffset={8}
       align="start"
-      class="z-50 w-[22rem] pop-surface p-0 text-xs outline-none"
+      class="z-50 w-[22rem] max-w-[calc(100vw-1rem)] pop-surface p-0 text-xs outline-none"
       tabindex={-1}
       aria-label={i18n.t("providerHealth.title")}
       onOpenAutoFocus={(e) => {
@@ -124,7 +143,13 @@
           <ul class="space-y-0.5">
             {#each switches as f (f.id)}
               <li class="flex items-center gap-2 text-muted" data-testid="provider-health-switch">
-                <span class="min-w-0 flex-1 truncate" dir="auto">{i18n.t("providerHealth.switch", { from: accountName(f.from), to: accountName(f.to) })}</span>
+                <!-- The line follows the app's direction; each name keeps its own (an English
+                     name in Arabic text, or the reverse). -->
+                <span class="min-w-0 flex-1 truncate">
+                  {#each switchParts(f.from, f.to) as part, i (i)}
+                    {#if part.name}<bdi data-testid="provider-health-switch-name">{part.text}</bdi>{:else}{part.text}{/if}
+                  {/each}
+                </span>
                 <span class="shrink-0 text-faint">{i18n.t(`providerHealth.reason.${f.reason}`)} · {time(f.at)}</span>
               </li>
             {/each}

@@ -162,3 +162,32 @@ fn no_fallback_when_no_ranked_account_is_ready() {
         assert_eq!(h.fallback, None, "{id}");
     }
 }
+
+fn snapshot(rig: &Rig, id: &str) -> Value {
+    rig.hub.quota_snapshot(Some(id)).unwrap()["accounts"][0].clone()
+}
+
+/// The status bar reads these fields: it must call an account what the Orchestrator calls it.
+#[test]
+fn the_usage_view_says_turned_off_and_needs_sign_in_like_the_health() {
+    let rig = rig();
+    rig.hub
+        .update(spec(json!({"instance_id": "c", "enabled": false})))
+        .unwrap();
+    assert_eq!(snapshot(&rig, "c")["enabled"], false);
+    assert!(!rig.hub.account_health("c").unwrap().enabled);
+    assert_eq!(snapshot(&rig, "a")["enabled"], true);
+
+    rig.factory
+        .account("a")
+        .fail_next_turn(ProviderError::new(ErrorKind::AuthExpired, "signed out"));
+    let _ = rig.turn();
+    assert_eq!(
+        rig.hub.account_health("a").unwrap().issue,
+        Some(HealthIssue::SignIn)
+    );
+    assert_eq!(
+        snapshot(&rig, "a")["unavailable"]["reason"],
+        "auth_required"
+    );
+}
