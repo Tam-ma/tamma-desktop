@@ -412,43 +412,51 @@ impl SecretRequests {
             .as_ref()
             .and_then(|k| Fingerprints::from_parts(k.expose(), entries.as_deref()));
         let legacy = key.as_ref().is_some_and(|k| k.expose().contains("entries"));
+        // An older build kept the list in the keychain: move it to the file, keep the key.
+        // Both parts come from what was just loaded, not the process-wide set.
+        let migrate = loaded
+            .as_ref()
+            .filter(|_| legacy)
+            .map(|f| (f.entries_json(), f.key_json()));
         let have_key = loaded.is_some();
         tamma_secrets::guard::install_fingerprints(loaded.unwrap_or_default());
         self.fingerprint_key_saved
             .store(have_key && !legacy, std::sync::atomic::Ordering::SeqCst);
-        if legacy && have_key {
-            // An older build kept the list in the keychain: move it to the file, keep the key.
-            self.persist_fingerprints(&tamma_secrets::guard::fingerprint_entries_json());
+        if let Some((entries, key)) = migrate {
+            self.persist_fingerprints(&entries, &key);
         }
     }
 
     /// Fingerprints live in memory; on disk only as keyed entries next to a keychain-held key.
     fn save_fingerprint(&self, value: &SecretValue) {
         let entries = tamma_secrets::guard::add_fingerprint(value.expose());
-        self.persist_fingerprints(&entries);
+        self.persist_fingerprints(&entries, &tamma_secrets::guard::fingerprint_key_json());
     }
 
-    fn persist_fingerprints(&self, entries: &str) {
+    fn persist_fingerprints(&self, entries: &str, key_json: &str) {
         use std::sync::atomic::Ordering;
+        // The entries first: if that fails, the keychain is left as it was (an older build's
+        // entry keeps its list), so a crash or a full disk never loses a fingerprint.
+        let Some(path) = self.fingerprints_file() else {
+            return;
+        };
+        if let Err(e) = write_owner_only(&path, entries.as_bytes()) {
+            tracing::debug!(kind = ?e.kind(), "secret fingerprints kept in memory only");
+            return;
+        }
         if !self.fingerprint_key_saved.load(Ordering::SeqCst) {
             // The fixed key (about 100 bytes) is the only keychain entry; it is a real secret,
             // so the guard knowing it is right. The list never goes there.
-            let stored = SecretValue::new(tamma_secrets::guard::fingerprint_key_json())
+            let stored = SecretValue::new(key_json)
                 .map_err(|e| e.kind)
                 .and_then(|k| {
                     self.registry
                         .store(FINGERPRINTS_KEY, &k)
                         .map_err(|e| e.kind)
                 });
-            if let Err(kind) = stored {
-                tracing::debug!(?kind, "secret fingerprints kept in memory only");
-                return;
-            }
-            self.fingerprint_key_saved.store(true, Ordering::SeqCst);
-        }
-        if let Some(path) = self.fingerprints_file() {
-            if let Err(e) = write_owner_only(&path, entries.as_bytes()) {
-                tracing::debug!(kind = ?e.kind(), "secret fingerprints kept in memory only");
+            match stored {
+                Ok(_) => self.fingerprint_key_saved.store(true, Ordering::SeqCst),
+                Err(kind) => tracing::debug!(?kind, "secret fingerprints kept in memory only"),
             }
         }
     }
@@ -891,9 +899,13 @@ impl SecretRequests {
                     "this request was already answered or closed",
                 ));
             }
-            if !p.decline {
-                r.status = Status::Answering;
-            }
+            // Settled here, under the same lock that checked it: nothing slips in between.
+            r.status = if p.decline {
+                r.held = None;
+                Status::Declined
+            } else {
+                Status::Answering
+            };
             (
                 r.kind.clone(),
                 r.caller.clone(),
@@ -902,7 +914,12 @@ impl SecretRequests {
             )
         };
         if p.decline {
-            self.close(&p.request_id, Status::Declined);
+            self.emit(
+                "SECRET.REQUEST.CLOSED",
+                caller.project_id.as_deref(),
+                json!({"request_id": p.request_id, "project_id": caller.project_id, "status": Status::Declined.as_str()}),
+            );
+            self.bump();
             return Ok(json!({"request_id": p.request_id, "status": "declined"}));
         }
         let typed = || -> Result<SecretValue> {

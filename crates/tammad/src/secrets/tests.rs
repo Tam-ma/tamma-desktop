@@ -614,6 +614,68 @@ async fn an_answer_to_a_card_cancelled_meanwhile_is_dropped() {
     assert!(answer(&f.svc, &id, json!({"value": "gone-marker-value-0001"})).is_err());
 }
 
+#[tokio::test]
+async fn a_decline_settles_the_card_at_once() {
+    let f = fx();
+    let svc = f.svc.clone();
+    let task = tokio::spawn(async move {
+        svc.request(
+            agent("dec"),
+            ask(json!({"target": "github_secret", "name": "DEC_TOKEN", "repo": "acme/app"})),
+        )
+        .await
+    });
+    let id = pending_id(&f.svc).await;
+    answer(&f.svc, &id, json!({"decline": true})).unwrap();
+    assert!(answer(&f.svc, &id, json!({"value": "dec-marker-value-0001"})).is_err());
+    assert!(answer(&f.svc, &id, json!({"decline": true})).is_err());
+    assert_eq!(task.await.unwrap().unwrap()["status"], "declined");
+    assert!(f.runner.calls.lock().unwrap().is_empty());
+    assert_eq!(all_events(&f.store).matches("declined").count(), 1);
+}
+
+#[test]
+fn an_older_builds_fingerprints_move_to_the_file_without_ever_being_lost() {
+    use tamma_secrets::keychain::{KeychainBackend, TAMMA_SERVICE};
+    let dir = tempfile::tempdir().unwrap();
+    let state = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&state, Default::default()).unwrap();
+    let mem = Arc::new(MemoryKeychain::default());
+    let account = format!("t:{FINGERPRINTS_KEY}");
+    let mut legacy = Fingerprints::new();
+    legacy.add("legacy-fp-marker-value-77");
+    mem.insert(
+        TAMMA_SERVICE,
+        &account,
+        &serde_json::to_string(&legacy).unwrap(),
+    );
+    let open = || {
+        let registry = Arc::new(
+            SecretRegistry::new(vec![Arc::new(KeychainProvider::new(mem.clone(), "t"))]).unwrap(),
+        );
+        SecretRequests::new(
+            dir.path().join("secrets/delivery"),
+            store.clone(),
+            registry,
+            Arc::new(FakeRunner::default()),
+        )
+    };
+    let keychain = || mem.get(TAMMA_SERVICE, &account).unwrap().unwrap();
+    // The file can't be written: the keychain keeps the old list untouched.
+    let file = dir.path().join("secrets").join(FINGERPRINTS_FILE);
+    std::fs::create_dir_all(file.join("blocked")).unwrap();
+    drop(open());
+    assert!(keychain().expose().contains("entries"), "nothing was lost");
+    // Once it can, the list moves to the file and the keychain keeps only the key.
+    std::fs::remove_dir_all(&file).unwrap();
+    drop(open());
+    let key = keychain();
+    assert!(!key.expose().contains("entries"));
+    let entries = std::fs::read_to_string(&file).unwrap();
+    let back = Fingerprints::from_parts(key.expose(), Some(&entries)).unwrap();
+    assert!(back.matches(b"x legacy-fp-marker-value-77 y"));
+}
+
 #[test]
 fn every_store_target_is_an_always_ask_action() {
     let catalog = &tamma_workflows::governance::shipped_catalog().descriptors;

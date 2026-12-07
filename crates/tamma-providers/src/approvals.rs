@@ -7119,6 +7119,14 @@ mod tests {
             ("Bash", json!({"command": "cat config/deploy-creds.*"})),
             ("Bash", json!({"command": "cat config/deploy-creds.[t]xt"})),
             ("Bash", json!({"command": "cat .dev.var?"})),
+            // A wildcard in a folder still names the secret file outright.
+            ("Bash", json!({"command": "cat */.dev.vars"})),
+            ("Bash", json!({"command": "cat **/id_rsa"})),
+            ("Bash", json!({"command": "cat [a]pp/.dev.vars"})),
+            ("Bash", json!({"command": "cat */.vault-token"})),
+            ("Read", json!({"file_path": "*/secrets.toml"})),
+            ("Bash", json!({"command": "cat .vault-tok*"})),
+            ("Bash", json!({"command": "cat config/**/deploy-creds.txt"})),
         ] {
             let r = req(tool, &input);
             assert!(reads_secret_file(&r), "{input}");

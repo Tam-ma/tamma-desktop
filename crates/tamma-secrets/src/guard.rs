@@ -299,7 +299,8 @@ pub fn normalize_path(path: &str) -> String {
 }
 
 /// Whether the normalized `candidate` names one of `written`'s files: the same path, or its
-/// tail (a relative path, any leading `..` set aside). Globs match part by part.
+/// tail (a relative path, any leading `..` set aside). Globs match part by part, and `**`
+/// spans any number of folders (none too).
 fn names_written(candidate: &str, written: &str) -> bool {
     let tail: Vec<&str> = candidate
         .trim_start_matches('/')
@@ -310,22 +311,26 @@ fn names_written(candidate: &str, written: &str) -> bool {
         return false;
     }
     let file: Vec<&str> = written.trim_start_matches('/').split('/').collect();
-    if candidate.starts_with('/') && tail.len() != file.len() {
-        return false;
+    if candidate.starts_with('/') {
+        return parts_match(&tail, &file);
     }
-    if tail.len() > file.len() {
-        return false;
-    }
-    file[file.len() - tail.len()..]
-        .iter()
-        .zip(&tail)
-        .all(|(f, c)| {
-            if is_glob(c) {
-                glob_match(c.as_bytes(), f.as_bytes())
+    (0..file.len()).any(|start| parts_match(&tail, &file[start..]))
+}
+
+/// Whether path parts `pattern` match `file` exactly, `**` standing for zero or more parts.
+fn parts_match(pattern: &[&str], file: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => file.is_empty(),
+        Some((&"**", rest)) => (0..=file.len()).any(|skip| parts_match(rest, &file[skip..])),
+        Some((p, rest)) => file.split_first().is_some_and(|(f, more)| {
+            let one = if is_glob(p) {
+                glob_match(p.as_bytes(), f.as_bytes())
             } else {
-                f == c
-            }
-        })
+                p == f
+            };
+            one && parts_match(rest, more)
+        }),
+    }
 }
 
 /// Whether `path` names (or, as a glob, can match) a file Tamma wrote a secret into.
@@ -364,6 +369,10 @@ const ORDINARY_SAMPLES: &[&str] = &[
     "notes.txt",
     "Makefile",
     "Cargo.toml",
+    "pyproject.toml",
+    "config.yml",
+    "config.yaml",
+    "docker-compose.yml",
     ".gitignore",
     ".github",
     ".eslintrc",
@@ -382,8 +391,11 @@ pub fn glob_names_secret(glob: &str) -> bool {
     }
     let normalized = normalize_path(glob);
     let last = normalized.rsplit('/').next().unwrap_or(&normalized);
-    is_glob(last)
-        && glob_could_match_secret(last)
+    // The wildcard is in a folder (`*/.dev.vars`, `**/id_rsa`): the file is named outright.
+    if !is_glob(last) {
+        return is_secret_name(last);
+    }
+    glob_could_match_secret(last)
         && !ORDINARY_SAMPLES.iter().any(|n| {
             glob_match(last.as_bytes(), n.as_bytes())
                 || glob_match(last.as_bytes(), n.to_ascii_lowercase().as_bytes())
@@ -492,6 +504,29 @@ const SECRET_SAMPLES: &[&str] = &[
     "server.key",
     "credentials.json",
     "service-account.json",
+    // One per remaining name and extension `is_secret_name` knows.
+    ".pypirc",
+    ".htpasswd",
+    "credentials",
+    ".vault-token",
+    ".boto",
+    ".s3cfg",
+    ".my.cnf",
+    "secrets.yml",
+    "secrets.yaml",
+    "secrets.toml",
+    "secrets.json",
+    "id_ecdsa",
+    "server.p8",
+    "server.ppk",
+    "server.gpg",
+    "server.age",
+    "server.pkcs12",
+    "server.p12",
+    "server.pfx",
+    "server.kdbx",
+    "server.keystore",
+    "server.jks",
 ];
 
 fn glob_could_match_secret(glob: &str) -> bool {
@@ -583,6 +618,7 @@ pub fn reads_secret_env(command: &str) -> bool {
         "std::env::var",
         "env::vars",
         "$env:",
+        "${env:",
         "Get-ChildItem env:",
         "gci env:",
         "ls env:",
@@ -659,7 +695,24 @@ fn env_runs_nothing(args: &[&str]) -> bool {
         match a {
             "-u" | "--unset" | "-C" | "--chdir" | "-P" => i += 1,
             "-i" | "--ignore-environment" | "-" => cleared = true,
-            _ if a.starts_with("-S") || a.starts_with("--split-string") => return false,
+            _ if a.starts_with("-S") || a.starts_with("--split-string") => {
+                // `-S STRING` is split into words that act as more `env` arguments: read them
+                // the same way (`env -S ""` or `env -S "-u FOO"` still runs nothing).
+                let attached = a
+                    .strip_prefix("--split-string")
+                    .map(|r| r.trim_start_matches('='))
+                    .or_else(|| a.strip_prefix("-S"))
+                    .unwrap_or("");
+                let rest = std::iter::once(attached)
+                    .chain(args[i..].iter().copied())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let words: Vec<&str> = rest
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                return !cleared && env_runs_nothing(&words);
+            }
             _ if a.starts_with("--") => {}
             _ if a.starts_with("-u") || a.starts_with("-C") || a.starts_with("-P") => {}
             _ if a.starts_with('-') => cleared |= a.contains('i'),
@@ -737,14 +790,6 @@ pub fn add_fingerprint(value: &str) -> String {
         f.add(&form);
     }
     f.entries_json()
-}
-
-/// The process's keyed entries ([`Fingerprints::entries_json`]), for the owner-only file.
-pub fn fingerprint_entries_json() -> String {
-    global_fingerprints()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entries_json()
 }
 
 /// The process's fingerprint key ([`Fingerprints::key_json`]), for the keychain.
@@ -1115,6 +1160,14 @@ mod tests {
             "cmd /c echo %glm_api_key%",
             "pwsh -c 'echo $ENV:DEPLOY_TOKEN'",
             "pwsh -c 'GCI ENV:'",
+            // `-S` words are more `env` arguments.
+            "env -S \"\"",
+            "env -S \"-u FOO\"",
+            "env -S 'FOO=1'",
+            "env -S'-u FOO'",
+            "env --split-string=\"FOO=1\"",
+            // A credential-named variable through PowerShell's braced form.
+            "pwsh -c 'echo ${env:DEPLOY_TOKEN}'",
         ] {
             assert!(reads_secret_env(c), "{c}");
         }
@@ -1123,6 +1176,8 @@ mod tests {
             "env -i PATH=/usr/bin make",
             "env -i",
             "env -S 'cargo test'",
+            "env -S \"-u FOO cargo test\"",
+            "pwsh -c 'echo ${env:TEMP}'",
             "pwsh -c 'echo $env:TEMP'",
             "env FOO=1 cargo test",
             "cargo test",
@@ -1294,10 +1349,40 @@ mod tests {
             ".env.[lp]*",
             "id_rsa*",
             "config/deploy-creds.*",
+            // A wildcard in a folder still names the secret file outright.
+            "**/id_rsa",
+            "*/.dev.vars",
+            "**/.dev.vars",
+            "[a]pp/.dev.vars",
+            "*/.vault-token",
+            "*/secrets.toml",
+            ".vault-tok*",
+            "*.p8",
+            "*.kdbx",
+            ".s3cf?",
+            // `**` spans no folder, or several.
+            "config/**/deploy-creds.txt",
+            "proj/**/deploy-creds.txt",
+            "/proj/**/deploy-creds.txt",
+            "/**/deploy-creds.txt",
         ] {
             assert!(glob_names_secret(glob), "{glob}");
         }
-        for glob in ["*", "./*", ".*", "src/*", "**/*", "*.md", ".e*", "*.json"] {
+        for glob in [
+            "*",
+            "./*",
+            ".*",
+            "src/*",
+            "**/*",
+            "*.md",
+            ".e*",
+            "*.json",
+            "*.yml",
+            "*.toml",
+            "*/README.md",
+            "**/main.rs",
+            "/elsewhere/**/deploy-creds.txt",
+        ] {
             assert!(!glob_names_secret(glob), "{glob}");
         }
     }

@@ -724,10 +724,12 @@ export class DaemonStore {
       if ("approve" in answer) op["approve"] = true;
       if (answer.addToGitignore) op["add_to_gitignore"] = true;
     }
+    // Taken before the call: the failure event can refresh the list (dropping this card)
+    // before the answer itself comes back.
+    const card = this.secretRequests.find((r) => r.id === id);
     const raw = obj(await this.request("daemon_call", { op: op as never }));
     const status = s(raw["status"]) || "saved";
     const message = sOrNull(raw["message"]);
-    const card = this.secretRequests.find((r) => r.id === id);
     this.secretRequests = this.secretRequests.filter((r) => r.id !== id);
     if (status === "failed" && card) {
       // The daemon closed the card; keep it here so the person can read why.

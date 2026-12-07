@@ -142,6 +142,24 @@ describe("a failed save", () => {
   });
 });
 
+describe("a failed save while the list refreshes", () => {
+  it("keeps the card even when the failure event emptied the list first", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_: unknown, args: { op: { op: string } }) => {
+      if (args.op.op !== "secret_request_answer") return { requests: [] };
+      // SECRET.STORE.FAILED refreshed the list before the answer came back.
+      daemon.secretRequests = [];
+      return { request_id: "sr_1", status: "failed", message: "wrangler is not signed in." };
+    }) as never);
+    daemon.secretRequests = [card()];
+    daemon.failedSecretRequests = [];
+    const out = await daemon.answerSecretRequest("sr_1", { value: MARKER });
+    expect(out.status).toBe("failed");
+    expect(daemon.failedSecretRequests.map((r) => [r.id, r.failure])).toEqual([["sr_1", "wrangler is not signed in."]]);
+    expect(JSON.stringify(daemon.failedSecretRequests)).not.toContain(MARKER);
+    daemon.dismissSecretRequest("sr_1");
+  });
+});
+
 describe("AccountSecrets", () => {
   it("shows only set and the last 4, and replaces through a masked field", async () => {
     vi.spyOn(daemon, "accountSecrets").mockResolvedValue([{ name: "GLM_API_KEY", set: true, readable: true, last4: "4321", provider: "os_keychain" }]);
