@@ -502,7 +502,7 @@ fn on_disk(rig: &Rig) -> String {
 /// it over fails too (its handoff is then kept as unconsumed), whatever it failed with.
 #[test]
 fn a_tamma_ai_step_keeps_nothing_when_the_next_account_fails_too() {
-    let secrets = [
+    let step_details = [
         "Secret brief",
         "cargo test",
         "lib.rs",
@@ -557,9 +557,12 @@ fn a_tamma_ai_step_keeps_nothing_when_the_next_account_fails_too() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        for secret in secrets {
-            assert!(!disk.contains(secret), "{case}: {secret:?} on disk");
-            assert!(!events.contains(secret), "{case}: {secret:?} in an event");
+        for (i, detail) in step_details.iter().enumerate() {
+            assert!(!disk.contains(detail), "{case}: step detail #{i} on disk");
+            assert!(
+                !events.contains(detail),
+                "{case}: step detail #{i} in an event"
+            );
         }
         for prepared in rig.of("CONTEXT_HANDOFF.PREPARE.SUCCEEDED") {
             assert_eq!(prepared["continues"], Value::Null, "{case}: {prepared}");
